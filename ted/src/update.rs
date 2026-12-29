@@ -164,41 +164,68 @@ pub fn run_tag(
     // it in a gate callback that returns () would release before the swap.
     // Check-only still creates no desktop lock and never stops a process.
     let update_guard = install.then(|| crate::terminal_host::UpdateGuard::acquire(state_dir));
+    let target_entries = targets(config)?;
+    // Only the unchanged product guard can admit a bundle installation. The
+    // bundle owns every existing target lock and verifies every candidate before
+    // the first rename; check-only and deferral never enter that path.
+    let bundle = match update_guard.as_ref() {
+        Some(Ok(guard)) => Some(selfupdate::bundle::install_gated(
+            &source,
+            &latest,
+            &manifest,
+            &target_entries,
+            &|| guard.check(),
+        )),
+        _ => None,
+    };
     let mut tools = Vec::new();
-    for (tool, path) in targets(config)? {
-        let selected = manifest.selected(tool);
-        // Exact bytes, not merely --version tag, classify the installation.
-        let on_disk = selected
-            .as_ref()
-            .is_ok_and(|(_, expected)| selfupdate::installed_checksum_matches(&path, expected));
+    for (index, (tool, path)) in target_entries.into_iter().enumerate() {
         let running = tool != "ted" || current.as_deref() == Some(latest.as_str());
-        let mut result = if let Err(error) = selected {
-            format!("failed: {error}")
-        } else if on_disk && running {
-            "current".to_string()
-        } else if on_disk {
-            "restart_needed".to_string()
-        } else if !install {
-            "available".to_string()
-        } else {
-            match update_guard
-                .as_ref()
-                .expect("install attempted only with guard result")
-            {
-                Err(error) => format!("failed: {error}"),
-                Ok(guard) => {
-                    let gate = |_staged: &Path| guard.check();
-                    match selfupdate::install_gated(&source, tool, &latest, &manifest, &path, &gate)
-                    {
-                        Ok(Outcome::Installed) => "installed".to_string(),
-                        Ok(Outcome::AlreadyCurrent) if !running => "restart_needed".to_string(),
-                        Ok(Outcome::AlreadyCurrent) => "current".to_string(),
-                        Err(error) => format!("failed: {error}"),
-                    }
-                }
+        let (mut result, installed_version) = match &bundle {
+            Some(Ok(installed)) => {
+                let observed = &installed[index];
+                let result = match observed.outcome {
+                    Outcome::Installed => "installed",
+                    Outcome::AlreadyCurrent if !running => "restart_needed",
+                    Outcome::AlreadyCurrent => "current",
+                };
+                (result.to_string(), Some(observed.version.clone()))
+            }
+            Some(Err(failure)) => {
+                use selfupdate::bundle::FailureKind;
+                let kind = match failure.kind {
+                    FailureKind::Refused => "bundle_refused",
+                    FailureKind::RolledBack => "bundle_rolled_back",
+                    FailureKind::Partial => "bundle_partial",
+                };
+                // A failed or partially recovered bundle may contain an
+                // unverified target. Do not execute it for another version
+                // probe or claim that a tag on disk is known.
+                (format!("failed: {kind}: {}", failure.detail), None)
+            }
+            None => {
+                let selected = manifest.selected(tool);
+                let on_disk = selected.as_ref().is_ok_and(|(_, expected)| {
+                    selfupdate::installed_checksum_matches(&path, expected)
+                });
+                let result = if let Err(error) = selected {
+                    format!("failed: {error}")
+                } else if on_disk && running {
+                    "current".to_string()
+                } else if on_disk {
+                    "restart_needed".to_string()
+                } else if !install {
+                    "available".to_string()
+                } else {
+                    let error = update_guard
+                        .as_ref()
+                        .and_then(|g| g.as_ref().err())
+                        .expect("installation deferred by product guard");
+                    format!("failed: {error}")
+                };
+                (result, selfupdate::version_output(&path))
             }
         };
-        let installed_version = selfupdate::version_output(&path);
         let installed_tag = installed_version.as_deref().and_then(observed_tag);
         if matches!(result.as_str(), "current" | "installed" | "restart_needed")
             && installed_tag.as_deref() != Some(latest.as_str())
@@ -274,6 +301,15 @@ pub struct ToolStatus {
 
 impl Status {
     pub fn expected_release(&self) -> Option<ExpectedRelease> {
+        // An incomplete recovery must not reuse its previous install review.
+        if self.state == "partial"
+            && self
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.starts_with("bundle_partial:"))
+        {
+            return None;
+        }
         let expected = ExpectedRelease {
             tag: self.latest.clone()?,
             manifest_sha256: self.manifest_sha256.clone()?,
@@ -284,6 +320,16 @@ impl Status {
 }
 
 fn classify(report: &Report) -> (&'static str, Option<String>) {
+    if let Some(partial) = report
+        .tools
+        .iter()
+        .find(|t| t.result.starts_with("failed: bundle_partial:"))
+    {
+        return (
+            "partial",
+            Some(partial.result.trim_start_matches("failed: ").to_string()),
+        );
+    }
     if !report.tools.iter().any(|t| {
         t.result == "installed"
             || (t.result.starts_with("failed") && !t.result.starts_with("failed: ertelendi"))
@@ -461,6 +507,19 @@ mod tests {
         assert_eq!(state, "deferred");
         assert_eq!(detail.as_deref(), Some("ertelendi: 2 açık terminal"));
         assert_eq!(classify(&report("failed: özet tutmuyor")).0, "failed");
+        assert_eq!(
+            classify(&report("failed: bundle_partial: recovery needed")).0,
+            "partial"
+        );
+        let status = Status {
+            state: "partial".into(),
+            detail: Some("bundle_partial: recovery needed".into()),
+            latest: Some("v1".into()),
+            manifest_sha256: Some("a".repeat(64)),
+            source_id: Some("b".repeat(64)),
+            ..Status::default()
+        };
+        assert!(status.expected_release().is_none());
         assert_eq!(
             classify(&report("restart_needed")).0,
             "installed_restart_needed"

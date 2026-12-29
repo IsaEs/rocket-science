@@ -42,6 +42,18 @@ Config dosyasının tamamı: ted manual ayarlar.
   ted update çalıştırın. Açık veya durumu bilinmeyen masaüstü/hostta kurulum
   ertelenir; hiçbir süreç otomatik kapatılmaz. Aynı yapılandırma için
   masaüstü kilidi ve terminal başlatma kilidi kurulum boyunca tutulur.
+  TED/Radar/Pist'in mevcut yapılandırılmış hedefleri paket olarak değerlendirilir:
+  tüm hedefler ayrı, bağlantısız ve doğru araç olmalı, bütün hedef kilitleri
+  deterministik sırada alınır; tüm seçilen release dosyaları SHA256 ve sürüm
+  ile doğrulanıp aynı hedef dizininde exclusive hazırlanmadan ilk değişim yapılmaz.
+  Senkron değiştirme hatasında yalnız bu işlemin doğrulanan yedekleri geri konur;
+  bilinmeyen dosya üzerine yazılmaz. Kurtarma doğrulanamazsa durum partial
+  olur, kurulu sürüm bilinmiyor gösterilir; kurtarma dizinlerini inceleyin ve
+  yeniden kurulumdan önce yeni kontrol/onay alın. Başarılı değişimde özgün
+  dosya *.bundle-<rastgele>/previous.exe (platform uzantısı) altında korunur.
+  Bu bir güç kesintisine dayanıklı çok dosyalı atomik transaction değildir;
+  bağımsız eski sürümler/başka düzenleyiciler veya harici süreçler için ortak
+  yaşam boyu lease sağlamaz, aktif terminal politikası değişmemiştir.
   Eski (başlatma kilidini desteklemeyen) hostta açık terminal görünmese
   dahi hostun kendiliğinden sonlanmasını bekleyin. `ted update --status`
   ve `ted_update_status` için `terminal_host.spawn_admission_fenced`

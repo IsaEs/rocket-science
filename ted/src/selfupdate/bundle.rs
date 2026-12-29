@@ -1,0 +1,879 @@
+//! TED-only cooperative bundle update. All existing targets are identified,
+//! locked and staged before the first replacement. Synchronous errors restore
+//! only exact owned artifacts; a crash/power loss or an unverified rollback
+//! remains a manual partial recovery condition, never a claim of atomicity.
+//! The caller must hold the existing closed-desktop/terminal UpdateGuard.
+use super::*;
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, Metadata, OpenOptions},
+};
+use std::{
+    collections::BTreeSet,
+    ffi::{OsStr, OsString},
+    fs,
+    io::{ErrorKind, Read, Write},
+};
+
+type Id = (u64, u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    Refused,
+    RolledBack,
+    Partial,
+}
+
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub kind: FailureKind,
+    pub detail: String,
+}
+
+impl Failure {
+    fn refused(detail: String) -> Self {
+        Self {
+            kind: FailureKind::Refused,
+            detail,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Installed {
+    pub outcome: Outcome,
+    pub version: String,
+}
+
+fn id(meta: &Metadata) -> Id {
+    (meta.dev(), meta.ino())
+}
+
+fn plain(meta: &Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    if cap_std::fs::MetadataExt::file_attributes(meta) & 0x400 != 0 {
+        return false;
+    }
+    true
+}
+
+fn regular(meta: &Metadata) -> bool {
+    plain(meta) && meta.is_file() && meta.nlink() == 1
+}
+
+fn leaf_name_valid(name: &OsStr) -> bool {
+    let mut components = Path::new(name).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<_> = name.encode_wide().collect();
+        if wide.iter().any(|u| matches!(*u, 0 | 0x2f | 0x5c | 0x3a))
+            || wide.last().is_some_and(|u| matches!(*u, 0x20 | 0x2e))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fact {
+    identity: Id,
+    sha256: String,
+}
+
+fn fact(dir: &Dir, name: &OsStr) -> Result<Fact> {
+    let before = dir.symlink_metadata(name).map_err(err)?;
+    if !regular(&before) || before.len() > MAX_ASSET as u64 {
+        return Err("Güncelleme hedefi bağlantılı, geçersiz veya sınırı aşıyor".into());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).follow(FollowSymlinks::No);
+    let file = dir.open_with(name, &opts).map_err(err)?;
+    let opened = file.metadata().map_err(err)?;
+    if !regular(&opened) || id(&opened) != id(&before) || opened.len() != before.len() {
+        return Err("Güncelleme dosya kimliği değişti".into());
+    }
+    let mut hash = Sha256::new();
+    let mut bounded = (&file).take(MAX_ASSET as u64 + 1);
+    let count = std::io::copy(&mut bounded, &mut hash).map_err(err)?;
+    let after = file.metadata().map_err(err)?;
+    let named = dir.symlink_metadata(name).map_err(err)?;
+    if count != opened.len()
+        || !regular(&after)
+        || !regular(&named)
+        || id(&after) != id(&opened)
+        || id(&named) != id(&opened)
+        || after.len() != opened.len()
+        || named.len() != opened.len()
+        || after.modified().map_err(err)? != opened.modified().map_err(err)?
+        || named.modified().map_err(err)? != after.modified().map_err(err)?
+    {
+        return Err("Güncelleme dosyası doğrulanırken değişti".into());
+    }
+    Ok(Fact {
+        identity: id(&opened),
+        sha256: format!("{:x}", hash.finalize()),
+    })
+}
+
+fn absent(dir: &Dir, name: &OsStr) -> Result<()> {
+    match dir.symlink_metadata(name) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err("Güncelleme kurtarma yolu zaten dolu; üzerine yazılmadı".into()),
+        Err(e) => Err(err(e)),
+    }
+}
+
+/// Never replace an existing destination. Both directories are already
+/// pinned. Windows renames the exact opened source handle relative to the
+/// destination directory handle; Unix uses no-replace dirfd operations.
+/// Same-user mutation of a source name between Unix identity checks remains
+/// outside the cooperative lease; subsequent exact fact checks fail closed.
+fn move_owned_no_replace(
+    from: &Dir,
+    from_name: &OsStr,
+    expected: &Fact,
+    to: &Dir,
+    to_name: &OsStr,
+) -> Result<()> {
+    if !leaf_name_valid(from_name) || !leaf_name_valid(to_name) {
+        return Err("Geçersiz paket dosya adı".into());
+    }
+    if &fact(from, from_name)? != expected {
+        return Err("Taşınan paket dosyasının kimliği veya özeti değişti".into());
+    }
+    absent(to, to_name)?;
+    native_move_no_replace(from, from_name, expected.identity, to, to_name)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn native_move_no_replace(
+    from: &Dir,
+    from_name: &OsStr,
+    _: Id,
+    to: &Dir,
+    to_name: &OsStr,
+) -> Result<()> {
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    let from_name = std::ffi::CString::new(from_name.as_bytes()).map_err(err)?;
+    let to_name = std::ffi::CString::new(to_name.as_bytes()).map_err(err)?;
+    // SAFETY: both handles and NUL-terminated relative leaf names remain
+    // valid through the syscall; the exclusive flag denies destination overwrite.
+    #[cfg(target_os = "macos")]
+    let code = unsafe {
+        libc::renameatx_np(
+            from.as_raw_fd(),
+            from_name.as_ptr(),
+            to.as_raw_fd(),
+            to_name.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    #[cfg(target_os = "linux")]
+    let code = unsafe {
+        libc::renameat2(
+            from.as_raw_fd(),
+            from_name.as_ptr(),
+            to.as_raw_fd(),
+            to_name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Paket dosyası üzerine yazmadan taşınamadı: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn native_move_no_replace(
+    from: &Dir,
+    from_name: &OsStr,
+    expected: Id,
+    to: &Dir,
+    to_name: &OsStr,
+) -> Result<()> {
+    use cap_std::fs::OpenOptionsExt;
+    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileRenameInfo, SetFileInformationByHandle,
+    };
+    // Relative single file name; never allow an alternate data stream.
+    let mut wide: Vec<u16> = to_name.encode_wide().collect();
+    if wide.is_empty() || wide.iter().any(|u| matches!(*u, 0 | 0x2f | 0x5c | 0x3a)) {
+        return Err("Geçersiz paket dosya adı".into());
+    }
+    let bytes = wide
+        .len()
+        .checked_mul(2)
+        .ok_or("Paket dosya adı çok uzun")?;
+    wide.push(0);
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .follow(FollowSymlinks::No)
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    let file = from.open_with(from_name, &options).map_err(err)?;
+    let meta = file.metadata().map_err(err)?;
+    if !regular(&meta) || id(&meta) != expected {
+        return Err("Taşınacak paket dosyası kimliği değişti".into());
+    }
+    // FILE_RENAME_INFO is a variable-length structure. Allocate aligned,
+    // zeroed storage for the header and UTF-16 leaf including terminator.
+    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let total = offset
+        .checked_add(wide.len() * 2)
+        .ok_or("Paket dosya adı çok uzun")?
+        .max(std::mem::size_of::<FILE_RENAME_INFO>());
+    let mut storage =
+        vec![FILE_RENAME_INFO::default(); total.div_ceil(std::mem::size_of::<FILE_RENAME_INFO>())];
+    let info = &mut storage[0];
+    info.Anonymous.ReplaceIfExists = false;
+    info.RootDirectory = to.as_raw_handle();
+    info.FileNameLength = bytes.try_into().map_err(err)?;
+    // SAFETY: aligned owned storage has enough space for header and name;
+    // the source/destination handles live through the call. ReplaceIfExists
+    // false provides no-clobber semantics on the same volume.
+    let ok = unsafe {
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr(),
+            (storage.as_mut_ptr() as *mut u8).add(offset).cast::<u16>(),
+            wide.len(),
+        );
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            storage.as_ptr().cast(),
+            total.try_into().map_err(err)?,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Paket dosyası üzerine yazmadan taşınamadı: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn native_move_no_replace(_: &Dir, _: &OsStr, _: Id, _: &Dir, _: &OsStr) -> Result<()> {
+    Err("Bu platformda güvenli paket taşıma doğrulanmadı".into())
+}
+
+fn optional_leaf_id(dir: &Dir, name: &OsStr) -> Result<Option<Id>> {
+    match dir.symlink_metadata(name) {
+        Ok(m) if regular(&m) => Ok(Some(id(&m))),
+        Ok(_) => Err("Güncelleme kilidi bağlantılı veya geçersiz".into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(err(e)),
+    }
+}
+
+struct HeldLock {
+    file: fs::File,
+    name: OsString,
+    identity: Id,
+}
+
+impl HeldLock {
+    fn acquire(dir: &Dir, target: &OsStr) -> Result<Self> {
+        let mut name = target.to_os_string();
+        name.push(".update-lock");
+        let before = optional_leaf_id(dir, &name)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .write(true)
+            .create(true)
+            .follow(FollowSymlinks::No);
+        let file = dir.open_with(&name, &opts).map_err(err)?;
+        let meta = file.metadata().map_err(err)?;
+        let identity = id(&meta);
+        if !regular(&meta) || before.is_some_and(|old| old != identity) {
+            return Err("Güncelleme kilidi değişti".into());
+        }
+        let file = file.into_std();
+        // Identical OS lock and leaf naming to standalone selfupdate::UpdateLock.
+        file.try_lock()
+            .map_err(|e| format!("başka bir güncelleme çalışıyor veya kilit alınamadı: {e}"))?;
+        let lock = Self {
+            file,
+            name,
+            identity,
+        };
+        lock.verify(dir)?;
+        Ok(lock)
+    }
+
+    fn verify(&self, dir: &Dir) -> Result<()> {
+        if optional_leaf_id(dir, &self.name)? != Some(self.identity) {
+            return Err("Güncelleme kilidi kimliği değişti".into());
+        }
+        Ok(())
+    }
+}
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+struct Target {
+    tool: &'static str,
+    configured: PathBuf,
+    canonical_parent: PathBuf,
+    parent: Dir,
+    parent_id: Id,
+    name: OsString,
+    original: Fact,
+    original_version: Option<String>,
+    expected: String,
+    lock: Option<HeldLock>,
+    stage: Option<Stage>,
+    backed_up: bool,
+    installed: bool,
+}
+
+impl Target {
+    fn pin(tool: &'static str, configured: &Path, manifest: &Manifest) -> Result<Self> {
+        if !configured.is_absolute() {
+            return Err(format!("{tool}: güncelleme hedefi mutlak olmalı"));
+        }
+        let name = configured
+            .file_name()
+            .ok_or("Güncelleme hedef adı eksik")?
+            .to_os_string();
+        if !leaf_name_valid(&name) {
+            return Err("Geçersiz paket hedef dosya adı".into());
+        }
+        let original_parent = configured.parent().ok_or("Güncelleme hedef dizini eksik")?;
+        let canonical_parent = fs::canonicalize(original_parent).map_err(err)?;
+        let parent = Dir::open_ambient_dir(&canonical_parent, ambient_authority()).map_err(err)?;
+        let meta = parent.dir_metadata().map_err(err)?;
+        if !meta.is_dir() || !plain(&meta) {
+            return Err("Güncelleme hedef dizini geçersiz".into());
+        }
+        let original = fact(&parent, &name)?;
+        let (_, expected) = manifest.selected(tool)?;
+        Ok(Self {
+            tool,
+            configured: configured.into(),
+            canonical_parent,
+            parent,
+            parent_id: id(&meta),
+            name,
+            original,
+            original_version: None,
+            expected: expected.into(),
+            lock: None,
+            stage: None,
+            backed_up: false,
+            installed: false,
+        })
+    }
+
+    fn path(&self) -> PathBuf {
+        self.canonical_parent.join(&self.name)
+    }
+
+    fn scope(&self) -> Result<()> {
+        let current_parent =
+            fs::canonicalize(self.configured.parent().ok_or("Hedef dizini eksik")?).map_err(err)?;
+        if current_parent != self.canonical_parent {
+            return Err(format!("{}: güncelleme hedef dizini değişti", self.tool));
+        }
+        let named = Dir::open_ambient_dir(&current_parent, ambient_authority()).map_err(err)?;
+        let meta = named.dir_metadata().map_err(err)?;
+        if !plain(&meta) || !meta.is_dir() || id(&meta) != self.parent_id {
+            return Err("Güncelleme hedef dizini kimliği değişti".into());
+        }
+        self.lock
+            .as_ref()
+            .ok_or("Paket hedef kilidi eksik")?
+            .verify(&self.parent)
+    }
+
+    fn verify_original(&self) -> Result<()> {
+        self.scope()?;
+        if fact(&self.parent, &self.name)? != self.original {
+            return Err(format!(
+                "{}: kurulu dosya doğrulamadan sonra değişti",
+                self.tool
+            ));
+        }
+        Ok(())
+    }
+
+    fn already_current(&self) -> bool {
+        self.original.sha256 == self.expected
+    }
+    fn verify_version(&mut self, tag: &str) -> Result<()> {
+        self.verify_original()?;
+        let version = version_output(&self.path())
+            .ok_or_else(|| format!("{}: kurulu hedef sürümü doğrulanamadı", self.tool))?;
+        self.verify_original()?;
+        if !version.starts_with(&format!("{} ", self.tool))
+            || (self.already_current() && !version.ends_with(&format!("({tag})")))
+        {
+            return Err(format!(
+                "{}: kurulu hedef beklenen aracı/sürümü bildirmiyor",
+                self.tool
+            ));
+        }
+        self.original_version = Some(version);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Stage {
+    parent: Dir,
+    name: OsString,
+    dir: Dir,
+    dir_id: Id,
+    candidate_name: OsString,
+    previous_name: OsString,
+    failed_name: OsString,
+    owned_candidate: Option<Id>,
+    candidate: Option<Fact>,
+    version: Option<String>,
+    preserve: bool,
+}
+
+impl Stage {
+    fn new(target: &Target, bytes: &[u8], digest: &str, tag: &str) -> Result<Self> {
+        target.scope()?;
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(err)?;
+        let mut name = target.name.clone();
+        name.push(format!(
+            ".bundle-{}",
+            nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        // Exclusive directory; no existing backup or stage is reused.
+        target.parent.create_dir(&name).map_err(err)?;
+        let before = target.parent.symlink_metadata(&name).map_err(err)?;
+        let dir = target.parent.open_dir_nofollow(&name).map_err(err)?;
+        let opened = dir.dir_metadata().map_err(err)?;
+        if !plain(&before) || !before.is_dir() || !plain(&opened) || id(&before) != id(&opened) {
+            return Err("Paket hazırlama dizini kimliği değişti".into());
+        }
+        let mut stage = Self {
+            parent: target.parent.try_clone().map_err(err)?,
+            name,
+            dir,
+            dir_id: id(&opened),
+            candidate_name: format!("candidate{}", std::env::consts::EXE_SUFFIX).into(),
+            previous_name: format!("previous{}", std::env::consts::EXE_SUFFIX).into(),
+            failed_name: format!("failed-new{}", std::env::consts::EXE_SUFFIX).into(),
+            owned_candidate: None,
+            candidate: None,
+            version: None,
+            preserve: false,
+        };
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true).follow(FollowSymlinks::No);
+        let mut file = stage
+            .dir
+            .open_with(&stage.candidate_name, &opts)
+            .map_err(err)?;
+        let meta = file.metadata().map_err(err)?;
+        if !regular(&meta) {
+            return Err("Paket hazırlama dosyası geçersiz".into());
+        }
+        stage.owned_candidate = Some(id(&meta));
+        file.write_all(bytes).map_err(err)?;
+        #[cfg(unix)]
+        {
+            use cap_std::fs::PermissionsExt;
+            file.set_permissions(cap_std::fs::Permissions::from_mode(0o755))
+                .map_err(err)?;
+        }
+        file.sync_all().map_err(err)?;
+        drop(file);
+        let checked = fact(&stage.dir, &stage.candidate_name)?;
+        if Some(checked.identity) != stage.owned_candidate || checked.sha256 != digest {
+            return Err("Paket hazırlama özeti/kimliği değişti".into());
+        }
+        stage.candidate = Some(checked);
+        target.scope()?;
+        stage.verify()?;
+        let path = target
+            .canonical_parent
+            .join(&stage.name)
+            .join(&stage.candidate_name);
+        let version =
+            version_output_settled(&path).ok_or("Hazırlanan araç sürümü doğrulanamadı")?;
+        if !version.starts_with(&format!("{} ", target.tool))
+            || !version.ends_with(&format!("({tag})"))
+        {
+            return Err(format!(
+                "{}: hazırlanan dosya beklenen sürümü bildirmiyor",
+                target.tool
+            ));
+        }
+        stage.version = Some(version);
+        target.scope()?;
+        stage.verify()?;
+        Ok(stage)
+    }
+
+    fn scope(&self) -> Result<()> {
+        let named = self.parent.symlink_metadata(&self.name).map_err(err)?;
+        if !plain(&named) || !named.is_dir() || id(&named) != self.dir_id {
+            return Err("Paket hazırlama/kurtarma dizini değişti".into());
+        }
+        Ok(())
+    }
+
+    fn candidate_fact(&self) -> Result<&Fact> {
+        self.candidate
+            .as_ref()
+            .ok_or_else(|| "Paket hazırlama kanıtı yok".into())
+    }
+
+    fn verify(&self) -> Result<()> {
+        self.scope()?;
+        if &fact(&self.dir, &self.candidate_name)? != self.candidate_fact()? {
+            return Err("Paket hazırlama dosyası değişti".into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if self.preserve || self.scope().is_err() {
+            return;
+        }
+        // Clean only a leaf whose identity is still the exact exclusive file
+        // created by this stage. Partial/foreign files are left for inspection.
+        if self.owned_candidate.is_some()
+            && optional_leaf_id(&self.dir, &self.candidate_name).ok() == Some(self.owned_candidate)
+        {
+            let _ = self.dir.remove_file(&self.candidate_name);
+        }
+        // remove_dir never deletes unknown child files.
+        if self.scope().is_ok() {
+            let _ = self.parent.remove_dir(&self.name);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Phase {
+    AfterBackup,
+    BeforeRollback,
+}
+
+type Hook<'a> = dyn FnMut(Phase, &'static str, &Path) -> Result<()> + 'a;
+
+fn commit_target(
+    target: &mut Target,
+    gate: &dyn Fn() -> Result<()>,
+    hook: &mut Hook<'_>,
+) -> Result<()> {
+    gate()?;
+    target.verify_original()?;
+    let target_path = target.path();
+    let stage = target.stage.as_mut().ok_or("Hazırlanan paket yok")?;
+    stage.verify()?;
+    absent(&stage.dir, &stage.previous_name)?;
+    // Preserve the owned recovery directory once replacement begins. All
+    // operations are local to pinned same-volume directory capabilities.
+    stage.preserve = true;
+    let stage = target.stage.as_ref().ok_or("Hazırlanan paket yok")?;
+    target.scope()?;
+    move_owned_no_replace(
+        &target.parent,
+        &target.name,
+        &target.original,
+        &stage.dir,
+        &stage.previous_name,
+    )?;
+    target.backed_up = true;
+    if fact(&stage.dir, &stage.previous_name)? != target.original {
+        return Err("Önceki paket yedeği doğrulanamadı".into());
+    }
+    hook(Phase::AfterBackup, target.tool, &target_path)?;
+    target.scope()?;
+    stage.verify()?;
+    gate()?;
+    move_owned_no_replace(
+        &stage.dir,
+        &stage.candidate_name,
+        stage.candidate_fact()?,
+        &target.parent,
+        &target.name,
+    )?;
+    target.installed = true;
+    if &fact(&target.parent, &target.name)? != stage.candidate_fact()? {
+        return Err("Paket değiştirme kimliği/özeti doğrulanamadı".into());
+    }
+    Ok(())
+}
+
+fn rollback_target(
+    target: &mut Target,
+    gate: &dyn Fn() -> Result<()>,
+    hook: &mut Hook<'_>,
+) -> Result<()> {
+    gate()?;
+    target.scope()?;
+    let target_path = target.path();
+    hook(Phase::BeforeRollback, target.tool, &target_path)?;
+    target.scope()?;
+    let stage = target.stage.as_ref().ok_or("Kurtarma dizini yok")?;
+    stage.scope()?;
+    if fact(&stage.dir, &stage.previous_name)? != target.original {
+        return Err("Kurtarma yedeği özgün paketle eşleşmiyor".into());
+    }
+    if target.installed {
+        if &fact(&target.parent, &target.name)? != stage.candidate_fact()? {
+            return Err("Kurulu yeni dosya artık bu işlemle eşleşmiyor; üzerine yazılmadı".into());
+        }
+        move_owned_no_replace(
+            &target.parent,
+            &target.name,
+            stage.candidate_fact()?,
+            &stage.dir,
+            &stage.failed_name,
+        )?;
+        if &fact(&stage.dir, &stage.failed_name)? != stage.candidate_fact()? {
+            return Err("Kurtarma için kenara alınan yeni dosya değişti".into());
+        }
+        target.installed = false;
+    }
+    target.scope()?;
+    stage.scope()?;
+    gate()?;
+    move_owned_no_replace(
+        &stage.dir,
+        &stage.previous_name,
+        &target.original,
+        &target.parent,
+        &target.name,
+    )?;
+    target.backed_up = false;
+    if fact(&target.parent, &target.name)? != target.original {
+        return Err("Geri yüklenen dosya doğrulanamadı".into());
+    }
+    Ok(())
+}
+
+fn build_targets(entries: &[(&'static str, PathBuf)], manifest: &Manifest) -> Result<Vec<Target>> {
+    if entries.is_empty() || entries.len() > 3 || !entries.iter().any(|(tool, _)| *tool == "ted") {
+        return Err("Paket hedef listesi geçersiz".into());
+    }
+    let mut tools = BTreeSet::new();
+    let mut identities = BTreeSet::new();
+    let mut targets = vec![];
+    for (tool, path) in entries {
+        if !matches!(*tool, "ted" | "radar" | "pist") || !tools.insert(*tool) {
+            return Err("Paket hedef aracı belirsiz veya yinelenmiş".into());
+        }
+        let target = Target::pin(tool, path, manifest)?;
+        if !identities.insert(target.original.identity) {
+            return Err("Paket hedefleri aynı dosyaya işaret ediyor".into());
+        }
+        targets.push(target);
+    }
+    // Independent standalone updaters take one of these same locks. A
+    // cooperating bundle holds all in canonical deterministic order.
+    let mut order: Vec<_> = (0..targets.len()).collect();
+    order.sort_by_key(|i| {
+        let path = targets[*i].path();
+        (path.to_string_lossy().to_lowercase(), path)
+    });
+    for i in order {
+        let t = &mut targets[i];
+        t.lock = Some(HeldLock::acquire(&t.parent, &t.name)?);
+    }
+    for t in &targets {
+        t.verify_original()?;
+    }
+    Ok(targets)
+}
+
+pub(crate) fn install_gated(
+    source: &Source,
+    tag: &str,
+    manifest: &Manifest,
+    entries: &[(&'static str, PathBuf)],
+    gate: &dyn Fn() -> Result<()>,
+) -> std::result::Result<Vec<Installed>, Failure> {
+    run(source, tag, manifest, entries, gate, &mut |_, _, _| Ok(()))
+}
+
+#[cfg(test)]
+pub(super) fn install_with_hook(
+    source: &Source,
+    tag: &str,
+    manifest: &Manifest,
+    entries: &[(&'static str, PathBuf)],
+    gate: &dyn Fn() -> Result<()>,
+    hook: &mut Hook<'_>,
+) -> std::result::Result<Vec<Installed>, Failure> {
+    run(source, tag, manifest, entries, gate, hook)
+}
+
+fn run(
+    source: &Source,
+    tag: &str,
+    manifest: &Manifest,
+    entries: &[(&'static str, PathBuf)],
+    gate: &dyn Fn() -> Result<()>,
+    hook: &mut Hook<'_>,
+) -> std::result::Result<Vec<Installed>, Failure> {
+    gate().map_err(Failure::refused)?;
+    manifest
+        .verify_context(source, tag)
+        .map_err(Failure::refused)?;
+    let mut targets = build_targets(entries, manifest).map_err(Failure::refused)?;
+    // Establish every original tool version and exact candidate before any
+    // rename. Download/verify sequentially, retaining only one bounded asset
+    // buffer in memory while all target locks stay held.
+    for t in &mut targets {
+        gate().map_err(Failure::refused)?;
+        t.verify_version(tag).map_err(Failure::refused)?;
+        if !t.already_current() {
+            let (digest, bytes) =
+                download_verified(source, t.tool, tag, manifest).map_err(Failure::refused)?;
+            t.stage = Some(Stage::new(t, &bytes, &digest, tag).map_err(Failure::refused)?);
+        }
+    }
+    for t in &targets {
+        t.verify_original().map_err(Failure::refused)?;
+        if let Some(stage) = &t.stage {
+            stage.verify().map_err(Failure::refused)?;
+        }
+    }
+    let observed = targets
+        .iter()
+        .map(|t| match &t.stage {
+            Some(stage) => Ok(Installed {
+                outcome: Outcome::Installed,
+                version: stage
+                    .version
+                    .clone()
+                    .ok_or("Hazırlanan araç sürümü kanıtı yok")?,
+            }),
+            None => Ok(Installed {
+                outcome: Outcome::AlreadyCurrent,
+                version: t
+                    .original_version
+                    .clone()
+                    .ok_or("Kurulu araç sürümü kanıtı yok")?,
+            }),
+        })
+        .collect::<Result<Vec<_>>>()
+        .map_err(Failure::refused)?;
+    gate().map_err(Failure::refused)?;
+    let applied = (|| -> Result<()> {
+        for t in &mut targets {
+            if t.stage.is_some() {
+                commit_target(t, gate, hook)?;
+            }
+        }
+        for t in &targets {
+            t.scope()?;
+            let expected = if let Some(stage) = &t.stage {
+                stage.candidate_fact()?
+            } else {
+                &t.original
+            };
+            if &fact(&t.parent, &t.name)? != expected {
+                return Err("Son paket doğrulaması başarısız".into());
+            }
+        }
+        gate()?;
+        Ok(())
+    })();
+    if let Err(reason) = applied {
+        let changed = targets.iter().any(|t| t.backed_up);
+        let mut restore_errors = vec![];
+        for t in targets.iter_mut().rev().filter(|t| t.backed_up) {
+            if let Err(error) = rollback_target(t, gate, hook) {
+                let recovery = t
+                    .stage
+                    .as_ref()
+                    .map(|s| t.canonical_parent.join(&s.name).display().to_string())
+                    .unwrap_or_default();
+                restore_errors.push(format!("{}: {error}; kurtarma: {recovery}", t.tool));
+            }
+        }
+        // Even untouched/returned records must still be the original facts
+        // before we claim rollback succeeded.
+        for t in &targets {
+            if t.verify_original().is_err() {
+                restore_errors.push(format!("{}: özgün paket kimliği doğrulanamadı", t.tool));
+            }
+        }
+        if !restore_errors.is_empty() {
+            return Err(Failure {
+                kind: FailureKind::Partial,
+                detail: format!("{reason}; {}", restore_errors.join("; ")),
+            });
+        }
+        return Err(Failure {
+            kind: if changed {
+                FailureKind::RolledBack
+            } else {
+                FailureKind::Refused
+            },
+            detail: reason,
+        });
+    }
+    Ok(observed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_no_replace_respects_existing_destination_and_preserves_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let from_path = temp.path().join("from");
+        let to_path = temp.path().join("to");
+        fs::create_dir(&from_path).unwrap();
+        fs::create_dir(&to_path).unwrap();
+        fs::write(from_path.join("source"), b"owned").unwrap();
+        fs::write(to_path.join("dest"), b"foreign").unwrap();
+        let from = Dir::open_ambient_dir(&from_path, ambient_authority()).unwrap();
+        let to = Dir::open_ambient_dir(&to_path, ambient_authority()).unwrap();
+        let src = OsStr::new("source");
+        let dst = OsStr::new("dest");
+        let expected = fact(&from, src).unwrap();
+        // Call the OS primitive directly, so a preflight absence check isn't
+        // the only tested no-clobber protection.
+        assert!(native_move_no_replace(&from, src, expected.identity, &to, dst).is_err());
+        assert_eq!(fs::read(to_path.join("dest")).unwrap(), b"foreign");
+        assert_eq!(fact(&from, src).unwrap(), expected);
+        fs::remove_file(to_path.join("dest")).unwrap();
+        move_owned_no_replace(&from, src, &expected, &to, dst).unwrap();
+        assert_eq!(fact(&to, dst).unwrap(), expected);
+        assert!(!from_path.join("source").exists());
+    }
+}
