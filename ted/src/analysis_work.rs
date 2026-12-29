@@ -511,6 +511,175 @@ fn development_prompt(
     prompt
 }
 
+/// Exact analysis content, displayed by the local dashboard and native dialog.
+pub fn draft_digest(state: &AnalysisState) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&state.draft).expect("draft serializable"))
+    )
+}
+
+/// One native confirmation for one exact reviewed draft and package binding.
+/// No proof or this request is accepted by HTTP, CLI or MCP.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct NativeApproval {
+    pub expected_revision: u64,
+    pub expected_draft_digest: String,
+    pub expected_package_digest: String,
+    pub expected_same_session: Option<String>,
+    pub provider: CliProvider,
+    pub mode: DevelopmentMode,
+    pub accept_questions: bool,
+    pub question_reason: String,
+}
+
+fn native_review(w: &Work, key: &str, r: &NativeApproval) -> Result<([u8; 32], String)> {
+    let state = w
+        .analysis
+        .as_ref()
+        .context("Önce analiz taslağını hazırlayın")?;
+    if w.key != key
+        || state.approval_conflict()
+        || state.revision != r.expected_revision
+        || draft_digest(state) != r.expected_draft_digest
+        || w.package_binding_digest() != r.expected_package_digest
+    {
+        bail!("İncelenen analiz veya paket bağları değişti; yeniden inceleyin");
+    }
+    state.draft.validate()?;
+    if !state.draft.required_complete()
+        || r.question_reason.len() > 4000
+        || !safe_text(&r.question_reason)
+        || (!state.draft.open_questions.trim().is_empty()
+            && (!r.accept_questions || r.question_reason.trim().is_empty()))
+    {
+        bail!("Analiz veya açık soru onayı eksik");
+    }
+    if r.mode == DevelopmentMode::SameSession {
+        let c = same_session_candidate(w).context("Aynı oturum hedefi doğrulanamadı")?;
+        if r.expected_same_session.as_deref() != Some(c.fingerprint.as_str())
+            || r.provider != c.binding.provider
+        {
+            bail!("Aynı oturum hedefi değişti; yeniden inceleyin");
+        }
+    } else if r.expected_same_session.is_some() {
+        bail!("Ayrı development oturumu için aynı oturum hedefi gönderilemez");
+    }
+    let source =
+        session_for(w, AnalysisStage::Analysis).context("Önce analiz oturumunu hazırlayın")?;
+    let dev = session_for(w, AnalysisStage::Development);
+    let mut targets = Vec::new();
+    for s in std::iter::once(source).chain(dev) {
+        if CliProvider::for_session(s).is_none()
+            || !crate::workspace::valid_claude_id(&s.external_id)
+            || w.sessions.iter().filter(|other| other.id == s.id).count() != 1
+            || w.sessions
+                .iter()
+                .filter(|other| other.external_id.eq_ignore_ascii_case(&s.external_id))
+                .count()
+                != 1
+        {
+            bail!("Oturum kimliği tekil ve doğrulanabilir değil");
+        }
+        let cwd = s.cwd.as_deref().context("Oturum dizini kayıtlı değil")?;
+        exact_dir(cwd)?;
+        let canonical = cwd.canonicalize()?;
+        let raw = cwd
+            .to_str()
+            .context("Oturum dizini güvenle gösterilemiyor")?;
+        let canon = canonical
+            .to_str()
+            .context("Oturum dizini güvenle gösterilemiyor")?;
+        if [
+            &s.id[..],
+            &s.agent,
+            &s.external_id,
+            &s.repo,
+            &s.branch,
+            raw,
+            canon,
+        ]
+        .iter()
+        .any(|t| t.chars().any(char::is_control))
+        {
+            bail!("Oturum hedefi güvenle gösterilemiyor");
+        }
+        let target = format!(
+            "{} · {} · UUID {}\nDizin: {}\nKanonik: {}\nRepo: {} · Dal: {}",
+            s.id, s.agent, s.external_id, raw, canon, s.repo, s.branch
+        );
+        if target.chars().count() > 1200 {
+            bail!("Oturum hedefi tamamı gösterilemiyor");
+        }
+        targets.push(target);
+    }
+    // Stored state and resolved paths are checked again inside the story lock.
+    // Exact package review and separate approval slots remain the main contract.
+    let work_json = serde_json::to_string(w)?;
+    let target_json = serde_json::to_string(&targets)?;
+    let operation_json = serde_json::to_string(&(
+        r.expected_revision,
+        &r.expected_draft_digest,
+        &r.expected_package_digest,
+        &r.expected_same_session,
+        r.provider,
+        r.mode,
+        r.accept_questions,
+        &r.question_reason,
+    ))?;
+    let binding = crate::approval_proof::binding(
+        "analysis.approve.v2",
+        &[key, &work_json, &target_json, &operation_json],
+    );
+    let fields = state
+        .draft
+        .fields()
+        .iter()
+        .map(|(label, text)| {
+            let len = text.chars().count();
+            if len > 600 {
+                format!(
+                    "{label} [KISALTILDI: ilk 400 / toplam {len} karakter]:\n{}…",
+                    text.chars().take(400).collect::<String>()
+                )
+            } else {
+                format!("{label}:\n{text}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let preview = format!(
+        "{key} · r{} · taslak SHA256 {}\nPaket bağ digest: {} (paket incelemesi ayrı)\nSağlayıcı: {:?} · mod: {:?}\nAnaliz hedefi: {}\nDevelopment kaydı: {}\nAçık soru kabulü: {}\n\n{}\n\nYalnız yerel analiz onayı ve development yönergesi; Jira, sağlayıcı veya terminal başlatılmaz. Varsayılan Hayır.",
+        state.revision,
+        r.expected_draft_digest,
+        r.expected_package_digest,
+        r.provider,
+        r.mode,
+        targets[0],
+        targets.get(1).map(String::as_str).unwrap_or("yok"),
+        if r.accept_questions {
+            r.question_reason.as_str()
+        } else {
+            "yok"
+        },
+        fields
+    );
+    // The native dialog must never silently truncate the actual effect/reason.
+    // Long drafts may be shortened explicitly, but not the action target/reason.
+    if preview.chars().count() > 6200 || r.question_reason.chars().count() > 1000 {
+        bail!("Onay etkisi güvenle gösterilemiyor; açık soru gerekçesini kısaltın");
+    }
+    Ok((binding, preview))
+}
+
+enum ApprovalAuthorization<'a> {
+    Native(&'a NativeApproval, &'a str),
+    #[cfg(test)]
+    Fixture,
+}
+
 impl Store {
     /// Local read-only; no Jira request, provider transcript or model call.
     pub fn analysis_get(&self, key: &str) -> Result<Value> {
@@ -534,6 +703,7 @@ impl Store {
         };
         Ok(json!({
             "analysis": state,
+            "draft_digest": draft_digest(&state),
             "ready": ready,
             "package_binding_digest":w.package_binding_digest(),
             "package_bindings_need_review":w.package_bindings_need_review(),
@@ -695,6 +865,7 @@ impl Store {
     /// Review the exact revision and prepare development instructions for the
     /// original analysis session or a distinct linked session. Never launch
     /// processes or change Jira.
+    #[cfg(test)]
     pub fn analysis_approve(
         &self,
         key: &str,
@@ -712,6 +883,7 @@ impl Store {
             None,
         )
     }
+    #[cfg(test)]
     pub fn analysis_approve_provider(
         &self,
         key: &str,
@@ -733,6 +905,7 @@ impl Store {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn analysis_approve_mode(
         &self,
@@ -744,6 +917,59 @@ impl Store {
         provider: Option<CliProvider>,
         mode: Option<DevelopmentMode>,
         expected_same_session: Option<&str>,
+    ) -> Result<(Work, String)> {
+        self.approve_with(
+            key,
+            expected_revision,
+            confirmed,
+            accept_questions,
+            reason,
+            provider,
+            mode,
+            expected_same_session,
+            ApprovalAuthorization::Fixture,
+        )
+    }
+
+    pub fn native_approval_prepare(
+        &self,
+        key: &str,
+        r: &NativeApproval,
+    ) -> Result<([u8; 32], String)> {
+        native_review(&self.load(key)?, key, r)
+    }
+
+    pub fn native_approval_apply(
+        &self,
+        key: &str,
+        r: &NativeApproval,
+        proof: &str,
+    ) -> Result<(Work, String)> {
+        self.approve_with(
+            key,
+            r.expected_revision,
+            true,
+            r.accept_questions,
+            &r.question_reason,
+            Some(r.provider),
+            Some(r.mode),
+            r.expected_same_session.as_deref(),
+            ApprovalAuthorization::Native(r, proof),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn approve_with(
+        &self,
+        key: &str,
+        expected_revision: u64,
+        confirmed: bool,
+        accept_questions: bool,
+        reason: &str,
+        provider: Option<CliProvider>,
+        mode: Option<DevelopmentMode>,
+        expected_same_session: Option<&str>,
+        authorization: ApprovalAuthorization<'_>,
     ) -> Result<(Work, String)> {
         if !confirmed {
             bail!("Development'a geçmek için açık kullanıcı onayı gerekli");
@@ -852,6 +1078,14 @@ impl Store {
                 None
             }
         };
+        match authorization {
+            ApprovalAuthorization::Native(r, proof) => {
+                let (exact, _) = native_review(&w, key, r)?;
+                crate::approval_proof::redeem(Some(proof), exact)?;
+            }
+            #[cfg(test)]
+            ApprovalAuthorization::Fixture => {}
+        }
         if state.ready() && (existing_new.is_some() || existing_same.is_some()) {
             if has_questions
                 && state
@@ -969,6 +1203,83 @@ mod tests {
             open_questions: "Timeout threshold?".into(),
             decisions_risks: "Unknown threshold risks slow reconciliation".into(),
         }
+    }
+
+    #[test]
+    fn native_proof_binds_exact_draft_packages_and_target_and_consumes_once() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::new(t.path());
+        let key = "DEMO-99";
+        store
+            .analysis_start_provider(key, None, Some(CliProvider::Claude))
+            .unwrap();
+        store.analysis_save(key, 0, draft()).unwrap();
+        let w = store.load(key).unwrap();
+        let candidate = same_session_candidate(&w).unwrap();
+        let review = NativeApproval {
+            expected_revision: 1,
+            expected_draft_digest: draft_digest(w.analysis.as_ref().unwrap()),
+            expected_package_digest: w.package_binding_digest(),
+            expected_same_session: Some(candidate.fingerprint),
+            provider: CliProvider::Claude,
+            mode: DevelopmentMode::SameSession,
+            accept_questions: true,
+            question_reason: "Reviewed threshold".into(),
+        };
+        let (binding, summary) = store.native_approval_prepare(key, &review).unwrap();
+        assert!(summary.contains(&review.expected_package_digest));
+        assert!(summary.contains(&review.expected_draft_digest));
+        assert!(summary.contains(&w.sessions[0].external_id));
+        assert!(summary.contains("Varsayılan Hayır"));
+        let proof = crate::approval_proof::mint(binding).unwrap();
+        let mut changed = w.clone();
+        changed.analysis.as_mut().unwrap().draft.requirements = "same rev different text".into();
+        store.save(&changed).unwrap();
+        assert!(store.native_approval_apply(key, &review, &proof).is_err());
+        assert_eq!(store.load(key).unwrap().analysis, changed.analysis);
+        store.save(&w).unwrap();
+        let mut changed = w.clone();
+        changed.package_binding_revision += 1;
+        store.save(&changed).unwrap();
+        assert!(store.native_approval_apply(key, &review, &proof).is_err());
+        assert_eq!(
+            store.load(key).unwrap().package_binding_revision,
+            changed.package_binding_revision
+        );
+        store.save(&w).unwrap();
+        let mut changed = w.clone();
+        changed.sessions[0].repo = "different".into();
+        store.save(&changed).unwrap();
+        assert!(store.native_approval_apply(key, &review, &proof).is_err());
+        assert_eq!(store.load(key).unwrap().sessions, changed.sessions);
+        store.save(&w).unwrap();
+        let wrong = crate::approval_proof::mint(crate::approval_proof::binding(
+            "worklog.apply",
+            &["other"],
+        ))
+        .unwrap();
+        assert!(store.native_approval_apply(key, &review, &wrong).is_err());
+        let mut bad = review.clone();
+        bad.question_reason = "different reviewed reason".into();
+        assert!(store.native_approval_apply(key, &bad, &proof).is_err());
+        assert!(
+            store.native_approval_apply(key, &review, &proof).is_err(),
+            "purpose mismatch burns proof"
+        );
+        let proof = crate::approval_proof::mint(binding).unwrap();
+        let (approved, id) = store.native_approval_apply(key, &review, &proof).unwrap();
+        assert_eq!(id, w.sessions[0].id);
+        assert_eq!(approved.sessions, w.sessions);
+        assert!(approved.analysis.as_ref().unwrap().approval.is_none());
+        assert!(
+            approved
+                .analysis
+                .as_ref()
+                .unwrap()
+                .same_session_approval
+                .is_some()
+        );
+        assert!(store.native_approval_apply(key, &review, &proof).is_err());
     }
 
     #[test]

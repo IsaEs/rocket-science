@@ -3353,7 +3353,7 @@ function analysisPrompt(key, stage, provider = "Claude") {
     return h("div", { class: "analysis-prompt" }, h("div", { class: "bar" }, prepare, copy), preview, msg);
 }
 const analysisViews = new Map();
-function analysisPanel(key, work, reload, bindingPending = false, verifiedReady, developmentError, candidate) {
+function analysisPanel(key, work, reload, bindingPending = false, verifiedReady, developmentError, candidate, draftDigest, bindingDigest) {
     const state = work.analysis ?? emptyAnalysis();
     const approved = analysisReady(state);
     const record = recordedAnalysisApproval(state);
@@ -3549,8 +3549,8 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
                 localExport.hidden = true;
             questionReview.hidden = !hasQuestions;
             syncDevMode();
-            approve.disabled = approvalConflict || saving || remoteChanged || !source || changed || approved || !required || !review.checked || (devMode.value === "same_session" && !sameEligible) || (hasQuestions && (!accept.checked || !reason.value.trim()));
-            hint.textContent = approvalConflict ? "Çelişkili analiz onay kayıtları; development bloke." : changed ? "Onaylamadan önce değişiklikleri kaydet." : !required ? "Amaç, gereksinimler ve kabul kriterleri gerekli." : approved ? (bindingPending ? "Analiz onayı korundu; paket bağlarını yeniden incele." : "Bu revizyon onaylandı.") : "Development’a geçmeden önce güncel taslağı incele.";
+            approve.disabled = !draftDigest || !bindingDigest || !window.__TAURI__?.core?.invoke || approvalConflict || saving || remoteChanged || !source || changed || approved || !required || !review.checked || (devMode.value === "same_session" && !sameEligible) || (hasQuestions && (!accept.checked || !reason.value.trim()));
+            hint.textContent = !window.__TAURI__?.core?.invoke ? "Development onayı yalnız TED masaüstünün yerel onay penceresinde verilir." : approvalConflict ? "Çelişkili analiz onay kayıtları; development bloke." : changed ? "Onaylamadan önce değişiklikleri kaydet." : !required ? "Amaç, gereksinimler ve kabul kriterleri gerekli." : approved ? (bindingPending ? "Analiz onayı korundu; paket bağlarını yeniden incele." : "Bu revizyon onaylandı.") : "Development’a geçmeden önce güncel taslağı incele.";
             renderStep();
         };
         for (const field of fields.values())
@@ -3565,7 +3565,12 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
         approve.addEventListener("click", async () => {
             approve.disabled = true;
             try {
-                await workspaceRequest({ action: "analysis_approve", key, expected_revision: state.revision, confirmed: review.checked, accept_questions: accept.checked, question_reason: reason.value, provider: devProvider.value, mode: devMode.value, ...(devMode.value === "same_session" && candidate ? { expected_same_session: candidate.fingerprint } : {}) });
+                const invoke = window.__TAURI__?.core?.invoke;
+                if (!invoke || !draftDigest || !bindingDigest || !review.checked)
+                    throw new Error("Onay için güncel taslağı TED masaüstünde incele.");
+                const exact = { expected_revision: state.revision, expected_draft_digest: draftDigest, expected_package_digest: bindingDigest, expected_same_session: devMode.value === "same_session" && candidate ? candidate.fingerprint : null, accept_questions: accept.checked, question_reason: reason.value, provider: devProvider.value, mode: devMode.value };
+                msg.textContent = "Yerel onay penceresinde r" + state.revision + " taslak özetini doğrula: " + draftDigest;
+                await invoke("analysis_approve_native", { key, review: exact });
                 reload();
             }
             catch (e) {
@@ -3593,7 +3598,7 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
                 const live = await workspaceRequest({ action: "analysis_get", key });
                 if (!section.isConnected)
                     return;
-                if (!saving && (live.analysis.revision !== state.revision || live.ready !== ready || live.development_error !== developmentError && !!(live.development_error || developmentError) || JSON.stringify(recordedAnalysisApproval(live.analysis)) !== JSON.stringify(record) || (!!(live.analysis.approval || live.analysis.same_session_approval) && !recordedAnalysisApproval(live.analysis)) !== approvalConflict || (live.same_session_candidate?.fingerprint ?? null) !== (candidate?.fingerprint ?? null))) {
+                if (!saving && (live.analysis.revision !== state.revision || (live.draft_digest ?? null) !== (draftDigest ?? null) || (live.package_binding_digest ?? null) !== (bindingDigest ?? null) || live.ready !== ready || live.development_error !== developmentError && !!(live.development_error || developmentError) || JSON.stringify(recordedAnalysisApproval(live.analysis)) !== JSON.stringify(record) || (!!(live.analysis.approval || live.analysis.same_session_approval) && !recordedAnalysisApproval(live.analysis)) !== approvalConflict || (live.same_session_candidate?.fingerprint ?? null) !== (candidate?.fingerprint ?? null))) {
                     if (draftDirty()) {
                         remoteChanged = true;
                         msg.textContent = "Ajan taslağı güncelledi. Kaydedilmemiş düzenlemelerin korunuyor; değerlendirmek için Analizi yenile.";
@@ -3633,12 +3638,12 @@ const PACKAGE_STATUSES = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done
 async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = false) {
     const reload = (discardDraft = false) => drawWork(key, box, analysisBox, summary, discardDraft);
     try {
-        const { work, plan, events, package_binding_digest: bindingDigest, package_bindings_need_review: bindingPending, development_ready, development_error, same_session_candidate } = await api(`/work/${encodeURIComponent(key)}`);
+        const { work, plan, events, draft_digest: draftDigest, package_binding_digest: bindingDigest, package_bindings_need_review: bindingPending, development_ready, development_error, same_session_candidate } = await api(`/work/${encodeURIComponent(key)}`);
         if (!box.isConnected)
             return;
         // A session refresh must not replace edits in the other visible section.
         if (discardAnalysisDraft || !analysisBox.querySelector("[data-dirty=true]")) {
-            analysisBox.replaceChildren(analysisPanel(key, work, discard => void reload(discard), !!bindingPending, development_ready, development_error, same_session_candidate));
+            analysisBox.replaceChildren(analysisPanel(key, work, discard => void reload(discard), !!bindingPending, development_ready, development_error, same_session_candidate, draftDigest, bindingDigest));
         }
         const readiness = bindingPending ? "Paket bağları inceleme bekliyor" : work.analysis ? analysisReady(work.analysis) ? (development_ready === false ? "Onaylı analiz · hedef doğrulanamadı" : "Onaylı analiz") : "Analiz sürüyor" : "Analiz bekliyor";
         const sessionCount = work.sessions.length;

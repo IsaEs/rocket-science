@@ -1,0 +1,7 @@
+{
+  "identifier": "dashboard",
+  "description": "Only the TED dashboard may request native analysis approval.",
+  "webviews": ["ted-main-ui"],
+  "remote": { "urls": ["http://127.0.0.1:*/"] },
+  "permissions": ["allow-analysis-approve-native"]
+}
