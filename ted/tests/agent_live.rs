@@ -3128,3 +3128,172 @@ fn one_session_can_belong_to_two_stories_unless_a_handoff_is_involved() {
         LaunchClaim::Claimed(_)
     ));
 }
+
+// Independent review of 8c037fc, synthetic only.
+#[test]
+fn review_resume_refuses_another_verified_ordinary_owner_on_same_checkout() {
+    use ted::work::LaunchClaim;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    let (work, id) = store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "text",
+            true,
+            p["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let uuid = work.sessions[1].external_id.clone();
+    let LaunchClaim::Claimed(token) = claim_current_handoff(&store, "DEMO-1", &id).unwrap() else {
+        panic!("first claim")
+    };
+    let mut fixture = Fixture {
+        children: vec![sleeper()],
+    };
+    let registration = agent_live::register_handoff(
+        &state,
+        &spec(&uuid, "DEMO-1", &id, &repo),
+        fixture.children[0].id(),
+        &token,
+    )
+    .unwrap();
+    store
+        .handoff_complete_launch("DEMO-1", &id, &uuid, &token, &registration)
+        .unwrap();
+    kill(fixture.children.pop().unwrap());
+    agent_live::mark_ended(&state, &registration).unwrap();
+    // An ordinary, independently managed Claude session later starts in the same checkout.
+    save(
+        &state,
+        "DEMO-2",
+        vec![session("s1", "Claude", U_OTHER, &repo)],
+    );
+    fixture.children.push(sleeper());
+    agent_live::register(
+        &state,
+        &spec(U_OTHER, "DEMO-2", "s1", &repo),
+        fixture.children[0].id(),
+    )
+    .unwrap();
+    let ordinary = store.load("DEMO-2").unwrap();
+    assert_eq!(
+        ted::agent_inventory::session_liveness(&state, "DEMO-2", &ordinary.sessions[0]).state,
+        agent_live::LiveState::Live
+    );
+    let current = store.load("DEMO-1").unwrap();
+    let row = current.sessions.iter().find(|s| s.id == id).unwrap();
+    let ownership = ted::agent_inventory::source_ownership(&state, "DEMO-1", row);
+    assert_eq!(ownership.handoff_basis, "contested");
+    let before = std::fs::read(state.join("work/DEMO-1/work.json")).unwrap();
+    assert!(
+        ted::workspace::resume_spec(&state, "DEMO-1", &id).is_err(),
+        "resume spec must not advertise contended checkout"
+    );
+    let resume = claim_current_handoff(&store, "DEMO-1", &id);
+    assert!(
+        resume.is_err(),
+        "resume claimed a checkout with another verified live owner: {resume:?}"
+    );
+    assert_eq!(
+        std::fs::read(state.join("work/DEMO-1/work.json")).unwrap(),
+        before
+    );
+    // Once the exact ordinary owner exits, the handoff may resume.
+    kill(fixture.children.pop().unwrap());
+    let spec_now = ted::workspace::resume_spec(&state, "DEMO-1", &id).unwrap();
+    assert!(!spec_now.new_session);
+    assert!(matches!(
+        claim_current_handoff(&store, "DEMO-1", &id).unwrap(),
+        LaunchClaim::Claimed(_)
+    ));
+}
+
+#[test]
+fn review_resume_refuses_stale_owner_generation_before_spawn() {
+    use ted::work::LaunchClaim;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    let other = tree(temp.path(), "other");
+    git_init(&repo);
+    git_init(&other);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![
+            session("s1", "GitHub Copilot", U_LIVE, &repo),
+            session("s2", "GitHub Copilot", U_OTHER, &other),
+        ],
+    );
+    let store = ted::work::Store::new(&state);
+    let p = store
+        .handoff_preview("DEMO-1", "s1", Some("first"))
+        .unwrap();
+    let (w, id) = store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "first",
+            true,
+            p["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let uuid = w
+        .sessions
+        .iter()
+        .find(|s| s.id == id)
+        .unwrap()
+        .external_id
+        .clone();
+    let LaunchClaim::Claimed(token) = claim_current_handoff(&store, "DEMO-1", &id).unwrap() else {
+        panic!("first claim")
+    };
+    let mut fixture = Fixture {
+        children: vec![sleeper()],
+    };
+    let registration = agent_live::register_handoff(
+        &state,
+        &spec(&uuid, "DEMO-1", &id, &repo),
+        fixture.children[0].id(),
+        &token,
+    )
+    .unwrap();
+    store
+        .handoff_complete_launch("DEMO-1", &id, &uuid, &token, &registration)
+        .unwrap();
+    kill(fixture.children.pop().unwrap());
+    agent_live::mark_ended(&state, &registration).unwrap();
+    let p2 = store
+        .handoff_preview("DEMO-1", "s2", Some("second"))
+        .unwrap();
+    store
+        .handoff_create(
+            "DEMO-1",
+            "s2",
+            "second",
+            true,
+            p2["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let before = std::fs::read(state.join("work/DEMO-1/work.json")).unwrap();
+    assert!(ted::workspace::resume_spec(&state, "DEMO-1", &id).is_err());
+    let result = claim_current_handoff(&store, "DEMO-1", &id);
+    assert!(
+        matches!(result,Err(ref e) if e.to_string().contains("generation changed")),
+        "{result:?}"
+    );
+    assert_eq!(
+        std::fs::read(state.join("work/DEMO-1/work.json")).unwrap(),
+        before
+    );
+}

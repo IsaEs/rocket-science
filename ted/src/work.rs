@@ -2115,6 +2115,30 @@ impl Store {
             })
     }
 
+    /// A native resume must not launch beside another verified managed owner.
+    /// This is an evidence check, not a lease against unregistered/external writers.
+    pub(crate) fn validate_resume_ownership(
+        &self,
+        key: &str,
+        w: &Work,
+        row: &AgentSession,
+    ) -> Result<()> {
+        let handoff = row.handoff.as_ref().context("Handoff row missing")?;
+        ensure!(
+            handoff.approved_generation == w.owner_generation,
+            "Handoff owner generation changed; resume refused"
+        );
+        let ownership = crate::agent_inventory::source_ownership(&self.state_dir(), key, row);
+        ensure!(
+            !matches!(ownership.handoff_basis, "contested" | "live_owner"),
+            "Handoff resume checkout ownership contested ({})",
+            ownership
+                .contested_reason
+                .unwrap_or(ownership.handoff_basis)
+        );
+        Ok(())
+    }
+
     /// An approved handoff target on `top` that was never launched and never ended. Bounded scan
     /// over the issue records; `current` is the (locked) record of the issue being written.
     fn pending_handoff_on(
@@ -2332,6 +2356,12 @@ impl Store {
                     && live.evidence.is_none(),
                 "Pending handoff UUID already has process evidence"
             );
+        }
+        if before_state == LaunchState::Live {
+            // Recheck under the checkout and issue locks, before creating a
+            // claim or spawning a process. Exact prior exit alone is not
+            // evidence that an ordinary agent hasn't since taken this checkout.
+            self.validate_resume_ownership(key, &w, row)?;
         }
         if let Some((other_key, other_id)) = self.pending_handoff_on(&top, &w, Some(id))? {
             bail!("Checkout held by {other_key}/{other_id}");

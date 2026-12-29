@@ -171,7 +171,10 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
             crate::work::LaunchState::Pending => {}
             // Resume only once the exact process this handoff started is verified gone.
             crate::work::LaunchState::Live
-                if Store::new(state_dir).completed_exit_verified(key, s) => {}
+                if Store::new(state_dir).completed_exit_verified(key, s) =>
+            {
+                Store::new(state_dir).validate_resume_ownership(key, &w, s)?;
+            }
             state => bail!(
                 "Handoff resume refused: state {state:?}; the earlier process exit is not verified"
             ),
