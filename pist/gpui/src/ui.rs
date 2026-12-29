@@ -1,34 +1,1647 @@
+//! pist penceresi (GPUI). Görünüm `pist/ui/style.css`, davranış `pist/ui/app.js` ile birebir hedeflenir;
+//! işlevler `pist::ui_api` üzerinden Tauri sürümüyle aynı çekirdeği çağırır.
+use crate::data::{
+    self, Data, Filter, LIVE, LOG_BUFFER, LOG_RENDER_LIMIT, LogLine, LogRow, busy, state_label,
+};
+use crate::text_input::{self, TextInput, TextInputEvent};
+use crate::theme::Palette;
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Bounds, Context, Window, WindowBounds, WindowOptions,
+    App, Bounds, ClipboardItem, Context, Div, Entity, FontWeight, Hsla, MouseButton,
+    MouseMoveEvent, SharedString, Stateful, Subscription, UniformListScrollHandle, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, size, uniform_list,
 };
 use gpui_platform::application;
+use pist::config::Source;
+use pist::runner::{Line, Runner};
+use pist::ui_api;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-struct Pist;
+const ROW_H: f32 = 35.0; // 32 px satır + 3 px boşluk (.row margin-bottom)
+const SANS: &str = "Segoe UI";
+const MONO: &str = "Cascadia Mono";
 
-impl Render for Pist {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Tree {
+    found: bool,
+    dir: String,
+    branch: Option<String>,
+    blocked: Option<String>,
+}
+
+fn parse_trees(map: BTreeMap<String, Value>) -> BTreeMap<String, Tree> {
+    map.into_iter()
+        .map(|(k, x)| {
+            let text = |key: &str| x.get(key).and_then(Value::as_str).map(str::to_owned);
+            let tree = Tree {
+                found: x.get("found").and_then(Value::as_bool).unwrap_or(false),
+                dir: text("dir").unwrap_or_default(),
+                branch: text("branch"),
+                blocked: text("blocked"),
+            };
+            (k, tree)
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+enum SvcRow {
+    Service(usize),
+    Group {
+        key: String,
+        label: String,
+        count: usize,
+        open: bool,
+        names: Vec<String>,
+        all: Vec<String>,
+        running: Vec<String>,
+        buttons: bool,
+    },
+    HiddenNote(usize),
+    LibHeader,
+    Lib(String),
+}
+
+pub struct PistApp {
+    runner: Arc<Runner>,
+    data: Data,
+    rendered: String,
+    profile: String,
+    trees: BTreeMap<String, Tree>,
+    banner: Option<String>,
+    refreshing: bool,
+    ticks: u64,
+    sections: BTreeMap<String, bool>,
+    svc_search: Entity<TextInput>,
+    new_profile: Entity<TextInput>,
+    log_search: Entity<TextInput>,
+    _subs: Vec<Subscription>,
+    svc_rows: Vec<SvcRow>,
+    svc_scroll: UniformListScrollHandle,
+    confirm_delete: Option<Instant>,
+    lines: VecDeque<LogLine>,
+    last_seq: u64,
+    visible: Vec<LogLine>,
+    log_rows: Vec<LogRow>,
+    expanded: HashSet<u64>,
+    log_scroll: UniformListScrollHandle,
+    service_filter: String,
+    errors_only: bool,
+    select_open: bool,
+    copied_until: Option<Instant>,
+    services_h: f32,
+    drag: Option<(f32, f32)>,
+}
+
+fn pill(p: &Palette, label: impl Into<SharedString>) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    div()
+        .id(label.clone())
+        .px(px(11.))
+        .py(px(5.))
+        .border_1()
+        .border_color(p.line)
+        .rounded(px(8.))
+        .bg(p.panel)
+        .text_color(p.text)
+        .cursor_pointer()
+        .hover(|d| d.border_color(p.accent))
+        .child(label)
+}
+
+impl PistApp {
+    fn new(runner: Arc<Runner>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let svc_search = cx.new(|cx| TextInput::new(cx, "Servis ara", "Servis ara"));
+        let new_profile = cx.new(|cx| TextInput::new(cx, "PROJ-123", "Yeni profil adı"));
+        let log_search = cx.new(|cx| TextInput::new(cx, "Ara", "Loglarda ara"));
+        let mut subs = Vec::new();
+        subs.push(
+            cx.subscribe(&svc_search, |this, _, e: &TextInputEvent, cx| {
+                if matches!(e, TextInputEvent::Changed) {
+                    this.rebuild_services(cx);
+                    cx.notify();
+                }
+            }),
+        );
+        subs.push(
+            cx.subscribe(&log_search, |this, _, e: &TextInputEvent, cx| {
+                if matches!(e, TextInputEvent::Changed) {
+                    this.rebuild_logs(cx, true);
+                }
+            }),
+        );
+        subs.push(cx.subscribe_in(
+            &new_profile,
+            window,
+            |this, input, e: &TextInputEvent, window, cx| {
+                if matches!(e, TextInputEvent::Submit) {
+                    this.submit_profile(input.clone(), window, cx);
+                }
+            },
+        ));
+        let mut app = PistApp {
+            runner,
+            data: Data::default(),
+            rendered: String::new(),
+            profile: LIVE.to_owned(),
+            trees: BTreeMap::new(),
+            banner: None,
+            refreshing: false,
+            ticks: 0,
+            sections: BTreeMap::new(),
+            svc_search,
+            new_profile,
+            log_search,
+            _subs: subs,
+            svc_rows: Vec::new(),
+            svc_scroll: UniformListScrollHandle::new(),
+            confirm_delete: None,
+            lines: VecDeque::new(),
+            last_seq: 0,
+            visible: Vec::new(),
+            log_rows: Vec::new(),
+            expanded: HashSet::new(),
+            log_scroll: UniformListScrollHandle::new(),
+            service_filter: String::new(),
+            errors_only: false,
+            select_open: false,
+            copied_until: None,
+            services_h: 0.0,
+            drag: None,
+        };
+        app.refresh(cx);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(600))
+                    .await;
+                if this.update(cx, |t, cx| t.tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        app
+    }
+
+    fn submit_profile(
+        &mut self,
+        input: Entity<TextInput>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = input.read(cx).text().trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        input.update(cx, |i, cx| i.set_text("", window, cx));
+        let exists = self.data.profiles.contains_key(&name);
+        self.profile = name.clone();
+        self.trees.clear();
+        if exists {
+            self.rebuild_services(cx);
+            self.load_trees(cx);
+            cx.notify();
+        } else {
+            self.run_bg(cx, move || ui_api::save_profile(name, BTreeMap::new()));
+        }
+    }
+
+    // ---- veri ----
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        self.refresh(cx);
+        if self.ticks % 8 == 0 {
+            self.load_trees(cx);
+        }
+        self.ticks += 1;
+        if self.copied_until.is_some_and(|t| t <= Instant::now()) {
+            self.copied_until = None;
+            cx.notify();
+        }
+        if self
+            .confirm_delete
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(3))
+        {
+            self.confirm_delete = None;
+            cx.notify();
+        }
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.refreshing {
+            return;
+        }
+        self.refreshing = true;
+        let runner = self.runner.clone();
+        let after = self.last_seq;
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { (ui_api::snapshot(&runner), ui_api::lines(&runner, after)) })
+                .await;
+            let _ = this.update(cx, |t, cx| t.apply(fetched.0, fetched.1, cx));
+        })
+        .detach();
+    }
+
+    fn apply(&mut self, snap: Result<Value, String>, added: Vec<Line>, cx: &mut Context<Self>) {
+        self.refreshing = false;
+        match snap {
+            Ok(v) => {
+                let json = v.to_string();
+                if json != self.rendered {
+                    let next = Data::parse(&v);
+                    if next.error != self.data.error {
+                        self.banner = next.error.clone();
+                    }
+                    self.rendered = json;
+                    self.data = next;
+                    self.rebuild_services(cx);
+                    if !self.service_filter.is_empty()
+                        && !self
+                            .data
+                            .services
+                            .iter()
+                            .any(|s| s.name == self.service_filter && self.shown(&s.name))
+                    {
+                        self.service_filter.clear();
+                        self.rebuild_logs(cx, true);
+                    }
+                    cx.notify();
+                }
+            }
+            Err(e) => {
+                self.banner = Some(e);
+                cx.notify();
+            }
+        }
+        if let Some(last) = added.last() {
+            self.last_seq = last.seq;
+            for l in added {
+                self.lines.push_back(LogLine {
+                    seq: l.seq,
+                    service: l.service,
+                    level: l.level,
+                    text: l.text,
+                });
+            }
+            while self.lines.len() > LOG_BUFFER {
+                self.lines.pop_front();
+            }
+            self.rebuild_logs(cx, false);
+        }
+    }
+
+    fn load_trees(&mut self, cx: &mut Context<Self>) {
+        if self.profile == LIVE {
+            return;
+        }
+        let wanted = self.profile.clone();
+        cx.spawn(async move |this, cx| {
+            let name = wanted.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { ui_api::worktrees(name) })
+                .await;
+            let _ = this.update(cx, |t, cx| {
+                if t.profile != wanted {
+                    return;
+                }
+                match result {
+                    Ok(map) => {
+                        let found = parse_trees(map);
+                        if found != t.trees {
+                            t.trees = found;
+                            t.rebuild_services(cx);
+                            cx.notify();
+                        }
+                    }
+                    Err(e) => {
+                        t.banner = Some(e);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// İşi arka planda çalıştırır; hata afişe düşer, ardından anlık yenilenir.
+    fn run_bg(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { work() }).await;
+            let _ = this.update(cx, |t, cx| {
+                if let Err(e) = result {
+                    t.banner = Some(e);
+                    cx.notify();
+                }
+                t.rendered.clear();
+                t.refresh(cx);
+                t.load_trees(cx);
+            });
+        })
+        .detach();
+    }
+
+    // ---- profil mantığı (app.js ile aynı kurallar) ----
+    fn members(&self) -> BTreeMap<String, String> {
+        if let Some(m) = self.data.profiles.get(&self.profile) {
+            return m.clone();
+        }
+        if self.profile == LIVE {
+            self.data
+                .services
+                .iter()
+                .map(|s| (s.name.clone(), "live".to_owned()))
+                .collect()
+        } else {
+            BTreeMap::new()
+        }
+    }
+
+    fn in_profile(set: &BTreeMap<String, String>, name: &str) -> bool {
+        set.get(name).is_some_and(|s| s != "off")
+    }
+
+    fn is_hidden(&self, name: &str) -> bool {
+        self.data.hidden.iter().any(|h| h == name)
+    }
+
+    fn shown(&self, name: &str) -> bool {
+        !self.is_hidden(name) || busy(self.data.status.get(name))
+    }
+
+    fn selected(&self) -> Vec<String> {
+        let set = self.members();
+        self.data
+            .services
+            .iter()
+            .map(|s| s.name.clone())
+            .filter(|n| Self::in_profile(&set, n) && !self.is_hidden(n))
+            .collect()
+    }
+
+    fn save_members(
+        &mut self,
+        services: BTreeMap<String, String>,
+        target: String,
+        cx: &mut Context<Self>,
+    ) {
+        let typed: BTreeMap<String, Source> = services
+            .into_iter()
+            .map(|(k, v)| {
+                let src = match v.as_str() {
+                    "feature" => Source::Feature,
+                    "off" => Source::Off,
+                    _ => Source::Live,
+                };
+                (k, src)
+            })
+            .collect();
+        self.run_bg(cx, move || ui_api::save_profile(target, typed));
+    }
+
+    fn matches_selection(
+        status: Option<&data::Status>,
+        source: &str,
+        profile: &str,
+        version: Option<&str>,
+        branch: Option<&str>,
+    ) -> bool {
+        let Some(st) = status.filter(|s| busy(Some(s))) else {
+            return false;
+        };
+        if st.source != source {
+            return false;
+        }
+        if source == "live" {
+            return st.version.as_deref().unwrap_or("") == version.unwrap_or("");
+        }
+        st.profile == profile
+            && (branch.is_none() || st.branch.is_none() || st.branch.as_deref() == branch)
+    }
+
+    fn start_many(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        let runner = self.runner.clone();
+        let profile = self.profile.clone();
+        let set = self.members();
+        let todo: Vec<String> = names
+            .into_iter()
+            .filter(|n| {
+                let source = if set.get(n).is_some_and(|s| s == "feature") {
+                    "feature"
+                } else {
+                    "live"
+                };
+                let branch = self.trees.get(n).and_then(|t| t.branch.as_deref());
+                !Self::matches_selection(
+                    self.data.status.get(n),
+                    source,
+                    &profile,
+                    self.data.live.get(n).map(String::as_str),
+                    branch,
+                )
+            })
+            .collect();
+        self.run_bg(cx, move || {
+            let mut failed = None;
+            for name in todo {
+                if let Err(e) = ui_api::start(&runner, profile.clone(), name) {
+                    failed = Some(e);
+                }
+            }
+            failed.map_or(Ok(()), Err)
+        });
+    }
+
+    fn stop_many(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        let runner = self.runner.clone();
+        self.run_bg(cx, move || {
+            for name in names {
+                ui_api::stop(&runner, name);
+            }
+            Ok(())
+        });
+    }
+
+    // ---- servis listesi ----
+    fn rebuild_services(&mut self, cx: &App) {
+        let query = self.svc_search.read(cx).text().trim().to_lowercase();
+        let d = &self.data;
+        let mut rows: Vec<SvcRow> = Vec::new();
+        let found: Vec<usize> = (0..d.services.len())
+            .filter(|&i| {
+                self.shown(&d.services[i].name)
+                    && d.services[i].name.to_lowercase().contains(&query)
+            })
+            .collect();
+        let hidden = d.services.iter().filter(|s| !self.shown(&s.name)).count();
+        let open_for = |key: &str, default: bool| {
+            !query.is_empty() || self.sections.get(key).copied().unwrap_or(default)
+        };
+        let groups: Vec<(&String, &Vec<String>)> = if self.profile == LIVE {
+            d.groups.iter().collect()
+        } else {
+            Vec::new()
+        };
+        if !groups.is_empty() {
+            for (group, names) in &groups {
+                let inside: Vec<usize> = found
+                    .iter()
+                    .copied()
+                    .filter(|&i| names.contains(&d.services[i].name))
+                    .collect();
+                if !query.is_empty() && inside.is_empty() {
+                    continue;
+                }
+                let all: Vec<String> = d
+                    .services
+                    .iter()
+                    .filter(|s| names.contains(&s.name) && !self.is_hidden(&s.name))
+                    .map(|s| s.name.clone())
+                    .collect();
+                let running: Vec<String> = names
+                    .iter()
+                    .filter(|n| busy(d.status.get(*n)))
+                    .cloned()
+                    .collect();
+                let key = format!("group:{group}");
+                let open = open_for(&key, true);
+                rows.push(SvcRow::Group {
+                    key,
+                    label: (*group).clone(),
+                    count: inside.len(),
+                    open,
+                    names: (*names).clone(),
+                    all,
+                    running,
+                    buttons: true,
+                });
+                if open {
+                    rows.extend(inside.into_iter().map(SvcRow::Service));
+                }
+            }
+            let rest: Vec<usize> = found
+                .iter()
+                .copied()
+                .filter(|&i| !groups.iter().any(|(_, n)| n.contains(&d.services[i].name)))
+                .collect();
+            if !rest.is_empty() {
+                let open = open_for("rest", true);
+                rows.push(SvcRow::Group {
+                    key: "rest".into(),
+                    label: "Grupsuz".into(),
+                    count: rest.len(),
+                    open,
+                    names: vec![],
+                    all: vec![],
+                    running: vec![],
+                    buttons: false,
+                });
+                if open {
+                    rows.extend(rest.into_iter().map(SvcRow::Service));
+                }
+            }
+        } else {
+            let set = self.members();
+            let top = |i: usize| {
+                Self::in_profile(&set, &d.services[i].name)
+                    || busy(d.status.get(&d.services[i].name))
+            };
+            let (chosen, others): (Vec<usize>, Vec<usize>) =
+                found.iter().copied().partition(|&i| top(i));
+            rows.extend(chosen.into_iter().map(SvcRow::Service));
+            if self.profile != LIVE {
+                let libs: Vec<String> = self
+                    .trees
+                    .iter()
+                    .filter(|(n, t)| {
+                        (t.found || t.blocked.is_some())
+                            && !d.services.iter().any(|s| &s.name == *n)
+                    })
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                if !libs.is_empty() {
+                    rows.push(SvcRow::LibHeader);
+                    rows.extend(libs.into_iter().map(SvcRow::Lib));
+                }
+            }
+            if !others.is_empty() {
+                let open = open_for("others", false);
+                rows.push(SvcRow::Group {
+                    key: "others".into(),
+                    label: "Diğer servisler".into(),
+                    count: others.len(),
+                    open,
+                    names: vec![],
+                    all: vec![],
+                    running: vec![],
+                    buttons: false,
+                });
+                if open {
+                    rows.extend(others.into_iter().map(SvcRow::Service));
+                }
+            }
+        }
+        if hidden > 0 {
+            rows.push(SvcRow::HiddenNote(hidden));
+        }
+        self.svc_rows = rows;
+    }
+
+    fn select_profile(&mut self, name: String, cx: &mut Context<Self>) {
+        self.profile = name;
+        self.trees.clear();
+        self.confirm_delete = None;
+        self.rebuild_services(cx);
+        self.load_trees(cx);
+        cx.notify();
+    }
+
+    // ---- loglar ----
+    fn rebuild_logs(&mut self, cx: &mut Context<Self>, _reset: bool) {
+        let query = self.log_search.read(cx).text().to_lowercase();
+        let filter = Filter {
+            service: &self.service_filter,
+            query_lower: &query,
+            errors_only: self.errors_only,
+        };
+        let mut visible: Vec<LogLine> = self
+            .lines
+            .iter()
+            .filter(|l| data::visible(l, &filter))
+            .cloned()
+            .collect();
+        if visible.len() > LOG_RENDER_LIMIT {
+            visible.drain(..visible.len() - LOG_RENDER_LIMIT);
+        }
+        let follow = self.log_scroll.is_scrolled_to_end().unwrap_or(true);
+        self.log_rows = data::build_rows(&visible, !query.is_empty(), &self.expanded);
+        self.visible = visible;
+        let oldest = self.lines.front().map_or(u64::MAX, |l| l.seq);
+        self.expanded.retain(|s| *s >= oldest);
+        if follow || _reset {
+            self.log_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn set_service_filter(&mut self, name: String, cx: &mut Context<Self>) {
+        self.service_filter = name;
+        self.select_open = false;
+        self.rebuild_logs(cx, true);
+    }
+}
+
+impl Render for PistApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::of(window);
+        let profile = self.profile.clone();
+        let live = profile == LIVE;
+        let count = self.selected().len();
+        let names: Vec<String> = {
+            let mut v = vec![LIVE.to_owned()];
+            v.extend(
+                self.data
+                    .profiles
+                    .keys()
+                    .filter(|k| k.as_str() != LIVE)
+                    .cloned(),
+            );
+            if !v.contains(&profile) {
+                v.push(profile.clone());
+            }
+            v
+        };
+        let can_delete = !live && self.data.profiles.contains_key(&profile);
+        let height = f32::from(window.viewport_size().height);
+        let services_h = if self.services_h > 0.0 {
+            self.services_h
+        } else {
+            (height * 0.48).max(90.0)
+        };
+        let services_h = services_h.clamp(90.0, (height - 220.0).max(90.0));
+
+        let sidebar = div()
+            .w(px(210.))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .px(px(10.))
+            .py(px(14.))
+            .border_r_1()
+            .border_color(p.line)
+            .bg(p.panel)
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::BOLD)
+                    .px(px(8.))
+                    .pb(px(12.))
+                    .child("pist"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(p.muted)
+                    .px(px(8.))
+                    .py(px(4.))
+                    .child("Profiller"),
+            )
+            .children(names.into_iter().map(|name| {
+                let active = name == profile;
+                let label = if name == LIVE {
+                    "Canlı".to_owned()
+                } else {
+                    name.clone()
+                };
+                div()
+                    .id(SharedString::from(format!("profile:{name}")))
+                    .px(px(11.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(p.accent_soft)
+                            .text_color(p.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .hover(|d| d.border_color(p.accent))
+                    .child(label)
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.select_profile(name.clone(), cx)),
+                    )
+            }))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .pt(px(6.))
+                    .child(div().flex_1().min_w(px(0.)).child(self.new_profile.clone()))
+                    .child(pill(&p, "+").on_click(cx.listener(|this, _, window, cx| {
+                        let input = this.new_profile.clone();
+                        this.submit_profile(input, window, cx);
+                    }))),
+            )
+            .child(div().flex_1())
+            .child(div().px(px(11.)).py(px(6.)).child("Canlı sürümler"))
+            .child(div().px(px(11.)).py(px(6.)).child("Ayarlar"));
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(16.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(p.line)
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(if live {
+                        "Canlı".to_owned()
+                    } else {
+                        profile.clone()
+                    }),
+            )
+            .child(div().w(px(200.)).child(self.svc_search.clone()))
+            .child(div().px(px(11.)).py(px(5.)).child("Grupla / gizle"))
+            .child(div().flex_1())
+            .when(can_delete, |d| {
+                let armed = self.confirm_delete.is_some();
+                d.child(
+                    div()
+                        .id("delete-profile")
+                        .px(px(11.))
+                        .py(px(5.))
+                        .text_color(p.bad)
+                        .cursor_pointer()
+                        .child(if armed { "Emin misin?" } else { "Profili sil" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.confirm_delete.is_none() {
+                                this.confirm_delete = Some(Instant::now());
+                                cx.notify();
+                                return;
+                            }
+                            this.confirm_delete = None;
+                            let name = this.profile.clone();
+                            this.profile = LIVE.to_owned();
+                            this.run_bg(cx, move || ui_api::delete_profile(name));
+                        })),
+                )
+            })
+            .child(
+                pill(&p, "Hepsini durdur").on_click(cx.listener(|this, _, _, cx| {
+                    let all: Vec<String> = this.data.status.keys().cloned().collect();
+                    this.stop_many(all, cx);
+                })),
+            )
+            .child(
+                div()
+                    .id("start-all")
+                    .px(px(11.))
+                    .py(px(5.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(p.accent)
+                    .bg(p.accent)
+                    .text_color(p.on_accent)
+                    .when(count == 0, |d| d.opacity(0.5))
+                    .when(count > 0, |d| d.cursor_pointer())
+                    .child(format!("Seçilenleri başlat ({count})"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let sel = this.selected();
+                        if !sel.is_empty() {
+                            this.start_many(sel, cx);
+                        }
+                    })),
+            );
+
+        let banner = self.banner.clone().map(|b| {
+            div()
+                .id("banner")
+                .px(px(16.))
+                .py(px(8.))
+                .bg(p.accent_soft)
+                .text_color(p.bad)
+                .cursor_pointer()
+                .child(b)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.banner = None;
+                    cx.notify();
+                }))
+        });
+
+        let svc_count = self.svc_rows.len();
+        let empty = self.data.services.is_empty();
+        let services = if empty {
+            div()
+                .px(px(16.))
+                .py(px(8.))
+                .text_color(p.muted)
+                .text_size(px(12.))
+                .child("Henüz servis yok. Ayarlar'da repo yolunu yazıp Repoları tara.")
+                .into_any_element()
+        } else {
+            uniform_list(
+                "services",
+                svc_count,
+                cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                    let p = Palette::of(window);
+                    range
+                        .map(|ix| this.service_row(ix, &p, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.svc_scroll)
+            .h_full()
+            .into_any_element()
+        };
+
+        let split = div()
+            .id("split")
+            .flex_none()
+            .h(px(7.))
+            .border_y_1()
+            .border_color(p.line)
+            .bg(p.bg)
+            .cursor_row_resize()
+            .hover(|d| d.bg(p.accent_soft))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, _| {
+                    this.drag = Some((f32::from(ev.position.y), services_h));
+                }),
+            );
+
+        let log_count = self.log_rows.len();
+        let logs = uniform_list(
+            "logs",
+            log_count,
+            cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                let p = Palette::of(window);
+                range.map(|ix| this.log_row(ix, &p, cx)).collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.log_scroll)
+        .flex_1()
+        .px(px(16.))
+        .pt(px(4.))
+        .pb(px(12.));
+
+        let at_end = self.log_scroll.is_scrolled_to_end().unwrap_or(true);
+        let filter_label = if self.service_filter.is_empty() {
+            "Tüm servisler".to_owned()
+        } else {
+            self.service_filter.clone()
+        };
+        let copied = self.copied_until.is_some();
+        let bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .px(px(16.))
+            .py(px(8.))
+            .child(div().font_weight(FontWeight::BOLD).child("Loglar"))
+            .child(div().flex_1())
+            .child(div().w(px(200.)).child(self.log_search.clone()))
+            .child(
+                div()
+                    .relative()
+                    .child(
+                        pill(&p, filter_label).on_click(cx.listener(|this, _, _, cx| {
+                            this.select_open = !this.select_open;
+                            cx.notify();
+                        })),
+                    )
+                    .when(self.select_open, |d| {
+                        let mut items = vec![String::new()];
+                        items.extend(
+                            self.data
+                                .services
+                                .iter()
+                                .filter(|s| self.shown(&s.name))
+                                .map(|s| s.name.clone()),
+                        );
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(36.))
+                                .left_0()
+                                .min_w(px(160.))
+                                .max_h(px(320.))
+                                .overflow_hidden()
+                                .occlude()
+                                .bg(p.panel)
+                                .border_1()
+                                .border_color(p.line)
+                                .rounded(px(8.))
+                                .py(px(4.))
+                                .children(items.into_iter().map(|name| {
+                                    let label = if name.is_empty() {
+                                        "Tüm servisler".to_owned()
+                                    } else {
+                                        name.clone()
+                                    };
+                                    let current = name == self.service_filter;
+                                    div()
+                                        .id(SharedString::from(format!("filter:{name}")))
+                                        .px(px(11.))
+                                        .py(px(4.))
+                                        .cursor_pointer()
+                                        .when(current, |d| d.bg(p.accent_soft).text_color(p.accent))
+                                        .hover(|d| d.bg(p.accent_soft))
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_service_filter(name.clone(), cx)
+                                        }))
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                pill(&p, "Yalnız hata")
+                    .when(self.errors_only, |d| {
+                        d.bg(p.accent_soft)
+                            .border_color(p.accent)
+                            .text_color(p.accent)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.errors_only = !this.errors_only;
+                        this.rebuild_logs(cx, true);
+                    })),
+            )
+            .child(
+                div()
+                    .id("copy-logs")
+                    .px(px(11.))
+                    .py(px(5.))
+                    .cursor_pointer()
+                    .child(if copied { "Kopyalandı" } else { "Kopyala" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.visible.is_empty() {
+                            return;
+                        }
+                        cx.write_to_clipboard(ClipboardItem::new_string(data::copy_text(
+                            &this.visible,
+                        )));
+                        this.copied_until = Some(Instant::now() + Duration::from_millis(1500));
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("clear-logs")
+                    .px(px(11.))
+                    .py(px(5.))
+                    .cursor_pointer()
+                    .child("Temizle")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.lines.clear();
+                        this.rebuild_logs(cx, true);
+                    })),
+            );
+
+        let log_panel = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .bg(p.panel)
+            .font_family(MONO)
+            .text_size(px(12.))
+            .child(div().font_family(SANS).text_size(px(14.)).child(bar))
+            .child(logs)
+            .when(!at_end && log_count > 0, |d| {
+                d.child(
+                    div()
+                        .id("to-bottom")
+                        .absolute()
+                        .right(px(28.))
+                        .bottom(px(14.))
+                        .px(px(11.))
+                        .py(px(5.))
+                        .rounded(px(8.))
+                        .bg(p.accent)
+                        .text_color(p.on_accent)
+                        .font_family(SANS)
+                        .text_size(px(14.))
+                        .cursor_pointer()
+                        .child("En alta ↓")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.log_scroll.scroll_to_bottom();
+                            cx.notify();
+                        })),
+                )
+            });
+
+        let main = div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some((from, start)) = this.drag {
+                    if ev.dragging() {
+                        this.services_h = start + f32::from(ev.position.y) - from;
+                        cx.notify();
+                    } else {
+                        this.drag = None;
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.drag = None),
+            )
+            .child(header)
+            .children(banner)
+            .child(
+                div()
+                    .h(px(services_h))
+                    .flex_none()
+                    .px(px(16.))
+                    .py(px(8.))
+                    .child(services),
+            )
+            .child(split)
+            .child(log_panel);
+
         div()
             .size_full()
-            .bg(rgb(0x111318))
-            .text_color(rgb(0xe8eaf0))
-            .p_4()
-            .child("pist (GPUI)")
+            .flex()
+            .bg(p.bg)
+            .text_color(p.text)
+            .font_family(SANS)
+            .text_size(px(14.))
+            .child(sidebar)
+            .child(main)
+    }
+}
+
+impl PistApp {
+    fn service_row(&mut self, ix: usize, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let row = self.svc_rows[ix].clone();
+        match row {
+            SvcRow::HiddenNote(n) => div()
+                .h(px(ROW_H))
+                .flex()
+                .items_center()
+                .text_color(p.muted)
+                .child(format!("{n} servis gizli · göster / düzenle"))
+                .into_any_element(),
+            SvcRow::LibHeader => div()
+                .h(px(ROW_H))
+                .flex()
+                .items_center()
+                .text_size(px(12.))
+                .text_color(p.muted)
+                .child("Servislerden önce build edilecek kütüphaneler")
+                .into_any_element(),
+            SvcRow::Lib(name) => {
+                let t = self.trees.get(&name).cloned().unwrap_or_default();
+                let note = t
+                    .blocked
+                    .clone()
+                    .unwrap_or_else(|| format!("⎇ {}", t.branch.clone().unwrap_or_default()));
+                self.shell(p, 0.0)
+                    .child(div().w(px(18.)))
+                    .child(div().w(px(9.)).h(px(9.)).rounded_full().bg(p.line))
+                    .child(
+                        div()
+                            .w(px(240.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .truncate()
+                            .child(note),
+                    )
+                    .into_any_element()
+            }
+            SvcRow::Group {
+                key,
+                label,
+                count,
+                open,
+                names: _,
+                all,
+                running,
+                buttons,
+            } => {
+                let toggle_key = key.clone();
+                let mut d = div()
+                    .id(SharedString::from(format!("grp:{key}")))
+                    .h(px(ROW_H))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("tog:{key}")))
+                            .px(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .child(format!(
+                                "{} {label} ({count})",
+                                if open { "▾" } else { "▸" }
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let cur = !this.svc_search.read(cx).text().trim().is_empty()
+                                    || this
+                                        .sections
+                                        .get(&toggle_key)
+                                        .copied()
+                                        .unwrap_or(toggle_key != "others");
+                                this.sections.insert(toggle_key.clone(), !cur);
+                                this.rebuild_services(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1());
+                if buttons {
+                    let stop_names = running.clone();
+                    let stop_off = running.is_empty();
+                    let start_off = all.is_empty();
+                    d = d
+                        .child(
+                            pill(p, "Grubu durdur")
+                                .when(stop_off, |d| d.opacity(0.5))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !stop_names.is_empty() {
+                                        this.stop_many(stop_names.clone(), cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            pill(p, "Grubu başlat")
+                                .bg(p.accent)
+                                .border_color(p.accent)
+                                .text_color(p.on_accent)
+                                .when(start_off, |d| d.opacity(0.5))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !all.is_empty() {
+                                        this.start_many(all.clone(), cx);
+                                    }
+                                })),
+                        );
+                }
+                d.into_any_element()
+            }
+            SvcRow::Service(si) => self.service_line(si, p, cx),
+        }
+    }
+
+    fn shell(&self, p: &Palette, opacity: f32) -> Div {
+        let d = div()
+            .h(px(32.))
+            .mb(px(3.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.line)
+            .rounded(px(8.));
+        if opacity > 0.0 { d.opacity(opacity) } else { d }
+    }
+
+    fn service_line(&mut self, si: usize, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let service = self.data.services[si].clone();
+        let name = service.name.clone();
+        let target = self.profile.clone();
+        let set = self.members();
+        let included = Self::in_profile(&set, &name);
+        let source = if included {
+            set.get(&name).cloned().unwrap_or_else(|| "live".into())
+        } else {
+            "live".to_owned()
+        };
+        let status = self.data.status.get(&name).cloned();
+        let version = self.data.live.get(&name).cloned();
+        let is_busy = busy(status.as_ref());
+        let feature = included && source == "feature";
+        let tree = if feature {
+            self.trees.get(&name).cloned()
+        } else {
+            None
+        };
+        let runs_feature = is_busy && status.as_ref().is_some_and(|s| s.source == "feature");
+        let branch = tree
+            .as_ref()
+            .filter(|t| t.found)
+            .and_then(|t| t.branch.clone());
+        let live_label = version.clone().unwrap_or_else(|| "repodaki hal".into());
+        let live_view = target == LIVE;
+        let pick_label = if live_view {
+            live_label.clone()
+        } else if source == "feature" {
+            branch.clone().unwrap_or_else(|| "Feature".into())
+        } else {
+            format!("Canlı · {live_label}")
+        };
+        let blocked = tree.as_ref().and_then(|t| t.blocked.clone());
+        let missing = tree.as_ref().is_some_and(|t| !t.found) && !is_busy;
+        let other = is_busy
+            && !Self::matches_selection(
+                status.as_ref(),
+                if feature { "feature" } else { "live" },
+                &target,
+                version.as_deref(),
+                branch.as_deref(),
+            );
+        let mut detail = status
+            .as_ref()
+            .map(|s| state_label(&s.state).to_owned())
+            .unwrap_or_else(|| "kapalı".into());
+        if is_busy {
+            let st = status.as_ref().unwrap();
+            let what = if runs_feature {
+                st.branch.clone().unwrap_or_else(|| "feature".into())
+            } else {
+                st.version.clone().unwrap_or_else(|| "repodaki hal".into())
+            };
+            detail.push_str(&format!(" · {what}"));
+        }
+        if let Some(st) = &status {
+            if !st.detail.is_empty() {
+                detail.push_str(&format!(" · {}", st.detail));
+            }
+        }
+        if other {
+            detail.push_str(" · seçimden farklı (↻ seçimle başlatır)");
+        }
+        if let Some(b) = &blocked {
+            detail = b.clone();
+        } else if missing {
+            detail = format!(
+                "worktree yok: {}",
+                tree.as_ref().map(|t| t.dir.clone()).unwrap_or_default()
+            );
+        }
+        let state_name = status.as_ref().map(|s| s.state.clone()).unwrap_or_default();
+        let dot = match state_name.as_str() {
+            "running" => p.ok,
+            "preparing" | "starting" => p.warn,
+            "failed" => p.bad,
+            _ => p.line,
+        };
+        let detail_color = if state_name == "failed" {
+            p.bad
+        } else {
+            p.muted
+        };
+        let dim = !included && !is_busy && !(live_view && !self.data.groups.is_empty());
+        let badge: Option<String> = if runs_feature {
+            status.as_ref().map(|s| s.profile.clone())
+        } else if is_busy {
+            Some("Canlı".into())
+        } else {
+            None
+        };
+        let free_who = status
+            .as_ref()
+            .filter(|s| s.state == "failed" && !s.blocked_by.is_empty())
+            .map(|s| {
+                s.blocked_by
+                    .iter()
+                    .map(|(n, pid)| format!("{n} ({pid})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+        let action_label = if blocked.is_some() && !is_busy {
+            "Doğrulama gerekli"
+        } else if missing {
+            "Worktree aç"
+        } else if is_busy {
+            "Durdur"
+        } else {
+            "Başlat"
+        };
+        let action_off = blocked.is_some() && !is_busy;
+
+        let check_name = name.clone();
+        let check_target = target.clone();
+        let check = div()
+            .id(SharedString::from(format!("chk:{name}")))
+            .w(px(18.))
+            .h(px(18.))
+            .flex_none()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(if included { p.accent } else { p.muted })
+            .bg(if included { p.accent } else { p.panel })
+            .text_color(p.on_accent)
+            .text_size(px(12.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .child(if included { "✓" } else { "" })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let mut next = this.members();
+                let tree = this.trees.get(&check_name);
+                if !included {
+                    let src = if check_target != LIVE
+                        && tree.is_some_and(|t| t.found || t.blocked.is_some())
+                    {
+                        "feature"
+                    } else {
+                        "live"
+                    };
+                    next.insert(check_name.clone(), src.into());
+                } else if check_target == LIVE {
+                    next.remove(&check_name);
+                } else {
+                    next.insert(check_name.clone(), "off".into());
+                }
+                this.save_members(next, check_target.clone(), cx);
+            }));
+
+        let name_btn = {
+            let n = name.clone();
+            div()
+                .id(SharedString::from(format!("nm:{name}")))
+                .w(px(150.))
+                .flex_none()
+                .min_w(px(0.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
+                .cursor_pointer()
+                .child(name.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = if this.service_filter == n {
+                        String::new()
+                    } else {
+                        n.clone()
+                    };
+                    this.set_service_filter(next, cx);
+                }))
+        };
+
+        let pick_name = name.clone();
+        let pick_target = target.clone();
+        let pick_busy = is_busy;
+        let pick_src = source.clone();
+        let pick = div()
+            .id(SharedString::from(format!("pk:{name}")))
+            .flex_1()
+            .min_w(px(90.))
+            .px(px(10.))
+            .py(px(1.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if source == "feature" && !live_view {
+                p.accent
+            } else {
+                p.line
+            })
+            .when(source == "feature" && !live_view, |d| {
+                d.bg(p.accent_soft).text_color(p.accent)
+            })
+            .truncate()
+            .cursor_pointer()
+            .child(pick_label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if pick_target == LIVE {
+                    return;
+                }
+                let mut next = this.members();
+                next.insert(
+                    pick_name.clone(),
+                    if pick_src == "feature" {
+                        "live".into()
+                    } else {
+                        "feature".into()
+                    },
+                );
+                this.save_members(next, pick_target.clone(), cx);
+                if pick_busy {
+                    let runner = this.runner.clone();
+                    let (profile, service) = (pick_target.clone(), pick_name.clone());
+                    this.run_bg(cx, move || ui_api::start(&runner, profile, service));
+                }
+            }));
+
+        let act_name = name.clone();
+        let act_target = target.clone();
+        let action = pill(p, action_label)
+            .id(SharedString::from(format!("act:{name}")))
+            .when(action_off, |d| d.opacity(0.5))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if action_off {
+                    return;
+                }
+                let runner = this.runner.clone();
+                let (profile, service) = (act_target.clone(), act_name.clone());
+                if missing {
+                    this.run_bg(cx, move || {
+                        ui_api::prepare_worktree(profile, service).map(|_| ())
+                    });
+                } else if is_busy {
+                    this.run_bg(cx, move || {
+                        ui_api::stop(&runner, service);
+                        Ok(())
+                    });
+                } else {
+                    this.run_bg(cx, move || ui_api::start(&runner, profile, service));
+                }
+            }));
+        let restart_name = name.clone();
+        let restart_target = target.clone();
+        let restart = pill(p, "↻")
+            .id(SharedString::from(format!("rs:{name}")))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let runner = this.runner.clone();
+                let (profile, service) = (restart_target.clone(), restart_name.clone());
+                this.run_bg(cx, move || ui_api::start(&runner, profile, service));
+            }));
+        let free = free_who.map(|who| {
+            let (free_target, free_name) = (target.clone(), name.clone());
+            pill(p, "Portu boşalt")
+                .id(SharedString::from(format!("fr:{name}")))
+                .text_color(p.bad)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let runner = this.runner.clone();
+                    let (profile, service) = (free_target.clone(), free_name.clone());
+                    let _ = &who;
+                    this.run_bg(cx, move || {
+                        ui_api::free_port_and_start(&runner, profile, service)
+                    });
+                }))
+        });
+
+        let row = self
+            .shell(p, if dim { 0.65 } else { 0.0 })
+            .child(check)
+            .child(div().w(px(9.)).h(px(9.)).flex_none().rounded_full().bg(dot))
+            .child(name_btn)
+            .child(pick)
+            .child(
+                div()
+                    .w(px(48.))
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(p.muted)
+                    .child(service.port.to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(50.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .overflow_hidden()
+                    .when_some(badge, |d, b| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .rounded(px(4.))
+                                .bg(p.accent_soft)
+                                .text_color(p.accent)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(b),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(detail_color)
+                            .truncate()
+                            .child(detail),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_end()
+                    .gap(px(4.))
+                    .children(free)
+                    .when(is_busy, |d| d.child(restart))
+                    .child(action),
+            )
+            .when(other, |d| d.border_l_3().border_color(p.accent));
+        row.into_any_element()
+    }
+
+    fn log_row(&mut self, ix: usize, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let h = px(19.2);
+        match self.log_rows[ix].clone() {
+            LogRow::Group { start, end, open } => {
+                let service = self.visible[start].service.clone();
+                let label = format!(
+                    "{} ⋯ {} framework satırı · {service}",
+                    if open { "▾" } else { "▸" },
+                    end - start
+                );
+                div()
+                    .id(("grp", ix))
+                    .h(h)
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id(("grp-btn", ix))
+                            .px(px(8.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .text_color(if open { p.accent } else { p.muted })
+                            .bg(if open { p.accent_soft } else { p.bg })
+                            .hover(|d| d.text_color(p.accent))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                data::toggle_group(&this.visible, start, end, &mut this.expanded);
+                                this.log_rows = data::build_rows(
+                                    &this.visible,
+                                    !this.log_search.read(cx).text().is_empty(),
+                                    &this.expanded,
+                                );
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            }
+            LogRow::Line(i) => {
+                let l = &self.visible[i];
+                let color: Hsla = match l.level.as_str() {
+                    "ERROR" | "FATAL" => p.bad,
+                    "WARN" => p.warn,
+                    _ => p.text,
+                };
+                let nested = self.log_rows[..ix]
+                    .iter()
+                    .rev()
+                    .take_while(|r| matches!(r, LogRow::Line(_)))
+                    .count()
+                    > 0
+                    && data::is_frame(&l.text)
+                    && self.log_search.read(cx).text().is_empty();
+                let service = l.service.clone();
+                let svc = service.clone();
+                let text = SharedString::from(l.text.clone());
+                div()
+                    .id(("log", ix))
+                    .h(h)
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .when(nested, |d| {
+                        d.ml(px(2.)).pl(px(7.)).border_l_2().border_color(p.line)
+                    })
+                    .text_color(color)
+                    .when(data::is_cause(&l.text), |d| d.font_weight(FontWeight::BOLD))
+                    .child(
+                        div()
+                            .id(("svc", ix))
+                            .flex_none()
+                            .text_color(p.accent)
+                            .cursor_pointer()
+                            .child(format!("{service} "))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let next = if this.service_filter == svc {
+                                    String::new()
+                                } else {
+                                    svc.clone()
+                                };
+                                this.set_service_filter(next, cx);
+                            })),
+                    )
+                    .child(text)
+                    .into_any_element()
+            }
+        }
     }
 }
 
 pub fn run() -> io::Result<()> {
-    application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1240.0), px(800.0)), cx);
+    let runner = Arc::new(Runner::default());
+    pist::background_update();
+    if let Err(e) = pist::control::serve(runner.clone()) {
+        eprintln!("pist: komut sunucusu açılamadı: {e}");
+    }
+    let shared = runner.clone();
+    application().run(move |cx: &mut App| {
+        text_input::bind_keys(cx);
+        let bounds = Bounds::centered(None, size(px(1240.), px(800.)), cx);
+        let runner = shared.clone();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| Pist),
+            move |window, cx| cx.new(|cx| PistApp::new(runner, window, cx)),
         )
         .detach_and_log_err(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         cx.activate(true);
     });
+    pist::control::forget();
+    runner.shutdown();
     Ok(())
 }

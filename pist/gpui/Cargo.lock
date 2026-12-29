@@ -3545,6 +3545,8 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "pist",
+ "serde_json",
+ "unicode-segmentation",
 ]
 
 [[package]]
