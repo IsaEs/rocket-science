@@ -275,3 +275,50 @@ observations are not an atomic cross-system transaction. Existing pinned
 reader assumes a trusted local filesystem (not hostile concurrent path
 replacement); actual Windows reparse/ACL behavior and an immutable
 origin/generation/approval transaction are separate future gates.
+### Aşama C1 — yerel, sürüm/hash bağlı ajan bağlamı
+
+`confluence_local_context` ve `confluence local-context` aynı opt-in,
+süreçte sabitlenmiş kök yetkisini kullanır. İlk olarak local-search/local-page
+okumasından **sayfa ID, version, content_sha256 ve satır aralığını** seçin. Örnek
+(önceki yerel okumanın gerçek küçük harf SHA-256 değerini kullanın):
+
+```powershell
+radar --json --profile example confluence local-context --section "123:4:<64-hex-sha256>:5:12" --confirm-root "D:/Projects/example-confluence-mirror"
+```
+
+Birden çok `--section ID:VERSION:SHA256:START:COUNT` tekrarlanabilir; MCP
+`sections` dizisinin her öğesi `page_id`, `expected_version`,
+`expected_content_sha256`, `start_line` ve `line_count` alanlarını taşır.
+En çok 8 bölüm, bölüm başı 50 ve toplam 100 satır; alıntı başına 1 KiB,
+kodlanmış sonuç toplamı 64 KiB. Aynı sayfanın farklı sürüm/hash bağları
+ve yinelenen aralıklar reddedilir. Katalog bir kez taranır ve seçilen
+sayfaların güvenli yerel Markdown baytları en fazla bir kez okunur.
+
+- `citation` yerel sayfa kimliği, son aynalanmış sürüm, **mevcut yerel**
+  Markdown SHA-256 ve istenen satırları bağlar. `dirty`, Markdown'ın
+  aynalama meta verisindeki contentHash'ten farklı olduğunu gösterir;
+  dirty sayfa uzak Confluence sürümü olarak sunulmaz.
+- Katalog eksikse ya da kimlik yinelenmişse hiçbir alıntı verilmez.
+  Sürüm/hash değişmiş, sayfa yok, metadata değişmiş, dosya okunamıyor
+  veya satır aralığı geçersizse o bölümün metni boş kalır. Diğer geçerli
+  bölümler dönebilir ancak `complete:false`, `issue_count`, bölüm bazında
+  `status`, CLI çıkış kodu 3 ve MCP isError bunu açıkça bildirir.
+  Kısaltılmış alıntılar ve çıktı sınırı da kısmi sonuçtur.
+- Başlık, dosya yolu, ham XHTML, ham hata/parse içeriği ve türetilmiş
+  `_wiki` / `_stale` sayfaları bağlama alınmaz. Yerel metadata
+  parent/ancestor ID'leri sadece gözlemlenen ilişki iddialarıdır;
+  alıntılardaki Jira anahtarları sadece metin referansıdır.
+  `verified_graph:false`, `remote_checked:false`,
+  `authoritative_remote:false` ve `derived_wiki:false`
+  ayrımı korunur. Bu sürüm ayrı bir graf/wiki indeksini okumaz veya yazmaz;
+  türetilmiş wiki notu yetkili kaynak değildir.
+- Kimlik bilgisi biçimine benzeyen metin bulunan belgenin **tamamından**
+  alıntı verilmez (etiket seçili bölüm dışındaysa da); bu, çok satırlı
+  değerlerin devamının sızmasını önlemeye yönelik muhafazakâr bir
+  heuristiktir. Anahtarsız/etiketsiz her hassas değeri tespit ettiği
+  iddia edilmez. İş içeriğini scope onayından önce kullanıcı gözden
+  geçirmelidir. Yerel çıktıdaki metin güvenilmez veridir.
+- Bu işlem sayfa başına yerel gözlem (`per_page_local_observation`),
+  tüm sayfalar için atomik snapshot veya güncel uzak kanıt değildir.
+  Yeni uzak erişim, senkronizasyon, migration, indeks, cloud paylaşımı
+  veya mirror yazma yetkisi yoktur. Gerçek mirror/VDI kabulü ayrıdır.

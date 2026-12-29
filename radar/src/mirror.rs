@@ -971,6 +971,13 @@ pub(crate) fn local_agent_page(
     local::agent_page(root, page_id, start_line, count)
 }
 
+pub(crate) fn local_agent_context(
+    root: &AgentRoot,
+    sections: &[crate::mirror_agent::ContextSection],
+) -> Result<Value> {
+    local::agent_context(root, sections)
+}
+
 // ───────────────────────── show / diff ─────────────────────────
 
 /// Tek bir ayna sayfasının yerel görünümü: meta + page.md + değişiklik durumu.

@@ -825,6 +825,14 @@ enum ConfluenceAction {
         #[arg(long, value_name = "CONFIRMED_ENDPOINT")]
         confirm_endpoint: String,
     },
+    /// Opt-in yerel bağlam: kesin sayfa/sürüm/hash ve sınırlı satır aralıkları.
+    LocalContext {
+        /// ID:VERSION:SHA256:START:COUNT (en çok 8 bölüm, toplam 100 satır)
+        #[arg(long, required = true, value_name = "ID:VERSION:SHA256:START:COUNT")]
+        section: Vec<mirror_agent::ContextSection>,
+        #[arg(long, value_name = "ABSOLUTE_ROOT")]
+        confirm_root: PathBuf,
+    },
     /// page.md ile son çekilen sürüm arasındaki farkı gösterir (ağ gerekmez)
     Diff {
         /// Sayfa ID veya sayfa klasörü
@@ -1844,6 +1852,7 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
                 | ConfluenceAction::LocalSearch { .. }
                 | ConfluenceAction::LocalPage { .. }
                 | ConfluenceAction::SyncPreview { .. }
+                | ConfluenceAction::LocalContext { .. }
                 | ConfluenceAction::Diff { .. }
                 | ConfluenceAction::Push { .. }
                 | ConfluenceAction::Migrate { .. }
@@ -2203,6 +2212,26 @@ async fn execute_cli(
             let evidence = remote.preview(&local, &page_id).await?;
             print_json(&evidence)?;
             return local_mirror_result(&evidence);
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::LocalContext {
+                    section,
+                    confirm_root,
+                },
+        } => {
+            if settings_path.is_some() {
+                anyhow::bail!("Ayna ajan okuması doğrudan CLI süreci gerektirir");
+            }
+            let settings = mirror_agent::load_settings(Some(&cwd))?;
+            let scope = mirror_agent::Scope::from_settings(
+                &settings,
+                cli.profile.as_deref(),
+                &confirm_root,
+            )?;
+            let data = scope.context(&section)?;
+            print_json(&data)?;
+            return local_mirror_result(&data);
         }
         Commands::Confluence {
             action: ConfluenceAction::Show { target, mirror },
@@ -2702,6 +2731,7 @@ async fn execute_cli(
                 | ConfluenceAction::LocalSearch { .. }
                 | ConfluenceAction::LocalPage { .. }
                 | ConfluenceAction::SyncPreview { .. }
+                | ConfluenceAction::LocalContext { .. }
                 | ConfluenceAction::Diff { .. }
                 | ConfluenceAction::Migrate { .. }
                 | ConfluenceAction::Graph { .. }

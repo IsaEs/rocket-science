@@ -387,6 +387,17 @@ fn opted_in_root_does_not_read_symlinks_junctions_or_hardlinks() {
         client.call("confluence_local_page", json!({"page_id":"9"}))["isError"],
         true
     );
+    let sections = vec![context_ref("9", 3, "UNAPPROVED_CONTENT", 1, 1)];
+    let context = cli_context(&f, &sections, 3);
+    assert_eq!(
+        context,
+        mcp_value(
+            &client.call("confluence_local_context", json!({"sections":sections})),
+            true
+        )
+    );
+    assert_eq!(context["sections"][0]["status"], "catalog_incomplete");
+    assert!(!context.to_string().contains("UNAPPROVED_CONTENT"));
     unlink_dir(&dir_link);
     // Replace approved Markdown with a second hardlink to a private file.
     fs::remove_file(f.root.join("page/page.md")).unwrap();
@@ -405,6 +416,17 @@ fn opted_in_root_does_not_read_symlinks_junctions_or_hardlinks() {
         client.call("confluence_local_page", json!({"page_id":"1"}))["isError"],
         true
     );
+    let sections = vec![context_ref("1", 3, "UNAPPROVED_CONTENT", 1, 1)];
+    let context = cli_context(&f, &sections, 3);
+    assert_eq!(
+        context,
+        mcp_value(
+            &client.call("confluence_local_context", json!({"sections":sections})),
+            true
+        )
+    );
+    assert_eq!(context["sections"][0]["status"], "unreadable_content");
+    assert!(!context.to_string().contains("UNAPPROVED_CONTENT"));
     // Even if the profile and launch flag both say a junction root, reject.
     let root_link = f.cwd.join("root-link");
     directory_link(&f.outside, &root_link);
@@ -451,6 +473,12 @@ fn pinned_directory_identity_rejects_same_path_replacement_and_alias() {
         .as_str()
         .unwrap()
         .contains("kimliği değişti"));
+    let out = client.call(
+        "confluence_local_context",
+        json!({"sections":[context_ref("1",3,"REPLACEMENT_PRIVATE",1,1)]}),
+    );
+    assert_eq!(out["isError"], true);
+    assert!(!out.to_string().contains("REPLACEMENT_PRIVATE"));
     fs::remove_dir_all(&f.root).unwrap();
     directory_link(&f.outside, &f.root);
     let out = client.call(
@@ -532,4 +560,289 @@ fn malformed_arguments_and_new_local_startup_errors_never_echo_supplied_values()
         assert!(!stderr.contains(SECRET));
         assert!(!String::from_utf8_lossy(&out.stdout).contains(SECRET));
     }
+}
+
+fn context_ref(id: &str, version: u64, body: &str, start: usize, count: usize) -> Value {
+    json!({
+        "page_id":id,"expected_version":version,"expected_content_sha256":sha(body),
+        "start_line":start,"line_count":count
+    })
+}
+
+fn cli_context(f: &Fixture, sections: &[Value], code: i32) -> Value {
+    let mut args = vec!["local-context".to_owned()];
+    for s in sections {
+        args.push("--section".into());
+        args.push(format!(
+            "{}:{}:{}:{}:{}",
+            s["page_id"].as_str().unwrap(),
+            s["expected_version"],
+            s["expected_content_sha256"].as_str().unwrap(),
+            s["start_line"],
+            s["line_count"]
+        ));
+    }
+    cli_value(
+        f.cli(
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            &f.root,
+        ),
+        code,
+    )
+}
+
+#[test]
+fn context_bundle_exact_local_citations_and_mentions_cli_mcp_parity() {
+    let f = Fixture::new();
+    let body = "# Second\nSee DEMO-42 for this behavior.\n";
+    doc(&f.root.join("second"), "2", body);
+    let meta_path = f.root.join("second/meta.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    meta["parent_id"] = json!("1");
+    meta["ancestors"] = json!([{"id":"1","title":"DO_NOT_EMIT_RAW_METADATA"}]);
+    fs::write(&meta_path, meta.to_string()).unwrap();
+    // Hidden derived content must not contaminate the exact active page catalog.
+    doc(
+        &f.root.join("_wiki/derived"),
+        "2",
+        "UNAPPROVED_DERIVED_NOTE",
+    );
+    doc(&f.root.join("_stale/retired"), "9", "RETIRED_BODY");
+    let refs = vec![
+        context_ref("1", 3, MARKDOWN, 2, 1),
+        context_ref("2", 3, body, 2, 1),
+        context_ref("1", 3, MARKDOWN, 4, 1),
+    ];
+    let mut client = f.mcp(Some(&f.root));
+    assert!(listed(&client.list(), "confluence_local_context"));
+    let cli = cli_context(&f, &refs, 0);
+    let mcp = mcp_value(
+        &client.call("confluence_local_context", json!({"sections":refs})),
+        false,
+    );
+    assert_eq!(cli, mcp);
+    assert_eq!(cli["complete"], true);
+    assert_eq!(cli["catalog_complete"], true);
+    assert_eq!(
+        cli["sections"][0]["citation"],
+        format!("confluence-local:1@v3:sha256:{}#L2-L2", sha(MARKDOWN))
+    );
+    assert_eq!(cli["sections"][0]["lines"][0]["excerpt"], "alpha one");
+    assert_eq!(cli["sections"][1]["provenance"]["dirty"], false);
+    assert_eq!(cli["sections"][1]["provenance"]["remote_checked"], false);
+    assert_eq!(cli["sections"][1]["provenance"]["derived_wiki"], false);
+    assert_eq!(cli["sections"][1]["relation_claims"]["parent_page_id"], "1");
+    assert_eq!(
+        cli["sections"][1]["relation_claims"]["ancestor_page_ids"],
+        json!(["1"])
+    );
+    assert_eq!(
+        cli["sections"][1]["relation_claims"]["jira_mentions"],
+        json!(["DEMO-42"])
+    );
+    assert_eq!(
+        cli["sections"][1]["relation_claims"]["verified_graph"],
+        false
+    );
+    let wire = cli.to_string();
+    for hidden in [
+        "RAW_DO_NOT_EXPOSE",
+        "DO_NOT_EMIT_RAW_METADATA",
+        "UNAPPROVED_DERIVED_NOTE",
+        "RETIRED_BODY",
+    ] {
+        assert!(!wire.contains(hidden));
+    }
+    assert!(!wire.contains(&f.root.to_string_lossy().to_string()));
+    assert_eq!(cli["untrusted_text"], true);
+    assert_eq!(
+        fs::read_to_string(f.root.join("page/page.md")).unwrap(),
+        MARKDOWN
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("second/page.md")).unwrap(),
+        body
+    );
+    f.settings(true, &f.outside);
+    let out = client.call(
+        "confluence_local_context",
+        json!({"sections":[context_ref("9",3,"UNAPPROVED_CONTENT",1,1)]}),
+    );
+    assert_eq!(out["isError"], true);
+    assert!(!out.to_string().contains("UNAPPROVED_CONTENT"));
+    let old = mcp_value(
+        &client.call(
+            "confluence_local_context",
+            json!({"sections":[context_ref("1",3,MARKDOWN,2,1)]}),
+        ),
+        false,
+    );
+    assert_eq!(old["sections"][0]["lines"][0]["excerpt"], "alpha one");
+}
+
+#[test]
+fn context_stale_partial_dirty_and_restricted_sections_return_no_unreviewed_body() {
+    let f = Fixture::new();
+    let mut client = f.mcp(Some(&f.root));
+    let original = context_ref("1", 3, MARKDOWN, 1, 2);
+    let changed = "# Fixture\nNEW_UNREVIEWED_BODY\n";
+    fs::write(f.root.join("page/page.md"), changed).unwrap();
+    let refs = vec![original.clone()];
+    let cli = cli_context(&f, &refs, 3);
+    assert_eq!(
+        cli,
+        mcp_value(
+            &client.call("confluence_local_context", json!({"sections":refs})),
+            true
+        )
+    );
+    assert_eq!(cli["sections"][0]["status"], "stale_content");
+    assert_eq!(cli["sections"][0]["lines"], json!([]));
+    assert!(!cli.to_string().contains("NEW_UNREVIEWED_BODY"));
+    let fresh = vec![context_ref("1", 3, changed, 2, 1)];
+    let cli = cli_context(&f, &fresh, 0);
+    assert_eq!(cli["sections"][0]["provenance"]["dirty"], true);
+    assert_eq!(cli["sections"][0]["provenance"]["mirrored_version"], 3);
+    assert_eq!(
+        cli["sections"][0]["lines"][0]["excerpt"],
+        "NEW_UNREVIEWED_BODY"
+    );
+    let path = f.root.join("page/meta.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    meta["version"] = json!(4);
+    fs::write(&path, meta.to_string()).unwrap();
+    let cli = cli_context(&f, &fresh, 3);
+    assert_eq!(cli["sections"][0]["status"], "stale_version");
+    assert!(!cli.to_string().contains("NEW_UNREVIEWED_BODY"));
+    // Credential label outside the selected section still withholds the whole page.
+    let protected = "# Sensitive fixture\npassword:\n  NEVER_EMIT_CONTINUATION\nordinary text";
+    doc(&f.root.join("protected"), "3", protected);
+    let refs = vec![
+        context_ref("1", 4, changed, 1, 1),
+        context_ref("3", 3, protected, 3, 1),
+    ];
+    let cli = cli_context(&f, &refs, 3);
+    assert_eq!(
+        cli,
+        mcp_value(
+            &client.call("confluence_local_context", json!({"sections":refs})),
+            true
+        )
+    );
+    assert_eq!(cli["complete"], false);
+    assert_eq!(cli["sections"][0]["status"], "ok");
+    assert_eq!(cli["sections"][1]["status"], "restricted_content");
+    assert_eq!(cli["sections"][1]["lines"], json!([]));
+    assert!(!cli.to_string().contains("NEVER_EMIT_CONTINUATION"));
+    assert!(cli["sections"][1]["citation"].is_string());
+    let beyond = vec![context_ref("1", 4, changed, 2, 2)];
+    assert_eq!(
+        cli_context(&f, &beyond, 3)["sections"][0]["status"],
+        "range_outside_page"
+    );
+}
+
+#[test]
+fn context_refuses_unknown_scope_duplicate_catalog_and_malformed_or_over_budget_refs() {
+    let f = Fixture::new();
+    let good = context_ref("1", 3, MARKDOWN, 1, 1);
+    let mut off = f.mcp(None);
+    assert!(!listed(&off.list(), "confluence_local_context"));
+    assert_eq!(
+        off.call("confluence_local_context", json!({"sections":[good]}))["isError"],
+        true
+    );
+    drop(off);
+    let mut client = f.mcp(Some(&f.root));
+    for refs in [
+        json!([]),
+        json!([good, good]),
+        json!([context_ref("../outside", 3, MARKDOWN, 1, 1)]),
+        json!([context_ref("1", 0, MARKDOWN, 1, 1)]),
+        json!([context_ref("1", 3, MARKDOWN, 0, 1)]),
+        json!([context_ref("1", 3, MARKDOWN, 1, 51)]),
+        json!([
+            context_ref("1", 3, MARKDOWN, 1, 50),
+            context_ref("1", 3, MARKDOWN, 51, 50),
+            context_ref("1", 3, MARKDOWN, 101, 1)
+        ]),
+        json!([
+            context_ref("1", 3, MARKDOWN, 1, 1),
+            context_ref("1", 4, MARKDOWN, 2, 1)
+        ]),
+        json!([{"page_id":"1","expected_version":3,"expected_content_sha256":"abc","start_line":1,"line_count":1}]),
+        json!([{"page_id":"1","expected_version":3,"expected_content_sha256":sha(MARKDOWN),"start_line":1,"line_count":1,"path":f.outside}]),
+    ] {
+        assert_eq!(
+            client.call("confluence_local_context", json!({"sections":refs}))["isError"],
+            true
+        );
+    }
+    assert_eq!(
+        client.call(
+            "confluence_local_context",
+            json!({"sections":[good],"root":f.outside})
+        )["isError"],
+        true
+    );
+    doc(&f.root.join("_stale/retired"), "9", "RETIRED");
+    let refs = vec![context_ref("9", 3, "RETIRED", 1, 1)];
+    let cli = cli_context(&f, &refs, 3);
+    assert_eq!(cli["sections"][0]["status"], "not_found_active_catalog");
+    assert!(!cli.to_string().contains("RETIRED"));
+    doc(&f.root.join("duplicate"), "1", "OTHER_BODY");
+    let cli = cli_context(&f, std::slice::from_ref(&good), 3);
+    assert_eq!(
+        cli,
+        mcp_value(
+            &client.call("confluence_local_context", json!({"sections":[good]})),
+            true
+        )
+    );
+    assert_eq!(cli["catalog_complete"], false);
+    assert_eq!(cli["sections"][0]["status"], "catalog_incomplete");
+    assert_eq!(cli["sections"][0]["lines"], json!([]));
+    assert!(
+        cli.get("issues").is_none(),
+        "raw path/error diagnostics not exposed"
+    );
+    assert!(!cli.to_string().contains("OTHER_BODY"));
+}
+
+#[test]
+fn context_output_limit_and_clipped_lines_are_explicit_partial() {
+    let f = Fixture::new();
+    let body = format!("{}\n", "ç".repeat(900)).repeat(100);
+    doc(&f.root.join("large"), "2", &body);
+    let a = context_ref("2", 3, &body, 1, 50);
+    let b = context_ref("2", 3, &body, 51, 50);
+    let refs = vec![a, b];
+    let cli = cli_context(&f, &refs, 3);
+    let mut client = f.mcp(Some(&f.root));
+    assert_eq!(
+        cli,
+        mcp_value(
+            &client.call("confluence_local_context", json!({"sections":refs})),
+            true
+        )
+    );
+    assert_eq!(cli["complete"], false);
+    assert!(serde_json::to_string_pretty(&cli).unwrap().len() <= 64 * 1024);
+    assert!(cli["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["status"] == "excerpt_truncated" || s["status"] == "output_limit"));
+    let clipped_id = format!("{} DEMO-1234567890\n", "x".repeat(1012));
+    doc(&f.root.join("clipped"), "3", &clipped_id);
+    let cli = cli_context(&f, &[context_ref("3", 3, &clipped_id, 1, 1)], 3);
+    assert_eq!(cli["sections"][0]["status"], "excerpt_truncated");
+    assert_eq!(
+        cli["sections"][0]["relation_claims"]["jira_mentions"],
+        json!([])
+    );
+    assert_eq!(
+        cli["sections"][0]["relation_claims"]["jira_mentions_limited"],
+        true
+    );
 }

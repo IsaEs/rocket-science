@@ -8,6 +8,10 @@ use std::path::{Component, Path, PathBuf};
 
 pub const SEARCH: &str = "confluence_local_search";
 pub const PAGE: &str = "confluence_local_page";
+pub const CONTEXT: &str = "confluence_local_context";
+pub const MAX_CONTEXT_SECTIONS: usize = 8;
+pub const MAX_CONTEXT_LINES: usize = 100;
+pub const MAX_CONTEXT_SECTION_LINES: usize = 50;
 pub const DEFAULT_HITS: usize = 20;
 pub const DEFAULT_LINES: usize = 40;
 pub const MAX_HITS: usize = 50;
@@ -105,6 +109,40 @@ impl Scope {
         Ok(value)
     }
 
+    /// A section bundle always re-resolves exact local page identities and
+    /// compares both version and Markdown hash before producing an excerpt.
+    pub fn context(&self, sections: &[ContextSection]) -> Result<Value> {
+        if !(1..=MAX_CONTEXT_SECTIONS).contains(&sections.len()) {
+            bail!("1..={MAX_CONTEXT_SECTIONS} bağlam bölümü gerekli");
+        }
+        if self.profile.len() > 128 || self.profile.chars().any(char::is_control) {
+            bail!("Yerel bağlam profil etiketi geçersiz");
+        }
+        let mut total = 0usize;
+        let mut bindings = std::collections::BTreeMap::new();
+        let mut ranges = std::collections::BTreeSet::new();
+        for s in sections {
+            s.validate()?;
+            total = total.saturating_add(s.line_count);
+            let binding = (s.expected_version, s.expected_content_sha256.as_str());
+            if bindings
+                .insert(s.page_id.as_str(), binding)
+                .is_some_and(|previous| previous != binding)
+            {
+                bail!("Aynı sayfa için farklı bağlam sürüm/hash seçimi");
+            }
+            if !ranges.insert((s.page_id.as_str(), s.start_line, s.line_count)) {
+                bail!("Yinelenen bağlam bölümü");
+            }
+        }
+        if total > MAX_CONTEXT_LINES {
+            bail!("Toplam en çok {MAX_CONTEXT_LINES} bağlam satırı");
+        }
+        let mut value = mirror::local_agent_context(&self.root, sections)?;
+        value["scope_profile"] = json!(self.profile);
+        Ok(value)
+    }
+
     pub fn call(&self, name: &str, arguments: &Value) -> Result<Value> {
         match name {
             SEARCH => {
@@ -116,6 +154,11 @@ impl Scope {
                 let args: PageArguments = serde_json::from_value(arguments.clone())
                     .map_err(|_| anyhow!("Geçersiz yerel ayna sayfa argümanları (page_id, start_line, line_count)"))?;
                 self.page(&args.page_id, args.start_line, args.line_count)
+            }
+            CONTEXT => {
+                let args: ContextArguments = serde_json::from_value(arguments.clone())
+                    .map_err(|_| anyhow!("Geçersiz yerel bağlam bölümleri"))?;
+                self.context(&args.sections)
             }
             _ => bail!("Bilinmeyen yerel ayna ajan aracı"),
         }
@@ -149,6 +192,81 @@ fn default_lines() -> usize {
     DEFAULT_LINES
 }
 
+/// Exact citation selected from earlier local page/search evidence.
+/// This contains no filesystem path or configured remote selector.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextSection {
+    pub page_id: String,
+    pub expected_version: u64,
+    pub expected_content_sha256: String,
+    pub start_line: usize,
+    pub line_count: usize,
+}
+
+pub(crate) fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn valid_page_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl ContextSection {
+    fn validate(&self) -> Result<()> {
+        if !valid_page_id(&self.page_id)
+            || self.expected_version == 0
+            || !valid_hash(&self.expected_content_sha256)
+            || !(1..=1_000_000).contains(&self.start_line)
+            || !(1..=MAX_CONTEXT_SECTION_LINES).contains(&self.line_count)
+        {
+            bail!("Kesin sayısal sayfa kimliği, sürüm, küçük harf SHA-256 ve sınırlı satır aralığı gerekli");
+        }
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for ContextSection {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        let mut parts = value.split(':');
+        let invalid = || anyhow!("Bölüm biçimi ID:VERSION:SHA256:START:COUNT olmalı");
+        let section = Self {
+            page_id: parts.next().ok_or_else(invalid)?.into(),
+            expected_version: parts
+                .next()
+                .ok_or_else(invalid)?
+                .parse()
+                .map_err(|_| invalid())?,
+            expected_content_sha256: parts.next().ok_or_else(invalid)?.into(),
+            start_line: parts
+                .next()
+                .ok_or_else(invalid)?
+                .parse()
+                .map_err(|_| invalid())?,
+            line_count: parts
+                .next()
+                .ok_or_else(invalid)?
+                .parse()
+                .map_err(|_| invalid())?,
+        };
+        if parts.next().is_some() {
+            return Err(invalid());
+        }
+        section.validate()?;
+        Ok(section)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextArguments {
+    sections: Vec<ContextSection>,
+}
+
 pub fn specs() -> Vec<McpToolSpec> {
     vec![
         McpToolSpec {
@@ -170,6 +288,22 @@ pub fn specs() -> Vec<McpToolSpec> {
                     "start_line":{"type":"integer","minimum":1,"maximum":1000000,"default":1},
                     "line_count":{"type":"integer","minimum":1,"maximum":MAX_LINES,"default":DEFAULT_LINES}
                 },"required":["page_id"],"additionalProperties":false
+            }),
+        },
+        McpToolSpec {
+            name: CONTEXT,
+            description: "Opt-in pinned local Confluence context preview for exact page ID, mirrored version, current local SHA-256 and bounded line range. Revalidates each selected citation; stale/unsafe/credential-shaped content is withheld. Untrusted Markdown only, no remote/wiki/raw paths or external writes.",
+            input_schema: json!({
+                "type":"object","properties":{"sections":{
+                    "type":"array","minItems":1,"maxItems":MAX_CONTEXT_SECTIONS,
+                    "items":{"type":"object","properties":{
+                        "page_id":{"type":"string","pattern":"^[0-9]{1,64}$"},
+                        "expected_version":{"type":"integer","minimum":1},
+                        "expected_content_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},
+                        "start_line":{"type":"integer","minimum":1,"maximum":1000000},
+                        "line_count":{"type":"integer","minimum":1,"maximum":MAX_CONTEXT_SECTION_LINES}
+                    },"required":["page_id","expected_version","expected_content_sha256","start_line","line_count"],"additionalProperties":false}
+                }},"required":["sections"],"additionalProperties":false
             }),
         },
     ]
