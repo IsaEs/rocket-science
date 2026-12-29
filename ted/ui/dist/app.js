@@ -8256,6 +8256,7 @@ function updatesPanel() {
         install.textContent = "İndir ve kur";
     };
     const draw = (status) => {
+        disarm();
         const [label, tone] = UPDATE_STATE[status.state] ?? UPDATE_STATE.unknown;
         const host = status.terminal_host;
         const hostText = !host || host.state === "none"
@@ -8275,8 +8276,8 @@ function updatesPanel() {
             ? h("a", { href: status.notes_url, target: "_blank", rel: "noopener noreferrer", textContent: "Sürüm notları" })
             : null;
         const digest = (s) => typeof s === "string" && /^[a-f0-9]{64}$/.test(s);
-        shownRelease = status.state === "available" && status.latest && digest(status.manifest_sha256) && digest(status.source_id)
-            ? { tag: status.latest, manifest_sha256: status.manifest_sha256, source_id: status.source_id } : null;
+        shownRelease = status.state === "available" && status.latest && digest(status.manifest_sha256) && digest(status.source_id) && digest(status.target_digest)
+            ? { tag: status.latest, manifest_sha256: status.manifest_sha256, source_id: status.source_id, target_digest: status.target_digest } : null;
         // Conservative first migration: an open native desktop cannot prove
         // that legacy terminals survive. The backend also enforces the lock.
         install.hidden = shownRelease === null || isDesktop;
@@ -8284,6 +8285,8 @@ function updatesPanel() {
             h("div", { class: "srow" }, h("div", { class: "grow" }, h("strong", { textContent: "Kurulu TED" }), h("div", { class: "muted small", textContent: status.installed_version || "Bilinmiyor" }), h("div", { class: "muted small", textContent: "Çalışan TED: " + (status.running_version || "Bilinmiyor") })), pill(label, tone)),
             h("div", { class: "srow" }, h("div", { class: "grow" }, h("strong", { textContent: "Son yayın" }), h("div", { class: "muted small", textContent: status.latest ?? "Bilinmiyor" })), ...compact([notes])),
             status.manifest_sha256 ? h("p", { class: "muted small", textContent: "SHA256SUMS: " + status.manifest_sha256 }) : null,
+            status.target_digest ? h("p", { class: "muted small", textContent: "Paket hedef özeti: " + status.target_digest }) : null,
+            status.target_paths?.length ? h("ul", { class: "small" }, ...status.target_paths.map(([tool, path]) => h("li", { textContent: `${TOOL_NAMES[tool] ?? tool}: ${path}` }))) : null,
             status.checked_at ? h("p", { class: "muted small", textContent: "Son kontrol: " + new Date(status.checked_at).toLocaleString("tr-TR") }) : null,
             status.detail ? h("p", { class: "small", textContent: status.detail }) : null,
             status.tools.length
@@ -8306,6 +8309,9 @@ function updatesPanel() {
                 : undefined));
         }
         catch (error) {
+            disarm();
+            shownRelease = null;
+            install.hidden = true;
             showError(body, error);
         }
         finally {
