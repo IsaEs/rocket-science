@@ -996,6 +996,22 @@ fn derived_graph_refuses_corruption_links_and_oversize_without_secret_echo() {
         "edges.jsonl",
         b"{\"from\":\"page:1\",\"to\":\"page:99\",\"type\":\"links_to\"}\n",
     );
+    // The last required field would have produced an otherwise valid graph;
+    // ambiguous prior fields must not be silently overwritten or echoed.
+    reject("nodes.jsonl", b"{\"id\":\"SECRET_FIRST\",\"id\":\"page:1\",\"type\":\"page\"}\n{\"id\":\"page:2\",\"type\":\"page\"}\n");
+    reject("nodes.jsonl", b"{\"id\":\"page:1\",\"type\":\"SECRET_TYPE\",\"type\":\"page\"}\n{\"id\":\"page:2\",\"type\":\"page\"}\n");
+    reject(
+        "edges.jsonl",
+        b"{\"from\":\"SECRET_FROM\",\"from\":\"page:1\",\"to\":\"page:2\",\"type\":\"links_to\"}\n",
+    );
+    reject(
+        "edges.jsonl",
+        b"{\"from\":\"page:1\",\"to\":\"SECRET_TO\",\"to\":\"page:2\",\"type\":\"links_to\"}\n",
+    );
+    reject(
+        "edges.jsonl",
+        b"{\"from\":\"page:1\",\"to\":\"page:2\",\"type\":\"SECRET_TYPE\",\"type\":\"links_to\"}\n",
+    );
     reject("edges.jsonl", b"SECRET_MALFORMED");
     reject("edges.jsonl", &vec![b'x'; 8 * 1024 * 1024 + 1]);
     let edge_path = graph.join("edges.jsonl");

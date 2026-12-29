@@ -282,8 +282,11 @@ sayfaların güvenli yerel Markdown baytları en fazla bir kez okunur.
 Mevcut `_graph/nodes.jsonl` ve `_graph/edges.jsonl` yalnızca
 sınırlandırılmış, link olmayan tekil dosyalar olarak okunur (dosya başına
 8 MiB, satır başına 16 KiB, en çok 20.000 düğüm/100.000 kenar).
-Bozuk JSON, yinelenen kimlik/kenar, bilinmeyen tür, eksik uç veya
-yanlış uç türü tüm graf okumasını durdurur. Eksik veya geçersiz graf
+Bozuk JSON, yinelenen kimlik/kenar, düğümde yinelenen id/type veya
+kenarda yinelenen from/to/type JSON alanı (aynı değer bile olsa),
+bilinmeyen tür, eksik uç veya yanlış uç türü tüm graf okumasını durdurur.
+İsteğe bağlı eski başlık/etiket alanları yalnız legacy görüntü içeriğidir,
+güvenilir ilişki kanıtı değildir ve ajan çıktısına eklenmez. Eksik veya geçersiz graf
 otomatik inşa edilmez. Tek adjacency tablosu üzerinden BFS çalışır;
 her ziyaret edilen düğüm için tüm kenarlar yeniden taranmaz.
 Legacy CLI neighbors/path/orphans/broken-links aynı kullanıcının yerel

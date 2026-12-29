@@ -3,6 +3,7 @@
 
 use crate::mirror::{ensure_mirror, scan_pages, AgentRoot, PageMeta};
 use anyhow::{bail, Result};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
@@ -213,6 +214,26 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_NODE_ID && !id.chars().any(char::is_control)
 }
 
+// Parse required identity fields directly from JSON. Reading a Value first
+// would silently keep the last duplicate field and manufacture an apparently
+// complete topology from contradictory cached input. Optional legacy labels
+// are still untrusted display payload and are never returned by the agent view.
+#[derive(Deserialize)]
+struct CachedNode {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, Value>,
+}
+#[derive(Deserialize)]
+struct CachedEdge {
+    from: String,
+    to: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
 fn parse_graph(nodes_text: &str, edges_text: &str) -> Result<Graph> {
     let mut nodes = BTreeMap::new();
     for line in nodes_text.lines().filter(|l| !l.trim().is_empty()) {
@@ -220,15 +241,15 @@ fn parse_graph(nodes_text: &str, edges_text: &str) -> Result<Graph> {
             line.len() <= MAX_LINE && nodes.len() < MAX_NODES,
             "Graph node bound exceeded"
         );
-        let v: Value =
-            serde_json::from_str(line).map_err(|_| anyhow::anyhow!("Malformed graph node"))?;
-        let id = v["id"]
-            .as_str()
-            .filter(|s| valid_id(s))
-            .ok_or_else(|| anyhow::anyhow!("Invalid graph node identity"))?;
-        let kind = v["type"].as_str().unwrap_or("");
+        anyhow::ensure!(line.trim_start().starts_with('{'), "Malformed graph node");
+        let CachedNode {
+            id,
+            kind,
+            mut fields,
+        } = serde_json::from_str(line).map_err(|_| anyhow::anyhow!("Malformed graph node"))?;
+        anyhow::ensure!(valid_id(&id), "Invalid graph node identity");
         anyhow::ensure!(
-            ["page", "section", "jira", "site"].contains(&kind)
+            ["page", "section", "jira", "site"].contains(&kind.as_str())
                 && id.starts_with(&format!("{kind}:")),
             "Invalid graph node type"
         );
@@ -239,8 +260,10 @@ fn parse_graph(nodes_text: &str, edges_text: &str) -> Result<Graph> {
                 "Invalid graph page identity"
             );
         }
+        fields.insert("id".into(), json!(id));
+        fields.insert("type".into(), json!(kind));
         anyhow::ensure!(
-            nodes.insert(id.to_owned(), v).is_none(),
+            nodes.insert(id, Value::Object(fields)).is_none(),
             "Duplicate graph node identity"
         );
     }
@@ -252,21 +275,17 @@ fn parse_graph(nodes_text: &str, edges_text: &str) -> Result<Graph> {
             line.len() <= MAX_LINE && edges.len() < MAX_EDGES,
             "Graph edge bound exceeded"
         );
-        let v: Value =
-            serde_json::from_str(line).map_err(|_| anyhow::anyhow!("Malformed graph edge"))?;
-        let f = v["from"]
-            .as_str()
-            .filter(|s| valid_id(s))
-            .ok_or_else(|| anyhow::anyhow!("Invalid graph edge endpoint"))?;
-        let t = v["to"]
-            .as_str()
-            .filter(|s| valid_id(s))
-            .ok_or_else(|| anyhow::anyhow!("Invalid graph edge endpoint"))?;
-        let ty = v["type"].as_str().unwrap_or("");
-        let (Some(a), Some(b)) = (nodes.get(f), nodes.get(t)) else {
+        anyhow::ensure!(line.trim_start().starts_with('{'), "Malformed graph edge");
+        let CachedEdge {
+            from: f,
+            to: t,
+            kind: ty,
+        } = serde_json::from_str(line).map_err(|_| anyhow::anyhow!("Malformed graph edge"))?;
+        anyhow::ensure!(valid_id(&f) && valid_id(&t), "Invalid graph edge endpoint");
+        let (Some(a), Some(b)) = (nodes.get(&f), nodes.get(&t)) else {
             bail!("Dangling graph edge");
         };
-        let kinds = match ty {
+        let kinds = match ty.as_str() {
             "parent_of" | "links_to" => ("page", "page"),
             "contains" => ("page", "section"),
             "mentions_jira" => ("page", "jira"),
@@ -277,12 +296,12 @@ fn parse_graph(nodes_text: &str, edges_text: &str) -> Result<Graph> {
             a["type"] == kinds.0 && b["type"] == kinds.1,
             "Graph edge endpoint type mismatch"
         );
-        let e = (f.to_owned(), t.to_owned(), ty.to_owned());
+        let e = (f.clone(), t.clone(), ty);
         anyhow::ensure!(unique.insert(e.clone()), "Duplicate graph edge");
         let ix = edges.len();
-        adjacency.entry(f.to_owned()).or_default().push(ix);
+        adjacency.entry(f.clone()).or_default().push(ix);
         if t != f {
-            adjacency.entry(t.to_owned()).or_default().push(ix);
+            adjacency.entry(t).or_default().push(ix);
         }
         edges.push(e);
     }
@@ -503,6 +522,42 @@ pub fn broken_links(dir: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_duplicate_required_json_fields_are_ambiguous() {
+        let nodes = r#"{"id":"page:1","type":"page"}
+{"id":"page:2","type":"page"}"#;
+        for bad in [
+            r#"{"id":"page:1","id":"page:2","type":"page"}"#,
+            r#"{"id":"page:1","type":"site","type":"page"}"#,
+            r#"{"id":"page:1","type":"page","type":"page"}"#,
+            r#"{"id":"page:1","\u0069d":"page:2","type":"page"}"#,
+            r#"["page:1","page"]"#,
+            r#"{"id":"page:1"}"#,
+        ] {
+            assert!(
+                parse_graph(bad, "").is_err(),
+                "ambiguous node identity accepted"
+            );
+        }
+        for bad in [
+            r#"{"from":"page:2","from":"page:1","to":"page:2","type":"links_to"}"#,
+            r#"{"from":"page:1","to":"page:1","to":"page:2","type":"links_to"}"#,
+            r#"{"from":"page:1","to":"page:2","type":"parent_of","type":"links_to"}"#,
+            r#"["page:1","page:2","links_to"]"#,
+            r#"{"from":"page:1","to":"page:2"}"#,
+        ] {
+            assert!(
+                parse_graph(nodes, bad).is_err(),
+                "ambiguous edge identity accepted"
+            );
+        }
+        assert!(parse_graph(
+            nodes,
+            r#"{"from":"page:1","to":"page:2","type":"links_to"}"#
+        )
+        .is_ok());
+    }
 
     #[test]
     fn jira_keys_skip_common_false_positives() {
