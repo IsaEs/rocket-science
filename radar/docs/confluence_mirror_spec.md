@@ -343,6 +343,8 @@ sources:
 
 Bu yalnız okunabilir yeni kanıt biçimidir; Radar hiçbir notu otomatik
 güncellemez, hash'i tamamlamaz, migration veya yeni wiki oluşturmaz.
+Dar, düz ön yazı biçimi kullanılır; YAML tırnaklı/karmaşık/merge anahtarları
+ve yinelenen alanlar unknown olarak reddedilir.
 Sürüm artışı `stale_version`, aynı sürümde yerel hash farkı
 `stale_content`, mirror sürümü notun gerisindeyse `source_version_ahead`
 (unknown). Eksik/yinelenen kaynak, okunamayan dosya, bozuk ön yazı,

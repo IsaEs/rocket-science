@@ -1312,9 +1312,9 @@ fn wiki_sources(text: &str) -> std::result::Result<Vec<WikiSource>, &'static str
     }
     let mut found = false;
     let mut block = false;
-    let mut source_field_active = false;
     let mut closed = false;
     let mut refs = Vec::new();
+    let mut fields = BTreeSet::new();
     for line in lines {
         if line == "---" {
             closed = true;
@@ -1325,18 +1325,30 @@ fn wiki_sources(text: &str) -> std::result::Result<Vec<WikiSource>, &'static str
             continue;
         }
         if let Some(item) = line_trim.strip_prefix("- ") {
-            if block {
-                refs.push(wiki_source(item).ok_or("invalid_source_reference")?);
-            } else if source_field_active {
+            if !block {
                 return Err("invalid_source_list");
             }
+            refs.push(wiki_source(item).ok_or("invalid_source_reference")?);
         } else if let Some((k, v)) = line.split_once(':') {
-            if k.trim() == "sources" {
-                if found || k != k.trim() {
-                    return Err("ambiguous_sources_field");
-                }
+            // This is a deliberately small plain-frontmatter grammar, not a
+            // general YAML processor. Refuse quoted/complex/merge keys and
+            // duplicate fields instead of missing an equivalent sources key.
+            if k.is_empty()
+                || !k
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return Err("unsupported_frontmatter");
+            }
+            if !fields.insert(k) {
+                return Err(if k == "sources" {
+                    "ambiguous_sources_field"
+                } else {
+                    "ambiguous_frontmatter"
+                });
+            }
+            if k == "sources" {
                 found = true;
-                source_field_active = true;
                 let v = v.trim();
                 block = v.is_empty();
                 if !block {
@@ -1354,15 +1366,10 @@ fn wiki_sources(text: &str) -> std::result::Result<Vec<WikiSource>, &'static str
                     }
                 }
             } else {
-                // A nested mapping cannot quietly terminate a sources list.
-                if block && line.starts_with(char::is_whitespace) {
-                    return Err("invalid_source_list");
-                }
                 block = false;
-                source_field_active = false;
             }
-        } else if source_field_active {
-            return Err("invalid_source_list");
+        } else {
+            return Err("unsupported_frontmatter");
         }
         if refs.len() > WIKI_SOURCE_PER_NOTE {
             return Err("source_limit");
@@ -1473,7 +1480,7 @@ fn wiki_page_observation(
 
 fn wiki_unknown(reason: &'static str, catalog_complete: bool, wiki_scan_complete: bool) -> Value {
     json!({"source":"derived_local_wiki","authoritative":false,"remote_checked":false,
-        "consistency":"per_note_local_observation","source_generation_verified":false,
+        "consistency":"bounded_local_observations","source_generation_verified":false,
         "catalog_complete":catalog_complete,"wiki_scan_complete":wiki_scan_complete,
         "all_recorded_sources_match_local_observation":false,"complete":false,"issue_count":1,
         "status":reason,"notes":[]})
@@ -1602,7 +1609,7 @@ pub(super) fn agent_wiki_provenance(root: &AgentRoot) -> Result<Value> {
         .map_err(|_| anyhow!("Yerel wiki kökü değişti"))?
         .ok_or_else(|| anyhow!("Yerel wiki kökü kayboldu"))?;
     let response = json!({"source":"derived_local_wiki","authoritative":false,"remote_checked":false,
-        "consistency":"per_note_local_observation","source_generation_verified":false,
+        "consistency":"bounded_local_observations","source_generation_verified":false,
         "catalog_complete":true,"wiki_scan_complete":true,"complete":issues==0,
         "all_recorded_sources_match_local_observation":issues==0,
         "issue_count":issues,"status":if issues==0{"local_observations_match"}else{"stale_or_unknown"},

@@ -1190,6 +1190,21 @@ fn derived_wiki_ambiguous_catalog_and_malformed_refs_fail_closed() {
     );
     wiki_note(&f, "malformed.md", "sources: [page:1@3#SECRET_BAD_HASH]");
     wiki_note(&f, "unknown.md", "sources: [page:1@3]\n  - page:1@3");
+    wiki_note(
+        &f,
+        "quoted-key.md",
+        &format!("sources: [page:1@3#{hash}]\n\"sources\": [page:1@3]"),
+    );
+    wiki_note(
+        &f,
+        "merge-key.md",
+        &format!("sources: [page:1@3#{hash}]\n<<: *SECRET_ALIAS"),
+    );
+    wiki_note(
+        &f,
+        "duplicate-key.md",
+        &format!("sources: [page:1@3#{hash}]\nsources: [page:1@3]"),
+    );
     let good = wiki_note(&f, "good.md", &format!("sources:\n  - page:1@3#{hash}"));
     let before = fs::read(&good).unwrap();
     let mut client = f.mcp(Some(&f.root));
@@ -1212,6 +1227,16 @@ fn derived_wiki_ambiguous_catalog_and_malformed_refs_fail_closed() {
     assert_eq!(
         wiki_row(&partial, "unknown.md")["reason"],
         "invalid_source_list"
+    );
+    for name in ["quoted-key.md", "merge-key.md"] {
+        assert_eq!(
+            wiki_row(&partial, name)["reason"],
+            "unsupported_frontmatter"
+        );
+    }
+    assert_eq!(
+        wiki_row(&partial, "duplicate-key.md")["reason"],
+        "ambiguous_sources_field"
     );
     assert_eq!(
         wiki_row(&partial, "good.md")["status"],
