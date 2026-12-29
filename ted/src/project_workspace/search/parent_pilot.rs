@@ -110,7 +110,7 @@ fn candidate_matches_reference_and_reopens_replaced_parents() {
     }
 }
 
-fn corpus(files: usize) -> BTreeMap<String, Vec<u8>> {
+pub(super) fn corpus(files: usize) -> BTreeMap<String, Vec<u8>> {
     (0..files)
         .map(|i| {
             let path = format!("src/pkg{}/sub{}/Type{i}.java", i % 40, i % 7);
@@ -133,9 +133,9 @@ fn corpus(files: usize) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-struct Fixture {
-    tmp: tempfile::TempDir,
-    root: PathBuf,
+pub(super) struct Fixture {
+    pub(super) tmp: tempfile::TempDir,
+    pub(super) root: PathBuf,
 }
 
 fn fixture_git(path: &Path, args: &[&str]) {
@@ -164,7 +164,7 @@ fn fixture_git(path: &Path, args: &[&str]) {
 }
 
 impl Fixture {
-    fn new(expected: &BTreeMap<String, Vec<u8>>) -> Self {
+    pub(super) fn new(expected: &BTreeMap<String, Vec<u8>>) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("workspace");
         let repo = root.join("repos/service");
@@ -209,7 +209,7 @@ impl Fixture {
         Self { tmp, root }
     }
 
-    async fn verified(&self) -> Verified {
+    pub(super) async fn verified(&self) -> Verified {
         let state = self.tmp.path().join("state");
         let p = profiles(&Store::new(&state), "DEMO-12", &[]).unwrap();
         verify(
@@ -222,7 +222,7 @@ impl Fixture {
     }
 }
 
-fn process_cpu_ms() -> Option<f64> {
+pub(super) fn process_cpu_ms() -> Option<f64> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         // SAFETY: zeroed rusage is writable and passed only as an output struct.

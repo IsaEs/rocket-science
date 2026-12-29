@@ -9,7 +9,10 @@
 //! No source text is returned (only names, kinds and positions), so there is
 //! nothing to redact. Files that do not parse cleanly are counted, never
 //! guessed at.
-use super::search::{Hit, Inventory, Limits, Loaded, Scan, Skipped, load, note, revalidate, run};
+use super::search::{
+    Hit, Inventory, Limits, Loaded, ReadAhead, Scan, Skipped, StopOnDrop, Take, charge, load, note,
+    revalidate, run,
+};
 use super::structural::Language;
 use super::{Tree, Verified, parent, revision};
 use anyhow::{Result, ensure};
@@ -485,114 +488,163 @@ fn scan(
     let mut candidates: Vec<Candidate> = Vec::new();
     let (mut scanned_files, mut scanned_bytes) = (0usize, 0u64);
     let mut parser = Parser::new();
-    'files: for path in inventory.files.iter().take(limits.max_files) {
-        let Some(lang) = Language::from_path(path) else {
-            let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-            if ext.is_some_and(|e| OTHER_CODE.contains(&e.as_str())) {
-                unsupported += 1;
-            } else {
-                skipped.not_allowlisted += 1;
+    let workers = limits.read_workers.min(4);
+    let ahead = (workers >= 2).then(|| {
+        ReadAhead::new(
+            inventory
+                .files
+                .iter()
+                .take(limits.max_files)
+                .filter(|p| Language::from_path(p).is_some() && !inventory.ignored.contains(*p))
+                .cloned()
+                .collect(),
+            workers,
+        )
+    });
+    #[cfg(test)]
+    let ahead = ahead.map(|a| a.with_read_hook(limits.ahead_read.clone()));
+    let mut eligible = 0usize;
+    std::thread::scope(|scope| {
+        // Releases the workers on every exit, including a panic of this consumer.
+        let _release = ahead.as_ref().map(StopOnDrop);
+        if let Some(ahead) = &ahead {
+            for _ in 0..workers {
+                scope.spawn(|| ahead.work(&dir, limits.max_bytes));
             }
-            continue;
-        };
-        if inventory.ignored.contains(path) {
-            skipped.ignored_tracked += 1;
-            continue;
         }
-        if Instant::now() >= scan_deadline || cancel.load(Ordering::Relaxed) {
-            note(&mut partial, "time");
-            break;
-        }
-        let Ok((directory, name)) = parent(&dir, path) else {
-            skipped.not_regular += 1;
-            continue;
-        };
-        let (loaded, used) = load(
-            &directory,
-            &name,
-            limits.max_bytes.saturating_sub(scanned_bytes),
-        );
-        scanned_bytes += used;
-        let file = match loaded {
-            Loaded::File(f) => f,
-            Loaded::NotRegular => {
-                skipped.not_regular += 1;
+        'files: for path in inventory.files.iter().take(limits.max_files) {
+            let Some(lang) = Language::from_path(path) else {
+                let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+                if ext.is_some_and(|e| OTHER_CODE.contains(&e.as_str())) {
+                    unsupported += 1;
+                } else {
+                    skipped.not_allowlisted += 1;
+                }
+                continue;
+            };
+            if inventory.ignored.contains(path) {
+                skipped.ignored_tracked += 1;
                 continue;
             }
-            Loaded::TooLarge => {
-                skipped.too_large += 1;
-                continue;
-            }
-            Loaded::Changed => {
-                skipped.changed_during_read += 1;
-                continue;
-            }
-            Loaded::OverBudget => {
-                note(&mut partial, "bytes");
-                break;
-            }
-        };
-        scanned_files += 1;
-        if file.bytes.contains(&0) {
-            skipped.binary += 1;
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&file.bytes) else {
-            skipped.non_utf8 += 1;
-            continue;
-        };
-        // Exact prefilter: a symbol named X needs the text X in its file.
-        let needle = query.folded.rsplit('.').next().unwrap_or(&query.folded);
-        if !query.fold(text).contains(needle) {
-            continue;
-        }
-        let room = MAX_CANDIDATES - candidates.len();
-        let (found, overflow) = match parse_symbols(
-            &mut parser,
-            lang,
-            &file.bytes,
-            scan_deadline,
-            cancel,
-            query,
-            room,
-        ) {
-            Parsed::Symbols {
-                found,
-                unresolved,
-                overflow,
-            } => {
-                skipped.unresolved += unresolved;
-                (found, overflow)
-            }
-            Parsed::SyntaxError => {
-                skipped.parse_error += 1;
-                continue;
-            }
-            Parsed::TooComplex => {
-                skipped.unresolved += 1;
-                continue;
-            }
-            Parsed::TimedOut => {
+            let slot = eligible;
+            eligible += 1;
+            if Instant::now() >= scan_deadline || cancel.load(Ordering::Relaxed) {
                 note(&mut partial, "time");
                 break;
             }
-        };
-        let rev = (!found.is_empty()).then(|| revision(&tree, &file));
-        for symbol in found {
-            candidates.push(Candidate {
-                rank: symbol.rank,
-                path: path.clone(),
-                found: symbol,
-                language: lang.label(),
-                revision: rev.clone().unwrap_or_default(),
-                dirty: inventory.dirty.as_ref().map(|d| d.contains(path)),
-            });
+            let remaining = limits.max_bytes.saturating_sub(scanned_bytes);
+            let fetched = match &ahead {
+                Some(ahead) => match ahead.take(slot, path, scan_deadline, &|| {
+                    cancel.load(Ordering::Relaxed)
+                }) {
+                    Take::Got(fetched) => Some(fetched),
+                    Take::Halt => {
+                        note(&mut partial, "time");
+                        break;
+                    }
+                    Take::Mismatch => None,
+                },
+                None => None,
+            };
+            let (loaded, used) = match fetched {
+                Some(fetched) if !fetched.parent_ok => {
+                    skipped.not_regular += 1;
+                    continue;
+                }
+                Some(fetched) => charge(fetched, remaining),
+                None => {
+                    let Ok((directory, name)) = parent(&dir, path) else {
+                        skipped.not_regular += 1;
+                        continue;
+                    };
+                    load(&directory, &name, remaining)
+                }
+            };
+            scanned_bytes += used;
+            let file = match loaded {
+                Loaded::File(f) => f,
+                Loaded::NotRegular => {
+                    skipped.not_regular += 1;
+                    continue;
+                }
+                Loaded::TooLarge => {
+                    skipped.too_large += 1;
+                    continue;
+                }
+                Loaded::Changed => {
+                    skipped.changed_during_read += 1;
+                    continue;
+                }
+                Loaded::OverBudget => {
+                    note(&mut partial, "bytes");
+                    break;
+                }
+            };
+            scanned_files += 1;
+            if file.bytes.contains(&0) {
+                skipped.binary += 1;
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&file.bytes) else {
+                skipped.non_utf8 += 1;
+                continue;
+            };
+            // Exact prefilter: a symbol named X needs the text X in its file.
+            let needle = query.folded.rsplit('.').next().unwrap_or(&query.folded);
+            if !query.fold(text).contains(needle) {
+                continue;
+            }
+            let room = MAX_CANDIDATES - candidates.len();
+            let (found, overflow) = match parse_symbols(
+                &mut parser,
+                lang,
+                &file.bytes,
+                scan_deadline,
+                cancel,
+                query,
+                room,
+            ) {
+                Parsed::Symbols {
+                    found,
+                    unresolved,
+                    overflow,
+                } => {
+                    skipped.unresolved += unresolved;
+                    (found, overflow)
+                }
+                Parsed::SyntaxError => {
+                    skipped.parse_error += 1;
+                    continue;
+                }
+                Parsed::TooComplex => {
+                    skipped.unresolved += 1;
+                    continue;
+                }
+                Parsed::TimedOut => {
+                    note(&mut partial, "time");
+                    break;
+                }
+            };
+            let rev = (!found.is_empty()).then(|| revision(&tree, &file));
+            for symbol in found {
+                candidates.push(Candidate {
+                    rank: symbol.rank,
+                    path: path.clone(),
+                    found: symbol,
+                    language: lang.label(),
+                    revision: rev.clone().unwrap_or_default(),
+                    dirty: inventory.dirty.as_ref().map(|d| d.contains(path)),
+                });
+            }
+            if overflow {
+                note(&mut partial, "candidates");
+                break 'files;
+            }
         }
-        if overflow {
-            note(&mut partial, "candidates");
-            break 'files;
+        if let Some(ahead) = &ahead {
+            ahead.stop();
         }
-    }
+    });
     let matched = candidates.len();
     candidates
         .sort_by(|a, b| (a.rank, &a.path, a.found.line).cmp(&(b.rank, &b.path, b.found.line)));
