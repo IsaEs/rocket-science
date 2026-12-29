@@ -595,117 +595,118 @@ fn scan(
             }
         }
         let result = (|| -> Result<()> {
-    'files: for path in inventory.iter().take(limits.max_files) {
-        if !allowed(path) {
-            skipped.not_allowlisted += 1;
-            continue;
-        }
-        if ignored.contains(path) {
-            skipped.ignored_tracked += 1;
-            continue;
-        }
-        let slot = eligible;
-        eligible += 1;
-        if Instant::now() >= scan_deadline {
-            note(&mut partial, "time");
-            break;
-        }
-        let remaining = limits.max_bytes.saturating_sub(scanned_bytes);
-        let fetched = match &ahead {
-            Some(ahead) => match ahead.take(slot, path, scan_deadline, &|| false) {
-                Take::Got(fetched) => Some(fetched),
-                Take::Halt => {
+            'files: for path in inventory.iter().take(limits.max_files) {
+                if !allowed(path) {
+                    skipped.not_allowlisted += 1;
+                    continue;
+                }
+                if ignored.contains(path) {
+                    skipped.ignored_tracked += 1;
+                    continue;
+                }
+                let slot = eligible;
+                eligible += 1;
+                if Instant::now() >= scan_deadline {
                     note(&mut partial, "time");
                     break;
                 }
-                Take::Mismatch => None,
-            },
-            None => None,
-        };
-        let (loaded, used) = match fetched {
-            Some(fetched) if !fetched.parent_ok => {
-                skipped.not_regular += 1;
-                continue;
-            }
-            Some(fetched) => charge(fetched, remaining),
-            None => {
-                let Ok((directory, name)) = parent(&dir, path) else {
-                    skipped.not_regular += 1;
+                let remaining = limits.max_bytes.saturating_sub(scanned_bytes);
+                let fetched = match &ahead {
+                    Some(ahead) => match ahead.take(slot, path, scan_deadline, &|| false) {
+                        Take::Got(fetched) => Some(fetched),
+                        Take::Halt => {
+                            note(&mut partial, "time");
+                            break;
+                        }
+                        Take::Mismatch => None,
+                    },
+                    None => None,
+                };
+                let (loaded, used) = match fetched {
+                    Some(fetched) if !fetched.parent_ok => {
+                        skipped.not_regular += 1;
+                        continue;
+                    }
+                    Some(fetched) => charge(fetched, remaining),
+                    None => {
+                        let Ok((directory, name)) = parent(&dir, path) else {
+                            skipped.not_regular += 1;
+                            continue;
+                        };
+                        load(&directory, &name, remaining)
+                    }
+                };
+                scanned_bytes += used;
+                let file = match loaded {
+                    Loaded::File(f) => f,
+                    Loaded::NotRegular => {
+                        skipped.not_regular += 1;
+                        continue;
+                    }
+                    Loaded::TooLarge => {
+                        skipped.too_large += 1;
+                        continue;
+                    }
+                    Loaded::Changed => {
+                        skipped.changed_during_read += 1;
+                        continue;
+                    }
+                    Loaded::OverBudget => {
+                        note(&mut partial, "bytes");
+                        break;
+                    }
+                };
+                scanned_files += 1;
+                if file.bytes.contains(&0) {
+                    skipped.binary += 1;
+                    continue;
+                }
+                let Ok(text) = std::str::from_utf8(&file.bytes) else {
+                    skipped.non_utf8 += 1;
                     continue;
                 };
-                load(&directory, &name, remaining)
+                if !text.contains(query) {
+                    continue;
+                }
+                let mut in_file = 0usize;
+                let mut rev: Option<String> = None;
+                let mut carry = false;
+                for (index, line) in text.lines().enumerate() {
+                    // A credential assignment can continue on the next line.
+                    let hidden = sensitive_line(line) || carry;
+                    carry = (SENSITIVE.is_match(line) || carry)
+                        && line.trim_end().ends_with(CONTINUATION);
+                    let Some(at) = line.find(query) else { continue };
+                    if in_file == limits.max_per_file {
+                        note(&mut partial, "per_file");
+                        break;
+                    }
+                    let col = line[..at].chars().count() + 1;
+                    let shown = if hidden {
+                        HIDDEN.to_owned()
+                    } else {
+                        window(line, col)
+                    };
+                    let revision = rev.get_or_insert_with(|| revision(&tree, &file)).clone();
+                    let json = json!({"path":path,"line":index + 1,"col":col,"text":shown,"masked":hidden,"revision":revision});
+                    let size = serde_json::to_string(&json)?.len() + 1;
+                    if out_bytes + size > limits.max_output {
+                        note(&mut partial, "output");
+                        break 'files;
+                    }
+                    out_bytes += size;
+                    hits.push(Hit {
+                        path: path.clone(),
+                        revision,
+                        json,
+                    });
+                    in_file += 1;
+                    if hits.len() == limit {
+                        note(&mut partial, "limit");
+                        break 'files;
+                    }
+                }
             }
-        };
-        scanned_bytes += used;
-        let file = match loaded {
-            Loaded::File(f) => f,
-            Loaded::NotRegular => {
-                skipped.not_regular += 1;
-                continue;
-            }
-            Loaded::TooLarge => {
-                skipped.too_large += 1;
-                continue;
-            }
-            Loaded::Changed => {
-                skipped.changed_during_read += 1;
-                continue;
-            }
-            Loaded::OverBudget => {
-                note(&mut partial, "bytes");
-                break;
-            }
-        };
-        scanned_files += 1;
-        if file.bytes.contains(&0) {
-            skipped.binary += 1;
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&file.bytes) else {
-            skipped.non_utf8 += 1;
-            continue;
-        };
-        if !text.contains(query) {
-            continue;
-        }
-        let mut in_file = 0usize;
-        let mut rev: Option<String> = None;
-        let mut carry = false;
-        for (index, line) in text.lines().enumerate() {
-            // A credential assignment can continue on the next line.
-            let hidden = sensitive_line(line) || carry;
-            carry = (SENSITIVE.is_match(line) || carry) && line.trim_end().ends_with(CONTINUATION);
-            let Some(at) = line.find(query) else { continue };
-            if in_file == limits.max_per_file {
-                note(&mut partial, "per_file");
-                break;
-            }
-            let col = line[..at].chars().count() + 1;
-            let shown = if hidden {
-                HIDDEN.to_owned()
-            } else {
-                window(line, col)
-            };
-            let revision = rev.get_or_insert_with(|| revision(&tree, &file)).clone();
-            let json = json!({"path":path,"line":index + 1,"col":col,"text":shown,"masked":hidden,"revision":revision});
-            let size = serde_json::to_string(&json)?.len() + 1;
-            if out_bytes + size > limits.max_output {
-                note(&mut partial, "output");
-                break 'files;
-            }
-            out_bytes += size;
-            hits.push(Hit {
-                path: path.clone(),
-                revision,
-                json,
-            });
-            in_file += 1;
-            if hits.len() == limit {
-                note(&mut partial, "limit");
-                break 'files;
-            }
-        }
-    }
             Ok(())
         })();
         if let Some(ahead) = &ahead {

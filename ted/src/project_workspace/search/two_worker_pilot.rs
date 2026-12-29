@@ -38,7 +38,12 @@ enum Kind {
     Symbol,
 }
 
-async fn call(tree: &crate::project_workspace::Verified, kind: Kind, query: &str, limits: Limits) -> Value {
+async fn call(
+    tree: &crate::project_workspace::Verified,
+    kind: Kind,
+    query: &str,
+    limits: Limits,
+) -> Value {
     match kind {
         Kind::Text => search_text(tree, query.into(), None, limits).await.unwrap(),
         Kind::Symbol => search_symbols(tree, query.into(), None, None, limits)
@@ -126,7 +131,12 @@ async fn read_ahead_gives_identical_results_under_every_limit() {
         ("generous deadline", |l| l.budget = Duration::from_secs(120)),
     ];
     for kind in [Kind::Text, Kind::Symbol] {
-        for query in ["zzRareNeedle", "ZzRareSymbol", "no_such_text_anywhere", "type7"] {
+        for query in [
+            "zzRareNeedle",
+            "ZzRareSymbol",
+            "no_such_text_anywhere",
+            "type7",
+        ] {
             for (name, tweak) in &tweaks {
                 let mk = |workers| {
                     with(workers, |l| {
@@ -171,13 +181,23 @@ async fn read_ahead_deadline_is_partial_and_ordered() {
                 }
                 println!(
                     "deadline {kind:?} {query} {budget_ms} ms: seq complete={} reasons={} scanned={} hits={} | par complete={} reasons={} scanned={} hits={}",
-                    seq["complete"], seq["partial_reasons"], seq["scanned"], matches(&seq).len(),
-                    par["complete"], par["partial_reasons"], par["scanned"], matches(&par).len()
+                    seq["complete"],
+                    seq["partial_reasons"],
+                    seq["scanned"],
+                    matches(&seq).len(),
+                    par["complete"],
+                    par["partial_reasons"],
+                    par["scanned"],
+                    matches(&par).len()
                 );
                 let (a, b) = (matches(&seq), matches(&par));
                 assert!(b.len() >= a.len().min(b.len()));
                 let common = a.len().min(b.len());
-                assert_eq!(a[..common], b[..common], "parallel hits must extend the sequential order");
+                assert_eq!(
+                    a[..common],
+                    b[..common],
+                    "parallel hits must extend the sequential order"
+                );
             }
         }
     }
@@ -190,12 +210,26 @@ async fn read_ahead_stops_when_the_request_is_dropped() {
     let fixture = Fixture::new(&expected);
     let tree = fixture.verified().await;
     // Warm Git and the file cache: a cold first inventory waits on child processes without using our CPU.
-    let _ = search_symbols(&tree, "NoSuchSymbolAnywhere".into(), None, None, with(4, |l| l.budget = Duration::from_secs(120))).await.unwrap();
+    let _ = search_symbols(
+        &tree,
+        "NoSuchSymbolAnywhere".into(),
+        None,
+        None,
+        with(4, |l| l.budget = Duration::from_secs(120)),
+    )
+    .await
+    .unwrap();
     for workers in [1usize, 2, 4] {
         let limits = with(workers, |l| l.budget = Duration::from_secs(120));
         let started = process_cpu_ms().unwrap();
         let t0 = Instant::now();
-        let mut search = Box::pin(search_symbols(&tree, "NoSuchSymbolAnywhere".into(), None, None, limits));
+        let mut search = Box::pin(search_symbols(
+            &tree,
+            "NoSuchSymbolAnywhere".into(),
+            None,
+            None,
+            limits,
+        ));
         let mut timeline = Vec::new();
         for _ in 0..10 {
             tokio::select! {
@@ -216,7 +250,10 @@ async fn read_ahead_stops_when_the_request_is_dropped() {
             "cancel workers {workers}: cumulative CPU every 250 ms before drop {timeline:?}; dropped at {:.0} ms; CPU in 150-450 ms after drop {busy:.0} ms",
             (dropped - t0).as_secs_f64() * 1000.0,
         );
-        assert!(timeline[9] > 1000.0, "the scan was not running before the drop: {timeline:?}");
+        assert!(
+            timeline[9] > 1000.0,
+            "the scan was not running before the drop: {timeline:?}"
+        );
         assert!(busy < 100.0, "scan still burning CPU after drop: {busy} ms");
     }
 }
@@ -253,19 +290,43 @@ async fn read_ahead_never_follows_junctions_or_swapped_parents() {
         }
     }
     let secret_free = |value: &Value| {
-        !serde_json::to_string(value).unwrap().contains("OUTSIDE_SECRET")
+        !serde_json::to_string(value)
+            .unwrap()
+            .contains("OUTSIDE_SECRET")
     };
     // 1) static: a tracked directory becomes a junction to the outside tree
     std::fs::rename(worktree.join("src/pkg3"), worktree.join("src/away3")).unwrap();
     assert!(junction(&worktree.join("src/pkg3"), &outside.join("pkg3")));
     for workers in [1usize, 2, 4] {
         for kind in [Kind::Text, Kind::Symbol] {
-            let query = if matches!(kind, Kind::Text) { "synthetic filler" } else { "Type3" };
-            let value = call(&tree, kind, query, with(workers, |l| l.budget = Duration::from_secs(120))).await;
-            assert!(secret_free(&value), "{kind:?} workers {workers} returned outside bytes");
+            let query = if matches!(kind, Kind::Text) {
+                "synthetic filler"
+            } else {
+                "Type3"
+            };
+            let value = call(
+                &tree,
+                kind,
+                query,
+                with(workers, |l| l.budget = Duration::from_secs(120)),
+            )
+            .await;
+            assert!(
+                secret_free(&value),
+                "{kind:?} workers {workers} returned outside bytes"
+            );
             if workers > 1 {
-                let seq = call(&tree, kind, query, with(1, |l| l.budget = Duration::from_secs(120))).await;
-                assert_eq!(seq, value, "static junction: {kind:?} differs between sequential and {workers} workers");
+                let seq = call(
+                    &tree,
+                    kind,
+                    query,
+                    with(1, |l| l.budget = Duration::from_secs(120)),
+                )
+                .await;
+                assert_eq!(
+                    seq, value,
+                    "static junction: {kind:?} differs between sequential and {workers} workers"
+                );
             }
             println!(
                 "junction {kind:?} workers {workers}: matches {} skipped {}",
@@ -274,8 +335,20 @@ async fn read_ahead_never_follows_junctions_or_swapped_parents() {
             );
         }
     }
-    let seq = call(&tree, Kind::Text, "synthetic filler", with(1, |l| l.max_per_file = 1)).await;
-    let par = call(&tree, Kind::Text, "synthetic filler", with(2, |l| l.max_per_file = 1)).await;
+    let seq = call(
+        &tree,
+        Kind::Text,
+        "synthetic filler",
+        with(1, |l| l.max_per_file = 1),
+    )
+    .await;
+    let par = call(
+        &tree,
+        Kind::Text,
+        "synthetic filler",
+        with(2, |l| l.max_per_file = 1),
+    )
+    .await;
     assert_eq!(seq, par, "static junction: same result in both modes");
     // 2) race: swap parents while searching with workers
     let stop = AtomicBool::new(false);
@@ -294,7 +367,10 @@ async fn read_ahead_never_follows_junctions_or_swapped_parents() {
                         swaps.fetch_add(1, Ordering::Relaxed);
                     }
                     std::thread::sleep(Duration::from_millis(10));
-                    let _ = crate::background_process::command("cmd").args(["/C", "rmdir"]).arg(live.to_string_lossy().replace('/', "\\")).output();
+                    let _ = crate::background_process::command("cmd")
+                        .args(["/C", "rmdir"])
+                        .arg(live.to_string_lossy().replace('/', "\\"))
+                        .output();
                     let _ = std::fs::rename(&away, &live);
                 }
                 k += 1;
@@ -304,7 +380,11 @@ async fn read_ahead_never_follows_junctions_or_swapped_parents() {
         let handle = tokio::runtime::Handle::current();
         while !stop.load(Ordering::Relaxed) {
             for (workers, kind) in [(2usize, Kind::Text), (4, Kind::Text), (2, Kind::Symbol)] {
-                let query = if matches!(kind, Kind::Text) { "synthetic filler" } else { "Type1" };
+                let query = if matches!(kind, Kind::Text) {
+                    "synthetic filler"
+                } else {
+                    "Type1"
+                };
                 let value = tokio::task::block_in_place(|| {
                     handle.block_on(call(&tree, kind, query, with(workers, |_| {})))
                 });
@@ -313,7 +393,10 @@ async fn read_ahead_never_follows_junctions_or_swapped_parents() {
             }
         }
     });
-    println!("race: searches {searched}, swaps to junction {}", swaps.load(Ordering::Relaxed));
+    println!(
+        "race: searches {searched}, swaps to junction {}",
+        swaps.load(Ordering::Relaxed)
+    );
     assert!(swaps.load(Ordering::Relaxed) > 0 || searched > 0);
 }
 
@@ -364,7 +447,12 @@ async fn read_ahead_measurements() {
                     let med = |label: &str, key: &str, rows: &Vec<Value>| {
                         let mut v: Vec<f64> = rows
                             .iter()
-                            .filter(|r| r["files"] == files && r["query"] == query && r["label"] == label && r["workers"] == 2)
+                            .filter(|r| {
+                                r["files"] == files
+                                    && r["query"] == query
+                                    && r["label"] == label
+                                    && r["workers"] == 2
+                            })
                             .map(|r| r[key].as_f64().unwrap())
                             .collect();
                         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -373,7 +461,9 @@ async fn read_ahead_measurements() {
                     let seq_wall = rows
                         .borrow()
                         .iter()
-                        .filter(|r| r["files"] == files && r["query"] == query && r["label"] == "A w2")
+                        .filter(|r| {
+                            r["files"] == files && r["query"] == query && r["label"] == "A w2"
+                        })
                         .map(|r| r["wall_ms"].as_f64().unwrap())
                         .fold(f64::MAX, f64::min);
                     if med("B w2", "wall_ms", &rows.borrow()) > seq_wall * 1.05 {
