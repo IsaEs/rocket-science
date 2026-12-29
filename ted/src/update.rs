@@ -314,12 +314,28 @@ pub fn run_tag(
             running_tag: if tool == "ted" { current.clone() } else { None },
         });
     }
+    // A refused operation is not a fresh review. In particular, a newer
+    // check could have replaced its approval while staging. Never republish
+    // an old digest from a failed apply as a valid approval.
+    let target_digest = if matches!(&bundle, Some(Err(_))) {
+        None
+    } else {
+        observed_target_digest.ok()
+    };
+    // No mutation happened on the deferred/untagged path, so discard a
+    // result whose reviewed status changed rather than rewriting that review.
+    if !check_only
+        && bundle.is_none()
+        && recorded_status(state_dir).expected_release().as_ref() != expect
+    {
+        return Err(anyhow!("Onaylanan paket hedefi son denetimle eşleşmiyor"));
+    }
     let report = Report {
         current,
         latest,
         manifest_sha256: manifest.digest,
         source_id,
-        target_digest: observed_target_digest.ok(),
+        target_digest,
         tools,
     };
     record(config, state_dir, &report)?;
