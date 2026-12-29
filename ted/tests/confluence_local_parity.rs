@@ -245,12 +245,14 @@ async fn configured_local_excerpt_entrypoints_and_denials() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(listed["tools"].as_array().unwrap().len(), 111);
-    assert_eq!(base_names.len(), 111);
+    assert_eq!(listed["tools"].as_array().unwrap().len(), 113);
+    assert_eq!(base_names.len(), 113);
     for expected in [
         "ted_workspace_package_live_proof",
         "ted_workspace_development_preflight",
         "ted_worklog_reconcile_preview",
+        "ted_analyzer_report_inventory",
+        "ted_analyzer_report_summary",
     ] {
         assert!(base_names.contains(expected));
     }
@@ -299,8 +301,8 @@ async fn configured_local_excerpt_entrypoints_and_denials() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools["tools"].as_array().unwrap().len(), 113);
-    assert_eq!(opted_names.len(), 113);
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 115);
+    assert_eq!(opted_names.len(), 115);
     assert!(base_names.is_subset(&opted_names));
     assert_eq!(
         opted_names

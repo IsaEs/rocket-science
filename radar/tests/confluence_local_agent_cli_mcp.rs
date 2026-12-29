@@ -1378,15 +1378,38 @@ fn combined_opt_in_inventory_lists_exactly_five_unique_local_read_tools() {
         0,
     );
     let optional = caps["mcp_optional_tools"].as_array().unwrap();
-    assert_eq!(optional.len(), expected.len());
-    assert!(optional.iter().all(|row| row["access"] == "read"));
+    assert_eq!(optional.len(), expected.len() + 1);
+    assert!(optional.iter().all(|row| row["access"] == "read"
+        && row["requires_local_mirror"] == true
+        && row["local_write"] == false
+        && row["remote_write"] == false));
+    let local_capabilities: Vec<_> = optional
+        .iter()
+        .filter(|row| row["scope"] == "local_mirror")
+        .collect();
+    assert_eq!(local_capabilities.len(), expected.len());
+    assert!(local_capabilities
+        .iter()
+        .all(|row| row["requires_remote_endpoint"] == false && row["remote_read"] == false));
     assert_eq!(
-        optional
+        local_capabilities
             .iter()
             .map(|row| row["name"].as_str().unwrap())
             .collect::<BTreeSet<_>>(),
         expected
     );
+    let preview: Vec<_> = optional
+        .iter()
+        .filter(|row| row["scope"] == "local_mirror_remote_preview")
+        .collect();
+    assert_eq!(preview.len(), 1);
+    assert_eq!(preview[0]["name"], "confluence_mirror_sync_preview");
+    assert_eq!(preview[0]["requires_remote_endpoint"], true);
+    assert_eq!(preview[0]["remote_read"], true);
+    assert!(!names.contains(&"confluence_mirror_sync_preview"));
+    assert!(!off_list
+        .to_string()
+        .contains("confluence_mirror_sync_preview"));
     assert!(!f.root.join("_graph").exists());
     assert!(!f.root.join("_wiki").exists());
 }
