@@ -1134,6 +1134,15 @@ enum RadarCommand {
 
 #[derive(Subcommand)]
 enum HandoffCommand {
+    /// Redacted read-only handoff recovery observation; no authority to write/restore/launch.
+    Recovery {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        issue: String,
+        #[arg(long)]
+        expected_generation: Option<u64>,
+    },
     /// Local preview; with --context-file the output carries the approval token for that exact text.
     Preview {
         #[arg(long)]
@@ -1178,7 +1187,7 @@ enum HandoffCommand {
         /// Generation shown by rollback-plan.
         #[arg(long)]
         expected_generation: u64,
-        /// Digest shown by rollback-plan (the exact record that was inspected).
+        /// Versioned digest shown by a fresh rollback-plan (record, recovery point and epoch).
         #[arg(long)]
         expected_digest: String,
         #[arg(long)]
@@ -2711,6 +2720,16 @@ async fn run(command: Command) -> Result<()> {
                 String::from_utf8(bytes).context("Handoff text must be UTF-8")
             }
             match command {
+                HandoffCommand::Recovery {
+                    config,
+                    issue,
+                    expected_generation,
+                } => {
+                    let (_, state_dir) = load_config(&config)?;
+                    let out =
+                        ted::handoff_recovery::inspect(&state_dir, &issue, expected_generation)?;
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
                 HandoffCommand::Preview {
                     config,
                     issue,

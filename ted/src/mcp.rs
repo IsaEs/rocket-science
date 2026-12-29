@@ -303,6 +303,13 @@ fn workspace_tools() -> Vec<Value> {
         false,
     );
     tool(
+        "handoff_recovery",
+        "Bounded read-only local handoff recovery observation for one issue; optionally require exact owner generation. Shows legacy/launch state, epoch, backup status, pending snapshot and exact-exit facts. No tokens, rollback digest, UUID, paths, context, or process evidence; no clear, restore or launch authorization.",
+        json!({"key":strg(),"expected_generation":{"type":"integer","minimum":0,"maximum":4294967295u64}}),
+        &["key"],
+        true,
+    );
+    tool(
         "handoff_preview",
         "Preview suggested handoff context from local work metadata only; review/edit before copying to Claude. Pass the final reviewed context to get approval.token bound to that exact text, repo, branch, target and source snapshot. Never fetch provider transcripts or start Claude.",
         json!({"key":strg(),"source_id":strg(),"context":strg()}),
@@ -1184,7 +1191,7 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 108);
+        assert_eq!(names.len(), 109);
         assert!(names.iter().any(|n| n == "ted_workspace_package_set"));
         assert!(names.iter().any(|n| n == "ted_workspace_package_review"));
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());

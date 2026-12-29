@@ -455,6 +455,11 @@ pub enum Request {
         #[serde(default)]
         record_id: Option<String>,
     },
+    HandoffRecovery {
+        key: String,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+    },
     HandoffPreview {
         key: String,
         source_id: String,
@@ -689,6 +694,10 @@ pub async fn execute(
                 store.attach_copilot(&key, &external_id, &cwd, record_id.as_deref())?;
             Ok(json!({"id":id,"work":work}))
         }
+        HandoffRecovery {
+            key,
+            expected_generation,
+        } => crate::handoff_recovery::inspect(state_dir, &key, expected_generation),
         HandoffPreview {
             key,
             source_id,

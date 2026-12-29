@@ -498,11 +498,16 @@ fn check_url(url: &str) -> Result<()> {
     }
 }
 
-pub fn rollback_digest(current: &[u8], backup: &[u8]) -> String {
-    let mut both = current.to_vec();
-    both.push(0);
-    both.extend_from_slice(backup);
-    digest_of(&both)
+pub fn rollback_digest(current: &[u8], backup: &[u8], epoch: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"ted-handoff-rollback-v2\0");
+    hash.update(epoch.to_be_bytes());
+    hash.update((current.len() as u64).to_be_bytes());
+    hash.update(current);
+    hash.update((backup.len() as u64).to_be_bytes());
+    hash.update(backup);
+    format!("{:x}", hash.finalize())
 }
 
 pub fn digest_of(bytes: &[u8]) -> String {
@@ -1696,6 +1701,10 @@ impl Store {
             }
         };
         self.validate_claude_uuid_owner(key, &w, &external_id, None, false, true, true)?;
+        let new_generation = crate::handoff_recovery::next_fence(w.owner_generation)?;
+        if w.owner_generation == 0 {
+            self.preserve_pre_handoff(key)?;
+        }
         let approved_target_identity =
             crate::handoff_snapshot::target_identity(approval, &id, &external_id);
         w.sessions.push(AgentSession {
@@ -1730,7 +1739,7 @@ impl Store {
                 approved_target_identity,
                 approved_head: current.worktree_head.clone().unwrap_or_default(),
                 approved_dirty: current.dirty_fingerprint.clone().unwrap_or_default(),
-                approved_generation: w.owner_generation + 1,
+                approved_generation: new_generation,
             }),
             analysis_session: None,
             cli_prepared: None,
@@ -1738,10 +1747,7 @@ impl Store {
         // Rollback point (ADR 0001 §6): exact bytes before the first owner-generation bump.
         // create_new + fsync; an existing file is never overwritten. A crash before `save`
         // leaves only this copy and an unchanged work.json, so a retry is safe.
-        if w.owner_generation == 0 {
-            self.preserve_pre_handoff(key)?;
-        }
-        w.owner_generation += 1;
+        w.owner_generation = new_generation;
         self.save(&w)?;
         self.log(
             key,
@@ -1753,19 +1759,20 @@ impl Store {
 
     /// Read-only: what restoring the pre-handoff record would do. Never writes.
     pub fn handoff_rollback_plan(&self, key: &str) -> Result<serde_json::Value> {
-        let dir = self.dir(key)?;
-        let backup = dir.join("work.pre-handoff.json");
-        let current_bytes = std::fs::read(dir.join("work.json"))?;
-        let current: Work =
-            serde_json::from_slice(&current_bytes).context("work.json okunamadı")?;
-        let Ok(bytes) = std::fs::read(&backup) else {
-            return Ok(serde_json::json!({
+        let snapshot = crate::handoff_recovery::RecoverySnapshot::read(&self.state_dir(), key)?;
+        let current = snapshot.current_work(key)?;
+        let epoch = snapshot.epoch()?;
+        if current.owner_generation == 0 || snapshot.backup.is_none() {
+            return Ok(json!({
                 "available": false,
                 "owner_generation": current.owner_generation,
-                "reason": "no work.pre-handoff.json (no handoff was created by this build)"
+                "epoch": epoch,
+                "reason": if current.owner_generation == 0 { "no active handoff generation" } else { "no work.pre-handoff.json" }
             }));
-        };
-        let old: Work = serde_json::from_slice(&bytes).context("Geri dönüş kaydı okunamadı")?;
+        }
+        crate::handoff_recovery::next_fence(epoch)?;
+        let old = snapshot.old_work(key)?.context("Recovery point missing")?;
+        let backup = snapshot.backup.as_ref().context("Recovery point missing")?;
         let kept: Vec<&str> = old.sessions.iter().map(|s| s.id.as_str()).collect();
         let dropped: Vec<&str> = current
             .sessions
@@ -1773,15 +1780,17 @@ impl Store {
             .map(|s| s.id.as_str())
             .filter(|id| !kept.contains(id))
             .collect();
-        Ok(serde_json::json!({
+        snapshot.recheck(&self.state_dir(), key)?;
+        Ok(json!({
             "available": true,
             "owner_generation": current.owner_generation,
-            // One digest over the exact bytes of both files the restore would swap.
-            "digest": rollback_digest(&current_bytes, &bytes),
+            "epoch": epoch,
+            "digest_contract": "rollback-v2",
+            "digest": rollback_digest(&snapshot.current.bytes, &backup.bytes, epoch),
             "restore_generation": old.owner_generation,
             "sessions_removed_by_restore": dropped,
             "sessions_in_backup": kept,
-            "note": "Restoring drops everything written after the first handoff (including checkpoints on any session); the current file is kept as work.post-handoff-<generation>.json"
+            "note": "Restoring drops everything written after the first handoff (including checkpoints on any session); the current file is kept as work.post-handoff-<generation>-<digest>.json"
         }))
     }
 
@@ -1806,7 +1815,10 @@ impl Store {
         let (_checkout_lock, locked_top) = self.worktree_claim_lock(key, &first.id)?;
         let _lock = self.lock(key)?;
         let dir = self.dir(key)?;
-        let current = self.load(key)?;
+        let snapshot = crate::handoff_recovery::RecoverySnapshot::read(&self.state_dir(), key)?;
+        let current = snapshot.current_work(key)?;
+        let epoch = snapshot.epoch()?;
+        let next_epoch = crate::handoff_recovery::next_fence(epoch)?;
         if current.owner_generation != expected_generation || expected_generation == 0 {
             bail!(
                 "Owner generation değişti veya aktarım yok; önce geri dönüş planını yeniden okuyun"
@@ -1841,7 +1853,7 @@ impl Store {
         }
         // Compare-and-swap on the exact record that was inspected: a generation number alone
         // can repeat (rollback, then a new handoff) and must not authorize a different state.
-        let current_bytes = std::fs::read(dir.join("work.json"))?;
+        let current_bytes = &snapshot.current.bytes;
         // A handoff target that may still be running (or whose state cannot be verified) keeps
         // writing into the worktree: restoring would orphan a live writer, so it is refused.
         for s in current.sessions.iter().filter(|s| s.handoff.is_some()) {
@@ -1863,17 +1875,20 @@ impl Store {
                 );
             }
         }
-        let bytes =
-            std::fs::read(dir.join("work.pre-handoff.json")).context("Geri dönüş kaydı yok")?;
-        if rollback_digest(&current_bytes, &bytes) != expected_digest {
+        snapshot.old_work(key)?.context("Geri dönüş kaydı yok")?;
+        let bytes = &snapshot
+            .backup
+            .as_ref()
+            .context("Geri dönüş kaydı yok")?
+            .bytes;
+        if rollback_digest(current_bytes, bytes, epoch) != expected_digest {
             bail!(
-                "Kayıt veya geri dönüş yedeği planı okuduktan sonra değişti; geri dönüş planını yeniden okuyun"
+                "Kayıt, epoch veya geri dönüş yedeği planı okuduktan sonra değişti; geri dönüş planını yeniden okuyun"
             );
         }
-        let old: Work = serde_json::from_slice(&bytes).context("Geri dönüş kaydı okunamadı")?;
-        if old.key != key || old.owner_generation != 0 {
-            bail!("Geri dönüş kaydı bu iş için geçerli bir ilk durum değil");
-        }
+        // All deterministic refusal conditions, including invalid/exhausted
+        // epoch and a stale recovery point, precede the post-handoff archive.
+        snapshot.recheck(&self.state_dir(), key)?;
         let keep = dir.join(format!(
             "work.post-handoff-{expected_generation}-{}.json",
             &expected_digest[..12.min(expected_digest.len())]
@@ -1885,15 +1900,15 @@ impl Store {
                 .create_new(true)
                 .open(&keep)
                 .context("Mevcut kayıt zaten saklanmış; elle inceleyin")?;
-            file.write_all(&current_bytes)
+            file.write_all(current_bytes)
                 .and_then(|()| file.sync_all())?;
         }
         // Epoch first: a crash after this only invalidates earlier approvals, never reuses them.
         write_atomic(
             &dir.join("handoff-epoch"),
-            (self.handoff_epoch(key)? + 1).to_string().as_bytes(),
+            next_epoch.to_string().as_bytes(),
         )?;
-        write_atomic(&dir.join("work.json"), &bytes)?;
+        write_atomic(&dir.join("work.json"), bytes)?;
         // The restored record is the new baseline; a later handoff must take a fresh recovery point.
         let _ = std::fs::remove_file(dir.join("work.pre-handoff.json"));
         self.log(
@@ -2184,15 +2199,7 @@ impl Store {
     /// never reset, is folded into everything an approval binds to: an approval from before a
     /// rollback can never be replayed against the same-looking record afterwards.
     fn handoff_epoch(&self, key: &str) -> Result<u64> {
-        let path = self.dir(key)?.join("handoff-epoch");
-        match std::fs::read_to_string(&path) {
-            Ok(t) => t
-                .trim()
-                .parse()
-                .context("handoff-epoch bozuk; elle inceleyin (aktarım ve geri alma durduruldu)"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(e) => Err(e).context("handoff-epoch okunamadı"),
-        }
+        crate::handoff_recovery::epoch(&self.state_dir(), key)
     }
 
     fn fenced_generation(&self, key: &str, generation: u64) -> Result<u64> {
@@ -2206,12 +2213,23 @@ impl Store {
     fn preserve_pre_handoff(&self, key: &str) -> Result<()> {
         use std::io::Write;
         let dir = self.dir(key)?;
-        let source = dir.join("work.json");
         let backup = dir.join("work.pre-handoff.json");
-        if !source.is_file() || backup.exists() {
+        let snapshot = crate::handoff_recovery::RecoverySnapshot::read(&self.state_dir(), key)?;
+        let current = snapshot.current_work(key)?;
+        ensure!(
+            current.owner_generation == 0 && current.sessions.iter().all(|s| s.handoff.is_none()),
+            "Generation-zero baseline contains handoff records; review manually"
+        );
+        let bytes = snapshot.current.bytes.clone();
+        if let Some(old) = &snapshot.backup {
+            snapshot.old_work(key)?;
+            ensure!(
+                old.bytes == bytes,
+                "Earlier recovery point differs from current work; reconcile it explicitly before creating a handoff"
+            );
             return Ok(());
         }
-        let bytes = std::fs::read(&source)?;
+        snapshot.recheck(&self.state_dir(), key)?;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

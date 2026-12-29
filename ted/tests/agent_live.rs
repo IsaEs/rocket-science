@@ -2557,12 +2557,13 @@ fn rollback(
     generation: u64,
     confirmed: bool,
 ) -> anyhow::Result<()> {
-    let dir = state.join("work").join("DEMO-1");
-    let digest = ted::work::rollback_digest(
-        &std::fs::read(dir.join("work.json")).unwrap(),
-        &std::fs::read(dir.join("work.pre-handoff.json")).unwrap(),
-    );
-    store.handoff_rollback("DEMO-1", generation, &digest, confirmed)
+    // Use exactly the same versioned record+epoch digest as the CLI.
+    let _ = state;
+    let plan = store.handoff_rollback_plan("DEMO-1")?;
+    let digest = plan["digest"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("No active rollback plan"))?;
+    store.handoff_rollback("DEMO-1", generation, digest, confirmed)
 }
 
 #[cfg(unix)]
@@ -3507,4 +3508,512 @@ fn ordinary_guard_holds_same_checkout_lock_until_native_evidence_exists() {
             )
             .is_ok()
     );
+}
+
+// Compare all direct recovery artifacts, not just work.json: a refusal must
+// not leave an archive behind, advance a fence or overwrite a backup.
+fn handoff_files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_type().unwrap().is_file())
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn handoff_rollback_rejects_stale_epoch_plan_without_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let preview = store
+        .handoff_preview("DEMO-1", "s1", Some("synthetic text"))
+        .unwrap();
+    store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "synthetic text",
+            true,
+            preview["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let plan = store.handoff_rollback_plan("DEMO-1").unwrap();
+    let epoch = state.join("work/DEMO-1/handoff-epoch");
+    // A crash after advancing the fence but before restoring work.json can
+    // leave exactly these same work/backup bytes under a newer epoch.
+    std::fs::write(&epoch, "1").unwrap();
+    let dir = epoch.parent().unwrap();
+    let before = handoff_files(dir);
+    assert!(
+        store
+            .handoff_rollback("DEMO-1", 1, plan["digest"].as_str().unwrap(), true)
+            .is_err(),
+        "rollback from a previous epoch must never succeed"
+    );
+    assert_eq!(handoff_files(dir), before);
+}
+
+#[test]
+fn handoff_rollback_corrupt_epoch_refuses_before_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let preview = store
+        .handoff_preview("DEMO-1", "s1", Some("synthetic text"))
+        .unwrap();
+    store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "synthetic text",
+            true,
+            preview["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let plan = store.handoff_rollback_plan("DEMO-1").unwrap();
+    let epoch = state.join("work/DEMO-1/handoff-epoch");
+    std::fs::write(&epoch, "garbage").unwrap();
+    let dir = epoch.parent().unwrap();
+    let before = handoff_files(dir);
+    assert!(
+        store
+            .handoff_rollback("DEMO-1", 1, plan["digest"].as_str().unwrap(), true)
+            .is_err()
+    );
+    assert_eq!(
+        handoff_files(dir),
+        before,
+        "refusal must not create post-handoff archive or other file"
+    );
+}
+
+#[test]
+fn handoff_create_refuses_stale_crash_backup_without_overwriting() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let dir = state.join("work/DEMO-1");
+    let path = dir.join("work.json");
+    std::fs::copy(&path, dir.join("work.pre-handoff.json")).unwrap();
+    // Crash left a recovery point but no handoff. A new source checkpoint
+    // is now the current work. Reusing old recovery bytes would lose it.
+    let mut w: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    w["sessions"][0]["checkpoint"] = json!("new synthetic checkpoint");
+    std::fs::write(&path, w.to_string()).unwrap();
+    let p = store
+        .handoff_preview("DEMO-1", "s1", Some("synthetic text"))
+        .unwrap();
+    // Existing issue lock can be created by the refusal; it conveys no
+    // durable work/owner authority. Pre-create it for a byte-only assertion.
+    drop(ted::file_lock::FileLock::acquire(&dir.join(".work.lock")).unwrap());
+    let before = handoff_files(&dir);
+    assert!(
+        store
+            .handoff_create(
+                "DEMO-1",
+                "s1",
+                "synthetic text",
+                true,
+                p["approval"]["token"].as_str().unwrap()
+            )
+            .is_err(),
+        "old recovery point no longer matches current record"
+    );
+    assert_eq!(handoff_files(&dir), before);
+}
+
+#[test]
+fn handoff_rollback_epoch_exhaustion_blocks_archive_and_recovery_point() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "text",
+            true,
+            p["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let dir = state.join("work/DEMO-1");
+    let epoch = u64::from(u32::MAX);
+    std::fs::write(dir.join("handoff-epoch"), epoch.to_string()).unwrap();
+    let before = handoff_files(&dir);
+    let digest = ted::work::rollback_digest(
+        &before["work.json"],
+        &before["work.pre-handoff.json"],
+        epoch,
+    );
+    assert!(
+        store.handoff_rollback_plan("DEMO-1").is_err(),
+        "no unusable rollback plan at fence limit"
+    );
+    assert!(store.handoff_rollback("DEMO-1", 1, &digest, true).is_err());
+    assert_eq!(
+        handoff_files(&dir),
+        before,
+        "exhausted epoch is a deterministic refusal before copying anything"
+    );
+}
+
+#[test]
+fn handoff_generation_exhaustion_never_writes_unusable_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let dir = state.join("work/DEMO-1");
+    let path = dir.join("work.json");
+    let mut w: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // A fixture simulating a corrupted or exhausted monotonic generation.
+    w["owner_generation"] = json!(u32::MAX);
+    std::fs::write(&path, w.to_string()).unwrap();
+    let store = ted::work::Store::new(&state);
+    drop(ted::file_lock::FileLock::acquire(&dir.join(".work.lock")).unwrap());
+    let before = handoff_files(&dir);
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    assert!(
+        store
+            .handoff_create(
+                "DEMO-1",
+                "s1",
+                "text",
+                true,
+                p["approval"]["token"].as_str().unwrap()
+            )
+            .is_err()
+    );
+    assert_eq!(handoff_files(&dir), before);
+}
+
+#[test]
+fn handoff_claim_and_rollback_race_admits_at_most_one_and_preserves_fences() {
+    use ted::work::LaunchClaim;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let dir = state.join("work/DEMO-1");
+    let original = std::fs::read(dir.join("work.json")).unwrap();
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    let (w, target) = store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "text",
+            true,
+            p["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let identity = w.sessions[1]
+        .handoff
+        .as_ref()
+        .unwrap()
+        .approved_target_identity
+        .clone();
+    let uuid = w.sessions[1].external_id.clone();
+    let plan = store.handoff_rollback_plan("DEMO-1").unwrap();
+    let digest = plan["digest"].as_str().unwrap().to_string();
+    let gate = std::sync::Barrier::new(2);
+    let (claimed, restored) = std::thread::scope(|scope| {
+        let claim = scope.spawn(|| {
+            gate.wait();
+            store.handoff_claim_launch("DEMO-1", &target, Some(&identity))
+        });
+        let rollback = scope.spawn(|| {
+            gate.wait();
+            store.handoff_rollback("DEMO-1", 1, &digest, true)
+        });
+        (claim.join().unwrap(), rollback.join().unwrap())
+    });
+    let has_claim = matches!(claimed, Ok(LaunchClaim::Claimed(_)));
+    assert_ne!(
+        has_claim,
+        restored.is_ok(),
+        "exactly one managed checkout operation may win"
+    );
+    let after = store.load("DEMO-1").unwrap();
+    if let Ok(LaunchClaim::Claimed(token)) = claimed {
+        assert_eq!(after.owner_generation, 1);
+        assert_eq!(
+            after.sessions[1].handoff.as_ref().unwrap().state(),
+            ted::work::LaunchState::Starting
+        );
+        assert!(!dir.join("handoff-epoch").exists());
+        assert!(
+            !handoff_files(&dir)
+                .keys()
+                .any(|s| s.starts_with("work.post-handoff-"))
+        );
+        // Caller holding the exact claim releases before any process exists;
+        // no provider was spawned or registered in this fixture.
+        store
+            .handoff_release_claim("DEMO-1", &target, &uuid, &token)
+            .unwrap();
+        let p = store.handoff_rollback_plan("DEMO-1").unwrap();
+        store
+            .handoff_rollback("DEMO-1", 1, p["digest"].as_str().unwrap(), true)
+            .unwrap();
+    } else {
+        assert_eq!(after.owner_generation, 0);
+    }
+    assert_eq!(std::fs::read(dir.join("work.json")).unwrap(), original);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("handoff-epoch")).unwrap(),
+        "1"
+    );
+    let before = handoff_files(&dir);
+    assert!(
+        store
+            .handoff_claim_launch("DEMO-1", &target, Some(&identity))
+            .is_err()
+    );
+    assert_eq!(
+        handoff_files(&dir),
+        before,
+        "stale native selection cannot write in restored generation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_recovery_read_only_parity_redacts_and_denies_stale_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let p = store
+        .handoff_preview("DEMO-1", "s1", Some("synthetic private handoff text"))
+        .unwrap();
+    let (w, id) = store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "synthetic private handoff text",
+            true,
+            p["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let uuid = &w.sessions[1].external_id;
+    let dir = state.join("work/DEMO-1");
+    let before = handoff_files(&dir);
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (cfg, raw) = config(root, port);
+    let cli = || {
+        handoff_cli(
+            &cfg,
+            "recovery",
+            &["--issue", "DEMO-1", "--expected-generation", "1"],
+        )
+        .unwrap()
+    };
+    let args = json!({"key":"DEMO-1","expected_generation":1});
+    let initial = cli();
+    assert_eq!(initial["owner_generation"], 1);
+    assert_eq!(initial["epoch"], 0);
+    assert_eq!(initial["backup_status"], "baseline_present");
+    assert_eq!(initial["targets"][0]["record_id"], id);
+    assert_eq!(
+        initial["targets"][0]["pending_snapshot_observation"],
+        "observed"
+    );
+    assert_eq!(
+        initial["rollback_observation"],
+        "requires_locked_admission_and_human_review"
+    );
+    assert_eq!(initial["write_authorized"], false);
+    assert_eq!(initial["launch_authorized"], false);
+    assert_eq!(
+        mcp_tool(&cfg, "ted_workspace_handoff_recovery", args.clone()).unwrap(),
+        initial
+    );
+    let raw_json = initial.to_string();
+    for secret in [
+        uuid.as_str(),
+        U_LIVE,
+        "synthetic private handoff text",
+        repo.to_str().unwrap(),
+        p["approval"]["token"].as_str().unwrap(),
+    ] {
+        assert!(
+            !raw_json.contains(secret),
+            "read-only projection leaked a private field"
+        );
+    }
+    assert!(initial.get("digest").is_none());
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let daemon = tokio::spawn(daemon::run_desktop(
+        Options {
+            config: TedConfig::parse(&raw).unwrap(),
+            config_path: cfg.clone(),
+            radar_cwd: root.into(),
+            state_dir: state.clone(),
+            open_browser: false,
+            keep_session: false,
+        },
+        ready_tx,
+        stop_rx,
+    ));
+    let url = tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = url.split_once("#token=").unwrap().1;
+    let request = json!({"action":"handoff_recovery","key":"DEMO-1","expected_generation":1});
+    assert_ne!(post(port, "bad", "/api/workspace", &request).await.0, 200);
+    assert_eq!(
+        post(port, token, "/api/workspace", &request).await,
+        (200, initial)
+    );
+    assert!(
+        handoff_cli(
+            &cfg,
+            "recovery",
+            &["--issue", "DEMO-1", "--expected-generation", "0"]
+        )
+        .is_err()
+    );
+    assert!(
+        mcp_tool(
+            &cfg,
+            "ted_workspace_handoff_recovery",
+            json!({"key":"DEMO-1","expected_generation":0})
+        )
+        .is_err()
+    );
+    assert_ne!(
+        post(
+            port,
+            token,
+            "/api/workspace",
+            &json!({"action":"handoff_recovery","key":"DEMO-1","expected_generation":0})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_ne!(
+        post(
+            port,
+            token,
+            "/api/workspace",
+            &json!({"action":"handoff_recovery","key":"DEMO-1","confirmed":true})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        handoff_files(&dir),
+        before,
+        "read-only surfaces or refusal changed recovery artifacts"
+    );
+    stop_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // A corrupted enum in a local record must not echo the original string
+    // through anyhow's error chain (MCP serializes that chain).
+    let path = dir.join("work.json");
+    let mut corrupt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    corrupt["sessions"][1]["handoff"]["launch_state"] = json!("SECRET-INVALID-LAUNCH-STATE");
+    std::fs::write(&path, serde_json::to_vec(&corrupt).unwrap()).unwrap();
+    let err = ted::handoff_recovery::inspect(&state, "DEMO-1", None).unwrap_err();
+    assert!(!format!("{err:#}").contains("SECRET-INVALID-LAUNCH-STATE"));
+}
+
+#[test]
+fn handoff_recovery_does_not_follow_linked_state_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let dir = state.join("work/DEMO-1");
+    let outside = temp.path().join("outside.json");
+    std::fs::hard_link(dir.join("work.json"), &outside).unwrap();
+    let before = std::fs::read(&outside).unwrap();
+    assert!(
+        ted::handoff_recovery::inspect(&state, "DEMO-1", None).is_err(),
+        "hardlinked work state denied"
+    );
+    assert_eq!(std::fs::read(&outside).unwrap(), before);
+    std::fs::remove_file(&outside).unwrap();
+    #[cfg(unix)]
+    {
+        let link = dir.join("work.pre-handoff.json");
+        std::fs::write(&outside, b"not a recovery point").unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(ted::handoff_recovery::inspect(&state, "DEMO-1", None).is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"not a recovery point");
+        std::fs::remove_file(&link).unwrap();
+        let alias = temp.path().join("linked-state");
+        std::os::unix::fs::symlink(&state, &alias).unwrap();
+        assert!(ted::handoff_recovery::inspect(&alias, "DEMO-1", None).is_err());
+    }
 }
