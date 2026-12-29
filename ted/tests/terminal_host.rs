@@ -409,10 +409,49 @@ fn an_idle_real_host_cannot_admit_a_session_during_the_update_lease() {
     let state = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let exe = Path::new(env!("CARGO_BIN_EXE_ted"));
-    // Actual private executable host (not the test process). First launch
-    // also exercises the copy/start and publication admission gates.
-    let client = Client::connect_or_start(state.path(), exe).unwrap();
+    // Actual independent executable host. Starting this fixture directly
+    // avoids a second expensive debug-binary copy under shared runner load;
+    // the other process tests still exercise real verified private copies.
+    // On panic we only shut down this isolated fixture, never another host.
+    struct ProcessFixture {
+        process: std::process::Child,
+        state: std::path::PathBuf,
+    }
+    impl Drop for ProcessFixture {
+        fn drop(&mut self) {
+            if let Ok(Some(_)) = self.process.try_wait() {
+                return;
+            }
+            if let Ok(client) = Client::connect(&self.state) {
+                let _ = client.shutdown(true);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = self.process.try_wait() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+    let process = ted::background_process::command(exe)
+        .args(["terminal-host", "run", "--in-caller-job", "--state-dir"])
+        .arg(state.path())
+        .env("TED_TOOLS_LOG_DIR", state.path().join("fixture-logs"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let fixture = ProcessFixture {
+        process,
+        state: state.path().to_path_buf(),
+    };
+    let client = wait_for_host(state.path());
     let pid = client.info().pid;
+    assert_eq!(pid, fixture.process.id());
     assert_ne!(pid, std::process::id());
     let before = ted::terminal_host::status(state.path());
     assert!(before.live_known && before.spawn_admission_fenced);
@@ -473,9 +512,9 @@ fn a_new_host_cannot_start_or_publish_while_the_update_lease_is_held() {
     assert!(!state.path().join("terminal-host").exists());
     guard.check().unwrap();
     drop(guard);
-    // Reuse the same state after refusal. The preceding real private-executable
-    // regression covers the expensive copy/start; this fixture exercises
-    // actual listener publication without a second debug-binary copy.
+    // Reuse the same state after refusal. Existing private-executable
+    // regressions cover successful copy/start; this fixture exercises actual
+    // listener publication without another debug-binary copy.
     let server = host(state.path(), Duration::from_secs(600));
     let client = wait_for_host(state.path());
     assert!(ted::terminal_host::status(state.path()).spawn_admission_fenced);
