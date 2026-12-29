@@ -118,7 +118,7 @@ impl Binary {
 }
 
 fn output(exe: &Path, args: &[&str]) -> AResult<String> {
-    let mut cmd = hidden(Command::new(exe));
+    let mut cmd = crate::background_process::command(exe);
     cmd.args(args).stdin(Stdio::null());
     let (ok, stdout, _) =
         run_limited(cmd, 16 * 1024, Duration::from_secs(20)).map_err(|e| anyhow!("{e}"))?;
