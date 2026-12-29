@@ -23,10 +23,24 @@ fn required(name: &str) -> AResult<String> {
     std::env::var(name).with_context(|| format!("Missing explicit report input {name}"))
 }
 
+fn plain(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 fn digest_file(path: &Path) -> AResult<String> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
-        meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= MAX_ASSET as u64,
+        meta.is_file() && plain(&meta) && meta.len() <= MAX_ASSET as u64,
         "Report binary is not a bounded regular file"
     );
     let mut file = fs::File::open(path)?.take(MAX_ASSET as u64 + 1);
@@ -52,8 +66,7 @@ impl Binary {
         let raw = PathBuf::from(get("EXE")?);
         ensure!(raw.is_absolute(), "Input executable must be absolute");
         ensure!(
-            fs::symlink_metadata(&raw)?.is_file()
-                && !fs::symlink_metadata(&raw)?.file_type().is_symlink(),
+            fs::symlink_metadata(&raw)?.is_file() && plain(&fs::symlink_metadata(&raw)?),
             "Input executable must not be linked"
         );
         let path = fs::canonicalize(raw)?;
@@ -125,7 +138,8 @@ fn cli_status(exe: &Path, state: &Path, live: usize, host: &HostWitness) -> ARes
             && v["live_sessions"] == live
             && v["host_version"] == host.version
             && v["host_protocol"] == host.protocol
-            && v["spawn_admission_fenced"] == true,
+            && v["spawn_admission_fenced"] == true
+            && v["survives_app_exit"] == host.survives_app_exit,
         "Tagged CLI did not authenticate to expected host state"
     );
     Ok(v)
@@ -342,6 +356,34 @@ impl Transcript {
         self.until(client, id, &format!("GOT:{value}"))
     }
 
+    /// Replay retained bytes from offset zero without responding to historical
+    /// cursor requests. A new client must see the exact already-read prefix.
+    fn verify_replay(&self, client: &Client, id: &str) -> AResult<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut offset = 0u64;
+        let mut bytes = Vec::new();
+        while offset < self.offset && Instant::now() < deadline {
+            let out = client
+                .read(id, &format!("launch-{id}"), offset)
+                .map_err(|e| anyhow!("{e}"))?;
+            ensure!(
+                out.dropped == 0 && out.next == offset + out.bytes.len() as u64,
+                "Replay cursor gap or duplicate"
+            );
+            offset = out.next;
+            bytes.extend(out.bytes);
+            ensure!(bytes.len() <= 128 * 1024, "Replay exceeded bound");
+            if offset < self.offset {
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        ensure!(
+            offset >= self.offset && bytes.starts_with(&self.bytes),
+            "Retained transcript prefix changed"
+        );
+        Ok(())
+    }
+
     fn counts(&self, expected: &[&str]) -> AResult<Value> {
         let text = String::from_utf8_lossy(&self.bytes);
         for token in expected {
@@ -385,6 +427,11 @@ impl Fixture {
     }
 
     fn check_paths(&self) -> AResult<()> {
+        let root_meta = fs::symlink_metadata(&self.root)?;
+        ensure!(
+            root_meta.is_dir() && plain(&root_meta),
+            "Fixture root is not a plain directory"
+        );
         let root = fs::canonicalize(&self.root)?;
         for p in [
             &self.state,
@@ -393,7 +440,8 @@ impl Fixture {
         ] {
             ensure!(
                 fs::canonicalize(p)?.parent() == Some(root.as_path())
-                    && !fs::symlink_metadata(p)?.file_type().is_symlink(),
+                    && fs::symlink_metadata(p)?.is_dir()
+                    && plain(&fs::symlink_metadata(p)?),
                 "Fixture directory escaped disposable root"
             );
         }
@@ -411,9 +459,7 @@ impl Fixture {
         let staged = self.installed.with_file_name("laboratory-stage");
         ensure!(
             fs::symlink_metadata(&self.installed)?.is_file()
-                && !fs::symlink_metadata(&self.installed)?
-                    .file_type()
-                    .is_symlink(),
+                && plain(&fs::symlink_metadata(&self.installed)?),
             "Fixture installed target is not a plain file"
         );
         let mut file = fs::OpenOptions::new()
@@ -541,9 +587,17 @@ fn run_report(report: &mut Value) -> AResult<()> {
 
     // Product refusal: never enter installer on active PTY. This is the
     // same guard acquisition used by update::run_tag.
+    let active_gate_reason = match UpdateGuard::acquire(&fixture.state) {
+        Err(error) => error,
+        Ok(_) => return Err(anyhow!("Product allowed active terminal installation")),
+    };
     ensure!(
-        UpdateGuard::acquire(&fixture.state).is_err(),
-        "Product allowed active terminal installation"
+        active_gate_reason.contains("açık oturum"),
+        "Product refusal was not the active-session gate"
+    );
+    ensure!(
+        crate::file_lock::FileLock::try_acquire_desktop(&fixture.state)?.is_some(),
+        "Failed active-session guard leaked desktop lease"
     );
     n.verify_installed(&fixture.installed)?;
     ensure!(
@@ -552,8 +606,7 @@ fn run_report(report: &mut Value) -> AResult<()> {
         "Product refusal disturbed fixture process"
     );
     transcript.echo(&client, id, "after-refusal")?;
-    report["phases"]["product_active_gate"] =
-        json!({"refused":true,"installed_sha256":n.sha256,"same_child":true,"same_host":true});
+    report["phases"]["product_active_gate"] = json!({"refused":true,"reason":"active_session_gate","installed_sha256":n.sha256,"same_child":true,"same_host":true});
 
     // Laboratory only: actual binary bytes, direct private replace helper;
     // this does NOT exercise or weaken product live-install authorization.
@@ -577,8 +630,11 @@ fn run_report(report: &mut Value) -> AResult<()> {
         "Laboratory N rollback changed process identity"
     );
     transcript.echo(&client, id, "after-lab-rollback")?;
+    transcript.verify_replay(&client, id)?;
+    report["phases"]["lab_n_rollback_cli_status"] =
+        cli_status(&fixture.installed, &fixture.state, 1, &host)?;
     report["phases"]["lab_active_swap_and_rollback"] = json!({
-        "lab_only_no_product_authority":true,"same_host":true,"same_child":child_start,
+        "lab_only_no_product_authority":true,"same_host":true,"same_child":child_start,"replayed_exact_prefix":true,
         "n1_sha256":n1.sha256,"rollback_sha256":n.sha256,
         "transcript":transcript.counts(&["READY","GOT:before-gate","GOT:after-refusal","GOT:after-lab-n1","GOT:after-lab-rollback"])?,
     });
@@ -592,7 +648,7 @@ fn run_report(report: &mut Value) -> AResult<()> {
     let guard = UpdateGuard::acquire(&fixture.state).map_err(|e| anyhow!("{e}"))?;
     let denied = client.spawn(child("during-guard", &fixture.cwd));
     ensure!(
-        matches!(denied, Err(SpawnError::Refused(_)))
+        matches!(denied, Err(SpawnError::Refused(ref e)) if e.contains("update"))
             && client.list().map_err(|e| anyhow!("{e}"))?.is_empty(),
         "Idle host accepted new PTY during update guard"
     );
@@ -656,6 +712,8 @@ fn run_report(report: &mut Value) -> AResult<()> {
         host_witness(&client, &fixture.state, &n)? == host,
         "Idle host identity changed during guarded rollback"
     );
+    report["phases"]["guarded_n_rollback_cli_status"] =
+        cli_status(&fixture.installed, &fixture.state, 0, &host)?;
     drop(guard);
     let (new_session, existed) = client
         .spawn(child("after-guard", &fixture.cwd))
