@@ -3206,7 +3206,7 @@ function savedHandoff(s) {
         status.textContent = "Metin seçildi. Ctrl+C ile kopyala.";
     } });
     const state = data.launch_state ?? (data.launched ? "live" : "pending");
-    return h("details", { class: "session-handoff", open: !data.launched }, h("summary", { textContent: "Copilot · " + data.source_record_id + " üzerinden aktarım" }), h("p", { class: "muted small session-path", textContent: "Kaynak Copilot ID: " + data.source_external_id }), h("p", { class: "muted small", textContent: "Aşağıdaki onaylanmış yerel metni kopyala, Claude terminaline kendin yapıştır. Otomatik gönderim yapılmaz." }), summary, h("div", { class: "bar" }, copy), h("p", { class: "muted small", textContent: handoffStateHint(state) }), status);
+    return h("details", { class: "session-handoff", open: state !== "ended" }, h("summary", { textContent: "Copilot · " + data.source_record_id + " üzerinden aktarım" }), h("p", { class: "muted small session-path", textContent: "Kaynak Copilot ID: " + data.source_external_id }), h("p", { class: "muted small", textContent: "Aşağıdaki onaylanmış yerel metni kopyala, Claude terminaline kendin yapıştır. Otomatik gönderim yapılmaz." }), summary, h("div", { class: "bar" }, copy), h("p", { class: "muted small", textContent: handoffStateHint(state) }), status);
 }
 function sessionCard(key, s, reload, analysisReady = true) {
     const shell = h("div", { class: "session-card" });

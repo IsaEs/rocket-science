@@ -144,3 +144,12 @@ Bu ADR'nin kabulü süreç başlat/durdur veya şirket sistemi yazması için on
 1. FacadeCode'u ileride salt okunur kanıt adaptörü olarak ölçmek ister misin (ayrı task)?
 2. Ters yön (Claude→Copilot) E2'ye mi, sonraya mı? (öneri: sonra)
 3. E2 başlamadan önce ayrı açık mutation onayı (öneri: evet).
+
+## 9. Uygulama notu: açılış durum makinesi ve native resume (E2b/E2c, taslak)
+
+ADR'nin dışında kalan süreç başlatma, handoff hedefi için **yalnız TED'in yerel terminalinde** ve şu sınırlarla uygulanır:
+
+- Kalıcı durum: `pending → starting → live → ended` (+ `interrupted`). Her geçiş tek karşılaştır-ve-yaz işleminden (issue kilidi + fencing token) geçer; ilk açılış ve resume aynı claim'i alır.
+- `live`, yalnız o handoff'un native açılışında kaydedilen exact süreç (pid + oluşturma jetonu + claim token) vardır; `ended_at` ajanın beyanıdır, çıkış kanıtı değildir.
+- **Native resume:** o exact sürecin çıkışı işletim sisteminde doğrulanınca, checkout kilidi altında ve başka tutan yokken yeni claim ile `--resume UUID`; yeni süreç kanıtı eskisinin yerini alır. Çıkış doğrulanamıyorsa, kanıt eskiyse veya durum `starting`/`interrupted` ise reddedilir; UI nedenini düz dille söyler.
+- Kapalı kalanlar (bilinçli): harici başlatıcıdan açılış, `attach`, `interrupted` resume, TED içi `clear-start` (insan onayı kanıtı #146 gerektirir), çoklu checkout rollback, gerçek actor/lease. Süreç oluştuktan sonra kanıt/tamamlama hatası kaydı `starting` bırakır (belirsiz süreç varsayımı).

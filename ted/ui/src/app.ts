@@ -814,7 +814,7 @@ function savedHandoff(s:AgentSession):HTMLElement|null {
  const copy=h("button",{type:"button",textContent:"Aktarım metnini kopyala"});const status=h("p",{class:"small",role:"status"});
  copy.addEventListener("click",async()=>{try{if(!navigator.clipboard)throw new Error("Pano kullanılamıyor");await navigator.clipboard.writeText(data.context);status.textContent="Kopyalandı. Claude terminaline kendin yapıştırıp gönder.";}catch{summary.focus();summary.select();status.textContent="Metin seçildi. Ctrl+C ile kopyala.";}});
  const state=data.launch_state??(data.launched?"live":"pending");
- return h("details",{class:"session-handoff",open:!data.launched},h("summary",{textContent:"Copilot · "+data.source_record_id+" üzerinden aktarım"}),
+ return h("details",{class:"session-handoff",open:state!=="ended"},h("summary",{textContent:"Copilot · "+data.source_record_id+" üzerinden aktarım"}),
     h("p",{class:"muted small session-path",textContent:"Kaynak Copilot ID: "+data.source_external_id}),
     h("p",{class:"muted small",textContent:"Aşağıdaki onaylanmış yerel metni kopyala, Claude terminaline kendin yapıştır. Otomatik gönderim yapılmaz."}),
     summary,h("div",{class:"bar"},copy),

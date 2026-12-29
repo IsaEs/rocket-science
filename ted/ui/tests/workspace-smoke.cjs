@@ -32,6 +32,7 @@ const fs = require("node:fs"), path = require("node:path");
         case "focus_remove":focus=focus.filter(k=>k!==req.key);return respond({keys:focus});
         case "resume_info": {
           const selected=sessions.find(s=>s.id===req.id);
+          if(selected.handoff&&selected.handoff.launch_state==="live")return respond({error:"Handoff resume refused: state Live; the earlier process exit is not verified"},400);
           const fresh=(!!selected.handoff&&!selected.handoff.launched)||selected.cli_prepared===false;
           const cop=selected.agent==="Copilot";
           return respond({session_id:selected.external_id,cwd:selected.cwd,program:selected.handoff?"TED native handoff only":cop?"copilot":"claude",args:selected.handoff?[]:cop&&!fresh?["--resume="+selected.external_id]:[fresh?"--session-id":"--resume",selected.external_id],can_launch:false,new_session:fresh});
@@ -127,10 +128,16 @@ const fs = require("node:fs"), path = require("node:path");
   // A started target offers a continue button and says in plain words when and why it may be refused.
   linked.handoff.launched=true;linked.handoff.launch_state="live";
   await page.reload();
+  await page.getByRole("heading",{name:"Günüm",exact:true}).waitFor();
+  await page.getByRole("button",{name:"İşi aç",exact:true}).click();
+  await page.getByRole("tab",{name:"Oturumlar",exact:true}).click();
   const liveCard=page.locator(".session-card").filter({hasText:"Claude · s9"});
   await liveCard.waitFor();
   assert.equal(await liveCard.getByRole("button",{name:"Claude’da devam et",exact:true}).isDisabled(),false);
   await liveCard.getByText("Önceki sürecin çıkışı işletim sisteminde doğrulanınca",{exact:false}).waitFor();
+  await liveCard.getByRole("button",{name:"Claude’da devam et",exact:true}).click();
+  await liveCard.getByText("the earlier process exit is not verified",{exact:false}).waitFor();
+  assert.ok((await liveCard.locator("[role=status]").last().textContent()).includes("Önceki sürecin çıkışı"),"refusal explains itself in plain words");
   assert.equal(await sourceCard.count(),1,"source is preserved");
   const legacyCard=page.locator(".session-card").filter({has:page.getByText("Copilot · s6",{exact:true})});
   await legacyCard.getByText("Claude’a aktar",{exact:true}).click();
