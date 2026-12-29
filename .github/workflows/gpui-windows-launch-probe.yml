@@ -35,7 +35,17 @@ jobs:
         run: |
           git -C .gpui-probe-source config --local core.autocrlf false
           if ($LASTEXITCODE -ne 0) { throw 'Failed to set fixture checkout policy.' }
-          git -C .gpui-probe-source checkout-index --force --all
+          # Windows Git represents symlinks using their tracked target text
+          # when native checkout privilege is unavailable. Do not rewrite the
+          # index entries or rely on host-global settings for this fixture.
+          git -C .gpui-probe-source config --local core.symlinks false
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to set fixture symlink policy.' }
+          git -C .gpui-probe-source config --local core.filemode false
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to set fixture file-mode policy.' }
+          # Switching CRLF policy then rewriting bytes also needs to update
+          # cached index stat information. --index changes stat metadata, not
+          # staged blob IDs. The probe still requires an exact clean tree.
+          git -C .gpui-probe-source checkout-index --force --all --index
           if ($LASTEXITCODE -ne 0) { throw 'Failed to materialize exact upstream bytes.' }
       # Ephemeral hosted runner only; no changes to the user's toolchains.
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1

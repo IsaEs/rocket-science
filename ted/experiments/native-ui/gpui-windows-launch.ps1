@@ -9,6 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $PinnedCommit = 'dae5f99965b8da7f845223060411f6ad9058de72'
 $PinnedLock = '2a749f4339da8908907e2d3e88ab28f15edab8b24cd5cda210289f7370607944'
+$PinnedSample = '77c297abc247ac444483944a4517eccfddccf01a3e2c4a260b022f4609075872'
 $PinnedRust = '1.100.0'
 $Source = (Resolve-Path -LiteralPath $Source).Path
 $Scratch = [IO.Path]::GetFullPath($Scratch)
@@ -30,7 +31,10 @@ $result = [ordered]@{
     process_architecture = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
     user_interactive = [Environment]::UserInteractive
     sample = 'hello_world'
+    expected_sample_sha256 = $PinnedSample
     sample_sha256 = $null
+    source_prebuild_status_count = $null
+    source_postbuild_status_count = $null
     configuration = 'release'
     build_target = 'x86_64-pc-windows-msvc'
     sdk_fxc_found = $false
@@ -60,16 +64,26 @@ function Save-Evidence {
 }
 Save-Evidence
 $child = $null
-$stage = 'source_identity'
+$stage = 'source_commit'
 try {
     $result.actual_source_commit = (& git -C $Source rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $result.actual_source_commit -ne $PinnedCommit) {
         throw 'Pinned GPUI source identity verification failed.'
     }
+    $stage = 'source_lock'
     $result.actual_lock_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Source 'Cargo.lock')).Hash.ToLowerInvariant()
     if ($result.actual_lock_sha256 -ne $PinnedLock) { throw 'Pinned lockfile mismatch.' }
-    if ((& git -C $Source status --porcelain --untracked-files=no | Out-String).Trim().Length -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Upstream checkout not clean.' }
+    $stage = 'source_clean'
+    $status = @(& git -C $Source status --porcelain=v1 --untracked-files=all)
+    $statusExit = $LASTEXITCODE
+    $result.source_prebuild_status_count = $status.Count
+    if ($statusExit -ne 0 -or $status.Count -ne 0) { throw 'Upstream checkout not clean.' }
+    & git -C $Source diff --quiet HEAD --
+    if ($LASTEXITCODE -ne 0) { throw 'Upstream staged or tracked tree differs from pinned commit.' }
+    $stage = 'source_sample'
     $result.sample_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Source 'crates/gpui/examples/hello_world.rs')).Hash.ToLowerInvariant()
+    if ($result.sample_sha256 -ne $PinnedSample) { throw 'Pinned official sample mismatch.' }
+    Save-Evidence
 
     $stage = 'toolchain'
     if (-not $IsWindows -or $result.process_architecture -ne 'X64') { throw 'Windows x64 runner required.' }
@@ -109,7 +123,12 @@ try {
         & cargo build --offline --locked --release --target x86_64-pc-windows-msvc -p gpui --example hello_world
         $result.build_exit = $LASTEXITCODE
         $result.build_elapsed_ms = [Math]::Round($buildTimer.Elapsed.TotalMilliseconds, 2)
-        $result.source_unchanged = ((& git -C $Source status --porcelain --untracked-files=no | Out-String).Trim().Length -eq 0)
+        $after = @(& git -C $Source status --porcelain=v1 --untracked-files=all)
+        $statusExit = $LASTEXITCODE
+        $result.source_postbuild_status_count = $after.Count
+        & git -C $Source diff --quiet HEAD --
+        $treeExit = $LASTEXITCODE
+        $result.source_unchanged = ($statusExit -eq 0 -and $after.Count -eq 0 -and $treeExit -eq 0)
         Save-Evidence
         if ($result.build_exit -ne 0 -or -not $result.source_unchanged) { throw 'Official release example build or unchanged-source check failed.' }
     } finally { Pop-Location }

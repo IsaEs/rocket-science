@@ -91,3 +91,29 @@ Mac Chromium p95 or vendor frame-rate claims to that result.
 **Acceptance remains HOLD:** no comparable native measurements, no dependency
 approval, no VDI evidence, no new package or production renderer decision until
 the above conditions are actually verified.
+
+### First Windows runner result and checkout fixture correction
+
+Exact initial probe `94c8350cc095512264c993f708ba9a2857b3fd9a`,
+[Windows run 52577153721](https://github.com/IsaEs/rocket-science/actions/runs/52577153721),
+stopped before build at the source-identity gate. The JSON report gave the
+expected upstream commit and lockfile hash, but no sample hash, no compiler
+or SDK check, and no launch or CPU/private-byte measurement.
+
+The fixture checkout had changed the CRLF setting after checkout and then
+ran `checkout-index --force --all` without refreshing cached index stats.
+A disposable local clone of the **same pinned official source**, with
+Windows-like `core.autocrlf=true`, `core.symlinks=false`, and
+`core.filemode=false`, reproduced this: after changing CRLF to false and
+the original checkout-index invocation, Git reported 1,018 tracked modifications
+even though the lock hash matched. Running
+`checkout-index --force --all --index` with the final local checkout
+configuration gave zero status entries and no diff against HEAD, while
+the exact lock and official sample SHA-256 remained unchanged. The
+[official upstream sample blob](https://github.com/zed-industries/gpui/blob/dae5f99965b8da7f845223060411f6ad9058de72/crates/gpui/examples/hello_world.rs)
+has SHA-256 `77c297abc247ac444483944a4517eccfddccf01a3e2c4a260b022f4609075872`;
+it is now also verified explicitly before build. The corrected probe records
+separate commit/lock/clean-tree/sample failure stages and status counts.
+No dirty/staged changes are permitted; no source/lock/dependency pin changed.
+This reproduction is checkout-fixture evidence only, not a Windows renderer
+result. The new exact native workflow must run again.
