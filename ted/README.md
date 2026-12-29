@@ -308,6 +308,7 @@ cargo run -- daemon --config ted.toml --cwd /path/to/radar-settings
 cargo run -- update --check
 cargo run -- issues --config ted.toml --cwd /path/to/radar-settings
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings prepare --date 2026-12-15
+cargo run -- worklog --config ted.toml inventory --date 2026-12-15
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings preview --date 2026-12-15
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings send --date 2026-12-15 --expected <preview.expected> --yes
 # Automatic PR approval by [[pr_gate.rules]] (needs radar with `bb approve`):
@@ -484,3 +485,5 @@ yeniden oluşturmayın. Development kimliği kısmen dolu ancak repo eksik, mevc
 aynı serviste birden çok paket varsa bu sürümün güvenli bir eşleme/düzeltme işlemi yoktur.
 Geliştirme bloke kalır; kullanıcının doğrulanmış paket/child eşlemesini ayrı bir destekli
 işlemle kaydetme geliştirmesi gerekir. `work.json` dosyasını elle değiştirmeyin.
+
+Yerel Worklog makbuz tanısı: `ted worklog inventory --date YYYY-MM-DD`, MCP `ted_worklog_inventory` ve auth HTTP `GET /api/worklog/{date}/inventory`. Uzak doğrulama/gönderim/onay yok; [sınırlar](docs/WORKLOG-INVENTORY.md).
