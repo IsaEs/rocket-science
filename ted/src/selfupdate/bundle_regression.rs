@@ -141,8 +141,10 @@ fn corrupt_late_asset_never_partially_installs_bundle() {
     )
     .unwrap();
     let guard = crate::terminal_host::UpdateGuard::acquire(&f.state).unwrap();
-    let result =
-        bundle::install_gated(&f.source, N1, &manifest, &f.targets, &|| guard.check()).unwrap_err();
+    let result = bundle::install_gated(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
+        guard.check()
+    })
+    .unwrap_err();
     assert_eq!(result.kind, bundle::FailureKind::Refused);
     f.assert_prior();
     f.assert_no_owned_staging();
@@ -155,8 +157,10 @@ fn held_later_target_and_duplicate_alias_refuse_before_staging() {
     let guard = crate::terminal_host::UpdateGuard::acquire(&f.state).unwrap();
     // Actual standalone updater lock, same OS advisory lock name.
     let standalone = UpdateLock::acquire(&f.targets[2].1).unwrap();
-    let err =
-        bundle::install_gated(&f.source, N1, &manifest, &f.targets, &|| guard.check()).unwrap_err();
+    let err = bundle::install_gated(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
+        guard.check()
+    })
+    .unwrap_err();
     assert_eq!(err.kind, bundle::FailureKind::Refused);
     f.assert_prior();
     f.assert_no_owned_staging();
@@ -165,15 +169,19 @@ fn held_later_target_and_duplicate_alias_refuse_before_staging() {
         ("ted", f.targets[0].1.clone()),
         ("radar", f.targets[0].1.clone()),
     ];
-    let err = bundle::install_gated(&f.source, N1, &manifest, &duplicated, &|| guard.check())
-        .unwrap_err();
+    let err = bundle::install_gated(&f.source, N1, &manifest, &duplicated, &f.state, &|| {
+        guard.check()
+    })
+    .unwrap_err();
     assert_eq!(err.kind, bundle::FailureKind::Refused);
     f.assert_prior();
     f.assert_no_owned_staging();
     let alias = f.targets[0].1.with_file_name("hardlink-alias");
     fs::hard_link(&f.targets[0].1, &alias).unwrap();
-    let err =
-        bundle::install_gated(&f.source, N1, &manifest, &f.targets, &|| guard.check()).unwrap_err();
+    let err = bundle::install_gated(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
+        guard.check()
+    })
+    .unwrap_err();
     assert_eq!(err.kind, bundle::FailureKind::Refused);
     assert_eq!(sha256_hex(&fs::read(&alias).unwrap()), f.prior[0]);
     fs::remove_file(alias).unwrap();
@@ -206,8 +214,10 @@ fn guarded_bundle_install_and_rollback_keep_running_fixture_and_exact_backups() 
     let pid = child.0.id();
     let token = crate::agent_live::probe(pid);
     assert!(matches!(token, crate::agent_live::Probe::Present(_)));
-    let result =
-        bundle::install_gated(&f.source, N1, &manifest, &f.targets, &|| guard.check()).unwrap();
+    let result = bundle::install_gated(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
+        guard.check()
+    })
+    .unwrap();
     assert!(
         result
             .iter()
@@ -219,11 +229,14 @@ fn guarded_bundle_install_and_rollback_keep_running_fixture_and_exact_backups() 
     assert_eq!(crate::agent_live::probe(pid), token);
     assert!(child.0.try_wait().unwrap().is_none());
     // Already-current retains exact installed versions and never swaps.
-    let same =
-        bundle::install_gated(&f.source, N1, &manifest, &f.targets, &|| guard.check()).unwrap();
+    let same = bundle::install_gated(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
+        guard.check()
+    })
+    .unwrap();
     assert!(same.iter().all(|r| r.outcome == Outcome::AlreadyCurrent));
     let old = fetch_manifest(&f.source, N).unwrap();
-    let result = bundle::install_gated(&f.source, N, &old, &f.targets, &|| guard.check()).unwrap();
+    let result =
+        bundle::install_gated(&f.source, N, &old, &f.targets, &f.state, &|| guard.check()).unwrap();
     assert!(result.iter().all(|r| r.outcome == Outcome::Installed));
     f.assert_prior();
     assert_eq!(crate::agent_live::probe(pid), token);
@@ -269,6 +282,7 @@ fn synchronous_failure_restores_all_owned_targets_and_partial_does_not_overwrite
         N1,
         &manifest,
         &f.targets,
+        &f.state,
         &|| guard.check(),
         &mut fail,
     )
@@ -292,6 +306,7 @@ fn synchronous_failure_restores_all_owned_targets_and_partial_does_not_overwrite
         N1,
         &manifest,
         &f.targets,
+        &f.state,
         &|| guard.check(),
         &mut fail,
     )
@@ -315,4 +330,217 @@ fn synchronous_failure_restores_all_owned_targets_and_partial_does_not_overwrite
                 installed_checksum_matches(&p, &f.prior[0])
             })
     );
+}
+
+fn fixture_config(f: &Fixture) -> crate::config::TedConfig {
+    let mut c: crate::config::TedConfig =
+        toml::from_str(include_str!("../../ted.example.toml")).unwrap();
+    c.radar.executable = f.targets[1].1.clone();
+    c.update.repo = Some("fixture/repo".into());
+    c.update.base = Some(local_uri(f._root.path()));
+    c
+}
+
+fn available_report(f: &Fixture, manifest: &Manifest) -> crate::update::Report {
+    crate::update::Report {
+        current: Some(N.into()),
+        latest: N1.into(),
+        manifest_sha256: manifest.digest.clone(),
+        source_id: source_id(&f.source),
+        tools: f
+            .targets
+            .iter()
+            .map(|(tool, path)| crate::update::ToolReport {
+                tool,
+                path: path.clone(),
+                result: "available".into(),
+                installed_version: None,
+                installed_tag: None,
+                running_tag: None,
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn partial_missing_radar_cannot_be_hidden_by_recheck_or_new_install() {
+    let f = Fixture::build();
+    let manifest = fetch_manifest(&f.source, N1).unwrap();
+    let config = fixture_config(&f);
+    let available = available_report(&f, &manifest);
+    crate::update::record(&config, &f.state, &available).unwrap();
+    let prior = crate::update::status(&f.state).expected_release().unwrap();
+    let guard = crate::terminal_host::UpdateGuard::acquire(&f.state).unwrap();
+    let error = bundle::install_with_hook(
+        &f.source,
+        N1,
+        &manifest,
+        &f.targets,
+        &f.state,
+        &|| guard.check(),
+        &mut |phase, tool, _| {
+            if tool == "radar"
+                && matches!(
+                    phase,
+                    bundle::Phase::AfterBackup | bundle::Phase::BeforeRollback
+                )
+            {
+                return Err("fixture interruption".into());
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, bundle::FailureKind::Partial);
+    drop(guard);
+    assert!(!f.targets[1].1.exists());
+    assert!(
+        crate::update::targets(&config)
+            .unwrap()
+            .iter()
+            .any(|(tool, path)| *tool == "radar" && path == &f.targets[1].1)
+    );
+    let marker = f.state.join("update-bundle-intent.json");
+    let bytes = fs::read(&marker).unwrap();
+    let intent: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(intent["tag"], N1);
+    assert_eq!(intent["manifest_sha256"], manifest.digest);
+    assert_eq!(intent["targets"].as_array().unwrap().len(), 3);
+    let radar = &intent["targets"][1];
+    assert_eq!(radar["tool"], "radar");
+    assert_eq!(radar["original"]["sha256"], f.prior[1]);
+    let previous = f.targets[1]
+        .1
+        .parent()
+        .unwrap()
+        .join(radar["stage"]["directory"].as_str().unwrap())
+        .join(radar["stage"]["previous_name"].as_str().unwrap());
+    assert!(installed_checksum_matches(&previous, &f.prior[1]));
+    let mut partial = available.clone();
+    for row in &mut partial.tools {
+        row.result = format!("failed: bundle_partial: {}", error.detail);
+    }
+    crate::update::record(&config, &f.state, &partial).unwrap();
+    assert!(crate::update::status(&f.state).expected_release().is_none());
+    // Even a report that was started before the intent cannot authorize a retry.
+    assert!(crate::update::record(&config, &f.state, &available).is_err());
+    assert!(crate::update::run_tag(&config, &f.state, true, false, None).is_err());
+    assert!(crate::update::run_tag(&config, &f.state, false, true, Some(&prior)).is_err());
+    let status = crate::update::status(&f.state);
+    assert_eq!(status.state, "partial");
+    assert!(status.expected_release().is_none());
+    assert_eq!(fs::read(marker).unwrap(), bytes);
+    assert!(installed_checksum_matches(&previous, &f.prior[1]));
+    assert!(!f.targets[1].1.exists());
+}
+
+#[test]
+fn abrupt_bundle_intent_child() {
+    let Some(root) = std::env::var_os("TED_BUNDLE_CRASH_FIXTURE") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let phase = std::env::var("TED_BUNDLE_CRASH_PHASE").unwrap();
+    let state = root.join("state");
+    let targets: Vec<_> = TOOLS
+        .iter()
+        .map(|&tool| {
+            (
+                tool,
+                root.join("installed")
+                    .join(format!("{tool}{}", std::env::consts::EXE_SUFFIX)),
+            )
+        })
+        .collect();
+    let source = Source::resolve(Some("fixture/repo"), Some(&local_uri(&root)), None).unwrap();
+    let manifest = fetch_manifest(&source, N1).unwrap();
+    let guard = crate::terminal_host::UpdateGuard::acquire(&state).unwrap();
+    let _ = bundle::install_with_hook(
+        &source,
+        N1,
+        &manifest,
+        &targets,
+        &state,
+        &|| guard.check(),
+        &mut |observed, tool, _| {
+            if (phase == "before" && observed == bundle::Phase::BeforeFirstRename)
+                || (phase == "after" && observed == bundle::Phase::AfterBackup && tool == "radar")
+            {
+                std::process::exit(73);
+            }
+            Ok(())
+        },
+    );
+    panic!("crash point not reached");
+}
+
+#[test]
+fn abrupt_process_before_and_after_backup_leave_exact_blocking_intent() {
+    for phase in ["before", "after"] {
+        let f = Fixture::build();
+        let manifest = fetch_manifest(&f.source, N1).unwrap();
+        let config = fixture_config(&f);
+        let report = available_report(&f, &manifest);
+        crate::update::record(&config, &f.state, &report).unwrap();
+        let mut cmd = crate::background_process::command(std::env::current_exe().unwrap());
+        let exit = cmd
+            .args([
+                "--exact",
+                "selfupdate::bundle_regression::abrupt_bundle_intent_child",
+            ])
+            .env("TED_BUNDLE_CRASH_FIXTURE", f._root.path())
+            .env("TED_BUNDLE_CRASH_PHASE", phase)
+            .status()
+            .unwrap();
+        assert_eq!(exit.code(), Some(73));
+        let bytes = fs::read(f.state.join("update-bundle-intent.json")).unwrap();
+        let marker: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(marker["targets"].as_array().unwrap().len(), 3);
+        if phase == "before" {
+            f.assert_prior();
+        } else {
+            assert!(installed_checksum_matches(&f.targets[0].1, &f.next[0]));
+            assert!(!f.targets[1].1.exists());
+            let stage = &marker["targets"][1]["stage"];
+            let previous = f.targets[1]
+                .1
+                .parent()
+                .unwrap()
+                .join(stage["directory"].as_str().unwrap())
+                .join(stage["previous_name"].as_str().unwrap());
+            assert!(installed_checksum_matches(&previous, &f.prior[1]));
+        }
+        assert!(crate::update::record(&config, &f.state, &report).is_err());
+        assert!(crate::update::run_tag(&config, &f.state, true, false, None).is_err());
+        assert_eq!(crate::update::status(&f.state).state, "partial");
+        assert_eq!(
+            fs::read(f.state.join("update-bundle-intent.json")).unwrap(),
+            bytes
+        );
+    }
+}
+
+#[test]
+fn malformed_or_stale_intent_is_never_removed() {
+    let f = Fixture::build();
+    let manifest = fetch_manifest(&f.source, N1).unwrap();
+    let config = fixture_config(&f);
+    let report = available_report(&f, &manifest);
+    crate::update::record(&config, &f.state, &report).unwrap();
+    let marker = f.state.join("update-bundle-intent.json");
+    for bytes in [b"{".as_slice(), b"{\"schema\":0,\"tag\":\"old\"}", b""] {
+        fs::write(&marker, bytes).unwrap();
+        let guard = crate::terminal_host::UpdateGuard::acquire(&f.state).unwrap();
+        assert!(
+            bundle::install_gated(&f.source, N1, &manifest, &f.targets, &f.state, &|| guard
+                .check())
+            .is_err()
+        );
+        drop(guard);
+        assert!(crate::update::record(&config, &f.state, &report).is_err());
+        assert!(crate::update::run_tag(&config, &f.state, true, false, None).is_err());
+        assert_eq!(crate::update::status(&f.state).state, "partial");
+        assert_eq!(fs::read(&marker).unwrap(), bytes);
+        f.assert_prior();
+    }
 }

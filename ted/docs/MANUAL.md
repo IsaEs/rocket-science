@@ -48,8 +48,16 @@ Config dosyasının tamamı: ted manual ayarlar.
   ile doğrulanıp aynı hedef dizininde exclusive hazırlanmadan ilk değişim yapılmaz.
   Senkron değiştirme hatasında yalnız bu işlemin doğrulanan yedekleri geri konur;
   bilinmeyen dosya üzerine yazılmaz. Kurtarma doğrulanamazsa durum partial
-  olur, kurulu sürüm bilinmiyor gösterilir; kurtarma dizinlerini inceleyin ve
-  yeniden kurulumdan önce yeni kontrol/onay alın. Başarılı değişimde özgün
+  olur, kurulu sürüm bilinmiyor gösterilir. İlk dosya değişiminden önce state
+  dizininde exclusive, boyutu sınırlı ve sync edilmiş `update-bundle-intent.json`
+  kaydı yazılır: tam hedef listesi, özgün ve aday SHA/kimlikleri, kurtarma
+  dizinleri, kaynak, sürüm ve manifest özeti. Süreç kesilir veya doğrulanmış
+  geri alma tamamlanamazsa kayıt korunur; bozuk/eski kayıt da yeni kontrol,
+  kurulum ve yeniden denetimden onay üretmeyi engeller. Otomatik kayıt silme,
+  yeniden deneme veya kurtarma yoktur. Uzman incelemesiyle tüm hedefler ve
+  yedekler doğrulanana kadar güncelleme durur. Mutlak yapılandırılmış Radar
+  hedefi kayıp olsa da listeden atılmaz; onaylanan hedef yolları değişirse
+  kurulum reddedilir. Başarılı değişimde özgün
   dosya *.bundle-<rastgele>/previous.exe (platform uzantısı) altında korunur.
   Bu bir güç kesintisine dayanıklı çok dosyalı atomik transaction değildir;
   bağımsız eski sürümler/başka düzenleyiciler veya harici süreçler için ortak

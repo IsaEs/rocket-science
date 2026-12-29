@@ -54,13 +54,12 @@ pub fn source(config: &TedConfig) -> Result<Source> {
     .map_err(|e| anyhow!(e))
 }
 
-/// ted, then radar and pist when they exist as files (radar from `[radar] executable`,
-/// pist next to ted).
+/// TED, explicitly configured absolute Radar (even if absent), and adjacent Pist.
 pub fn targets(config: &TedConfig) -> Result<Vec<(&'static str, PathBuf)>> {
     let ted = std::env::current_exe()?;
     let mut targets = vec![("ted", ted.clone())];
     let radar = config.radar.resolved_executable();
-    if radar.is_absolute() && radar.is_file() {
+    if radar.is_absolute() {
         targets.push(("radar", radar));
     }
     if let Some(dir) = ted.parent() {
@@ -133,6 +132,18 @@ pub fn run_tag(
     force: bool,
     expect: Option<&ExpectedRelease>,
 ) -> Result<Report> {
+    selfupdate::bundle::intent_clear(state_dir).map_err(|e| anyhow!(e))?;
+    let previous = recorded_status(state_dir);
+    if previous.state == "partial"
+        && previous
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with("bundle_partial:"))
+    {
+        return Err(anyhow!(
+            "bundle_partial: Önce paket kurtarma kaydı elle incelenmeli"
+        ));
+    }
     let source = source(config)?;
     let source_id = selfupdate::source_id(&source);
     let latest = if check_only {
@@ -165,6 +176,16 @@ pub fn run_tag(
     // Check-only still creates no desktop lock and never stops a process.
     let update_guard = install.then(|| crate::terminal_host::UpdateGuard::acquire(state_dir));
     let target_entries = targets(config)?;
+    if !check_only {
+        let checked = recorded_status(state_dir);
+        let actual: Vec<_> = target_entries
+            .iter()
+            .map(|(tool, path)| ((*tool).to_string(), path.clone()))
+            .collect();
+        if checked.target_paths != actual {
+            return Err(anyhow!("Paket hedefleri değişti; önce tekrar kontrol edin"));
+        }
+    }
     // Only the unchanged product guard can admit a bundle installation. The
     // bundle owns every existing target lock and verifies every candidate before
     // the first rename; check-only and deferral never enter that path.
@@ -174,6 +195,7 @@ pub fn run_tag(
             &latest,
             &manifest,
             &target_entries,
+            state_dir,
             &|| guard.check(),
         )),
         _ => None,
@@ -208,7 +230,9 @@ pub fn run_tag(
                 let on_disk = selected.as_ref().is_ok_and(|(_, expected)| {
                     selfupdate::installed_checksum_matches(&path, expected)
                 });
-                let result = if let Err(error) = selected {
+                let result = if !path.is_file() {
+                    "failed: Yapılandırılan paket hedefi bulunamadı".into()
+                } else if let Err(error) = selected {
                     format!("failed: {error}")
                 } else if on_disk && running {
                     "current".to_string()
@@ -282,6 +306,8 @@ pub struct Status {
     pub notes_url: Option<String>,
     pub checked_at: Option<String>,
     pub tools: Vec<ToolStatus>,
+    #[serde(default)]
+    pub target_paths: Vec<(String, PathBuf)>,
     /// Live state, never stored.
     #[serde(skip_deserializing)]
     pub terminal_host: Option<crate::terminal_host::HostStatus>,
@@ -377,6 +403,25 @@ fn classify(report: &Report) -> (&'static str, Option<String>) {
 /// Stores the outcome of a check/install; never fails the caller's work.
 pub fn record(config: &TedConfig, state_dir: &Path, report: &Report) -> Result<()> {
     let (state, detail) = classify(report);
+    // Never replace evidence of an unresolved bundle with a fresh "available"
+    // check, including a check that began before intent was published.
+    if !detail
+        .as_deref()
+        .is_some_and(|d| state == "partial" && d.starts_with("bundle_partial:"))
+    {
+        selfupdate::bundle::intent_clear(state_dir).map_err(|e| anyhow!(e))?;
+        let previous = recorded_status(state_dir);
+        if previous.state == "partial"
+            && previous
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.starts_with("bundle_partial:"))
+        {
+            return Err(anyhow!(
+                "bundle_partial: Önce paket kurtarma kaydı elle incelenmeli"
+            ));
+        }
+    }
     let status = Status {
         installed_version: report
             .tools
@@ -411,6 +456,11 @@ pub fn record(config: &TedConfig, state_dir: &Path, report: &Report) -> Result<(
                 running_tag: t.running_tag.clone(),
             })
             .collect(),
+        target_paths: report
+            .tools
+            .iter()
+            .map(|t| (t.tool.into(), t.path.clone()))
+            .collect(),
         terminal_host: None,
     };
     std::fs::create_dir_all(state_dir)?;
@@ -421,8 +471,7 @@ pub fn record(config: &TedConfig, state_dir: &Path, report: &Report) -> Result<(
     Ok(())
 }
 
-/// Last recorded check plus the live terminal host state. Reads only; no network.
-pub fn status(state_dir: &Path) -> Status {
+fn recorded_status(state_dir: &Path) -> Status {
     let mut status: Status = std::fs::read(state_dir.join(STATUS_FILE))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -430,6 +479,24 @@ pub fn status(state_dir: &Path) -> Status {
             state: "unknown".into(),
             ..Status::default()
         });
+    if let Err(detail) = selfupdate::bundle::intent_clear(state_dir) {
+        status.state = "partial".into();
+        status.detail = Some(detail);
+        status.latest = None;
+        status.manifest_sha256 = None;
+        status.source_id = None;
+        for tool in &mut status.tools {
+            tool.installed_version = None;
+            tool.installed_tag = None;
+            tool.result = "failed: bundle_partial: kurtarma gerekli".into();
+        }
+    }
+    status
+}
+
+/// Last recorded check plus the live terminal host state. Reads only; no network.
+pub fn status(state_dir: &Path) -> Status {
+    let mut status = recorded_status(state_dir);
     refresh_running(
         &mut status,
         selfupdate::version(),

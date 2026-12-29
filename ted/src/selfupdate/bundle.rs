@@ -89,15 +89,19 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct Fact {
     identity: Id,
     sha256: String,
 }
 
 fn fact(dir: &Dir, name: &OsStr) -> Result<Fact> {
+    bounded_fact(dir, name, MAX_ASSET as u64)
+}
+
+fn bounded_fact(dir: &Dir, name: &OsStr, limit: u64) -> Result<Fact> {
     let before = dir.symlink_metadata(name).map_err(err)?;
-    if !regular(&before) || before.len() > MAX_ASSET as u64 {
+    if !regular(&before) || before.len() > limit {
         return Err("Güncelleme hedefi bağlantılı, geçersiz veya sınırı aşıyor".into());
     }
     let mut opts = OpenOptions::new();
@@ -108,7 +112,7 @@ fn fact(dir: &Dir, name: &OsStr) -> Result<Fact> {
         return Err("Güncelleme dosya kimliği değişti".into());
     }
     let mut hash = Sha256::new();
-    let mut bounded = (&file).take(MAX_ASSET as u64 + 1);
+    let mut bounded = (&file).take(limit + 1);
     let count = std::io::copy(&mut bounded, &mut hash).map_err(err)?;
     let after = file.metadata().map_err(err)?;
     let named = dir.symlink_metadata(name).map_err(err)?;
@@ -583,6 +587,7 @@ impl Drop for Stage {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
+    BeforeFirstRename,
     AfterBackup,
     BeforeRollback,
 }
@@ -716,14 +721,155 @@ fn build_targets(entries: &[(&'static str, PathBuf)], manifest: &Manifest) -> Re
     Ok(targets)
 }
 
+// An unresolved marker is a denial, not a recovery recipe. Even malformed or
+// truncated contents must never be interpreted as absence or auto-deleted.
+const INTENT: &str = "update-bundle-intent.json";
+const MAX_INTENT: usize = 64 * 1024;
+
+pub(crate) fn intent_clear(state_dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(state_dir.join(INTENT)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        _ => Err(
+            "bundle_partial: Paket kurtarma kaydı var veya doğrulanamadı; elle inceleme gerekli"
+                .into(),
+        ),
+    }
+}
+
+struct Intent {
+    state: PathBuf,
+    canonical: PathBuf,
+    dir: Dir,
+    root_id: Id,
+    identity: Id,
+    digest: String,
+}
+
+impl Intent {
+    fn create(
+        state: &Path,
+        source: &Source,
+        tag: &str,
+        manifest: &Manifest,
+        targets: &[Target],
+    ) -> Result<Self> {
+        intent_clear(state)?;
+        let canonical = fs::canonicalize(state).map_err(err)?;
+        let dir = Dir::open_ambient_dir(&canonical, ambient_authority()).map_err(err)?;
+        let root = dir.dir_metadata().map_err(err)?;
+        if !plain(&root) || !root.is_dir() {
+            return Err("Paket kayıt dizini geçersiz".into());
+        }
+        let entries =
+            targets
+                .iter()
+                .map(|t| -> Result<_> {
+                    let stage = t.stage.as_ref().map(|s| -> Result<_> {
+                Ok(serde_json::json!({
+                    "directory": s.name.to_str().ok_or("Kurtarma adı geçersiz")?,
+                    "directory_id": s.dir_id,
+                    "candidate": s.candidate_fact()?,
+                    "candidate_name": s.candidate_name.to_str().ok_or("Aday adı geçersiz")?,
+                    "previous_name": s.previous_name.to_str().ok_or("Yedek adı geçersiz")?,
+                    "failed_name": s.failed_name.to_str().ok_or("Kenar adı geçersiz")?,
+                }))
+            }).transpose()?;
+                    Ok(serde_json::json!({
+                        "tool": t.tool,
+                        "configured": t.configured.to_str().ok_or("Hedef yolu geçersiz")?,
+                        "canonical_target": t.path().to_str().ok_or("Hedef yolu geçersiz")?,
+                        "parent_id": t.parent_id,
+                        "original": t.original,
+                        "expected_sha256": t.expected,
+                        "stage": stage,
+                    }))
+                })
+                .collect::<Result<Vec<_>>>()?;
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(err)?;
+        let operation_id: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let bytes = serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": 1,
+            "operation_id": operation_id,
+            "state_root": canonical.to_str().ok_or("Paket kayıt yolu geçersiz")?,
+            "state_root_id": id(&root),
+            "source_id": source_id(source),
+            "tag": tag,
+            "manifest_sha256": manifest.digest,
+            "targets": entries,
+        }))
+        .map_err(err)?;
+        if bytes.len() > MAX_INTENT {
+            return Err("Paket kurtarma kaydı sınırı aşıyor".into());
+        }
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        let mut file = dir.open_with(INTENT, &options).map_err(err)?;
+        let meta = file.metadata().map_err(err)?;
+        if !regular(&meta) {
+            return Err("Paket kurtarma kaydı geçersiz".into());
+        }
+        file.write_all(&bytes).map_err(err)?;
+        file.sync_all().map_err(err)?;
+        drop(file);
+        let intent = Self {
+            state: state.into(),
+            canonical,
+            dir,
+            root_id: id(&root),
+            identity: id(&meta),
+            digest: sha256_hex(&bytes),
+        };
+        intent.verify()?;
+        Ok(intent)
+    }
+
+    fn verify(&self) -> Result<()> {
+        let canonical = fs::canonicalize(&self.state).map_err(err)?;
+        let named = Dir::open_ambient_dir(&canonical, ambient_authority()).map_err(err)?;
+        if canonical != self.canonical || id(&named.dir_metadata().map_err(err)?) != self.root_id {
+            return Err("Paket kayıt dizini değişti".into());
+        }
+        let name = OsStr::new(INTENT);
+        let meta = self.dir.symlink_metadata(name).map_err(err)?;
+        if meta.len() > MAX_INTENT as u64
+            || bounded_fact(&self.dir, name, MAX_INTENT as u64)?
+                != (Fact {
+                    identity: self.identity,
+                    sha256: self.digest.clone(),
+                })
+        {
+            return Err("Paket kurtarma kaydı değişti".into());
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        self.verify()?;
+        self.dir.remove_file(INTENT).map_err(err)
+    }
+}
+
 pub(crate) fn install_gated(
     source: &Source,
     tag: &str,
     manifest: &Manifest,
     entries: &[(&'static str, PathBuf)],
+    state_dir: &Path,
     gate: &dyn Fn() -> Result<()>,
 ) -> std::result::Result<Vec<Installed>, Failure> {
-    run(source, tag, manifest, entries, gate, &mut |_, _, _| Ok(()))
+    run(
+        source,
+        tag,
+        manifest,
+        entries,
+        state_dir,
+        gate,
+        &mut |_, _, _| Ok(()),
+    )
 }
 
 #[cfg(test)]
@@ -732,10 +878,11 @@ pub(super) fn install_with_hook(
     tag: &str,
     manifest: &Manifest,
     entries: &[(&'static str, PathBuf)],
+    state_dir: &Path,
     gate: &dyn Fn() -> Result<()>,
     hook: &mut Hook<'_>,
 ) -> std::result::Result<Vec<Installed>, Failure> {
-    run(source, tag, manifest, entries, gate, hook)
+    run(source, tag, manifest, entries, state_dir, gate, hook)
 }
 
 fn run(
@@ -743,10 +890,12 @@ fn run(
     tag: &str,
     manifest: &Manifest,
     entries: &[(&'static str, PathBuf)],
+    state_dir: &Path,
     gate: &dyn Fn() -> Result<()>,
     hook: &mut Hook<'_>,
 ) -> std::result::Result<Vec<Installed>, Failure> {
     gate().map_err(Failure::refused)?;
+    intent_clear(state_dir).map_err(Failure::refused)?;
     manifest
         .verify_context(source, tag)
         .map_err(Failure::refused)?;
@@ -790,10 +939,32 @@ fn run(
         .collect::<Result<Vec<_>>>()
         .map_err(Failure::refused)?;
     gate().map_err(Failure::refused)?;
+    if targets.iter().all(|t| t.stage.is_none()) {
+        return Ok(observed);
+    }
+    // Publish durable exact intent before the first backup. Keep all recovery
+    // artifacts after publication until an exact synchronous outcome is known.
+    let intent =
+        Intent::create(state_dir, source, tag, manifest, &targets).map_err(|detail| Failure {
+            kind: FailureKind::Partial,
+            detail,
+        })?;
+    for t in &mut targets {
+        if let Some(stage) = &mut t.stage {
+            stage.preserve = true;
+        }
+    }
+    let intent_gate = || {
+        gate()?;
+        intent.verify()
+    };
     let applied = (|| -> Result<()> {
+        intent_gate()?;
+        hook(Phase::BeforeFirstRename, "ted", &targets[0].path())?;
         for t in &mut targets {
             if t.stage.is_some() {
-                commit_target(t, gate, hook)?;
+                intent.verify()?;
+                commit_target(t, &intent_gate, hook)?;
             }
         }
         for t in &targets {
@@ -808,13 +979,14 @@ fn run(
             }
         }
         gate()?;
+        intent.verify()?;
         Ok(())
     })();
     if let Err(reason) = applied {
         let changed = targets.iter().any(|t| t.backed_up);
         let mut restore_errors = vec![];
         for t in targets.iter_mut().rev().filter(|t| t.backed_up) {
-            if let Err(error) = rollback_target(t, gate, hook) {
+            if let Err(error) = rollback_target(t, &intent_gate, hook) {
                 let recovery = t
                     .stage
                     .as_ref()
@@ -836,6 +1008,10 @@ fn run(
                 detail: format!("{reason}; {}", restore_errors.join("; ")),
             });
         }
+        intent.finish().map_err(|detail| Failure {
+            kind: FailureKind::Partial,
+            detail,
+        })?;
         return Err(Failure {
             kind: if changed {
                 FailureKind::RolledBack
@@ -845,6 +1021,10 @@ fn run(
             detail: reason,
         });
     }
+    intent.finish().map_err(|detail| Failure {
+        kind: FailureKind::Partial,
+        detail,
+    })?;
     Ok(observed)
 }
 
