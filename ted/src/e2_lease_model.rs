@@ -785,10 +785,7 @@ mod proof_bound {
 
     #[test]
     fn actual_process_boundary_and_crash_leave_no_dispatch_permission() {
-        use std::{
-            io::Write,
-            process::{Command, Stdio},
-        };
+        use std::{io::Write, process::Stdio};
         let f = Fixture::new();
         let proofs = TestProofTable::new();
         let granted = approve_apply(
@@ -799,7 +796,7 @@ mod proof_bound {
         let request = Request::new(&granted, Effect::HandoffStart(Actor::Alice));
         let proof = proofs.mint(request.binding()).unwrap();
         let child = |mode: &str| {
-            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            let mut cmd = crate::background_process::command(std::env::current_exe().unwrap());
             cmd.args([
                 "--exact",
                 "e2_lease_model::proof_bound::proof_process_worker",
@@ -1079,7 +1076,7 @@ mod tests {
     }
 
     fn child(f: &Fixture, op: &str, observed: &State) -> Command {
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        let mut cmd = crate::background_process::command(std::env::current_exe().unwrap());
         cmd.args([
             "--exact",
             "e2_lease_model::tests::child_operation",
