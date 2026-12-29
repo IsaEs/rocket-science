@@ -21,13 +21,19 @@ New Radar provides:
   a local config-only SHA-256 identity of the explicit profile, named Graylog
   environment and canonical configured API endpoint. It does not resolve an
   authentication token or make a network call. URL userinfo, query and fragment
-  are refused for this proof. The identifier is not a server identity/credential
+  are refused, as are non-loopback plaintext HTTP and HTTPS with disabled
+  certificate validation. Literal loopback HTTP is restricted to direct
+  transport for synthetic/local fixtures. The identifier is not a server identity/credential
   attestation; a credential rotation at the same endpoint is not verified.
 - `graylog search --provenance`: requires JSON, an explicit environment,
   absolute interval, one stream, and an unprojected bounded result. Radar
-  bypasses the daemon, disables redirects and cache (including stale fallback),
-  and stamps its own versioned source + window digest only on a successful
-  response. The window digest is SHA-256 of the serialized JSON array
+  bypasses the daemon and cache construction, disables redirects, sends
+  Cache-Control: no-cache, no-store, and requires complete HTTP 200 with no
+  Content-Range, Link, Warning, nonzero/malformed/duplicate Age headers, invalid
+  UTF-8 or duplicate JSON keys. Decoded response body is capped at 4 MiB;
+  malformed rows or more than the exact requested limit are refused. Error
+  bodies are not consumed. It stamps its own version-2 source + window digest
+  only on a valid observation. The window digest is SHA-256 of the serialized JSON array
   `["radar-graylog-window-v1", query, from, to, limit, stream]`. Any upstream
   field with the same name is overwritten.
 
@@ -47,7 +53,9 @@ creation time, environment, query label, interval, counts, groups and captured
 evidence. This catches copy/corruption/mismatch; it is not an authentication
 signature against a same-user process that can already edit the local store.
 Human mutable name, status, notes and reviewed flags are deliberately separate.
-No new report format migration is necessary; missing provenance means hidden.
+No new report format migration is necessary; missing or prior version-1
+provenance means hidden. The stricter capture and source lookup protocol is
+version 2; a legacy Radar response must not authenticate saved evidence.
 The stored receipt itself is omitted from detailed HTTP responses as well.
 
 ## Read-only metadata parity
@@ -65,7 +73,9 @@ STDIO MCP tools `ted_analyzer_report_inventory` (environment), and
 `POST /api/log-inspect/analyzer-report-summary` share the same Rust contract.
 The tools are read-only, local metadata operations, not background jobs.
 
-Each read rechecks **current** exact unique opt-in environment/stream policy,
+Each read rechecks the exact unique opt-in environment/stream policy of the
+loaded TED configuration (restart a running MCP/desktop after local settings
+changes),
 effective query fingerprint and immutable payload integrity. It compares the
 current explicit configured Radar source digest with captured source. Two local
 store observations around the source check must select the identical immutable
@@ -88,3 +98,5 @@ their existing same-user boundary and are not exposed by these tools.
 This evidence describes the configured source, exact captured windows and
 current local opt-in policy, not a claim about a current server user's rights,
 tenant identity, live log completeness or proof against same-user file edits.
+An intermediary that omits or falsifies cache metadata is not detectable by
+these observations.

@@ -228,11 +228,11 @@ max_requests=1
         "source":PRIVATE,"url":PRIVATE,"message":PRIVATE
     }}]});
     let mut proved = page.clone();
-    proved["_radar_provenance"] = json!({"version":1,"source_id":SOURCE,
+    proved["_radar_provenance"] = json!({"version":2,"source_id":SOURCE,
         "window_id":digest(json!(["radar-graylog-window-v1",QUERY,FROM,TO,300,"s1"]))});
     write_json(
         &root.join("source.json"),
-        json!({"version":1,"source_id":SOURCE}),
+        json!({"version":2,"source_id":SOURCE}),
     );
     write_json(&root.join("proved-page.json"), proved.clone());
     write_json(&root.join("legacy-page.json"), page);
@@ -389,8 +389,9 @@ max_requests=1
     )
     .unwrap_err();
     for source in [
-        json!({"version":1,"source_id":"b".repeat(64)}),
+        json!({"version":2,"source_id":"b".repeat(64)}),
         json!({"version":99,"source_id":SOURCE}),
+        json!({"version":1,"source_id":SOURCE}),
     ] {
         write_json(&root.join("source.json"), source);
         assert_eq!(
@@ -427,13 +428,13 @@ max_requests=1
     );
     write_json(
         &root.join("source.json"),
-        json!({"version":1,"source_id":SOURCE}),
+        json!({"version":2,"source_id":SOURCE}),
     );
     // Source changes during the two-pass metadata read; first observation
     // alone is not enough. Simulate the change only within the fake process.
     write_json(
         &root.join("source2.json"),
-        json!({"version":1,"source_id":"b".repeat(64)}),
+        json!({"version":2,"source_id":"b".repeat(64)}),
     );
     assert_eq!(
         mcp(
@@ -509,6 +510,12 @@ max_requests=1
             x[0]["provenance"]["capture"]["query_id"] = json!("other");
             x
         },
+        {
+            let mut x = original.clone();
+            // Earlier capture receipts cannot be promoted to strict evidence.
+            x[0]["provenance"]["capture"]["version"] = json!(1);
+            x
+        },
         json!([original[0].clone(), original[0].clone()]),
         {
             let mut x = original.clone();
@@ -561,6 +568,14 @@ max_requests=1
         .unwrap(),
         via_cli
     );
+    let mut old = proved.clone();
+    old["_radar_provenance"]["version"] = json!(1);
+    write_json(&root.join("proved-page.json"), old);
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let old_report = run_and_save(port, token, &origin).await;
+    let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(stored[0]["id"], old_report["id"]);
+    assert!(stored[0].get("provenance").is_none());
     let mut stale = proved;
     stale["_radar_cache"] = json!({"status":"stale"});
     write_json(&root.join("proved-page.json"), stale);
@@ -580,7 +595,7 @@ max_requests=1
     assert!(stored[0].get("provenance").is_none());
     write_json(
         &root.join("source.json"),
-        json!({"version":1,"source_id":SOURCE}),
+        json!({"version":2,"source_id":SOURCE}),
     );
     assert_eq!(
         mcp(&cfg_path, root, "ted_analyzer_report_inventory", inv_args).unwrap(),

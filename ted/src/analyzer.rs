@@ -867,7 +867,7 @@ async fn run_inner(
                             &w.stream,
                         )?;
                         let marker = &data["_radar_provenance"];
-                        if marker["version"] != 1
+                        if marker["version"] != 2
                             || marker["source_id"] != source
                             || marker["window_id"] != expected
                             || data.get("_radar_cache").is_some()
@@ -955,7 +955,7 @@ async fn run_inner(
                 == Some(source_id.as_str())
         {
             Some(CaptureEvidence {
-                version: 1,
+                version: 2,
                 source_id,
                 graylog_environment: graylog_environment.clone(),
                 streams,
@@ -1247,7 +1247,7 @@ impl ReportStore {
                 continue;
             };
             let c = &proof.capture;
-            if c.version != 1
+            if c.version != 2
                 || c.graylog_environment != env.graylog_environment
                 || !valid_provenance_digest(&c.source_id)
                 || !valid_provenance_digest(&c.query_digest)

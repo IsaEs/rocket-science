@@ -13,23 +13,14 @@ pub fn provenance_source_id(
     cfg: &ServiceEndpoint,
     profile: &str,
     environment: &str,
+    network: &crate::config::NetworkConfig,
 ) -> Result<String> {
     use sha2::{Digest, Sha256};
     if environment.is_empty() || profile.is_empty() {
         anyhow::bail!("Graylog provenance requires an explicit scope");
     }
     let api_base = normalize_api_base(&cfg.base_url("Graylog")?, "/api");
-    let url =
-        reqwest::Url::parse(&api_base).map_err(|_| anyhow!("Invalid Graylog provenance source"))?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        anyhow::bail!("Invalid Graylog provenance source");
-    }
+    let (url, _) = crate::client::graylog_provenance_endpoint(&api_base, network)?;
     let data = serde_json::to_vec(&json!([
         "radar-graylog-source-v1",
         profile,
@@ -123,6 +114,31 @@ impl<'a> GraylogClient<'a> {
         fields: Option<&str>,
         stream_id: Option<&str>,
     ) -> Result<Value> {
+        let req = self.absolute_request(query, from, to, limit, fields, stream_id)?;
+        self.http.send_json(req, "Graylog").await
+    }
+
+    pub async fn search_absolute_provenance(
+        &self,
+        query: &str,
+        from: &str,
+        to: &str,
+        limit: u32,
+        stream_id: &str,
+    ) -> Result<Value> {
+        let req = self.absolute_request(query, from, to, limit, None, Some(stream_id))?;
+        self.http.send_graylog_provenance_json(req).await
+    }
+
+    fn absolute_request(
+        &self,
+        query: &str,
+        from: &str,
+        to: &str,
+        limit: u32,
+        fields: Option<&str>,
+        stream_id: Option<&str>,
+    ) -> Result<reqwest::RequestBuilder> {
         if from.trim().is_empty() || to.trim().is_empty() {
             anyhow::bail!("Graylog mutlak arama için --from ve --to birlikte verilmelidir");
         }
@@ -143,7 +159,7 @@ impl<'a> GraylogClient<'a> {
             .basic_auth(&*self.token, Some("token"))
             .header("Accept", "application/json")
             .query(&params);
-        self.http.send_json(req, "Graylog").await
+        Ok(req)
     }
 
     fn add_stream_filter(params: &mut Vec<(&str, String)>, stream_id: Option<&str>) -> Result<()> {

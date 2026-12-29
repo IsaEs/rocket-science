@@ -1044,7 +1044,7 @@ impl ReadRequest<'_> {
                 }
             }
             Self::GraylogSourceId { .. } => {
-                if data["version"] != 1
+                if data["version"] != 2
                     || !data["source_id"]
                         .as_str()
                         .is_some_and(crate::analyzer::valid_provenance_digest)
