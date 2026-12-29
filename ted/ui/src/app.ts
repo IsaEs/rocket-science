@@ -56,6 +56,7 @@ type Entry = {
   status: EntryStatus;
   error?: string;
   note?: string;
+  receipt?: {payload?: {backend?: string}; outcome?: string; id?: string | null};
 };
 type Draft = {
   revision: string;
@@ -1680,6 +1681,47 @@ function confirmWorklogPreview(detail: string, observeOnly=false): Promise<boole
   });
 }
 
+// A fresh observation is deliberately separate from save/send, including
+// the old observe-only blocked-send action. It never changes row or draft.
+function worklogProofControl(draft: Draft, entry: Entry): HTMLElement | null {
+  const backend = entry.receipt?.payload?.backend;
+  if (!(backend === "jira" || backend === "tempo") ||
+      !((entry.status === "uncertain" && entry.receipt?.outcome === "attempted") ||
+        (entry.status === "blocked" && entry.receipt?.outcome === "blocked"))) return null;
+  const box = h("div", {class: "worklog-proof"});
+  const result = h("div", {class: "muted", role: "status"});
+  const id = h("input", {type:"text", size:10, maxLength:20, inputMode:"numeric",
+    ariaLabel:"Jira worklog ID", placeholder:"Worklog ID", value:entry.receipt?.id ?? ""});
+  const check = h("button", {type:"button", textContent:"Kaydı doğrula (salt okuma)"});
+  check.addEventListener("click", async () => {
+    const jiraId=id.value.trim();
+    if (backend==="jira" && !/^[1-9][0-9]{0,19}$/.test(jiraId)) {
+      result.textContent="Jira'daki pozitif worklog ID girin.";
+      return;
+    }
+    check.disabled=true; result.textContent="Kanıt okunuyor…";
+    try {
+      const request = {date:draft.date,issue:entry.key,revision:draft.revision,
+        ...(backend==="jira" ? {jira_id:jiraId} : {})};
+      const view=await api<{date:string;issue:string;backend:string;revision:string;outcome:string;
+        receipt_id?:string | null;apply_available:boolean;retry_allowed:boolean}>(`/worklog/${draft.date}/reconcile/preview`,
+          {method:"POST",body:JSON.stringify(request)});
+      if (view.date!==draft.date || view.issue!==entry.key || view.revision!==draft.revision ||
+          view.backend!==backend || view.apply_available!==false || view.retry_allowed!==false)
+        throw new Error("Kanıt sonucu eşleşmedi");
+      result.textContent=view.outcome==="positive" && typeof view.receipt_id==="string" && /^[1-9][0-9]{0,19}$/.test(view.receipt_id) &&
+        (backend==="tempo" || view.receipt_id===jiraId)
+        ? `Uzak kayıt doğrulandı (ID ${view.receipt_id}). Yerel durum değişmedi; yeniden gönderme izni yok.`
+        : "Kesin pozitif kanıt yok. Durum değişmedi; yeniden göndermeyin.";
+    } catch {
+      result.textContent="Kanıt doğrulanamadı; gerekirse kaydı yenileyin. Yerel durum değişmedi.";
+    } finally { check.disabled=false; }
+  });
+  if (backend==="jira") box.append(id);
+  box.append(check,result);
+  return box;
+}
+
 function drawDraft(body: HTMLElement, draft: Draft): void {
   const rows: { entry: Entry; minutes: HTMLInputElement; comment: HTMLInputElement; removed: boolean }[] = [];
   const total = h("span", { class: "total" });
@@ -1719,7 +1761,7 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
       h("td", {}, minutes),
       h("td", {}, comment, entry.error ? h("div", { class: "error", textContent: entry.error }) : null, entry.note ? h("div", { class: "muted", textContent: entry.note }) : null),
       h("td", {}, pill(entry.status === "sent" ? "gönderildi" : entry.status === "failed" ? "hata" : entry.status === "uncertain" ? "belirsiz; tekrar gönderme" : entry.status === "blocked" ? "ön kontrol engeli; POST yok" : "taslak", entry.status)),
-      h("td", {}, remove),
+      h("td", {}, remove, worklogProofControl(draft, entry)),
     );
     remove.addEventListener("click", () => {
       record.removed = true;

@@ -1,0 +1,9 @@
+{
+  "schema":"ted.operation-contract",
+  "schema_version":1,
+  "group":"worklog_recovery_evidence",
+  "operations":[
+    {"id":"worklog.reconcile.preview","http":"POST /api/worklog/{date}/reconcile/preview","cli":"ted worklog --config ted.toml reconcile-preview --date YYYY-MM-DD --issue DEMO-1 --revision INVENTORY_REVISION [--jira-id POSITIVE_ID]","mcp":"ted_worklog_reconcile_preview","mcp_required":["date","issue","revision"],"effect":"read","confirmation":null}
+  ],
+  "boundary":"Read-only fresh positive evidence for one saved uncertain/blocked receipt. Exact inventory revision, immutable payload, profile/site/actor and issue are verified. Jira positive ID or unique immutable Tempo marker only. Neither positive nor unknown authorizes apply, retry, send, day unblocking or local/remote state change. Raw identities, diagnostics, comments, attributes and payload tokens are not exposed by TED."
+}

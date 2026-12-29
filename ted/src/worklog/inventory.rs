@@ -70,7 +70,7 @@ fn visible_blocker(value: &str) -> &'static str {
 /// Inventory has its own bounded read. The existing send loader uses the same
 /// decoder, but is intentionally unchanged. Do not expose raw serde/io
 /// errors: they may include a malformed credential, comment or local path.
-fn read_snapshot(store: &Store, date: &str) -> Result<Draft> {
+pub(super) fn read_snapshot(store: &Store, date: &str) -> Result<Draft> {
     store
         .path(date)
         .map_err(|_| anyhow::anyhow!("Invalid inventory date (expected YYYY-MM-DD)"))?;

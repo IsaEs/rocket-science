@@ -1,5 +1,8 @@
 //! Typed exact worklog transport contract for TED. Ordinary Radar callers keep
 //! their existing CLI/MCP behavior. No opaque failure is classified as safe.
+mod recovery;
+pub use recovery::recover_positive;
+
 use crate::client::HttpStatusError;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
