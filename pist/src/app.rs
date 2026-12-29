@@ -1,10 +1,10 @@
 //! Masaüstü penceresi: arayüzün çağırdığı komutlar.
 
-use crate::config::{self, err, Config, Source, State, LIVE_PROFILE};
-use crate::control;
-use crate::git;
-use crate::runner::{Line, Runner};
-use crate::scan;
+use pist::config::{self, err, Config, Source, State, LIVE_PROFILE};
+use pist::control;
+use pist::git;
+use pist::runner::{Line, Runner};
+use pist::scan;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -83,7 +83,7 @@ async fn free_port_and_start(runner: Shared<'_>, profile: String, service: Strin
         let state = State::load()?;
         Runner::preflight_start(&config, &state, &profile, &service, None)?;
         let port = config.service(&service)?.port;
-        crate::ports::free(port);
+        pist::ports::free(port);
         runner.start(config, &state, &profile, &service)
     })
     .await
@@ -126,7 +126,7 @@ async fn versions(service: String) -> Result<Vec<String>> {
 /// Profil adı bir Jira anahtarıysa task özeti (radar üzerinden, önbellekli).
 #[tauri::command]
 async fn jira_issue(key: String) -> Result<Value> {
-    blocking(move || crate::jira::issue(&key)).await
+    blocking(move || pist::jira::issue(&key)).await
 }
 
 /// Tüm repolarda `git fetch --tags`; başarısız olanları döner.
@@ -225,7 +225,7 @@ fn set_live(service: String, version: String) -> Result<()> {
     } else {
         return Err("geçersiz sürüm adı".to_string());
     }
-    crate::live::save(&state.live).map_err(text)
+    pist::live::save(&state.live).map_err(text)
 }
 
 #[tauri::command]
@@ -326,13 +326,13 @@ fn read_settings(target: String) -> Result<SettingsDocument> {
 /// Form görünümü için dosyadaki değerler.
 #[tauri::command]
 fn settings_values(content: String) -> Result<Value> {
-    crate::form::values(&content).map_err(text)
+    pist::form::values(&content).map_err(text)
 }
 
 /// Formdaki değerleri dosya metnine işler (yorumlar korunur).
 #[tauri::command]
 fn settings_apply(content: String, values: Value) -> Result<String> {
-    crate::form::apply(&content, &values).map_err(text)
+    pist::form::apply(&content, &values).map_err(text)
 }
 
 // Keep the temporary settings copy private and never overwrite another file
@@ -427,7 +427,7 @@ pub fn run() -> io::Result<()> {
         ])
         .build(tauri::generate_context!())
         .map_err(io::Error::other)?;
-    crate::background_update();
+    pist::background_update();
     // `pist start/stop/status` ve `pist mcp` açık pencereye buradan ulaşır.
     if let Err(e) = control::serve(runner.clone()) {
         eprintln!("pist: yerel kontrol açılamadı: {e}");
