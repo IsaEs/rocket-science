@@ -255,7 +255,7 @@ fn main() {
         let reviewed=if verified {format!(r#","lastReviewedCommit":"{source}""#)}else{String::new()};
         let result=if dispatched {format!(r#","result":{{"user":{{"slug":"{actor}"}},"status":"APPROVED"{reviewed}}}"#)} else { String::new() };
         let build=if std::path::Path::new("pr-approve-build-failed").exists(){"fail"}else{"pass"};
-        let message=if final_read_failed {"Final PR read failed: HTTP 503; no approval sent"}else{"fixture"};
+        let message=if final_read_failed {"Final PR read failed: HTTP 503; no approval sent"}else if std::path::Path::new("pr-approve-blocked").exists() {"Configured reviewer is not authenticated Bitbucket token owner; no approval sent"}else{"fixture"};
         println!(r#"{{"exact_contract":1,"project":"{project}","repo":"{repo}","pr":{pr},"user_slug":"{actor}","source_commit":"{source}","target_commit":"{target}","from":"{from}","to":"{to}","mode":"{mode}","validation":{{"already_approved":{already},"checks":[{{"name":"builds","status":"{build}","detail":"fixture"}}]}},"eligible":{eligible},"approved":{},"dispatched":{dispatched},"dry_run":{dry},"revision_verified":{verified},"message":"{message}"{result}}}"#,already||dispatched);
         return;
     }

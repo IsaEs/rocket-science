@@ -3547,7 +3547,7 @@ async function showPr(panel: HTMLElement, p: PrItem, refreshList: () => Promise<
   if (panel.dataset.prRequest !== request) return;
   const diffBox = h("div", { class: "prdiff" }, h("p", { class: "muted", textContent: "Diff yükleniyor…" }));
   const draftBox = h("div");
-  const note = h("div");
+  const note = h("div", { ariaLive: "polite" });
   const story = h("a", { href: "#", textContent: "Story kontrolünde aç" });
   story.addEventListener("click", (e) => {
     e.preventDefault();
@@ -3560,23 +3560,43 @@ async function showPr(panel: HTMLElement, p: PrItem, refreshList: () => Promise<
   approve.hidden = !d.can_approve;
   approve.addEventListener("click", async () => {
     approve.disabled = true;
+    note.textContent = "Onay önkontrolü yapılıyor…";
+    const current = () => activeScreen === "prs" && panel.isConnected && panel.dataset.prRequest === request;
     try {
       const preview = await api<{
         identity:{project:string;repo:string;pr:number;actor:string;from:string;to:string;source:string;target:string};
         validation:{checks?:{name:string;status:string;detail:string}[]};
-        eligible:boolean;already_approved:boolean;revision_verified:boolean;expected:string
+        eligible:boolean;already_approved:boolean;revision_verified:boolean;expected:string;message?:string
       }>(`${base}/approve-preview`);
-      if (panel.dataset.prRequest !== request) return;
-      if (!preview.eligible) throw new Error("PR kimliği veya manuel onay koşulları doğrulanamadı");
+      if (!current()) return;
+      if (!preview.eligible) {
+        // Build/merge warnings are advisory for manual review; the exact
+        // backend identity/reviewer rejection—not a generic message—is useful.
+        const failed=(preview.validation.checks??[]).filter(c=>c.status==="fail"&&c.name!=="builds"&&c.name!=="merge").map(c=>c.detail);
+        const reason=failed.filter(v=>typeof v==="string"&&v.trim().length>0);
+        showError(note, new Error("Onay gönderilmedi. "+(reason.length?[...new Set(reason)].join(" · "):
+          (preview.message?preview.message+" · ":"")+"Radar bağlantısını ve Ayarlar’daki Bitbucket kullanıcı adını kontrol edip PR'ı yenileyin.")));
+        return;
+      }
       if (preview.already_approved) { note.textContent="Bitbucket onayı gözlemlendi; yeni onay gönderilmedi."; return; }
       const i = preview.identity;
       const checks=(preview.validation.checks??[]).map(c=>`${c.name}: ${c.status} · ${c.detail}`).join("\n");
-      if (!confirm(`Bitbucket manuel onay (merge yok)\n${i.project}/${i.repo} #${i.pr} · ${i.actor}\n${i.from}: ${i.source}\n${i.to}: ${i.target}\n${checks}\nBu kesin revizyonu onaylıyor musun?`)) return;
+      if (!confirm(`Bitbucket manuel onay (merge yok)\n${i.project}/${i.repo} #${i.pr} · ${i.actor}\n${i.from}: ${i.source}\n${i.to}: ${i.target}\n${checks}\nBu kesin revizyonu onaylıyor musun?`)) {
+        note.textContent = "Onay iptal edildi; Bitbucket'a gönderilmedi.";
+        return;
+      }
+      if (!current()) return;
       const result=await api<{approved:boolean;dispatched?:boolean;revision_verified?:boolean;message?:string}>(`${base}/approve`, { method: "POST", headers:{"content-type":"application/json"},body:JSON.stringify({expected:preview.expected,confirmed:true}) });
-      note.textContent=result.dispatched===true ? (result.revision_verified?"Onay gönderildi":"Onay gönderimi doğrulandı; revizyon kanıtı eksik") : result.message??"Yeni onay gönderilmedi";
-      await refreshList();
+      if (!current()) return;
+      if (result.dispatched===true) {
+        note.textContent=result.revision_verified?"Onay gönderildi":"Onay gönderimi doğrulandı; revizyon kanıtı eksik";
+        await refreshList();
+      } else {
+        // Keep the rejection/observation visible; a refresh previously erased it.
+        note.textContent=result.message??"Yeni onay gönderilmedi";
+      }
     } catch (error) {
-      showError(note, error);
+      if (current()) showError(note, error);
     } finally { approve.disabled = false; }
   });
   panel.replaceChildren(
@@ -3585,14 +3605,16 @@ async function showPr(panel: HTMLElement, p: PrItem, refreshList: () => Promise<
       h("div", { class: "meta" }, h("span", { textContent: `${p.repo} #${p.id}` }), h("span", { class: "mono", textContent: `${p.from} → ${p.to}` }), (d.item.issue ?? p.issue) ? h("span", { textContent: `Story ${d.item.issue ?? p.issue}` }) : null, p.url ? h("a", { href: p.url, target: "_blank", rel: "noreferrer", textContent: "Bitbucket'ta aç" }) : null),
       h("div", { class: "bar checks-row" }, buildPill(d.builds), sonarPill(d.sonar), d.config_files.length ? pill("Kural: config değişikliği", "indeterminate") : pill("Kurallar: tamam", "done"), approvalPill(d.item)),
       reviewSummary({ ...d.item, group: p.group }),
+      d.can_approve && h("section", { class: "pr-reviewers", ariaLabel: "Manuel PR onayı" },
+        h("div", { class: "pr-reviewers-header" }, h("h3", { textContent: "Manuel onay" }), approve),
+        h("p", { class: "muted small", textContent: "Yorum veya review taslağı gerekmez. Yalnız Bitbucket onayı verir; merge yapmaz." }),
+        note),
       d.config_files.length > 0 && h("p", { class: "warn" }, `Config dosyası değişti (${d.config_files.join(", ")}); ortam config'lerini kontrol edin. `, (d.item.issue ?? p.issue) ? story : null),
       d.description && h("details", {}, h("summary", { textContent: "Açıklama" }), h("div", { class: "desc", textContent: d.description })),
       h("h3", { textContent: `Değişen dosyalar (${d.files.length})` }),
       diffBox,
       h("h3", { textContent: "Review taslağı" }),
       draftBox,
-      h("div", { class: "bar" }, h("span", { class: "grow" }), approve),
-      note,
     ]),
   );
   void loadDiff(base, diffBox);
