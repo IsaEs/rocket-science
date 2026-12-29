@@ -308,6 +308,7 @@ cargo run -- daemon --config ted.toml --cwd /path/to/radar-settings
 cargo run -- update --check
 cargo run -- issues --config ted.toml --cwd /path/to/radar-settings
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings prepare --date 2026-12-15
+cargo run -- worklog --config ted.toml inventory --date 2026-12-15
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings preview --date 2026-12-15
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings send --date 2026-12-15 --expected <preview.expected> --yes
 # Automatic PR approval by [[pr_gate.rules]] (needs radar with `bb approve`):
@@ -520,3 +521,5 @@ Saklanan geçmiş Analyzer raporlarının ortam adı tek başına sorgu anındak
 stream/endpoint kapsamını kanıtlamadığı için bu dilimde rapor okuma
 dahi yoktur. Düzenleme, silme, çalışma dizini/session ve diğer P0
 mutasyonları kapsam dışındadır.
+
+Yerel Worklog makbuz tanısı: `ted worklog inventory --date YYYY-MM-DD`, MCP `ted_worklog_inventory` ve auth HTTP `GET /api/worklog/{date}/inventory`. Uzak doğrulama/gönderim/onay yok; [sınırlar](docs/WORKLOG-INVENTORY.md).

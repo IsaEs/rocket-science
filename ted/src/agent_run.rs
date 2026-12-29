@@ -109,7 +109,7 @@ pub(crate) fn origin_hints(repos: &std::collections::BTreeMap<String, AgentRepo>
                 "ayarda doğrulanmış (agent.repos.origin_url)",
             ))
         } else if let Some(path) = repo.path.as_deref() {
-            let mut git = std::process::Command::new("git");
+            let mut git = crate::background_process::tool_command("git");
             git.arg("-C")
                 .arg(path)
                 .args(["remote", "get-url", "origin"]);
@@ -233,7 +233,7 @@ impl AiConfig {
             "messages": [{"role": "user", "content": "ping"}]
         })
         .to_string();
-        let mut child = tokio::process::Command::new("curl")
+        let mut child = crate::background_process::async_command("curl")
             .args([
                 "-sS",
                 "-m",

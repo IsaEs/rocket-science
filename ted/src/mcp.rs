@@ -152,6 +152,9 @@ fn tools() -> Vec<Value> {
     entries.extend(crate::mcp_monitoring::tools());
     entries.extend(crate::mcp_log_inspection::tools());
     entries.push(crate::agent_inventory::tool());
+    entries.push(json!({"name":"ted_worklog_inventory","description":"Read saved local worklog receipt classifications for an exact date; no remote calls, writes, approvals, retry permission, or raw diagnostics.",
+        "inputSchema":{"type":"object","properties":{"date":string()},"required":["date"],"additionalProperties":false},
+        "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
     entries.extend(workspace_tools());
     entries.extend(project_tools());
     entries.extend(crate::mcp_workflow::tools());
@@ -685,6 +688,20 @@ async fn handle_with_cache(
                 if crate::mcp_monitoring::handles(name) {
                     return crate::mcp_monitoring::call(name, args, config, cwd, state_dir).await;
                 }
+                if name == "ted_worklog_inventory" {
+                    if !args.is_object() {
+                        bail!("arguments must be an object");
+                    }
+                    let request: crate::worklog::InventoryRequest = serde_json::from_value(args)
+                        .map_err(|_| {
+                            anyhow::anyhow!("Invalid worklog inventory arguments (date required)")
+                        })?;
+                    let store = crate::worklog::Store::new(state_dir);
+                    return Ok(serde_json::to_value(crate::worklog::inventory(
+                        &store,
+                        &request.date,
+                    )?)?);
+                }
                 if name == "ted_agent_inventory" {
                     if !args.is_object() {
                         bail!("arguments must be an object");
@@ -1069,7 +1086,7 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 106);
+        assert_eq!(names.len(), 107);
         assert!(names.iter().any(|n| n == "ted_workspace_package_set"));
         assert!(names.iter().any(|n| n == "ted_workspace_package_review"));
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());

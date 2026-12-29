@@ -270,6 +270,7 @@ Okuma ve görev hazırlığı (Radar'a bağlanabilir):
   ted analyze --config ted.toml --query errors --env test --days 1
   ted compare --config ted.toml overview
   ted releases --config ted.toml check --json
+  ted worklog --config ted.toml inventory --date 2026-01-01
   ted radar --config ted.toml jira-issue PROJ-123
   ted triage --config ted.toml prepare
   ted release-notes --config ted.toml prepare PROJ/app:v1..v2

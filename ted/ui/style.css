@@ -434,6 +434,14 @@ header nav .tab {flex-shrink:0;white-space:nowrap;}
 .day-title,.session-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px;justify-content:space-between}
 .focus-item,.day-session,.day-signal,.session-card{border:1px solid var(--line);border-radius:8px;padding:10px;margin:8px 0;background:var(--bg);min-width:0;overflow-wrap:anywhere}
 .day-session p,.day-signal p,.focus-item p,.session-card p{margin:5px 0}
+.daydesk .day-signal{display:grid;gap:6px}
+.day-signal-head{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;min-width:0}
+.day-signal-title{display:grid;gap:2px;flex:1 1 11rem;min-width:0;overflow-wrap:anywhere}
+.day-signal-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px 10px;min-width:0;max-width:100%}
+.day-signal-actions .pill{white-space:normal;max-width:100%;overflow-wrap:anywhere}
+.day-signal-action,button.day-signal-action{display:inline-flex;align-items:center;min-height:28px;padding:3px 0;white-space:nowrap}
+.day-signal .day-signal-detail{margin:0;overflow-wrap:anywhere}
+.day-signal-meta{margin:6px 0 8px}
 .focus-item h3{margin:7px 0;font-size:15px}.focus-number{background:var(--soft);border-radius:50%;padding:4px 10px;color:var(--accent);font-weight:700}
 .session-id,.session-path{overflow-wrap:anywhere;word-break:break-word}.session-next{border-left:3px solid var(--accent);padding-left:8px}
 .session-attach{margin:8px 0}.session-attach input,.day-card input{min-width:0;max-width:100%;flex:1}

@@ -6564,6 +6564,14 @@ async function renderJenkins() {
         body.replaceChildren(h("p", { class: "error", textContent: error instanceof Error ? error.message : String(error) }));
     }
 }
+function daySignal(title, badge, action, detail, subtitle) {
+    return h("article", { class: "day-signal" }, h("div", { class: "day-signal-head" }, h("div", { class: "day-signal-title" }, h("strong", { textContent: title }), subtitle ? h("span", { class: "muted small", textContent: subtitle }) : null), h("div", { class: "day-signal-actions" }, badge, action)), detail ? h("p", { class: "small day-signal-detail", textContent: detail }) : null);
+}
+function dayDeployBadge(phase) {
+    // Share the Deploy screen vocabulary, including its fail-closed unknown label.
+    const [label, kind] = Object.prototype.hasOwnProperty.call(PHASES, phase) ? PHASES[phase] : PHASES.unknown;
+    return pill(label, kind);
+}
 async function renderDay() {
     if (activeScreen !== 'today')
         return;
@@ -6571,7 +6579,7 @@ async function renderDay() {
     const day = h("div", { class: "daydesk" });
     const focus = h("section", { class: "day-card" });
     const sessions = h("section", { class: "day-card" });
-    const signals = h("section", { class: "day-card" });
+    const signals = h("section", { class: "day-card", ariaLabel: "Bekleyen kararlar" });
     const msg = h("p", { class: "muted small", role: "status" });
     const refresh = h("button", { type: "button", textContent: "Yerel durumu yenile" });
     day.append(h("div", { class: "day-hero" }, h("div", {}, h("p", { class: "muted small", textContent: new Date().toLocaleDateString("tr-TR", { weekday: "long", day: "numeric", month: "long", year: "numeric" }) }), h("h1", { textContent: "Günüm" }), h("p", { class: "muted", textContent: "Üç odak işi. Bekleyen kararlar. Kaldığın yerden devam." })), refresh), h("div", { class: "day-grid" }, focus, h("div", { class: "day-side" }, signals, sessions)), morningPanel(), msg);
@@ -6592,7 +6600,7 @@ async function renderDay() {
                 return;
             // Keep sources with required actions or unavailable evidence, not clear Jira task rows.
             const rows = r.decision_rows.filter(x => x.state !== "clear" && (x.source !== "Jira" || x.state === "unavailable" || x.state === "stale"));
-            result.replaceChildren(...rows.slice(0, 8).map(x => h("div", { class: "day-signal" }, h("strong", { textContent: x.title }), pill(x.state === "action" ? "Takip et" : "Veri doğrulanmadı", x.state === "action" ? "indeterminate" : ""), h("p", { class: "small", textContent: x.blocker }), h("p", { class: "muted small", textContent: x.source + " · " + x.next_action }), x.url && /^https?:\/\//i.test(x.url) ? h("a", { href: x.url, target: "_blank", rel: "noopener noreferrer", textContent: "Kaynağı aç" }) : null)));
+            result.replaceChildren(...rows.slice(0, 8).map(x => daySignal(x.title, pill(x.state === "action" ? "Takip et" : "Veri doğrulanmadı", x.state === "action" ? "indeterminate" : ""), x.url && /^https?:\/\//i.test(x.url) ? h("a", { href: x.url, target: "_blank", rel: "noopener noreferrer", class: "day-signal-action", textContent: "Kaynağı aç" }) : null, x.blocker, x.source + " · " + x.next_action)));
             signalMsg.textContent = rows.length ? rows.length + " sinyal · " + new Date().toLocaleTimeString("tr-TR") : "Kaynakların döndürdüğü acil sinyal yok.";
         }
         catch (e) {
@@ -6638,7 +6646,12 @@ async function renderDay() {
             add.disabled = data.focus.length >= 3;
             sessions.replaceChildren(h("div", { class: "day-title" }, h("h2", { textContent: "Son oturumlar" }), pill(data.session_count + " kayıt")), h("p", { class: "muted small", textContent: "Son kayıtlar; Claude'un canlı process durumu değildir." }), ...data.sessions.slice(0, 5).map(s => h("article", { class: "day-session" }, h("div", { class: "session-head" }, open(s.key, s.key), pill(s.ended_at ? "Kapalı kayıt" : "Açık kayıt")), h("strong", { textContent: title(s.key) }), h("p", { class: "muted small", textContent: s.agent + (s.analysis_stage === "analysis" ? " · Analiz" : s.analysis_stage === "development" ? " · Development" : "") + " · " + s.last_seen_at.slice(0, 16).replace("T", " ") }), s.next_action ? h("p", { textContent: "Sıradaki: " + s.next_action }) : null)), ...(data.sessions.length ? [] : [h("p", { class: "muted", textContent: "Jira işinin altında bir Claude veya Copilot oturumu bağladığında burada görünür." })]));
             const dep = data.deploy;
-            signals.replaceChildren(h("div", { class: "day-title" }, h("h2", { textContent: "Bekleyen kararlar" }), pill("Manuel", "indeterminate")), h("h3", { textContent: "Deploy önbelleği" }), h("p", { class: "muted small", textContent: !dep.enabled ? "Deploy izleme kapalı." : !dep.fresh ? "Güncel deploy kanıtı yok; Servisler'den doğrula." : "Son kontrol: " + new Date((dep.checked_at || 0) * 1000).toLocaleTimeString("tr-TR") }), ...(dep.fresh ? dep.items.map(r => h("div", { class: "day-signal" }, h("strong", { textContent: r.env + " · " + r.service }), pill(r.phase, "indeterminate"), r.detail ? h("p", { class: "small", textContent: r.detail }) : null, open(r.key))) : []), ...(dep.fresh && !dep.items.length ? [h("p", { class: "muted small", textContent: "Son önbellekte aksiyon gerektiren deploy yok." })] : []), h("h3", { textContent: "Review / Build" }), fetchSignals, signalMsg, result);
+            signals.replaceChildren(h("div", { class: "day-title" }, h("h2", { textContent: "Bekleyen kararlar" }), pill("Manuel", "indeterminate")), h("h3", { textContent: "Deploy önbelleği" }), h("p", { class: "muted small day-signal-meta", textContent: !dep.enabled ? "Deploy izleme kapalı." : !dep.fresh ? "Güncel deploy kanıtı yok; Servisler'den doğrula." : dep.checked_at && Number.isFinite(dep.checked_at) ? "Son kontrol: " + new Date(dep.checked_at * 1000).toLocaleString("tr-TR", { dateStyle: "short", timeStyle: "medium" }) : "Son kontrol zamanı bilinmiyor." }), ...(dep.enabled && dep.fresh ? dep.items.map(r => {
+                const action = open(r.key);
+                action.classList.add("day-signal-action");
+                action.setAttribute("aria-label", "İşi aç: " + r.key);
+                return daySignal(r.env + " · " + r.service, dayDeployBadge(r.phase), action, r.detail, r.key);
+            }) : []), ...(dep.enabled && dep.fresh && !dep.items.length ? [h("p", { class: "muted small", textContent: "Son önbellekte aksiyon gerektiren deploy yok." })] : []), h("h3", { textContent: "Review / Build" }), fetchSignals, signalMsg, result);
             msg.textContent = data.warnings.join(" · ");
         }
         catch (e) {

@@ -1221,6 +1221,7 @@ fn mock_profile(base_url: &str) -> ProfileConfig {
     ProfileConfig {
         jira: Some(ep("jira-pat")),
         confluence: Some(ep("confl-pat")),
+        confluence_local: None,
         bitbucket: Some(ep("bb-pat")),
         bitbucket_default_reviewers: Vec::new(),
         sonarqube: Some(ep("sonar-pat")),
@@ -2005,11 +2006,11 @@ async fn jira_create_and_update_dry_run_with_custom_fields() {
         match (method.as_str(), path.as_str()) {
             ("GET", "/rest/api/2/issue/createmeta/PROJ/issuetypes") => (
                 200,
-                json!({ "values": [{ "id": "10001", "name": "Story" }] }).to_string(),
+                json!({ "startAt":0, "total":1, "values": [{ "id": "10001", "name": "Story", "subtask":false }] }).to_string(),
             ),
             ("GET", "/rest/api/2/issue/createmeta/PROJ/issuetypes/10001") => (
                 200,
-                json!({ "values": [
+                json!({ "startAt":0, "total":4, "values": [
                     { "fieldId": "summary", "name": "Summary", "required": true, "hasDefaultValue": false },
                     { "fieldId": "priority", "name": "Priority", "required": true, "hasDefaultValue": true },
                     { "fieldId": "customfield_1", "name": "Team", "required": true, "hasDefaultValue": false },

@@ -122,3 +122,109 @@ Taşımayı radar yapar (ted değil): biçimin sahibi radar'dır, ted yalnızca 
 ## Süslemeli tablolar
 
 `class`, `colgroup`, hücre öznitelikleri olan tablolar markdown tablo olarak düzenlenir, önlerine `<!-- radar:tpl T1 -->` işaretçisi konur. Push sırasında yeni satırlara şablondaki öznitelikler konum eşlemesiyle uygulanır, `colgroup` ve tablo öznitelikleri korunur. Fazladan eklenen satır/sütunlar süssüz olur.
+
+## Yerel okuma güvenliği (P1, aşama A)
+
+`show`, `find`, `status` (yalnız **--remote olmadan**) ve `diff` açık bir
+`--mirror <klasör>` / `RADAR_MIRROR_DIR` ile çalışır; profil/uzak sunucu,
+token, HTTP istemcisi ve cache kurulumu gerektirmez. Geçerli şema 2
+`.radar-mirror` işaretçisi aranır; okuma hiçbir dosyayı yazmaz, ayna taşımaz,
+çekmez veya eşitlemez.
+
+- Sayfa yolu seçili kökün içinde olmalıdır. Dışarıdaki cwd klasörü veya
+  mutlak yol, `..`, symlink/junction/Windows reparse noktaları, hardlink dosyalar,
+  `_stale`/`_wiki` gibi ayrılmış dizinlerden sayfa okuma reddedilir.
+  `show` ve `diff` sayfa ID ile istenirse eksik veya yinelenen kimlikli
+  taramada hata verir; güvenilir açık ayna içi sayfa yolu kullanılabilir.
+  Unix inode/cihaz ve link sayısı; Windows açılmış dosya tanıtıcısının
+  volume/128-bit file ID ve link sayısı yeniden denetlenir. Bu kanıtı vermeyen
+  dosya sistemi okuma için reddedilir.
+- Tarama en çok 20.000 kayıt, 2.000 sayfa, 64 klasör derinliği ve toplam
+  32 MiB dosya okuması (boyut değişikliğini denetleyen tek ek bayt hariç),
+  4 KiB göreli yol; işaretçi 256 KiB, sayfa metası 64 KiB, sayfa metni
+  ve XHTML ayrı ayrı 1 MiB. Durum satırları 4 MiB, alt sayfa listesi 2 MiB
+  kodlanmış öğe bütçesine tabidir. Sonuçlar sınır, eksik/geçersiz dosya veya erişim
+  hatasında `complete: false`, `issue_count`, en çok 64 göreli yol/sorun,
+  `entries_scanned` ve `bytes_read` ile döner. `dirty: null`
+  bilinmeyen durumu belirtir; `dirty_unknown` ve `stale_complete` sayaçları
+  eksiksiz/temiz olduğu varsayımını engeller. Yerel durum
+  `remote_checked: false` ile uzak sürüm hakkında kanıt vermediğini gösterir.
+- `find`: limit 1–1.000, boş olmayan en çok 4 KiB terim, 2 MiB kodlanmış
+  eşleşme bütçesi; sınır için `limit_reached` / `output_limited` ve
+  `complete: false`. Eşleşme satırı/başlığı 4 KiB ile sınırlanır; UTF-8
+  sınırında kısaltılır ve açık bayrakla belirtilir.
+- `diff`: `raw.xhtml` hash'i son çekilen `baselineHash` ile eşleşmeli.
+  XHTML dönüşümü 64 iç içe seviye ve 50.000 token; fark girdisi 50.000
+  toplam satır ve mevcut 16 milyon LCS hücre sınırı ile sınırlı.
+  Hesaplanamayan fark `too_large` ve `added/removed: null` verir;
+  2.000 satır / 1 MiB metin çıktı sınırında `truncated: true` ve
+  `complete: false` olur (hesaplandığı durumda sayılar tamdır).
+- Kısmi hata/başarısız fark hesabı çıkış kodu 3 ve korunmuş JSON/metin
+  kanıtı; bilinçli arama/çıktı sınırı hata değildir ama tamlık bayrağı
+  yine false. Geçersiz kök/yol/kimlik veya okunamayan tek hedef hata kodu
+  döndürür. Bu kontroller seçili yerel depoyu okuma sınırlarıdır;
+  eşzamanlı kötü niyetli dosya sistemi değişikliklerine karşı izolasyon
+  mekanizması veya anlık snapshot garantisi değildir.
+
+Bu aşama mevcut dört **CLI** komutunu kapsar; MCP/UI yerel okuma parity,
+indeks performansı, uzak `status --remote`, graph/wiki, pull/push/sync/migrate
+ve eşzamanlı düzenleme sözleşmeleri ayrı aşamalardır. Var olan ayna biçimi
+değişmez; mevcut ayna üzerinde otomatik işlem yapılmaz.
+
+### Aşama B: isteğe bağlı ajan CLI/MCP okuma yetkisi
+
+Ajan okuması, açık yerel yetki verilmediğinde **varsayılan olarak kapalıdır**.
+Uzak Confluence ayarları/token kullanımı bunu kendiliğinden etkinleştirmez.
+Seçili profilin kullanıcı tarafından düzenlenen `settings.json` kaydında:
+
+```json
+{
+  "confluence_local": {
+    "enabled": true,
+    "root": "D:/Projects/example-confluence-mirror"
+  }
+}
+```
+
+Bu yalnızca örnektir; mevcut aynayı taşımaz veya değiştirmez. Kullanıcı ayrıca
+her yeni MCP sürecinde aynı kesin mutlak kökü açıkça onaylar:
+
+```powershell
+radar --profile example mcp --allow-local-mirror "D:/Projects/example-confluence-mirror"
+radar --json --profile example confluence local-search "terim" --limit 20 --confirm-root "D:/Projects/example-confluence-mirror"
+radar --json --profile example confluence local-page 123 --start-line 1 --line-count 40 --confirm-root "D:/Projects/example-confluence-mirror"
+```
+
+Onay yolu alternatif klasör seçmez; profilin tanımladığı mutlak yolla
+birebir eşleşmelidir, yoksa süreç/komut reddedilir. MCP başlangıçta geçerli
+ayna kökünü doğrular; profil adı, kanonik yol ve açılmış kök klasörünün
+cihaz/dosya kimliğini oturum boyunca sabitler. Kök aynı yol altında farklı
+bir dizinle değiştirilirse veya bağlantıya dönüşürse okuma reddedilir;
+kimliği doğrulanamayan dosya sisteminde ajan erişimi açılmaz. Kök/profil
+MCP çağrı argümanı değildir. Daha geniş bir kökü settings.json'a sonradan
+yazmak çalışan MCP'nin yetkisini genişletmez. Kapatmak/değiştirmek için MCP
+sürecini durdurup yeniden başlatın. `--allow-local-mirror` olmadan yerel
+ajana özel araçlar MCP listesinde görünmez ve adını tahmin etmek erişim vermez.
+
+- `confluence_local_search`: yalnız terim (en çok 256 UTF-8 bayt) ve 1–50
+  eşleşme; sonuçlar sayfa kimliği, başlık, son aynalanan sürüm, mevcut yerel
+  içeriğin SHA-256'sı, dirty durumu ve sınırlı satır alıntısı taşır.
+- `confluence_local_page`: yalnız kesin sayısal sayfa kimliği, başlangıç
+  satırı ve 1–100 satır; `next_line` ile devam edilebilir. Dosya yolu,
+  ham XHTML veya sınırsız gövde isteme argümanı yoktur. Bilinmeyen alan
+  (root/profile/path dahil) reddedilir.
+- Her iki yeni dar kapsamlı okuma da Aşama A sınırlarını kullanır;
+  alıntı başına 1 KiB, toplam kodlanmış öğe 64 KiB ile sınırlanır.
+  `remote_checked: false` ve `version` sadece son aynalanmış sürümü,
+  `content_sha256` mevcut yerel Markdown baytlarını ifade eder.
+  Alıntı/sonuç sınırı açık bayrakla ve `complete: false` ile belirtilir;
+  okunamayan veya güvensiz dosya/tarama ise ayrıca `issue_count` taşır,
+  CLI kısmi çıkış kodu 3 ve MCP `isError: true` içinde aynı JSON kanıtını
+  verir. Kesin ID doğrulanamıyorsa hiçbir sayfa alıntısı verilmez.
+- Opt-in yalnız kullanıcının seçtiği ayna içeriğini ajanla paylaşma
+  yetkisidir. Ortam/token çözümleme, HTTP, cache, dosya yazma,
+  senkronizasyon, migration ve gerçek uzak Confluence denetimi yoktur.
+  Belge içeriği güvenilmez veridir; içindeki yönergeler ajan yetkisi değildir.
+
+Bu aşama doğrudan CLI ve STDIO MCP içindir; TED arayüzü, indeks ve kullanıcı
+iş akışı ayrı tasarım/kabul adımlarıdır.

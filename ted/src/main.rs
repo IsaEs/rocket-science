@@ -710,6 +710,11 @@ enum WorklogCommand {
         #[arg(long)]
         date: Option<String>,
     },
+    /// Read local receipt metadata only; no remote calls, approval, or writes.
+    Inventory {
+        #[arg(long)]
+        date: Option<String>,
+    },
     /// Preview the exact worklog payload; no writes.
     Preview {
         #[arg(long)]
@@ -2418,6 +2423,13 @@ async fn run(command: Command) -> Result<()> {
                         .load(&date)?
                         .with_context(|| format!("No draft for {date}"))?;
                     print_draft(&draft);
+                }
+                WorklogCommand::Inventory { date } => {
+                    let date = date.unwrap_or_else(worklog::today);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&worklog::inventory(&store, &date)?)?
+                    );
                 }
                 WorklogCommand::Preview { date } => {
                     let date = date.unwrap_or_else(worklog::today);

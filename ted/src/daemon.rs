@@ -615,6 +615,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/work/{key}/packages/{id}", post(set_work_package))
         .route("/work/{key}/notes", post(add_work_note))
         .route("/worklog/{date}", get(get_draft).put(save_draft))
+        .route("/worklog/{date}/inventory", get(worklog_inventory))
         .route("/worklog/{date}/logged", get(logged_worklogs))
         .route("/worklog/{date}/prepare", post(prepare_draft))
         .route("/worklog/{date}/preview", get(preview_worklog))
@@ -2210,6 +2211,16 @@ async fn get_draft(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) 
     match app.store.load(&date) {
         Ok(Some(draft)) => worklog_view(draft),
         Ok(None) => error(StatusCode::NOT_FOUND, "No draft for this day"),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn worklog_inventory(
+    State(app): State<Arc<App>>,
+    UrlPath(date): UrlPath<String>,
+) -> Response {
+    match blocking(&app, move |app| worklog::inventory(&app.store, &date)).await {
+        Ok(view) => Json(view).into_response(),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     }
 }

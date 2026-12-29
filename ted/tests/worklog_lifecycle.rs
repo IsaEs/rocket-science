@@ -1,8 +1,9 @@
 //! Actual daemon/CLI on the same local state dir; no company endpoints.
 use serde_json::{Value, json};
 use std::{
+    io::Write,
     path::PathBuf,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     time::Duration,
 };
 use ted::{
@@ -116,12 +117,48 @@ impl Fixture {
             .arg(&self.config)
             .arg("--cwd")
             .arg(&self.root)
+            .env("TED_TOOLS_LOG_DIR", self.root.join("error-logs"))
             .args(args)
             .args(["--date", DATE]);
         cmd
     }
     fn cli(&self, args: &[&str]) -> Output {
         self.cli_command(args).output().unwrap()
+    }
+    fn rpc(&self, method: &str, params: Value) -> Value {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ted"))
+            .arg("mcp")
+            .arg("--config")
+            .arg(&self.config)
+            .arg("--cwd")
+            .arg(&self.root)
+            .env("TED_TOOLS_LOG_DIR", self.root.join("error-logs"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            json!({
+                "jsonrpc":"2.0","id":1,"method":method,"params":params
+            })
+        )
+        .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["result"].clone()
+    }
+    fn mcp_inventory(&self, args: Value) -> Value {
+        self.rpc(
+            "tools/call",
+            json!({"name":"ted_worklog_inventory","arguments":args}),
+        )
     }
     fn attempts(&self) -> usize {
         std::fs::read_to_string(self.root.join("worklog-attempts"))
@@ -631,4 +668,232 @@ async fn worklog_confirmed_post_local_persistence_failure_retries_only_local_fil
         assert_eq!(f.attempts(), 1);
         f.close().await;
     }
+}
+
+/// Construct receipts with the exact same typed serialization and digest as
+/// production, not a loose JSON hash. All identities and diagnostics are fake.
+fn inventory_entry(
+    key: &str,
+    backend: &str,
+    status: &str,
+    outcome: &str,
+    id: Value,
+    blocker: Value,
+) -> Value {
+    let payload: ted::worklog::Payload = serde_json::from_value(json!({
+        "backend":backend, "context":{"profile":"SECRET_PROFILE","site":"https://SECRET_USER:SECRET_PASSWORD@example.invalid","actor":"SECRET_ACTOR"},
+        "issue":key,"date":DATE,"start":"2026-12-15T09:00:00.000+0300","utc_offset":"+0300",
+        "minutes":30,"comment":"SECRET_COMMENT","attributes":[["SECRET_ATTR","SECRET_VALUE"]],"marker":"SECRET_MARKER"
+    })).unwrap();
+    use sha2::{Digest, Sha256};
+    let token = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&payload).unwrap())
+    );
+    json!({"key":key,"minutes":30,"status":status,"comment":"SECRET_COMMENT","summary":"SECRET_SUMMARY",
+        "error":"SECRET_ERROR","note":"SECRET_NOTE","receipt":{"payload":payload,"token":token,
+        "outcome":outcome,"id":id,"blocked_reason":blocker}})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_inventory_actual_cli_mcp_http_redacts_and_never_dispatches() {
+    let f = Fixture::new("jira").await;
+    let path = f.state.join("worklog").join(format!("{DATE}.json"));
+    let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    raw["entries"] = json!([
+        inventory_entry("DEMO-1","jira","uncertain","SECRET_OUTCOME",json!("SECRET_ID"),json!("SECRET_BLOCKER")),
+        inventory_entry("DEMO-2","tempo","blocked","blocked",Value::Null,json!("ambiguous_search")),
+        inventory_entry("DEMO-3","jira","sent","confirmed",json!("42"),Value::Null),
+        inventory_entry("DEMO-4","jira","failed","not_dispatched",Value::Null,Value::Null),
+        inventory_entry("DEMO-5","SECRET_BACKEND","uncertain","confirmed",json!("00042"),Value::Null),
+        {"key":"DEMO-6","minutes":30,"status":"failed","error":"SECRET_LEGACY"},
+        {"key":"DEMO-7","minutes":30,"status":"sent","comment":"SECRET_LEGACY"}
+    ]);
+    let before = serde_json::to_vec_pretty(&raw).unwrap();
+    std::fs::write(&path, &before).unwrap();
+    // A claim elsewhere must not prevent inventory; no new lock is acquired.
+    let claim = Store::new(&f.state).claim(DATE).unwrap();
+    let (status, http) = f.http("GET", "/inventory", Value::Null).await;
+    assert!(status.contains("200"), "{status} {http}");
+    let cli = f.cli(&["inventory"]);
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&cli.stdout).unwrap(), http);
+    let mcp = f.mcp_inventory(json!({"date":DATE}));
+    assert_ne!(mcp["isError"], true);
+    assert_eq!(
+        serde_json::from_str::<Value>(mcp["content"][0]["text"].as_str().unwrap()).unwrap(),
+        http
+    );
+    let listing = f.rpc("tools/list", json!({}));
+    let tool = listing["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "ted_worklog_inventory")
+        .unwrap();
+    assert_eq!(
+        tool["annotations"],
+        json!({"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false})
+    );
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    let contract: Value =
+        serde_json::from_str(include_str!("../docs/contracts/worklog-inventory.json")).unwrap();
+    let op = &contract["operations"][0];
+    assert_eq!(tool["name"], op["mcp"]);
+    assert_eq!(tool["inputSchema"]["required"], op["mcp_required"]);
+    assert_eq!(op["effect"], "read");
+    assert_eq!(op["confirmation"], Value::Null);
+    assert!(!listing["tools"].as_array().unwrap().iter().any(|t| {
+        t["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("ted_worklog_") && name != "ted_worklog_inventory")
+    }));
+
+    assert_eq!(
+        http["evidence"],
+        "saved_local_only_not_remote_proof_or_retry_permission"
+    );
+    assert_eq!(http["full_day_blocked"], true);
+    let rows = http["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows[0]["receipt_outcome"], "unknown_legacy");
+    assert_eq!(rows[0]["blocked_reason"], "unknown_legacy");
+    assert_eq!(rows[0]["receipt_id"], Value::Null);
+    assert_eq!(rows[0]["next_action"], "verify_exact_jira_id_separately");
+    assert_eq!(
+        rows[1]["next_action"],
+        "verify_exact_tempo_marker_separately"
+    );
+    assert_eq!(rows[2]["receipt_id"], "42");
+    assert_eq!(rows[2]["next_action"], "recorded_sent_read_only");
+    assert_eq!(
+        rows[3]["next_action"],
+        "recorded_not_dispatched_review_only"
+    );
+    assert_eq!(rows[4]["receipt_backend"], "unknown_legacy");
+    assert_eq!(rows[4]["receipt_id"], Value::Null);
+    assert_eq!(rows[4]["next_action"], "blocked_no_usable_receipt");
+    assert_eq!(rows[5]["status"], "uncertain");
+    assert_eq!(rows[5]["next_action"], "blocked_no_usable_receipt");
+    assert_eq!(rows[6]["next_action"], "legacy_sent_unverified");
+    assert!(!http.to_string().contains("SECRET"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(f.attempts(), 0);
+    assert!(
+        !f.root.join("executed").exists(),
+        "inventory must not call Radar"
+    );
+    assert_eq!(
+        f.mcp_inventory(json!({"date":DATE,"confirmed":true}))["isError"],
+        true
+    );
+    assert_eq!(
+        f.mcp_inventory(json!({"date":"../unsafe"}))["isError"],
+        true
+    );
+    assert_eq!(f.mcp_inventory(json!([DATE]))["isError"], true);
+    for args in [
+        json!({"date":"SECRET_invalid_date"}),
+        json!({"SECRET_UNKNOWN":"value"}),
+        json!({"date":["SECRET_wrong_type"]}),
+    ] {
+        let result = f.mcp_inventory(args);
+        assert_eq!(result["isError"], true);
+        assert!(!result.to_string().contains("SECRET"));
+    }
+
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", f.port))
+        .await
+        .unwrap();
+    sock.write_all(format!("GET /api/worklog/{DATE}/inventory HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nConnection: close\r\n\r\n",f.port,f.port).as_bytes()).await.unwrap();
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), sock.read_to_end(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8(bytes)
+            .unwrap()
+            .starts_with("HTTP/1.1 401 ")
+    );
+    drop(claim);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_inventory_invalid_and_oversized_state_fail_closed() {
+    let f = Fixture::new("tempo").await;
+    let path = f.state.join("worklog").join(format!("{DATE}.json"));
+    let original: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let check = |message: &str| assert!(!message.contains("SECRET"));
+    let mut raw = original.clone();
+    raw["entries"] = json!([inventory_entry(
+        "DEMO-1",
+        "jira",
+        "uncertain",
+        "SECRET_outcome",
+        Value::Null,
+        Value::Null
+    )]);
+    raw["entries"][0]["receipt"]["token"] = json!("SECRET_INVALID");
+    std::fs::write(&path, raw.to_string()).unwrap();
+    let (status, view) = f.http("GET", "/inventory", Value::Null).await;
+    assert!(!status.contains("200"));
+    check(&view.to_string());
+    let cli = f.cli(&["inventory"]);
+    assert!(!cli.status.success());
+    check(&String::from_utf8_lossy(&cli.stderr));
+    let mcp = f.mcp_inventory(json!({"date":DATE}));
+    assert_eq!(mcp["isError"], true);
+    check(&mcp.to_string());
+    raw = original.clone();
+    raw["entries"] = Value::Array(
+        (1..=1001)
+            .map(|n| json!({"key":format!("DEMO-{n}"),"minutes":1,"status":"draft"}))
+            .collect(),
+    );
+    std::fs::write(&path, raw.to_string()).unwrap();
+    assert!(
+        !f.http("GET", "/inventory", Value::Null)
+            .await
+            .0
+            .contains("200")
+    );
+    let bytes = vec![b' '; 16 * 1024 * 1024 + 1];
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(
+        !f.http("GET", "/inventory", Value::Null)
+            .await
+            .0
+            .contains("200")
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(f.attempts(), 0);
+    assert!(
+        !f.root.join("executed").exists(),
+        "inventory must not call Radar"
+    );
+    // Preserve the original target after rejecting aliased state.
+    #[cfg(unix)]
+    {
+        let foreign = f.root.join("foreign.json");
+        std::fs::write(&foreign, original.to_string()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&foreign, &path).unwrap();
+        assert!(
+            !f.http("GET", "/inventory", Value::Null)
+                .await
+                .0
+                .contains("200")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&foreign).unwrap(),
+            original.to_string()
+        );
+    }
+    f.close().await;
 }
