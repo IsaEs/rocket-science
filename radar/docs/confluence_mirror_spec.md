@@ -423,3 +423,11 @@ ayrı kalır.
 mevcut #204 önizleme ve #222 salt-okunur kaynak/graf/wiki sözleşmelerine dayanır.
 Bu bir uygulama veya migration talimatı değildir; mevcut aynanın yazma yetkisi
 değişmez ve safe apply henüz kullanıma açık değildir.
+Capability inventory: `radar capabilities` advertises local mirror tools
+as `scope: local_mirror` and the conditional `confluence_mirror_sync_preview`
+as `scope: local_mirror_remote_preview`. Both require the explicit profile
+opt-in and pinned `--allow-local-mirror ABSOLUTE_ROOT`; only remote preview
+also requires separately confirmed `--allow-mirror-remote-preview
+CONFIRMED_ENDPOINT`. `remote_read` is true only for that preview; both scopes
+declare `local_write:false` and `remote_write:false`. Inventory does not
+enable any tool, load credentials, contact the endpoint or authorize writes.
