@@ -7,7 +7,10 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
@@ -35,12 +38,12 @@ fn ok(value: Value) -> Reply {
 struct Server {
     endpoint: String,
     requests: Arc<Mutex<Vec<String>>>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<AtomicBool>,
+    accepted: Arc<AtomicUsize>,
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Server {
     fn new(replies: Vec<Reply>, mutate: Option<PathBuf>) -> Self {
-        use std::sync::atomic::{AtomicBool, Ordering};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -48,13 +51,21 @@ impl Server {
         let seen = requests.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let connections = accepted.clone();
         let thread = thread::spawn(move || {
             while !stopped.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Accepted sockets may inherit nonblocking listener state
+                        // (notably BSD/Windows). A read timeout does not reset it.
+                        // Wait for the complete request rather than failing on a
+                        // transient WouldBlock before the client sends bytes.
+                        stream.set_nonblocking(false).unwrap();
                         stream
                             .set_read_timeout(Some(Duration::from_secs(3)))
                             .unwrap();
+                        connections.fetch_add(1, Ordering::Release);
                         let first = request_line(&mut stream);
                         let i = {
                             let mut s = seen.lock().unwrap();
@@ -87,6 +98,7 @@ impl Server {
             endpoint,
             requests,
             stop,
+            accepted,
             thread: Some(thread),
         }
     }
@@ -115,8 +127,14 @@ fn request_line(s: &mut TcpStream) -> String {
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.thread.take().unwrap().join().unwrap();
+        self.stop.store(true, Ordering::Relaxed);
+        let joined = self.thread.take().unwrap().join();
+        // If an evidence assertion already failed, preserve its diagnostic
+        // instead of aborting the entire harness with a second panic in Drop.
+        // A fixture panic during normal completion is still a test failure.
+        if !thread::panicking() {
+            joined.expect("loopback preview fixture server failed");
+        }
     }
 }
 struct Fixture {
@@ -244,6 +262,7 @@ fn compare_exact_and_dirty_even_at_same_version() {
         (false, 3, "<p>SECRET_OTHER</p>", "same_version_drift"),
         (false, 2, RAW, "remote_version_regressed"),
     ] {
+        eprintln!("compare case: {expected}");
         let f = Fixture::new();
         let s = Server::new(vec![ok(remote(remote_v, remote_raw))], None);
         f.settings(&s.endpoint);
@@ -350,6 +369,7 @@ fn fail_closed_on_remote_failure_or_drift() {
         ),
     ];
     for (replies, outcome, complete, count) in cases {
+        eprintln!("remote case: {outcome}, complete={complete}, requests={count}");
         let f = Fixture::new();
         let s = Server::new(replies, None);
         f.settings(&s.endpoint);
@@ -360,6 +380,7 @@ fn fail_closed_on_remote_failure_or_drift() {
 #[test]
 fn local_ambiguity_stale_corruption_and_race() {
     for case in 0..6 {
+        eprintln!("local case: {case}");
         let f = Fixture::new();
         let mutation = match case {
             0 => {
@@ -472,4 +493,31 @@ fn mcp_scope_cannot_be_redirected_by_settings_reload() {
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success());
     redact(&result);
+}
+
+#[test]
+fn fixture_waits_for_delayed_request_bytes() {
+    use std::{io::Read, time::Instant};
+
+    let server = Server::new(vec![ok(remote(3, RAW))], None);
+    let mut client = TcpStream::connect(server.endpoint.strip_prefix("http://").unwrap()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server.accepted.load(Ordering::Acquire) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "loopback fixture never accepted connection"
+        );
+        thread::sleep(Duration::from_millis(3));
+    }
+    // Leave the accepted socket idle long enough for the handler to enter
+    // read_line. This must not produce an immediate WouldBlock.
+    thread::sleep(Duration::from_millis(30));
+    client.write_all(b"GET /rest/api/content/1?expand=fixture HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert_eq!(server.count(), 1);
 }
