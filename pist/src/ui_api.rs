@@ -229,7 +229,10 @@ pub fn delete_profile(name: String) -> Result<()> {
     state.save().map_err(text)
 }
 
-pub fn save_layout(groups: BTreeMap<String, BTreeSet<String>>, hidden: BTreeSet<String>) -> Result<()> {
+pub fn save_layout(
+    groups: BTreeMap<String, BTreeSet<String>>,
+    hidden: BTreeSet<String>,
+) -> Result<()> {
     if groups.keys().any(|name| name.trim().is_empty()) {
         return Err("grup adı boş olamaz".to_string());
     }
@@ -361,7 +364,11 @@ fn save_document(
     read_document(path, fallback)
 }
 
-pub fn save_settings(target: String, content: String, revision: String) -> Result<SettingsDocument> {
+pub fn save_settings(
+    target: String,
+    content: String,
+    revision: String,
+) -> Result<SettingsDocument> {
     if target.is_empty() {
         Config::parse(&content).map_err(text)?;
     }

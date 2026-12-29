@@ -14,7 +14,9 @@ type Shared<'a> = tauri::State<'a, Arc<Runner>>;
 
 /// git çağrıları pencereyi dondurmasın diye arka planda çalışır.
 async fn bg<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tauri::async_runtime::spawn_blocking(work).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -92,7 +94,11 @@ fn settings_apply(content: String, values: Value) -> Result<String> {
     api::settings_apply(content, values)
 }
 #[tauri::command]
-fn save_settings(target: String, content: String, revision: String) -> Result<api::SettingsDocument> {
+fn save_settings(
+    target: String,
+    content: String,
+    revision: String,
+) -> Result<api::SettingsDocument> {
     api::save_settings(target, content, revision)
 }
 
