@@ -702,6 +702,7 @@ async fn handle_with_cache(
                         &store,
                         &request.date,
                     )?)?);
+                }
                 if name == "ted_update_status" {
                     if args.as_object().is_none_or(|a| !a.is_empty()) {
                         bail!("ted_update_status accepts no arguments");
