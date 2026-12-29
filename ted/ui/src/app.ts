@@ -913,18 +913,25 @@ function sameSessionPrompt(key:string,state:AnalysisState,record:AnalysisApprova
  const copy=h("button",{type:"button",textContent:"Yönergeyi kopyala",disabled:true});
  const preview=h("textarea",{rows:7,readOnly:true,hidden:true,ariaLabel:"Onaylı development yönergesi"});
  const msg=h("p",{class:"small",role:"status"});
- let busy=false;
+ let busy=false,generation=0;
  const clear=(message:string)=>{preview.hidden=true;preview.value="";copy.disabled=true;msg.textContent=message;};
  const refresh=()=>{
-   start.disabled=busy||blocked();
-   copy.disabled=busy||blocked()||preview.hidden;
-   if(blocked())clear("Kaydedilmemiş veya değişen analiz var. Güncel onayı yeniden doğrula.");
+   const unavailable=blocked();
+   start.disabled=busy||unavailable;
+   copy.disabled=busy||unavailable||preview.hidden;
+   if(unavailable){
+     // Dirty→clean must not resurrect a request or preview previously invalidated.
+     generation++;
+     clear("Kaydedilmemiş veya değişen analiz var. Güncel onayı yeniden doğrula.");
+   }
  };
- const fresh=async()=>{
-   if(blocked())throw new Error("Önce güncel analizi doğrula.");
+ const currentAction=(token:number)=>token===generation&&start.isConnected&&!blocked();
+ const fresh=async(token:number)=>{
+   if(!currentAction(token))throw new Error("Önce güncel analizi doğrula.");
    const info=await workspaceRequest<AnalysisInfo>({action:"analysis_get",key});
+   if(!currentAction(token))throw new Error("Onaylı yönerge isteği geçersizleşti. Yeniden gösterip incele.");
    const current=recordedAnalysisApproval(info.analysis);
-   if(blocked()||info.ready!==true||info.development_mode!=="same_session"||info.package_bindings_need_review!==false||
+   if(info.ready!==true||info.development_mode!=="same_session"||info.package_bindings_need_review!==false||
      info.analysis.revision!==state.revision||info.draft_digest!==draftDigest||info.package_binding_digest!==bindingDigest||
      !analysisReady(info.analysis)||current?.revision!==record.revision||current.reviewed_at!==record.reviewed_at||
      current.accepted_questions!==record.accepted_questions||current.question_reason!==record.question_reason||
@@ -936,26 +943,34 @@ function sameSessionPrompt(key:string,state:AnalysisState,record:AnalysisApprova
  };
  start.addEventListener("click",async()=>{
    if(busy||blocked())return;
+   const token=generation;
    busy=true;clear("");refresh();
    try {
-     const text=await fresh();
-     if(!start.isConnected)return;
+     const text=await fresh(token);
+     if(!currentAction(token))return;
      preview.value=text;preview.hidden=false;
      msg.textContent="Onaylı yönerge hazır. "+provider+" analiz terminalindeki aynı konuşmaya kendin yapıştırıp gönder; yeni oturum açılmaz.";
-   }catch(e){clear("");showError(msg,e);}
+   }catch(e){if(currentAction(token)){clear("");showError(msg,e);}}
    finally{busy=false;refresh();}
  });
  copy.addEventListener("click",async()=>{
    if(busy||blocked()||preview.hidden)return;
-   const shown=preview.value;
+   const shown=preview.value,token=generation;
    busy=true;refresh();
    try {
-     const text=await fresh();
-     if(!start.isConnected||blocked())return;
-     if(text!==shown){clear("Onaylı yönerge değişti; yeniden gösterip incele.");return;}
-     try{if(!navigator.clipboard)throw new Error("Pano kullanılamıyor");await navigator.clipboard.writeText(shown);msg.textContent="Kopyalandı. Özgün "+provider+" analiz terminaline kendin yapıştırıp gönder.";}
-     catch{preview.focus();preview.select();msg.textContent="Metin seçildi, Ctrl+C ile kopyala.";}
-   }catch(e){clear("");showError(msg,e);}
+     const text=await fresh(token);
+     if(!currentAction(token))return;
+     if(preview.hidden||preview.value!==shown||text!==shown){clear("Onaylı yönerge değişti; yeniden gösterip incele.");return;}
+     // OS clipboard is manual and cannot be retracted once dispatched;
+     // never start it from an invalidated or read-behind preview.
+     try{
+       if(!navigator.clipboard)throw new Error("Pano kullanılamıyor");
+       await navigator.clipboard.writeText(shown);
+       if(currentAction(token))msg.textContent="Kopyalandı. Özgün "+provider+" analiz terminaline kendin yapıştırıp gönder.";
+     }catch{
+       if(currentAction(token)&&!preview.hidden&&preview.value===shown){preview.focus();preview.select();msg.textContent="Metin seçildi, Ctrl+C ile kopyala.";}
+     }
+   }catch(e){if(currentAction(token)){clear("");showError(msg,e);}}
    finally{busy=false;refresh();}
  });
  return {element:h("div",{class:"analysis-prompt"},h("div",{class:"bar"},start,copy),preview,msg),refresh};
@@ -974,6 +989,7 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
  const sameEligible=!!candidate&&!!sourceProvider&&candidate.binding.provider===sourceProvider&&candidate.binding.record_id===source?.id&&candidate.binding.external_id===source?.external_id&&candidate.binding.cwd===source?.cwd&&!!candidate.binding.canonical_cwd&&(candidate.binding.repo??"")===(source?.repo??"")&&(candidate.binding.branch??"")===(source?.branch??"")&&!source?.ended_at&&!source?.package&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(candidate.binding.external_id)&&/^[0-9a-f]{64}$/.test(candidate.fingerprint);
  const msg=h("div",{class:"small",role:"status"});
  let draftDirty=()=>false;
+ let continuationStale=false;
  let continuationBlocked=()=>false,refreshContinuation=()=>{};
  const refresh=h("button",{type:"button",textContent:"Analizi yenile"});
  refresh.addEventListener("click",()=>{if(draftDirty()&&!confirm("Kaydedilmemiş analiz taslağı değişiklikleri var. Yenileyip bu değişiklikleri bırakmak istiyor musun?"))return;reload(true);});
@@ -1049,7 +1065,7 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
   const hint=h("p",{class:"muted small",role:"status"});
   const draftValue=()=>Object.fromEntries([...fields].map(([k,f])=>[k,f.value])) as AnalysisDraft;
   const dirty=()=>ANALYSIS_FIELDS.some(([k])=>draftValue()[k]!==state.draft[k]);draftDirty=dirty;
-  continuationBlocked=()=>saving||remoteChanged||dirty();
+  continuationBlocked=()=>saving||remoteChanged||dirty()||continuationStale;
   copyLocal.addEventListener("click",async()=>{
     const draft=draftValue();
     localExport.value=ANALYSIS_FIELDS.map(([key,label])=>label+":\n"+draft[key]).join("\n\n");
@@ -1140,7 +1156,10 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
     try {
       const live=await workspaceRequest<AnalysisInfo>({action:"analysis_get",key});
       if(!section.isConnected)return;
-      if(!saving&&(live.analysis.revision!==state.revision || (live.draft_digest??null)!==(draftDigest??null) || (live.package_binding_digest??null)!==(bindingDigest??null) || live.ready!==ready || live.development_error!==developmentError && !!(live.development_error||developmentError) || JSON.stringify(recordedAnalysisApproval(live.analysis))!==JSON.stringify(record) || (!!(live.analysis.approval||live.analysis.same_session_approval)&&!recordedAnalysisApproval(live.analysis))!==approvalConflict || (live.same_session_candidate?.fingerprint??null)!==(candidate?.fingerprint??null))){
+      if(!saving&&(live.analysis.revision!==state.revision || (live.draft_digest??null)!==(draftDigest??null) || (live.package_binding_digest??null)!==(bindingDigest??null) || live.ready!==ready || live.development_error!==developmentError && !!(live.development_error||developmentError) || JSON.stringify(recordedAnalysisApproval(live.analysis))!==JSON.stringify(record) || (!!(live.analysis.approval||live.analysis.same_session_approval)&&!recordedAnalysisApproval(live.analysis))!==approvalConflict || (live.same_session_candidate?.fingerprint??null)!==(candidate?.fingerprint??null) || (same&&(live.development_mode!=="same_session"||live.package_bindings_need_review!==bindingPending||((!!live.same_session_candidate||!!candidate)&&!sameBindingMatches(live.same_session_candidate?.binding,candidate?.binding)))))){
+        // Invalidate immediately even on a clean form, before asynchronous
+        // reload. A failed reload must not revive this old panel or request.
+        continuationStale=true;refreshContinuation();
         if(draftDirty()){remoteChanged=true;msg.textContent="Ajan taslağı güncelledi. Kaydedilmemiş düzenlemelerin korunuyor; değerlendirmek için Analizi yenile.";update();}
         else {reload();return;}
       }
