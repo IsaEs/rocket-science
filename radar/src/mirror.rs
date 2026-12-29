@@ -974,6 +974,10 @@ pub(crate) fn local_agent_context(
     local::agent_context(root, sections)
 }
 
+pub(crate) fn local_agent_wiki_provenance(root: &AgentRoot) -> Result<Value> {
+    local::agent_wiki_provenance(root)
+}
+
 pub(crate) fn derived_graph_files(
     dir: &Path,
     pinned: Option<&AgentRoot>,

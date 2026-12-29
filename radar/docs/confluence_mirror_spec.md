@@ -312,3 +312,56 @@ local-context üzerinden doğrulayın. Türetilmiş wiki notları yetkili
 kaynak değildir. Bu aşamada graf/wiki inşası, wiki lint/stale'in
 version-only ve recursive okumalarının yenilenmesi, kaynak-hash
 bağlı graf manifesti, sync/migration veya ağ erişimi yapılmaz.
+
+### Aşama C3 — türetilmiş wiki notlarında yerel kaynak kanıtı (salt okunur)
+
+```powershell
+radar --json --profile example confluence local-wiki-provenance --confirm-root "D:/Projects/example-confluence-mirror"
+```
+
+MCP: `confluence_local_wiki_provenance()`. Aşama B opt-in profil ve
+aynı kök onayı gerekir; argümanla not yolu/kök seçilemez. Yalnız
+`_wiki` altındaki Markdown notları (kök `SCHEMA.md`, `index.md`, `log.md`
+iskeleleri hariç) sınırlandırılmış, iteratif ve link/junction/reparse
+reddeden taramayla incelenir. En çok 128 not, not başına 128 KiB ve 16
+kaynak, toplam 256 kaynak; Aşama A toplam dosya/derinlik/bayt sınırları
+da geçerlidir. Aktif sayfa kataloğu eksik/yinelenmişse hiçbir not
+kaynağı eşleşmiş sayılmaz.
+
+Mevcut `page:ID@SÜRÜM` biçimi değiştirilmez. Aynı sürüm tek başına
+içerik güncelliği kanıtı olmadığından hash bulunmadığında sonuç
+`source_hash_missing` / unknown olur. İsteğe bağlı **yerel** kaynak
+hash'i içeren yeni kayıt biçimi:
+`page:123@7#<local-page.md-SHA256>`. SHA-256 önceki local-page veya
+local-context okumasındaki gerçek 64 küçük harf hexadecimal değer
+olmalıdır. Örneğin notun ön yazısında:
+
+```yaml
+sources:
+  - page:123@7#<64-hex-sha256>
+```
+
+Bu yalnız okunabilir yeni kanıt biçimidir; Radar hiçbir notu otomatik
+güncellemez, hash'i tamamlamaz, migration veya yeni wiki oluşturmaz.
+Sürüm artışı `stale_version`, aynı sürümde yerel hash farkı
+`stale_content`, mirror sürümü notun gerisindeyse `source_version_ahead`
+(unknown). Eksik/yinelenen kaynak, okunamayan dosya, bozuk ön yazı,
+güvenli katalog veya bütçe eksikliği unknown olarak kalır.
+Yerel hash eşleşmesinde `local_dirty` ayrıca gösterilir; bu uzak
+Confluence sürümünün doğrulanması değildir.
+
+Çıktıda notun dosya adı, yolu, başlığı, gövdesi, kaynak hash'i veya
+ham hata mesajı bulunmaz. `note_ref`, `_wiki`-göreli slash-normalize
+yolun SHA-256 değeri (örn. `concepts/example.md` UTF-8 baytları, son
+satır sonu yok); kaynaklar yalnız indeks, benzersiz mevcut sayfa ID'si
+ve sabit durum kodlarıyla gösterilir. Bulunmayan ID yansıtılmaz.
+Bu bir yerel karşılaştırmadır, global atomik snapshot veya notun
+iddialarının doğruluğu değildir; `authoritative:false`,
+`remote_checked:false`, `source_generation_verified:false` her zaman
+korunur. Stale veya unknown notlar CLI kod 3 ve MCP isError ile
+bildirilir. Başarılı eşleşme bile türetilmiş notu yetkili kaynak yapmaz;
+karar için asıl sayfayı doğrulayın. Legacy wiki init/lint/stale davranışı
+değişmez; legacy lint/stale yeni hash ekini tanımaz ve biçim hatası
+olarak bildirebilir. Bu kayıtları doğrulamak için yeni provenance
+komutunu kullanın. Onların güvenli traversal ve kaynak hash migrasyonu
+ayrı kalır.

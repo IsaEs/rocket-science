@@ -10,6 +10,7 @@ pub const SEARCH: &str = "confluence_local_search";
 pub const PAGE: &str = "confluence_local_page";
 pub const CONTEXT: &str = "confluence_local_context";
 pub const GRAPH: &str = "confluence_local_graph_neighbors";
+pub const WIKI_PROVENANCE: &str = "confluence_local_wiki_provenance";
 pub const MAX_CONTEXT_SECTIONS: usize = 8;
 pub const MAX_CONTEXT_LINES: usize = 100;
 pub const MAX_CONTEXT_SECTION_LINES: usize = 50;
@@ -147,6 +148,15 @@ impl Scope {
         Ok(value)
     }
 
+    pub fn wiki_provenance(&self) -> Result<Value> {
+        if self.profile.len() > 128 || self.profile.chars().any(char::is_control) {
+            bail!("Yerel wiki profil etiketi geçersiz");
+        }
+        let mut value = mirror::local_agent_wiki_provenance(&self.root)?;
+        value["scope_profile"] = json!(self.profile);
+        Ok(value)
+    }
+
     pub fn call(&self, name: &str, arguments: &Value) -> Result<Value> {
         match name {
             SEARCH => {
@@ -168,6 +178,12 @@ impl Scope {
                 let args: GraphArguments = serde_json::from_value(arguments.clone())
                     .map_err(|_| anyhow!("Geçersiz yerel graf argümanları"))?;
                 self.graph_neighbors(&args.page_id, args.depth, args.limit)
+            }
+            WIKI_PROVENANCE => {
+                if !arguments.as_object().is_some_and(|obj| obj.is_empty()) {
+                    bail!("Yerel wiki provenance argüman kabul etmez");
+                }
+                self.wiki_provenance()
             }
             _ => bail!("Bilinmeyen yerel ayna ajan aracı"),
         }
@@ -341,6 +357,11 @@ pub fn specs() -> Vec<McpToolSpec> {
                     "limit":{"type":"integer","minimum":1,"maximum":crate::mirror_graph::MAX_AGENT_NODES,"default":50}
                 },"required":["page_id"],"additionalProperties":false
             }),
+        },
+        McpToolSpec {
+            name: WIKI_PROVENANCE,
+            description: "Opt-in pinned derived local wiki source provenance observation. Compare recorded version/hash with uniquely resolved current local page. Legacy missing hash is unknown. Metadata only, no note/body/path/source hashes; never authoritative or remote, no writes.",
+            input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
         },
     ]
 }
