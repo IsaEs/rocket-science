@@ -484,3 +484,39 @@ yeniden oluşturmayın. Development kimliği kısmen dolu ancak repo eksik, mevc
 aynı serviste birden çok paket varsa bu sürümün güvenli bir eşleme/düzeltme işlemi yoktur.
 Geliştirme bloke kalır; kullanıcının doğrulanmış paket/child eşlemesini ayrı bir destekli
 işlemle kaydetme geliştirmesi gerekir. `work.json` dosyasını elle değiştirmeyin.
+
+### Sınırlı Trace / Analyzer özet erişimi (CLI, MCP ve HTTP)
+
+Varsayılan kapalı. Yalnız yerel yönetici kendi `ted.toml` dosyasında bir
+ortama `mcp_summary = true` ekleyip açık `graylog_environment` ve stream
+listesi tanımlarsa yeni salt okunur özet işlemleri etkinleşir. Radar'ın
+varsayılan ortamına veya tüm stream'lere düşülmez. Boş stream seçimi sadece
+bu ortamın izin verilen stream'lerinin tamamı anlamına gelir.
+
+```sh
+ted log-inspect --config ted.toml trace-config
+ted log-inspect --config ted.toml --cwd . trace-search --env test --field correlationId --stream stream-id --range 900 TEST_ID
+ted log-inspect --config ted.toml analyzer-config
+ted log-inspect --config ted.toml --cwd . analyzer-run --env test --query errors --stream stream-id --days 1
+```
+
+MCP: `ted_trace_config`, `ted_trace_search`, `ted_analyzer_config`,
+`ted_analyzer_run`. Aynı dört işlem yerel kimlik doğrulamalı HTTP
+`POST /api/log-inspect/{trace-config|trace-search|analyzer-config|analyzer-run}`
+uçlarından çağrılır (MCP ile aynı JSON argümanları, mevcut Host, Origin ve
+`X-Ted-Token` koşulları). Metadata için boş `{}` kullanılır.
+
+Özetlerde yalnız izinli ortam/stream ve alan/sorgu kimlikleri, sayılar,
+kırpılma/kısmi sonuç bayrakları bulunur. Mesaj, ham Graylog sorgusu, hata
+metni, frame, grup anahtarı, URL veya saklanan rapor/not aktarılmaz.
+Mevcut yerel `ted trace`, `ted analyze` ve masaüstü ayrıntılı ekranları
+değişmez; özet işlemleri aynı çekirdeği daha düşük bütçe ve iptal
+sınırlarıyla çağırır. Sonuçlar eksik olabileceğinden `partial` dikkate
+alınmalıdır. En çok 16 stream, 32 Analyzer isteği, 1.000 Analyzer mesajı,
+1 MiB Radar yanıtı ve 30 saniye uzak işlem süresi; arama/analiz bir
+masaüstü job veya rapor oluşturmaz. Query store 512 KiB sınırlı,
+düzenli ve tek bağlantılı dosya olmalı; hatalı/kırık kayıtlar reddedilir.
+Saklanan geçmiş Analyzer raporlarının ortam adı tek başına sorgu anındaki
+stream/endpoint kapsamını kanıtlamadığı için bu dilimde rapor okuma
+dahi yoktur. Düzenleme, silme, çalışma dizini/session ve diğer P0
+mutasyonları kapsam dışındadır.

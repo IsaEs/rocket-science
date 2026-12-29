@@ -144,16 +144,42 @@ fn main() {
     if args.iter().any(|arg| arg == "graylog") {
         assert!(args.iter().any(|arg| arg.starts_with("--query=")));
         fs::write("graylog-args", args.join(" ")).unwrap();
+        if std::path::Path::new("capture-graylog-audit").exists() {
+            use std::io::Write;
+            // One short write to an append-only fixture file per invocation.
+            let line = format!("{}\n", args.join(" "));
+            fs::OpenOptions::new().create(true).append(true).open("graylog-audit").unwrap().write_all(line.as_bytes()).unwrap();
+        }
+        if std::path::Path::new("graylog-slow-read").exists() {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            fs::write("graylog-completed-after-deadline", "").unwrap();
+        }
+        if std::path::Path::new("graylog-overfull").exists() {
+            // Deliberately violate the requested page bound: distinct messages only.
+            print!(r#"{{"messages":["#);
+            for i in 0..30 {
+                if i > 0 { print!(","); }
+                print!(r#"{{"message":{{"_id":"budget-{i}","timestamp":"2026-12-15T10:00:00Z","full_message":"java.lang.IllegalStateException: fixture","message":"fixture"}}}}"#);
+            }
+            println!("]}}");
+            return;
+        }
         if let Some(from) = args.windows(2).find(|p| p[0] == "--from").map(|p| p[1].clone()) {
             // Absolute search: one Java exception per window, id derived from the window start.
             println!(r#"{{"messages":[{{"message":{{"_id":"{from}","timestamp":"{from}","source":"pod-1","fullUrl":"/orders/12","full_message":"java.lang.IllegalStateException: Duplicate key 7\n\tat org.example.Helper.run(Helper.java:3)"}}}}]}}"#);
             return;
         }
         if args.windows(2).any(|p| p == ["--stream-id", "bad"]) {
-            eprintln!("stream not found");
+            if std::path::Path::new("sensitive-graylog-fixture").exists() {
+                eprintln!("stream failed Bearer FIXTURE_SECRET_WARNING");
+            } else { eprintln!("stream not found"); }
             process::exit(1);
         }
         let second = args.windows(2).any(|p| p == ["--stream-id", "s2"]);
+        if std::path::Path::new("sensitive-graylog-fixture").exists() && second {
+            println!(r#"{{"messages":[{{"message":{{"_id":"m2","timestamp":"2026-12-15T10:00:01.000Z","trxId":"T1","logType":"feResponse","methodName":"/order","message":"Bearer FIXTURE_SECRET_BODY","password":"FIXTURE_SECRET_PASSWORD"}}}},{{"message":{{"_id":"m1","timestamp":"2026-12-15T10:00:00.000Z","trxId":"T1","logType":"feRequest","methodName":"/order"}}}}]}}"#);
+            return;
+        }
         if second {
             println!(r#"{{"messages":[{{"message":{{"_id":"m2","timestamp":"2026-12-15T10:00:01.000Z","trxId":"T1","logType":"feResponse","methodName":"/order"}}}},{{"message":{{"_id":"m1","timestamp":"2026-12-15T10:00:00.000Z","trxId":"T1","logType":"feRequest","methodName":"/order"}}}}]}}"#);
         } else {

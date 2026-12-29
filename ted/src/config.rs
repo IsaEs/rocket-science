@@ -250,6 +250,10 @@ pub struct TraceEnvironment {
     /// radar Graylog environment; empty uses radar's default.
     #[serde(default)]
     pub graylog_environment: String,
+    /// Explicit local administrator opt-in to MCP aggregate log evidence only.
+    /// Requires a named Radar environment and an explicit stream allowlist.
+    #[serde(default)]
+    pub mcp_summary: bool,
     #[serde(default)]
     pub streams: Vec<TraceStream>,
 }

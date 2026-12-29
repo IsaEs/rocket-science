@@ -150,6 +150,7 @@ fn tools() -> Vec<Value> {
     entries.extend(crate::mcp_compare::tools());
     entries.extend(crate::mcp_pr::tools());
     entries.extend(crate::mcp_monitoring::tools());
+    entries.extend(crate::mcp_log_inspection::tools());
     entries.push(crate::agent_inventory::tool());
     entries.extend(workspace_tools());
     entries.extend(project_tools());
@@ -677,6 +678,10 @@ async fn handle_with_cache(
                         .await?,
                     )?);
                 }
+                if crate::mcp_log_inspection::handles(name) {
+                    return crate::mcp_log_inspection::call(name, args, config, cwd, state_dir)
+                        .await;
+                }
                 if crate::mcp_monitoring::handles(name) {
                     return crate::mcp_monitoring::call(name, args, config, cwd, state_dir).await;
                 }
@@ -1064,7 +1069,7 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 102);
+        assert_eq!(names.len(), 106);
         assert!(names.iter().any(|n| n == "ted_workspace_package_set"));
         assert!(names.iter().any(|n| n == "ted_workspace_package_review"));
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());

@@ -387,6 +387,15 @@ enum Command {
         #[command(subcommand)]
         command: TriageCommand,
     },
+    /// Explicitly opted-in Trace/Analyzer aggregate counts only (no raw logs or saved report edits).
+    LogInspect {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: LogInspectCommand,
+    },
     /// Scan Graylog over several days and group errors by exception (see `[analyzer]`); prints JSON.
     Analyze {
         #[arg(long)]
@@ -419,6 +428,41 @@ enum Command {
         fixture: PathBuf,
         #[arg(required = true, last = true)]
         args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum LogInspectCommand {
+    /// Opted-in environments and configured field names (no queries or endpoints).
+    TraceConfig,
+    /// Search one configured field and opted-in environment, aggregate counts only.
+    TraceSearch {
+        #[arg(long)]
+        field: String,
+        #[arg(long)]
+        env: String,
+        #[arg(long = "stream")]
+        streams: Vec<String>,
+        #[arg(long)]
+        range: Option<u32>,
+        value: String,
+    },
+    /// Query IDs and opted-in environments (no query text).
+    AnalyzerConfig,
+    /// Count groups for an exact configured query in one opted-in environment.
+    AnalyzerRun {
+        #[arg(long)]
+        query: String,
+        #[arg(long)]
+        env: String,
+        #[arg(long = "stream")]
+        streams: Vec<String>,
+        #[arg(long, conflicts_with_all = ["from", "to"])]
+        days: Option<u32>,
+        #[arg(long, requires = "to")]
+        from: Option<String>,
+        #[arg(long, requires = "from")]
+        to: Option<String>,
     },
 }
 
@@ -3004,6 +3048,43 @@ async fn run(command: Command) -> Result<()> {
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::LogInspect {
+            config,
+            cwd,
+            command,
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let (name, args) = match command {
+                LogInspectCommand::TraceConfig => ("ted_trace_config", serde_json::json!({})),
+                LogInspectCommand::TraceSearch {
+                    field,
+                    env,
+                    streams,
+                    range,
+                    value,
+                } => (
+                    "ted_trace_search",
+                    serde_json::json!({
+                        "field":field,"environment":env,"streams":streams,"range_seconds":range,"value":value
+                    }),
+                ),
+                LogInspectCommand::AnalyzerConfig => ("ted_analyzer_config", serde_json::json!({})),
+                LogInspectCommand::AnalyzerRun {
+                    query,
+                    env,
+                    streams,
+                    days,
+                    from,
+                    to,
+                } => (
+                    "ted_analyzer_run",
+                    serde_json::json!({
+                        "query_id":query,"environment":env,"streams":streams,"days":days,"from":from,"to":to
+                    }),
+                ),
+            };
+            emit(&ted::mcp_log_inspection::call(name, args, &settings, &cwd, &state_dir).await?)?;
         }
         Command::Analyze {
             config,

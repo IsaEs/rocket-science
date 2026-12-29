@@ -14,6 +14,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -566,6 +567,30 @@ pub async fn run(
     cancel: &AtomicBool,
     progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<RunResult> {
+    run_inner(bridge, cfg, environments, request, cancel, progress, false).await
+}
+
+/// Summary reads enforce the message budget inside each batch instead of
+/// allowing overshoot from its already-started parallel requests.
+pub(crate) async fn run_summary(
+    bridge: &RadarBridge<'_>,
+    cfg: &AnalyzerConfig,
+    environments: &[TraceEnvironment],
+    request: &RunRequest,
+    cancel: &AtomicBool,
+) -> Result<RunResult> {
+    run_inner(bridge, cfg, environments, request, cancel, &|_| {}, true).await
+}
+
+async fn run_inner(
+    bridge: &RadarBridge<'_>,
+    cfg: &AnalyzerConfig,
+    environments: &[TraceEnvironment],
+    request: &RunRequest,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(Progress) + Sync),
+    strict_limit: bool,
+) -> Result<RunResult> {
     let query = cfg
         .queries
         .iter()
@@ -642,7 +667,7 @@ pub async fn run(
     let mut warnings: Vec<String> = Vec::new();
     let mut failures = 0u32;
     let mut reason = String::new();
-    while !stack.is_empty() {
+    'scan: while !stack.is_empty() {
         if cancel.load(Ordering::Relaxed) {
             reason = "İptal edildi".into();
             break;
@@ -694,6 +719,10 @@ pub async fn run(
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         if id.is_empty() || seen.insert(id.to_string()) {
+                            if strict_limit && messages.len() >= cfg.max_messages {
+                                reason = format!("{} mesaj sınırına ulaşıldı", cfg.max_messages);
+                                break 'scan;
+                            }
                             messages.push(m);
                         }
                     }
@@ -827,6 +856,77 @@ pub struct ReportPatch {
 
 pub struct ReportStore {
     path: PathBuf,
+}
+
+// Agent views must not load arbitrarily large or linked local query
+// stores. Legacy human UI/CLI store behavior remains unchanged.
+fn bounded_local_list<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Result<Vec<T>> {
+    use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+    use cap_std::{
+        ambient_authority,
+        fs::{Dir, OpenOptions},
+    };
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        bail!("MCP analyzer local store unavailable");
+    };
+    let dir = match Dir::open_ambient_dir(parent, ambient_authority()) {
+        Ok(value) => value,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => bail!("MCP analyzer local store unavailable"),
+    };
+    let meta = match dir.symlink_metadata(name) {
+        Ok(value) => value,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => bail!("MCP analyzer local store unavailable"),
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.nlink() != 1 || meta.len() > limit {
+        bail!("MCP analyzer local store exceeds bounds or is not a regular unlinked file");
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    // A replaced named pipe must not block the STDIO caller before validation.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = dir
+        .open_with(name, &options)
+        .map_err(|_| anyhow::anyhow!("MCP analyzer local store unavailable"))?;
+    let snapshot = file
+        .metadata()
+        .map_err(|_| anyhow::anyhow!("MCP analyzer local store unavailable"))?;
+    let same = |other: &cap_std::fs::Metadata| {
+        other.is_file()
+            && !other.file_type().is_symlink()
+            && other.nlink() == 1
+            && other.dev() == meta.dev()
+            && other.ino() == meta.ino()
+            && other.len() == meta.len()
+            && other
+                .modified()
+                .ok()
+                .zip(meta.modified().ok())
+                .is_some_and(|(a, b)| a == b)
+    };
+    if !same(&snapshot) {
+        bail!("MCP analyzer local store changed during read");
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("MCP analyzer local store unavailable"))?;
+    if bytes.len() as u64 > limit {
+        bail!("MCP analyzer local store exceeds bounds");
+    }
+    if !file.metadata().is_ok_and(|m| same(&m))
+        || !dir.symlink_metadata(name).is_ok_and(|m| same(&m))
+        || bytes.len() as u64 != meta.len()
+    {
+        bail!("MCP analyzer local store changed during read");
+    }
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("MCP analyzer local store invalid"))
 }
 
 impl ReportStore {
@@ -1024,11 +1124,33 @@ impl QueryStore {
 
     /// The settings with the user's queries appended (settings-file ids win).
     pub fn effective(&self, cfg: &AnalyzerConfig) -> AnalyzerConfig {
+        Self::merge(cfg, self.load())
+    }
+
+    pub(crate) fn agent_effective(&self, cfg: &AnalyzerConfig) -> Result<AnalyzerConfig> {
+        let mut list: Vec<AnalyzerQuery> = bounded_local_list(&self.path, 512 * 1024)?;
+        if list.len() > MAX_USER_QUERIES {
+            bail!("MCP analyzer query count exceeds bounds");
+        }
+        let mut ids = HashSet::new();
+        if list
+            .iter()
+            .any(|q| q.validate().is_err() || !ids.insert(q.id.as_str()))
+        {
+            bail!("MCP analyzer local query store invalid or ambiguous");
+        }
+        for q in &mut list {
+            q.user = true;
+        }
+        Ok(Self::merge(cfg, list))
+    }
+
+    fn merge(cfg: &AnalyzerConfig, list: Vec<AnalyzerQuery>) -> AnalyzerConfig {
         let mut merged = cfg.clone();
         for q in &mut merged.queries {
             q.user = false;
         }
-        for q in self.load() {
+        for q in list {
             if !merged.queries.iter().any(|c| c.id == q.id) {
                 merged.queries.push(q);
             }

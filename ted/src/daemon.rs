@@ -664,6 +664,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/agent/runs", post(agent_start))
         .route("/agent/runs/{id}/log", get(agent_log))
         .route("/agent/runs/{id}/stop", post(agent_stop))
+        .route(
+            "/log-inspect/{operation}",
+            post(log_inspect).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/trace/config", get(trace_config))
         .route("/trace/search", post(trace_search))
         .route("/analyzer/config", get(analyzer_config))
@@ -1218,6 +1222,28 @@ async fn set_live(
     match written {
         Ok(_) => list_live(State(app), Query(Fresh::default())).await,
         Err(err) => failure(err),
+    }
+}
+
+/// Same bounded aggregate contract as CLI/MCP, never the detailed UI jobs.
+async fn log_inspect(
+    State(app): State<Arc<App>>,
+    UrlPath(operation): UrlPath<String>,
+    Json(args): Json<Value>,
+) -> Response {
+    let name = match operation.as_str() {
+        "trace-config" => "ted_trace_config",
+        "trace-search" => "ted_trace_search",
+        "analyzer-config" => "ted_analyzer_config",
+        "analyzer-run" => "ted_analyzer_run",
+        _ => return error(StatusCode::NOT_FOUND, "Unknown log inspection operation"),
+    };
+    match crate::mcp_log_inspection::call(name, args, &app.config, &app.radar_cwd, &app.state_dir)
+        .await
+    {
+        Ok(result) => Json(result).into_response(),
+        // Shared policy already masks upstream errors before they reach this adapter.
+        Err(err) => error(StatusCode::BAD_REQUEST, &err.to_string()),
     }
 }
 
