@@ -4463,12 +4463,33 @@ function worklogProofControl(draft, entry) {
                 ...(backend === "jira" ? { jira_id: jiraId } : {}) };
             const view = await api(`/worklog/${draft.date}/reconcile/preview`, { method: "POST", body: JSON.stringify(request) });
             if (view.date !== draft.date || view.issue !== entry.key || view.revision !== draft.revision ||
-                view.backend !== backend || view.apply_available !== false || view.retry_allowed !== false)
+                view.backend !== backend || view.status !== entry.status || view.full_day_blocked !== true ||
+                view.apply_available !== false || view.retry_allowed !== false)
                 throw new Error("Kanıt sonucu eşleşmedi");
-            result.textContent = view.outcome === "positive" && typeof view.receipt_id === "string" && /^[1-9][0-9]{0,19}$/.test(view.receipt_id) &&
-                (backend === "tempo" || view.receipt_id === jiraId)
-                ? `Uzak kayıt doğrulandı (ID ${view.receipt_id}). Yerel durum değişmedi; yeniden gönderme izni yok.`
-                : "Kesin pozitif kanıt yok. Durum değişmedi; yeniden göndermeyin.";
+            if (view.outcome === "positive" && typeof view.receipt_id === "string" && /^[1-9][0-9]{0,19}$/.test(view.receipt_id) &&
+                (backend === "tempo" || view.receipt_id === jiraId)) {
+                const plan = view.review_plan;
+                const pendingReview = entry.status === "uncertain" && view.diagnosis === "exact_positive_observation" &&
+                    plan?.action === "record_positive_observation_only" && plan.unchanged_status === "uncertain" &&
+                    plan.native_confirmation_required === true && plan.local_write_available === false &&
+                    plan.remote_write_available === false && plan.day_unlock_available === false;
+                const blockedReview = entry.status === "blocked" && view.diagnosis === "exact_positive_preflight_blocked" && plan === null;
+                if (!pendingReview && !blockedReview)
+                    throw new Error("İnceleme önerisi eşleşmedi");
+                result.replaceChildren(h("div", { textContent: `Uzak kayıt doğrulandı (ID ${view.receipt_id}). Yerel durum değişmedi; yeniden gönderme izni yok.` }), h("div", { textContent: pendingReview
+                        ? "İnceleme önerisi: yalnızca gözlemi kaydetme. Ayrı yerel kullanıcı onayı gerekli; henüz uygulanamaz. Günün gönderim engeli sürüyor."
+                        : "Ön kontrol engeli devam ediyor; mevcut kayıt ayrı incelenmeli." }));
+            }
+            else if (view.outcome === "unknown" && view.receipt_id === null && view.review_plan === null) {
+                const description = view.diagnosis === "remote_facts_unverified" ? "Mevcut uzak kayıt kesin doğrulanamadı."
+                    : view.diagnosis === "proof_unavailable" ? "Kanıt okuması tamamlanamadı veya uyumlu değil."
+                        : view.diagnosis === "proof_binding_mismatch" ? "Kanıt mevcut kayıtla eşleşmedi." : null;
+                if (!description)
+                    throw new Error("Kanıt tanısı eşleşmedi");
+                result.textContent = `${description} Durum değişmedi; yeniden göndermeyin.`;
+            }
+            else
+                throw new Error("Kanıt sonucu eşleşmedi");
         }
         catch {
             result.textContent = "Kanıt doğrulanamadı; gerekirse kaydı yenileyin. Yerel durum değişmedi.";

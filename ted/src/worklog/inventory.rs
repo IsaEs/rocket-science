@@ -123,8 +123,17 @@ pub fn inventory(store: &Store, date: &str) -> Result<Inventory> {
             // Uncertain rows preserve opaque legacy diagnostics, and even a known
             // outcome or a canonical numeric ID is not fresh proof of dispatch.
             let next_action = match (entry.status, backend, outcome) {
-                (EntryStatus::Uncertain, Some("jira"), _) => "verify_exact_jira_id_separately",
-                (EntryStatus::Uncertain | EntryStatus::Blocked, Some("tempo"), _) => {
+                (EntryStatus::Uncertain, Some("jira"), Some("attempted"))
+                    if receipt.is_some_and(|r| r.id.as_deref().is_none_or(visible_id)) =>
+                {
+                    "verify_exact_jira_id_separately"
+                }
+                (EntryStatus::Uncertain, Some("tempo"), Some("attempted"))
+                    if receipt.is_some_and(|r| r.id.as_deref().is_none_or(visible_id)) =>
+                {
+                    "verify_exact_tempo_marker_separately"
+                }
+                (EntryStatus::Blocked, Some("tempo"), Some("blocked")) => {
                     "verify_exact_tempo_marker_separately"
                 }
                 (EntryStatus::Uncertain | EntryStatus::Blocked, _, _) => {
