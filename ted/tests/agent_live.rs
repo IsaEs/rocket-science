@@ -3128,3 +3128,459 @@ fn one_session_can_belong_to_two_stories_unless_a_handoff_is_involved() {
         LaunchClaim::Claimed(_)
     ));
 }
+
+// ===== Portable link / environment / process cases (test-only) =====
+/// Directory link that is not a plain directory: a symlink on Unix, a junction on Windows
+/// (`mklink /J` needs no privilege). Both are reparse/link objects the code must not follow.
+fn link_dir(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+fn gitx(dir: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "{args:?}");
+}
+
+#[test]
+fn handoff_refuses_a_worktree_reached_through_a_directory_link() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let w1 = tree(root, "w1");
+    git_init(&w1);
+    let alias = root.join("alias");
+    link_dir(&alias, &w1);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![
+            session("s1", "GitHub Copilot", U_LIVE, &w1),
+            session("s2", "Claude", U_DUP, &alias),
+        ],
+    );
+    let store = ted::work::Store::new(&state);
+    let mut children = Vec::new();
+    start(&mut children, &state, U_DUP, "DEMO-1", "s2", &alias);
+    let preview = store
+        .handoff_preview("DEMO-1", "s1", Some("summary"))
+        .unwrap();
+    assert_eq!(
+        preview["snapshot"]["source"]["ownership"]["handoff_basis"],
+        "contested"
+    );
+    let token = preview["approval"]["token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let path = state.join("work").join("DEMO-1").join("work.json");
+    let before = std::fs::read(&path).unwrap();
+    assert!(
+        store
+            .handoff_create("DEMO-1", "s1", "summary", true, &token)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    for c in children {
+        kill(c);
+    }
+}
+
+#[test]
+fn source_cwd_through_a_directory_link_keeps_the_repository_identity() {
+    // A source whose cwd is a link to the checkout has the same repository identity (HEAD,
+    // dirty fingerprint, checkpoint) as the direct path. The recorded cwd text differs, so the
+    // approval token legitimately differs: the link is a different cwd, not a different checkout.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let alias = root.join("alias");
+    link_dir(&alias, &repo);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let direct = store.handoff_preview("DEMO-1", "s1", Some("t")).unwrap();
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &alias)],
+    );
+    let via = store.handoff_preview("DEMO-1", "s1", Some("t")).unwrap();
+    for key in [
+        "worktree_head",
+        "dirty_fingerprint",
+        "checkpoint_hash",
+        "dirty_files",
+        "unknown_reason",
+    ] {
+        assert_eq!(direct["snapshot"][key], via["snapshot"][key], "{key}");
+    }
+    assert_ne!(
+        direct["snapshot"]["source"]["cwd"],
+        via["snapshot"]["source"]["cwd"]
+    );
+}
+#[test]
+fn snapshot_fails_closed_when_a_changed_file_sits_behind_a_directory_link() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let outside = tree(root, "outside");
+    std::fs::write(outside.join("f.txt"), "OUTSIDE-BYTES").unwrap();
+    std::fs::create_dir(repo.join("dir")).unwrap();
+    std::fs::write(repo.join("dir").join("f.txt"), "tracked").unwrap();
+    gitx(&repo, &["add", "dir/f.txt"]);
+    gitx(
+        &repo,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "x",
+        ],
+    );
+    std::fs::remove_dir_all(repo.join("dir")).unwrap();
+    link_dir(&repo.join("dir"), &outside);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let preview = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    // The changed path `dir/f.txt` resolves through the directory link, so reading it through
+    // the repository root capability fails: the snapshot must be unknown for exactly that
+    // reason, with no hash and therefore no approval token.
+    assert_eq!(
+        preview["snapshot"]["unknown_reason"], "dirty_fingerprint_unknown",
+        "{preview}"
+    );
+    assert!(preview["snapshot"]["hash"].is_null(), "{preview}");
+    assert!(preview["approval"].is_null(), "{preview}");
+    // And the outside file must be untouched.
+    assert_eq!(
+        std::fs::read_to_string(outside.join("f.txt")).unwrap(),
+        "OUTSIDE-BYTES"
+    );
+}
+
+#[test]
+fn registration_never_writes_through_directory_links_or_hardlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cwd = tree(root, "w");
+    let sentinel = root.join("sentinel");
+    std::fs::write(&sentinel, "SENTINEL").unwrap();
+    let mut child = sleeper();
+    let linked = tree(root, "linked-state");
+    let outside = tree(root, "outside");
+    link_dir(&linked.join(agent_live::DIR), &outside);
+    let r = agent_live::register(&linked, &spec(U_LIVE, "DEMO-1", "s1", &cwd), child.id());
+    assert!(r.is_err());
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    // the state root itself is a directory link
+    let real = tree(root, "real-state");
+    let linked_root = root.join("state-link");
+    link_dir(&linked_root, &real);
+    let r2 = agent_live::register(
+        &linked_root,
+        &spec(U_LIVE, "DEMO-1", "s1", &cwd),
+        child.id(),
+    );
+    assert!(r2.is_err());
+    assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+    // hardlink at the final name is replaced, never written through
+    let state = root.join("state");
+    let dir = state.join(agent_live::DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::hard_link(&sentinel, dir.join(format!("{U_LIVE}.json"))).unwrap();
+    agent_live::register(&state, &spec(U_LIVE, "DEMO-1", "s1", &cwd), child.id()).unwrap();
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "SENTINEL");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn staged_sibling_blob_and_every_inherited_git_selector_cannot_redirect_the_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let sub = tree(&repo, "pkg");
+    let sibling = tree(&repo, "other");
+    std::fs::write(sibling.join("f.txt"), "v1").unwrap();
+    gitx(&repo, &["add", "other/f.txt"]);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &sub)],
+    );
+    let store = ted::work::Store::new(&state);
+    let token = |store: &ted::work::Store| {
+        store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap()["approval"]["token"]
+            .as_str()
+            .map(str::to_string)
+    };
+    let first = token(&store).unwrap();
+    std::fs::write(sibling.join("f.txt"), "v2").unwrap();
+    gitx(&repo, &["add", "other/f.txt"]);
+    std::fs::write(sibling.join("f.txt"), "v1").unwrap();
+    let second = token(&store).unwrap();
+    assert_ne!(
+        first, second,
+        "staged sibling blob must change the snapshot"
+    );
+    // decoy repository + decoy index + alternates, all inherited by the CLI process
+    let decoy = tree(root, "decoy");
+    git_init(&decoy);
+    std::fs::write(decoy.join("d.txt"), "decoy").unwrap();
+    gitx(&decoy, &["add", "d.txt"]);
+    let decoy_index = decoy.join(".git").join("index");
+    let alt = tree(root, "alt-objects");
+    let (cfg, _) = config(root, 45997);
+    let run = |env: u8| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_ted"));
+        c.args(["agent", "handoff", "preview", "--config"])
+            .arg(&cfg)
+            .args(["--issue", "DEMO-1", "--source", "s1"])
+            .env("TED_TOOLS_LOG_DIR", root.join("error-logs"));
+        if env & 1 != 0 {
+            c.env("GIT_DIR", decoy.join(".git"))
+                .env("GIT_WORK_TREE", &decoy);
+        }
+        if env & 2 != 0 {
+            c.env("GIT_INDEX_FILE", &decoy_index);
+        }
+        if env & 4 != 0 {
+            c.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt)
+                .env("GIT_OBJECT_DIRECTORY", &alt);
+        }
+        if env & 8 != 0 {
+            c.env("GIT_COMMON_DIR", decoy.join(".git"))
+                .env("GIT_CEILING_DIRECTORIES", root)
+                .env("GIT_NAMESPACE", "x")
+                .env("GIT_CONFIG_GLOBAL", root.join("nonexistent-gitconfig"));
+        }
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "env {env}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["approval"]["token"].as_str().map(str::to_string)
+    };
+    let clean = run(0);
+    for env in [1u8, 2, 4, 8, 15] {
+        assert_eq!(
+            run(env),
+            clean,
+            "inherited env mask {env} changed the token"
+        );
+    }
+}
+
+#[test]
+fn parallel_processes_create_once_and_keep_the_generation_fence() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let (cfg, _) = config(root, 45996);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let text = root.join("reviewed.txt");
+    std::fs::write(&text, "Reviewed summary").unwrap();
+    let text2 = root.join("reviewed2.txt");
+    std::fs::write(&text2, "Other summary").unwrap();
+    let base = ["--issue", "DEMO-1", "--source", "s1"];
+    let mut a: Vec<&str> = base.to_vec();
+    a.extend(["--context-file", text.to_str().unwrap()]);
+    let mut b: Vec<&str> = base.to_vec();
+    b.extend(["--context-file", text2.to_str().unwrap()]);
+    let ta = handoff_cli(&cfg, "preview", &a).unwrap()["approval"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tb = handoff_cli(&cfg, "preview", &b).unwrap()["approval"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let spawn = |args: &Vec<&str>, token: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_ted"));
+        c.args(["agent", "handoff", "create", "--config"])
+            .arg(&cfg)
+            .args(args)
+            .args(["--approval", token, "--yes"])
+            .env("TED_TOOLS_LOG_DIR", root.join("error-logs"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c.spawn().unwrap()
+    };
+    let mut kids = Vec::new();
+    for i in 0..8 {
+        if i % 2 == 0 {
+            kids.push(spawn(&a, &ta));
+        } else {
+            kids.push(spawn(&b, &tb));
+        }
+    }
+    let outs: Vec<_> = kids
+        .into_iter()
+        .map(|k| k.wait_with_output().unwrap())
+        .collect();
+    let ok: Vec<_> = outs.iter().filter(|o| o.status.success()).collect();
+    assert!(!ok.is_empty());
+    let store = ted::work::Store::new(&state);
+    let w = store.load("DEMO-1").unwrap();
+    assert_eq!(w.sessions.len(), 2, "one target only");
+    assert_eq!(w.owner_generation, 1);
+    let ids: std::collections::BTreeSet<_> = ok
+        .iter()
+        .map(|o| {
+            serde_json::from_slice::<Value>(&o.stdout).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(ids.len(), 1, "all winners report one target id: {ids:?}");
+}
+
+#[test]
+fn stale_lock_and_temp_leftovers_after_a_crash_block_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let dir = state.join("work").join("DEMO-1");
+    std::fs::write(dir.join(".work.lock"), b"stale-from-a-crashed-process").unwrap();
+    std::fs::write(dir.join("work.tmp"), b"{ trunc").unwrap();
+    std::fs::write(dir.join("work.pre-handoff.tmp"), b"{ trunc").unwrap();
+    let store = ted::work::Store::new(&state);
+    let token = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap()["approval"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    store
+        .handoff_create("DEMO-1", "s1", "text", true, &token)
+        .unwrap();
+    assert_eq!(store.load("DEMO-1").unwrap().owner_generation, 1);
+    // a "restarted" process (fresh Store, fresh CLI) sees the same single target and replays
+    let again = ted::work::Store::new(&state);
+    let (_, id1) = again
+        .handoff_create("DEMO-1", "s1", "text", true, &token)
+        .unwrap();
+    assert_eq!(again.load("DEMO-1").unwrap().sessions.len(), 2);
+    assert_eq!(again.load("DEMO-1").unwrap().owner_generation, 1);
+    assert_eq!(id1, "s2");
+}
+
+#[test]
+fn aba_rollback_then_recreate_refuses_the_old_approval_and_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let (cfg, _) = config(root, 45995);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let mk = |store: &ted::work::Store| {
+        let t = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap()["approval"]["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        store
+            .handoff_create("DEMO-1", "s1", "text", true, &t)
+            .unwrap();
+        t
+    };
+    let t1 = mk(&store);
+    let plan1 = handoff_cli(&cfg, "rollback-plan", &["--issue", "DEMO-1"]).unwrap();
+    let d1 = plan1["digest"].as_str().unwrap().to_string();
+    let rb = |g: &str, d: &str| {
+        handoff_cli(
+            &cfg,
+            "rollback",
+            &[
+                "--issue",
+                "DEMO-1",
+                "--expected-generation",
+                g,
+                "--expected-digest",
+                d,
+                "--yes",
+            ],
+        )
+    };
+    rb("1", &d1).unwrap();
+    // A -> B -> A: same text again; the generation is 1 again, the old plan digest must not apply.
+    let t2 = mk(&store);
+    // Guaranteed, not incidental: every rollback bumps the persistent `handoff-epoch`, which is
+    // part of the fenced generation inside the snapshot hash that the token is derived from.
+    assert_eq!(
+        std::fs::read_to_string(state.join("work").join("DEMO-1").join("handoff-epoch"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+    assert_ne!(t1, t2, "a rolled-back approval is not reusable");
+    let plan2 = handoff_cli(&cfg, "rollback-plan", &["--issue", "DEMO-1"]).unwrap();
+    let d2 = plan2["digest"].as_str().unwrap().to_string();
+    assert_ne!(d1, d2, "the plan digest binds the recreated record");
+    let path = state.join("work").join("DEMO-1").join("work.json");
+    let snapshot = std::fs::read(&path).unwrap();
+    assert!(
+        rb("1", &d1).is_err(),
+        "the old plan must not apply to the recreated state"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), snapshot);
+    rb("1", &d2).unwrap();
+}
