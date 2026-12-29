@@ -478,12 +478,14 @@ impl Scratch {
             std::process::id(),
             u128::from_le_bytes(nonce)
         ));
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         // Atomically create only this new directory. If the name already exists
         // (including a link or junction), do not enter, reuse or remove it.
         builder
