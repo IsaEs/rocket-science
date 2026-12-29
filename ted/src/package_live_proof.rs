@@ -395,10 +395,9 @@ async fn read_bound(mut stream: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
 async fn git(cwd: &Path, scratch: &Scratch, args: &[&str], remote: bool) -> Result<String> {
     let mut cmd = crate::background_process::async_tool_command("git");
     for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("GIT_")
+            || matches!(name.as_str(), "SSH_ASKPASS" | "SSH_ASKPASS_REQUIRE")
         {
             cmd.env_remove(key);
         }
@@ -414,6 +413,10 @@ async fn git(cwd: &Path, scratch: &Scratch, args: &[&str], remote: bool) -> Resu
             "core.untrackedCache=false",
             "-c",
             "http.followRedirects=false",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "core.askPass=",
         ])
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", null)
@@ -561,9 +564,18 @@ fn parse_advertisement(out: &str, candidates: &[String]) -> Result<Advertisement
 async fn advertise(
     origin: &str,
     candidates: &[String],
+    package: &PackageIdentity,
     scratch: &Scratch,
 ) -> Result<Advertisement> {
+    // One remote advertisement checks the live ref and detects any visible
+    // existing task branch; do not infer absence from stale local tracking
+    // refs (or assert hidden refs do not exist). Both observations use
+    // this exact same query.
+    let task_ref = format!("refs/heads/{}", package.branch);
     let mut patterns = candidates.to_vec();
+    if !patterns.contains(&task_ref) {
+        patterns.push(task_ref.clone());
+    }
     patterns.extend(
         candidates
             .iter()
@@ -573,6 +585,12 @@ async fn advertise(
     let mut args = vec!["ls-remote", "--", origin];
     args.extend(patterns.iter().map(String::as_str));
     let out = git(&scratch.0, scratch, &args, true).await?;
+    ensure!(
+        !out.lines().any(|line| line
+            .split_once('\t')
+            .is_some_and(|(_, name)| name == task_ref)),
+        "Uzak görev branch'i zaten var; mevcut çalışmayı koruyun"
+    );
     parse_advertisement(&out, candidates)
 }
 async fn new_branch(path: &Path, package: &PackageIdentity, scratch: &Scratch) -> Result<()> {
@@ -741,9 +759,9 @@ async fn prove_inner(
     let scratch = Scratch::new()?;
     checkout(&clone, origin, &scratch).await?;
     new_branch(&clone, &identity, &scratch).await?;
-    let before = advertise(origin, &candidates, &scratch).await?;
+    let before = advertise(origin, &candidates, &identity, &scratch).await?;
     local_snapshot(&clone, &before, &scratch).await?;
-    let after = advertise(origin, &candidates, &scratch).await?;
+    let after = advertise(origin, &candidates, &identity, &scratch).await?;
     ensure!(
         before == after,
         "Uzak canlı ref doğrulama sırasında değişti"
@@ -772,7 +790,7 @@ async fn prove_inner(
         "package_binding_digest":expected_binding,"subtask":identity.subtask,"service":identity.service,
         "branch":identity.branch,"pist_kind":kind,"live_key":live_key,"configured_ref":reference,
         "remote_ref":after.reference,"remote_object_sha":after.object,"commit_sha":after.commit,
-        "origin_verified":true,"local_snapshot_matches":true,"remote_rechecked":true,
+        "origin_verified":true,"local_snapshot_matches":true,"remote_rechecked":true,"task_branch_advertised":false,
         "checked_at":chrono::Utc::now().to_rfc3339(),"worktree_preparation_authorized":false,"write_authorized":false,"deploy_proven":false,"writes":"none",
         "note":"Snapshot only. Re-run before explicit authorized Pist strict worktree preparation; does not authorize or create a worktree."}),
     )

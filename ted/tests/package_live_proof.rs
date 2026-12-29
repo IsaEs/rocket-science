@@ -449,3 +449,139 @@ fn stale_remote_collision_missing_map_or_binding_fail_without_fallback_or_mutati
     );
     assert!(!f.root.join(".worktrees").exists());
 }
+
+#[test]
+fn existing_remote_task_branch_must_not_prove_new_package() {
+    let f = Fixture::new();
+    git(&f.seed, &["branch", "feature/DEMO-2"]);
+    git(&f.seed, &["push", "origin", "feature/DEMO-2"]);
+    let before = f.snapshot();
+    let out = f.cli(&f.request);
+    assert_eq!(before, f.snapshot());
+    assert!(
+        !out.status.success(),
+        "remote task branch should deny new package evidence: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn live_proof_never_passes_inherited_askpass_to_git() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let bin = f.root.join("probe-bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = f.root.join("askpass-was-called");
+    let askpass = bin.join("askpass");
+    let wrapper = bin.join("git");
+    std::fs::write(
+        &askpass,
+        r#"#!/bin/sh
+printf fixture > "$TED_TEST_ASKPASS_MARKER"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+if [ "${SSH_ASKPASS+x}" = x ] || [ "${SSH_ASKPASS_REQUIRE+x}" = x ]; then
+  "$SSH_ASKPASS" fixture >/dev/null
+  exit 88
+fi
+exec "$TED_TEST_REAL_GIT" "$@"
+"#,
+    )
+    .unwrap();
+    for path in [&askpass, &wrapper] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let real_git = Command::new("which").arg("git").output().unwrap();
+    assert!(real_git.status.success());
+    let real_git = String::from_utf8(real_git.stdout).unwrap();
+    let mut paths = vec![bin.clone()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let mut c = f
+        .cmd()
+        .args(["workspace", "--config"])
+        .arg(&f.cfg)
+        .args(["--request", "-"])
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("SSH_ASKPASS", &askpass)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env("TED_TEST_ASKPASS_MARKER", &marker)
+        .env("TED_TEST_REAL_GIT", real_git.trim())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin
+        .take()
+        .unwrap()
+        .write_all(f.request.to_string().as_bytes())
+        .unwrap();
+    let out = c.wait_with_output().unwrap();
+    assert!(!marker.exists(), "inherited askpass reached spawned Git");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn task_branch_appearing_between_remote_reads_denies_new_package_proof() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let bin = f.root.join("late-probe-bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = f.root.join("first-advertisement");
+    let wrapper = bin.join("git");
+    // Execute the real Git command. Only the first completed advertisement
+    // advances our synthetic bare remote, never the inspected checkout.
+    std::fs::write(&wrapper, r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = ls-remote ] && [ ! -e "$TED_TEST_MARKER" ]; then
+    "$TED_TEST_REAL_GIT" "$@" || exit $?
+    "$TED_TEST_REAL_GIT" --git-dir="$TED_TEST_REMOTE" update-ref refs/heads/feature/DEMO-2 "$TED_TEST_SHA" || exit $?
+    printf x > "$TED_TEST_MARKER"
+    exit 0
+  fi
+done
+exec "$TED_TEST_REAL_GIT" "$@"
+"#).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let real_git = Command::new("which").arg("git").output().unwrap();
+    assert!(real_git.status.success());
+    let real_git = String::from_utf8(real_git.stdout).unwrap();
+    let mut paths = vec![bin.clone()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let before = f.snapshot();
+    let mut c = f
+        .cmd()
+        .args(["workspace", "--config"])
+        .arg(&f.cfg)
+        .args(["--request", "-"])
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("TED_TEST_MARKER", &marker)
+        .env("TED_TEST_REAL_GIT", real_git.trim())
+        .env("TED_TEST_REMOTE", f.root.join("remote.git"))
+        .env("TED_TEST_SHA", &f.first)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin
+        .take()
+        .unwrap()
+        .write_all(f.request.to_string().as_bytes())
+        .unwrap();
+    let out = c.wait_with_output().unwrap();
+    assert!(marker.exists(), "first synthetic advertisement completed");
+    assert!(!out.status.success(), "late remote task branch must deny");
+    assert_eq!(before, f.snapshot());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Uzak görev branch'i zaten var"));
+}

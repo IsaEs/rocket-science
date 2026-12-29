@@ -64,11 +64,13 @@ Farklı canlı ortam kayıt anahtarı için açık ve origin repo kimliğiyle e�
 Canlı seçim `origin/release/...`, `refs/heads/...` veya `refs/tags/...` olabilir;
 kısa isim yalnız tek bir uzak branch/tag varsa kabul edilir.
 
-İki güncel uzak ref gözlemi ve yerel origin-tracking ref/tag nesnesi, commit türü/annotated
+İki güncel uzak ref gözleminin her biri görev branch'inin uzak sunucu tarafından
+ilan edilmediğini de doğrular (gizli veya erişilemeyen ref'lerin yokluğunu kanıtlamaz).
+Yerel origin-tracking ref/tag nesnesi, commit türü/annotated
 tag hedefi ile eşleşmelidir. Yerel ref eski veya nesne eksikse, yetkili fetch'i
 kullanıcıya sorun ve yeniden doğrulayın; bu araç fetch yapmaz. HEAD, ham SHA,
 belirsiz ad, yanlış origin, eski revizyon, mevcut görev branch/worktree veya legacy
-tanımında durur. HTTPS uzak okumada Git kullanıcı ayarı/credential helper/etkileşimli
+tanımında durur. HTTPS uzak okumada Git kullanıcı ayarı/credential helper/askpass/etkileşimli
 giriş çalıştırılmaz; bağlantı politikası gerektiriyorsa kanıt üretilmez. SSH ve URL
 helper transport bu ilk dar kapsamda yoktur. Dönen SHA yalnız anlık kanıttır;
 worktree açma, başlatma veya deploy yetkisi değildir. Strict Pist hazırlığı ayrıca
