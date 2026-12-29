@@ -1115,7 +1115,7 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 108);
+        assert_eq!(names.len(), 110);
         assert!(names.iter().any(|n| n == "ted_workspace_package_set"));
         assert!(names.iter().any(|n| n == "ted_workspace_package_review"));
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());

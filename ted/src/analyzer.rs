@@ -13,8 +13,9 @@ use futures_util::{StreamExt, stream};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +27,129 @@ const MAX_OCCURRENCES: usize = 50;
 const MAX_LISTED: usize = 20;
 const MAX_FULL_MESSAGE: usize = 6000;
 const MAX_REPORTS: usize = 50;
+const MAX_AGENT_REPORT_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_SUMMARY_STREAMS: usize = 16;
+
+/// A single policy for configured summary environments, shared by live summary
+/// reads and provenance capture/read. Never infer an environment or all streams.
+pub(crate) fn summary_eligible_environment(env: &TraceEnvironment) -> bool {
+    env.mcp_summary
+        && !env.name.is_empty()
+        && env.name.len() <= 128
+        && !env.name.chars().any(char::is_control)
+        && valid_token(&env.graylog_environment)
+        && !env.streams.is_empty()
+        && env.streams.len() <= MAX_SUMMARY_STREAMS
+        && env.streams.iter().all(|s| valid_token(&s.id))
+        && env
+            .streams
+            .iter()
+            .map(|s| &s.id)
+            .collect::<HashSet<_>>()
+            .len()
+            == env.streams.len()
+}
+
+fn summary_scope<'a>(
+    environments: &'a [TraceEnvironment],
+    name: &str,
+) -> Option<&'a TraceEnvironment> {
+    let mut matching = environments.iter().filter(|e| e.name == name);
+    let env = matching
+        .next()
+        .filter(|e| summary_eligible_environment(e))?;
+    matching.next().is_none().then_some(env)
+}
+
+fn allowed_streams(env: &TraceEnvironment, streams: &[String]) -> bool {
+    !streams.is_empty()
+        && streams.len() <= MAX_SUMMARY_STREAMS
+        && streams.iter().collect::<HashSet<_>>().len() == streams.len()
+        && streams
+            .iter()
+            .all(|id| env.streams.iter().any(|s| &s.id == id))
+}
+
+pub(crate) fn valid_provenance_digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+// Stream the canonical serde encoding into SHA-256, avoiding a second raw
+// report-sized buffer. These are integrity/scope digests, not authentication
+// signatures against a same-user process that can directly edit the file.
+fn provenance_digest<T: Serialize>(data: &T) -> Result<String> {
+    struct HashWriter(Sha256);
+    impl Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, data)?;
+    Ok(format!("{:x}", writer.0.finalize()))
+}
+
+fn query_scope_digest(cfg: &AnalyzerConfig, q: &AnalyzerQuery) -> Result<String> {
+    provenance_digest(&(
+        "ted-analyzer-query-v1",
+        &q.id,
+        &q.query,
+        &q.kind,
+        &q.group_field,
+        &cfg.message_fields,
+        &cfg.url_fields,
+        &cfg.ignore,
+        cfg.limit,
+        cfg.max_messages,
+        cfg.max_requests,
+        cfg.window_seconds,
+        cfg.min_window_seconds,
+    ))
+}
+
+fn window_digest(query: &str, from: &str, to: &str, limit: u32, stream: &str) -> Result<String> {
+    provenance_digest(&("radar-graylog-window-v1", query, from, to, limit, stream))
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct CaptureEvidence {
+    version: u8,
+    source_id: String,
+    graylog_environment: String,
+    streams: Vec<String>,
+    query_id: String,
+    query_digest: String,
+    grouped: usize,
+    ignored: usize,
+    requests: u32,
+    partial: bool,
+    warning_count: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct ReportProvenance {
+    capture: CaptureEvidence,
+    immutable_digest: String,
+}
+
+async fn current_source(bridge: &RadarBridge<'_>, environment: &str) -> Result<String> {
+    let v = bridge
+        .read(ReadRequest::GraylogSourceId { environment })
+        .await?;
+    v["source_id"]
+        .as_str()
+        .filter(|s| valid_provenance_digest(s))
+        .map(str::to_owned)
+        .context("Configured Graylog source evidence unavailable")
+}
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields, default)]
@@ -535,6 +659,9 @@ pub struct RunResult {
     pub groups: Vec<Group>,
     pub stats: Stats,
     pub warnings: Vec<String>,
+    // Run-time provenance only; not a field a client can supply when saving.
+    #[serde(skip)]
+    provenance: Option<CaptureEvidence>,
 }
 
 #[derive(Clone)]
@@ -645,6 +772,26 @@ async fn run_inner(
             configured
         }
     };
+    // Only a human UI/CLI detailed run in an explicitly opted-in, uniquely
+    // configured scope can mint saved-report evidence. Old Radar versions
+    // lack the local source-id command, so keep their legacy scan available
+    // but never promote it to an agent-visible report.
+    let source_id = if !strict_limit
+        && summary_scope(environments, &request.environment)
+            .is_some_and(|e| allowed_streams(e, &streams))
+        && cfg
+            .queries
+            .iter()
+            .filter(|q| q.id == request.query_id)
+            .count()
+            == 1
+    {
+        current_source(bridge, &graylog_environment).await.ok()
+    } else {
+        None
+    };
+    let provenance_requested = source_id.is_some();
+    let mut provenance_intact = provenance_requested;
     let started = std::time::Instant::now();
     // Newest window is pushed last, so it is searched first.
     let mut stack: Vec<Window> = Vec::new();
@@ -698,6 +845,7 @@ async fn run_inner(
                         to: &b,
                         limit: cfg.limit,
                         stream_id: &w.stream,
+                        provenance: provenance_requested,
                     })
                     .await;
                 (w, result)
@@ -710,6 +858,24 @@ async fn run_inner(
             done += 1;
             match result {
                 Ok(data) => {
+                    if let Some(source) = source_id.as_deref() {
+                        let expected = window_digest(
+                            &query.query,
+                            &iso(w.from),
+                            &iso(w.to),
+                            cfg.limit,
+                            &w.stream,
+                        )?;
+                        let marker = &data["_radar_provenance"];
+                        if marker["version"] != 1
+                            || marker["source_id"] != source
+                            || marker["window_id"] != expected
+                            || data.get("_radar_cache").is_some()
+                            || data.get("_error").is_some()
+                        {
+                            provenance_intact = false;
+                        }
+                    }
                     let page = data["messages"].as_array().cloned().unwrap_or_default();
                     let full = page.len() >= cfg.limit as usize;
                     for m in page {
@@ -751,6 +917,7 @@ async fn run_inner(
                     }
                 }
                 Err(err) => {
+                    provenance_intact = false;
                     failures += 1;
                     if warnings.len() < 5 {
                         warnings.push(format!("{}: {err:#}", iso(w.from)));
@@ -777,6 +944,35 @@ async fn run_inner(
         windows_estimate: done,
     });
     let analysis = analyze(cfg, query, &messages);
+    // Final source re-read is local-only. A changed/missing source means the
+    // human report still exists but its agent metadata remains unavailable.
+    let provenance = if provenance_intact && requests > 0 {
+        if let Some(source_id) = source_id
+            && current_source(bridge, &graylog_environment)
+                .await
+                .ok()
+                .as_deref()
+                == Some(source_id.as_str())
+        {
+            Some(CaptureEvidence {
+                version: 1,
+                source_id,
+                graylog_environment: graylog_environment.clone(),
+                streams,
+                query_id: query.id.clone(),
+                query_digest: query_scope_digest(cfg, query)?,
+                grouped: analysis.grouped,
+                ignored: analysis.ignored,
+                requests,
+                partial: !reason.is_empty() || !warnings.is_empty(),
+                warning_count: warnings.len(),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Ok(RunResult {
         query_id: query.id.clone(),
         query_label: query.label.clone(),
@@ -794,6 +990,7 @@ async fn run_inner(
             reason,
         },
         warnings,
+        provenance,
     })
 }
 
@@ -827,6 +1024,54 @@ pub struct Report {
     /// Notes per group key (by the user or an external agent).
     #[serde(default)]
     pub notes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provenance: Option<ReportProvenance>,
+}
+
+impl Report {
+    /// The authenticated detailed UI already has its own report content; the
+    /// new private receipt is internal storage evidence, not UI payload.
+    pub(crate) fn human_view(mut self) -> Self {
+        self.provenance = None;
+        self
+    }
+}
+
+fn report_immutable_digest(report: &Report, capture: &CaptureEvidence) -> Result<String> {
+    provenance_digest(&(
+        "ted-analyzer-report-v1",
+        &report.id,
+        &report.created_at,
+        &report.environment,
+        &report.query_label,
+        &report.from,
+        &report.to,
+        report.scanned,
+        &report.groups,
+        capture,
+    ))
+}
+
+/// Agent-visible counts and typed metadata only. Free-text report name, labels,
+/// group identifiers, notes, raw source/stream IDs and digests are omitted.
+#[derive(Debug, Serialize, PartialEq)]
+pub(crate) struct AgentReportSummary {
+    id: String,
+    created_at: String,
+    environment: String,
+    query_id: String,
+    from: String,
+    to: String,
+    status: Status,
+    scanned: usize,
+    grouped: usize,
+    ignored: usize,
+    groups: usize,
+    examined: usize,
+    requests: u32,
+    partial: bool,
+    warning_count: usize,
+    provenance_verified: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -976,11 +1221,149 @@ impl ReportStore {
         self.load().into_iter().find(|r| r.id == id)
     }
 
+    fn agent_report_candidates(
+        &self,
+        cfg: &AnalyzerConfig,
+        env: &TraceEnvironment,
+        id: Option<&str>,
+    ) -> Result<Vec<(String, String, AgentReportSummary)>> {
+        let environment = &env.name;
+        let reports: Vec<Report> = bounded_local_list(&self.path, MAX_AGENT_REPORT_BYTES)?;
+        if reports.len() > MAX_REPORTS {
+            bail!("MCP analyzer report count exceeds bounds");
+        }
+        let mut candidates = Vec::new();
+        for r in &reports {
+            if &r.environment != environment
+                || id.is_some_and(|id| id != r.id)
+                || r.id.is_empty()
+                || r.id.len() > 20
+                || !r.id.bytes().all(|b| b.is_ascii_digit())
+                || reports.iter().filter(|other| other.id == r.id).count() != 1
+            {
+                continue;
+            }
+            let Some(proof) = &r.provenance else {
+                continue;
+            };
+            let c = &proof.capture;
+            if c.version != 1
+                || c.graylog_environment != env.graylog_environment
+                || !valid_provenance_digest(&c.source_id)
+                || !valid_provenance_digest(&c.query_digest)
+                || !valid_provenance_digest(&proof.immutable_digest)
+                || !valid_token(&c.query_id)
+                || !allowed_streams(env, &c.streams)
+                || c.requests == 0
+            {
+                continue;
+            }
+            let mut queries = cfg.queries.iter().filter(|q| q.id == c.query_id);
+            let Some(q) = queries.next() else {
+                continue;
+            };
+            if queries.next().is_some()
+                || query_scope_digest(cfg, q)? != c.query_digest
+                || report_immutable_digest(r, c)? != proof.immutable_digest
+            {
+                continue;
+            }
+            let (Ok(created), Ok(from), Ok(to)) = (
+                DateTime::parse_from_rfc3339(&r.created_at),
+                parse_iso(&r.from),
+                parse_iso(&r.to),
+            ) else {
+                continue;
+            };
+            if from >= to || to - from > 31 * 86400 {
+                continue;
+            }
+            candidates.push((
+                c.source_id.clone(),
+                proof.immutable_digest.clone(),
+                AgentReportSummary {
+                    id: r.id.clone(),
+                    created_at: created
+                        .with_timezone(&Utc)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    environment: environment.to_owned(),
+                    query_id: c.query_id.clone(),
+                    from: iso(from),
+                    to: iso(to),
+                    status: r.status.clone(),
+                    scanned: r.scanned,
+                    grouped: c.grouped,
+                    ignored: c.ignored,
+                    groups: r.groups.len(),
+                    examined: r
+                        .groups
+                        .iter()
+                        .filter(|g| r.examined.get(&g.key) == Some(&true))
+                        .count(),
+                    requests: c.requests,
+                    partial: c.partial,
+                    warning_count: c.warning_count,
+                    provenance_verified: true,
+                },
+            ));
+        }
+        Ok(candidates)
+    }
+
+    /// Local source-id only, never a Graylog query. Recheck mutable query and
+    /// report stores around the source observation; only identical scoped
+    /// candidates on both passes are eligible. A newly saved/deleted, patched
+    /// or remapped record can be retried but is not treated as a stable view.
+    pub(crate) async fn agent_reports(
+        &self,
+        bridge: &RadarBridge<'_>,
+        base_cfg: &AnalyzerConfig,
+        state_dir: &Path,
+        environments: &[TraceEnvironment],
+        environment: &str,
+        id: Option<&str>,
+    ) -> Result<Vec<AgentReportSummary>> {
+        let Some(env) = summary_scope(environments, environment) else {
+            return Ok(Vec::new());
+        };
+        let effective = || -> Result<AnalyzerConfig> {
+            let cfg = QueryStore::new(state_dir).agent_effective(base_cfg)?;
+            cfg.validate()
+                .map_err(|_| anyhow::anyhow!("MCP analyzer local query configuration invalid"))?;
+            Ok(cfg)
+        };
+        let first = self.agent_report_candidates(&effective()?, env, id)?;
+        if first.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Ok(source) = current_source(bridge, &env.graylog_environment).await else {
+            return Ok(Vec::new());
+        };
+        let second = self.agent_report_candidates(&effective()?, env, id)?;
+        let matched: Vec<_> = second
+            .into_iter()
+            .filter(|candidate| candidate.0 == source && first.contains(candidate))
+            .map(|(_, _, summary)| summary)
+            .collect();
+        if matched.is_empty() {
+            return Ok(matched);
+        }
+        if current_source(bridge, &env.graylog_environment)
+            .await
+            .ok()
+            .as_deref()
+            != Some(source.as_str())
+        {
+            return Ok(Vec::new());
+        }
+        Ok(matched)
+    }
+
     /// Saves a run as a report (newest first, at most `MAX_REPORTS`).
     pub fn add(&self, result: &RunResult, name: &str) -> Result<Report> {
         let now = Utc::now();
         let name = name.trim();
-        let report = Report {
+        let mut report = Report {
             id: format!("{}", now.timestamp_millis()),
             created_at: now.to_rfc3339(),
             name: if name.is_empty() {
@@ -997,7 +1380,14 @@ impl ReportStore {
             groups: result.groups.clone(),
             examined: BTreeMap::new(),
             notes: BTreeMap::new(),
+            provenance: None,
         };
+        if let Some(capture) = &result.provenance {
+            report.provenance = Some(ReportProvenance {
+                immutable_digest: report_immutable_digest(&report, capture)?,
+                capture: capture.clone(),
+            });
+        }
         let mut reports = self.load();
         reports.insert(0, report.clone());
         reports.truncate(MAX_REPORTS);
@@ -1391,6 +1781,7 @@ mod tests {
                 reason: String::new(),
             },
             warnings: Vec::new(),
+            provenance: None,
         };
         let r = store.add(&result, "  ").unwrap();
         assert!(r.name.starts_with("Hatalar "));

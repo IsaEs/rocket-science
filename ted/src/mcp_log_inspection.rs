@@ -12,7 +12,7 @@ use std::{future::Future, path::Path, sync::atomic::AtomicBool, time::Duration};
 
 const MCP_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_METADATA: usize = 100;
-const MAX_MCP_STREAMS: usize = 16;
+const MAX_MCP_STREAMS: usize = analyzer::MAX_SUMMARY_STREAMS;
 const MAX_MCP_REQUESTS: u32 = 32;
 const MAX_MCP_MESSAGES: usize = 1000;
 const MAX_MCP_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -56,13 +56,32 @@ pub fn tools() -> Vec<Value> {
         &["query_id", "environment"],
         true,
     );
+    tool(
+        "ted_analyzer_report_inventory",
+        "List only provenance-verified saved Analyzer report counts in one explicitly opted-in environment. Local metadata; no Graylog query, endpoints, raw content or notes. Legacy/changed scope reports are omitted.",
+        json!({"environment":{"type":"string","minLength":1,"maxLength":128}}),
+        &["environment"],
+        false,
+    );
+    tool(
+        "ted_analyzer_report_summary",
+        "Read one provenance-verified saved report's aggregate counts. Requires the exact environment and report ID; unavailable/legacy/mismatch/opted-out never reveal report content.",
+        json!({"environment":{"type":"string","minLength":1,"maxLength":128},"id":{"type":"string","minLength":1,"maxLength":20}}),
+        &["environment", "id"],
+        false,
+    );
     entries
 }
 
 pub fn handles(name: &str) -> bool {
     matches!(
         name,
-        "ted_trace_config" | "ted_trace_search" | "ted_analyzer_config" | "ted_analyzer_run"
+        "ted_trace_config"
+            | "ted_trace_search"
+            | "ted_analyzer_config"
+            | "ted_analyzer_run"
+            | "ted_analyzer_report_inventory"
+            | "ted_analyzer_report_summary"
     )
 }
 
@@ -74,21 +93,7 @@ struct Empty {}
 // an unfiltered all-stream query. This is a local configuration decision, not
 // an MCP argument that a caller can enable.
 fn eligible(env: &crate::config::TraceEnvironment) -> bool {
-    env.mcp_summary
-        && !env.name.is_empty()
-        && env.name.len() <= 128
-        && !env.name.chars().any(char::is_control)
-        && trace::valid_token(&env.graylog_environment)
-        && !env.streams.is_empty()
-        && env.streams.len() <= MAX_MCP_STREAMS
-        && env.streams.iter().all(|s| trace::valid_token(&s.id))
-        && env
-            .streams
-            .iter()
-            .map(|s| &s.id)
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-            == env.streams.len()
+    analyzer::summary_eligible_environment(env)
 }
 
 fn select(config: &TedConfig, name: &str, streams: &mut Vec<String>) -> Result<()> {
@@ -215,6 +220,62 @@ pub async fn call(
     radar.no_daemon = true;
     radar.max_output_bytes = radar.max_output_bytes.min(MAX_MCP_RESPONSE_BYTES);
     match name {
+        "ted_analyzer_report_inventory" | "ted_analyzer_report_summary" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Inventory {
+                environment: String,
+            }
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Summary {
+                environment: String,
+                id: String,
+            }
+            let (environment, id) = if name == "ted_analyzer_report_inventory" {
+                let a: Inventory = decode_args(args)?;
+                (a.environment, None)
+            } else {
+                let a: Summary = decode_args(args)?;
+                (a.environment, Some(a.id))
+            };
+            let mut streams = Vec::new();
+            if select(config, &environment, &mut streams).is_err() {
+                if id.is_some() {
+                    bail!("MCP analyzer report unavailable");
+                }
+                return Ok(json!({"summary_only":true,"reports":[]}));
+            }
+            if id.as_ref().is_some_and(|s| {
+                s.is_empty() || s.len() > 20 || !s.bytes().all(|b| b.is_ascii_digit())
+            }) {
+                bail!("MCP analyzer report unavailable");
+            }
+            // Current policy/query lookup and current source-id are local-only.
+            // The result type cannot serialize raw saved report content or provenance hashes.
+            let bridge = RadarBridge::new(&radar, cwd);
+            let store = analyzer::ReportStore::new(state_dir);
+            let mut reports = bounded(
+                MCP_DEADLINE,
+                store.agent_reports(
+                    &bridge,
+                    &config.analyzer,
+                    state_dir,
+                    &config.trace.environments,
+                    &environment,
+                    id.as_deref(),
+                ),
+            )
+            .await?;
+            if id.is_some() {
+                if reports.len() != 1 {
+                    bail!("MCP analyzer report unavailable");
+                }
+                Ok(json!({"summary_only":true,"report":reports.pop().unwrap()}))
+            } else {
+                Ok(json!({"summary_only":true,"reports":reports}))
+            }
+        }
         "ted_trace_search" => {
             let mut request: trace::SearchRequest = decode_args(args)?;
             select(config, &request.environment, &mut request.streams)?;

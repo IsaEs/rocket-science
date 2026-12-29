@@ -6,6 +6,59 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+/// Endpoint identity for opt-in saved-report receipts. No credential, URL or
+/// profile name is returned. The source is the selected configured API endpoint,
+/// not a proof of the credential's account or current server access.
+pub fn provenance_source_id(
+    cfg: &ServiceEndpoint,
+    profile: &str,
+    environment: &str,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    if environment.is_empty() || profile.is_empty() {
+        anyhow::bail!("Graylog provenance requires an explicit scope");
+    }
+    let api_base = normalize_api_base(&cfg.base_url("Graylog")?, "/api");
+    let url =
+        reqwest::Url::parse(&api_base).map_err(|_| anyhow!("Invalid Graylog provenance source"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        anyhow::bail!("Invalid Graylog provenance source");
+    }
+    let data = serde_json::to_vec(&json!([
+        "radar-graylog-source-v1",
+        profile,
+        environment,
+        url.as_str()
+    ]))?;
+    Ok(format!("{:x}", Sha256::digest(data)))
+}
+
+/// Bound to the exact explicit absolute-window arguments used by TED.
+pub fn provenance_window_id(
+    query: &str,
+    from: &str,
+    to: &str,
+    limit: u32,
+    stream: &str,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let data = serde_json::to_vec(&json!([
+        "radar-graylog-window-v1",
+        query,
+        from,
+        to,
+        limit,
+        stream
+    ]))?;
+    Ok(format!("{:x}", Sha256::digest(data)))
+}
+
 pub struct GraylogClient<'a> {
     http: &'a RadarHttp,
     api_base: String,

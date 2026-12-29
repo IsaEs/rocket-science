@@ -142,6 +142,9 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "graylog") {
+        if args.iter().any(|arg| arg == "source-id") {
+            std::process::exit(1);
+        }
         assert!(args.iter().any(|arg| arg.starts_with("--query=")));
         fs::write("graylog-args", args.join(" ")).unwrap();
         if std::path::Path::new("capture-graylog-audit").exists() {
