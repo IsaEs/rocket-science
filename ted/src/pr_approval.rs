@@ -161,6 +161,8 @@ pub struct Preview {
     pub already_approved: bool,
     pub revision_verified: bool,
     pub expected: String,
+    /// Explanation of the checked outcome, not used as an authorization token.
+    pub message: Option<String>,
 }
 pub async fn preview(
     bridge: &RadarBridge<'_>,
@@ -185,6 +187,7 @@ pub async fn preview(
         already_approved,
         revision_verified,
         expected,
+        message: report["message"].as_str().map(str::to_owned),
     })
 }
 

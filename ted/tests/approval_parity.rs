@@ -1519,6 +1519,36 @@ async fn direct_pr_approval_preview_lock_and_replay_across_surfaces() {
         remove(marker);
     }
     assert_eq!(writes(), 0);
+    // A legitimate denial is explained identically through all three
+    // entry points, not collapsed to a generic "identity or conditions".
+    set("pr-approve-blocked");
+    let denied = preview();
+    assert_eq!(denied["eligible"], false);
+    assert!(denied["message"].as_str().unwrap().contains("token owner"));
+    assert_eq!(
+        denied,
+        tool_ok(rpc(root, "ted_pr_approve_preview", target.clone()))
+    );
+    assert_eq!(
+        (200, denied.clone()),
+        http(port, token, &preview_path, None).await
+    );
+    let blocked_apply = pr_cli(
+        root,
+        &[
+            "approve",
+            "DEMO",
+            "coupon-svc",
+            "42",
+            "--expected",
+            &expected(&denied),
+            "--yes",
+        ],
+    );
+    assert!(!blocked_apply.status.success());
+    assert!(String::from_utf8_lossy(&blocked_apply.stderr).contains("token owner"));
+    assert_eq!(writes(), 0);
+    remove("pr-approve-blocked");
     // Already approved, without reviewed-commit evidence, is observation, not TED provenance.
     set("review-approved");
     let seen = preview();

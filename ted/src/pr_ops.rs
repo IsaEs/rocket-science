@@ -348,7 +348,14 @@ pub async fn approve_pr(
         preview.expected == request.expected,
         "PR or actor/checks changed; review a new approval preview"
     );
-    ensure!(preview.eligible, "Manual approval preflight denied");
+    ensure!(
+        preview.eligible,
+        "Manuel onay gönderilmedi: {}",
+        preview
+            .message
+            .as_deref()
+            .unwrap_or("PR veya reviewer doğrulanamadı; yeni onay önizlemesini kontrol edin.")
+    );
     if preview.already_approved {
         return Ok(
             json!({"approved":false,"observed":true,"revision_verified":preview.revision_verified,
