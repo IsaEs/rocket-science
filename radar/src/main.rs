@@ -1324,6 +1324,8 @@ enum PayloadAction {
 
 #[derive(Subcommand)]
 enum GraylogAction {
+    /// Local configured-source digest for report evidence; no network or credentials.
+    SourceId,
     /// Göreli zaman aralığında log arar
     Search {
         #[arg(short, long)]
@@ -1344,6 +1346,9 @@ enum GraylogAction {
         /// Aramayı belirtilen stream ile sınırla
         #[arg(long)]
         stream_id: Option<String>,
+        /// Explicit absolute stream evidence: no stale cache or redirects.
+        #[arg(long)]
+        provenance: bool,
     },
     /// Graylog stream listesini getirir
     Streams {
@@ -1859,6 +1864,12 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
             action: BitbucketAction::CreatePr { .. }
         } | Commands::Jenkins {
             action: JenkinsAction::Endpoint
+        } | Commands::Graylog {
+            action: GraylogAction::SourceId
+                | GraylogAction::Search {
+                    provenance: true,
+                    ..
+                }
         } | Commands::Confluence {
             action: ConfluenceAction::Pull { .. }
                 | ConfluenceAction::Sync { .. }
@@ -2044,6 +2055,19 @@ async fn execute_cli(
     if settings_path.is_some() && proof_only {
         anyhow::bail!("Worklog proof requires a direct CLI process with stdin");
     }
+    let graylog_proof_only = matches!(
+        &cli.command,
+        Commands::Graylog {
+            action: GraylogAction::SourceId
+                | GraylogAction::Search {
+                    provenance: true,
+                    ..
+                }
+        }
+    );
+    if graylog_proof_only && settings_path.is_some() {
+        anyhow::bail!("Graylog provenance requires a direct CLI process");
+    }
     match cli.command {
         Commands::Manual { topic } => {
             let text = manual::render(topic);
@@ -2120,6 +2144,29 @@ async fn execute_cli(
             };
             let profile = settings.profile(cli.profile.as_deref())?;
             print_json(&tools::database::DatabaseClient::list(profile))?;
+            return Ok(());
+        }
+        Commands::Graylog {
+            action: GraylogAction::SourceId,
+        } => {
+            let environment = cli
+                .graylog_environment
+                .as_deref()
+                .filter(|e| !e.is_empty())
+                .context("Explicit Graylog environment required")?;
+            let settings = Settings::load_from(&cwd)
+                .map_err(|_| anyhow::anyhow!("Graylog provenance settings unavailable"))?;
+            let name = cli.profile.as_deref().unwrap_or(&settings.active_profile);
+            let profile = settings
+                .profile(Some(name))
+                .map_err(|_| anyhow::anyhow!("Graylog provenance profile unavailable"))?;
+            let ep = profile
+                .graylog_endpoint(Some(environment))
+                .map_err(|_| anyhow::anyhow!("Graylog provenance source unavailable"))?
+                .context("Graylog source not configured")?;
+            let source =
+                tools::graylog::provenance_source_id(ep, name, environment, &settings.network)?;
+            print_json(&serde_json::json!({"version":2,"source_id":source}))?;
             return Ok(());
         }
         Commands::Jenkins {
@@ -2357,13 +2404,17 @@ async fn execute_cli(
     }
 
     let allow_process_environment = settings_path.is_none();
-    let mut settings = match settings_path {
-        Some(path) => Settings::load_path(&path)?,
-        None => Settings::load_from(&cwd)?,
+    let loaded = match settings_path {
+        Some(path) => Settings::load_path(&path),
+        None => Settings::load_from(&cwd),
     };
-    // Do not even open/create the persistent cache (which performs a write
-    // transaction) before taking the fresh no-cache proof transport copy.
-    if proof_only {
+    let mut settings = if graylog_proof_only {
+        loaded.map_err(|_| anyhow::anyhow!("Graylog provenance settings unavailable"))?
+    } else {
+        loaded?
+    };
+    // Neither proof initializes persistent cache storage.
+    if proof_only || graylog_proof_only {
         settings.cache.enabled = false;
     }
     let profile_name = cli
@@ -3458,8 +3509,23 @@ async fn execute_cli(
             let cfg = profile
                 .graylog_endpoint(cli.graylog_environment.as_deref())?
                 .context("settings.json içinde graylog ayarı yok")?;
-            let graylog = GraylogClient::new(&http, cfg)?;
+            // Provenanced searches have a separate strict bounded transport;
+            // ordinary Graylog behavior remains unchanged.
+            let exact_http = if matches!(
+                &action,
+                GraylogAction::Search {
+                    provenance: true,
+                    ..
+                }
+            ) {
+                let api = client::normalize_api_base(&cfg.base_url("Graylog")?, "/api");
+                Some(http.exact_graylog_provenance_copy(&api)?)
+            } else {
+                None
+            };
+            let graylog = GraylogClient::new(exact_http.as_ref().unwrap_or(&http), cfg)?;
             match action {
+                GraylogAction::SourceId => unreachable!("Handled as local metadata"),
                 GraylogAction::Search {
                     query,
                     range,
@@ -3468,13 +3534,54 @@ async fn execute_cli(
                     to,
                     fields,
                     stream_id,
+                    provenance,
                 } => {
+                    let marker = if provenance {
+                        let (Some(environment), Some(from), Some(to), Some(stream)) = (
+                            cli.graylog_environment.as_deref(),
+                            from.as_deref(),
+                            to.as_deref(),
+                            stream_id.as_deref(),
+                        ) else {
+                            anyhow::bail!("Graylog provenance requires explicit environment, absolute interval and stream");
+                        };
+                        anyhow::ensure!(
+                            cli.json
+                                && !stream.is_empty()
+                                && fields.is_none()
+                                && (1..=300).contains(&limit),
+                            "Graylog provenance requires JSON and exact unprojected stream"
+                        );
+                        let source_id = tools::graylog::provenance_source_id(
+                            cfg,
+                            &profile_name,
+                            environment,
+                            &settings.network,
+                        )?;
+                        let window_id =
+                            tools::graylog::provenance_window_id(&query, from, to, limit, stream)?;
+                        Some(
+                            serde_json::json!({"version":2,"source_id":source_id,"window_id":window_id}),
+                        )
+                    } else {
+                        None
+                    };
                     if from.is_some() != to.is_some() {
                         anyhow::bail!(
                             "Mutlak Graylog aramasında --from ve --to birlikte verilmelidir"
                         );
                     }
-                    let data = if let (Some(from), Some(to)) = (from, to) {
+                    let mut data = if provenance {
+                        graylog
+                            .search_absolute_provenance(
+                                &query,
+                                from.as_deref().context("Missing Graylog interval")?,
+                                to.as_deref().context("Missing Graylog interval")?,
+                                limit,
+                                stream_id.as_deref().context("Missing Graylog stream")?,
+                            )
+                            .await?
+                    } else if let (Some(from), Some(to)) = (from, to) {
                         graylog
                             .search_absolute(
                                 &query,
@@ -3496,6 +3603,23 @@ async fn execute_cli(
                             )
                             .await?
                     };
+                    if let Some(marker) = marker {
+                        anyhow::ensure!(
+                            data.get("_radar_cache").is_none()
+                                && data.get("_error").is_none()
+                                && data["messages"].as_array().is_some_and(|rows| {
+                                    rows.len() <= limit as usize
+                                        && rows.iter().all(|row| {
+                                            row.is_object() && row["message"].is_object()
+                                        })
+                                }),
+                            "Graylog provenance response invalid or stale"
+                        );
+                        // Never trust a similarly named field supplied by the upstream.
+                        data.as_object_mut()
+                            .context("Graylog provenance response invalid")?
+                            .insert("_radar_provenance".into(), marker);
+                    }
                     if cli.json {
                         print_json(&data)?;
                     } else if let Some(messages) = data["messages"].as_array() {

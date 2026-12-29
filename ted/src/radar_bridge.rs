@@ -140,6 +140,10 @@ pub enum ReadRequest<'a> {
         /// Empty searches every stream the token can read.
         stream_id: &'a str,
     },
+    /// Local digest of the explicitly selected configured Graylog API source.
+    GraylogSourceId {
+        environment: &'a str,
+    },
     /// Graylog absolute search (radar `graylog search --from --to`).
     GraylogSearchAbsolute {
         environment: &'a str,
@@ -149,6 +153,7 @@ pub enum ReadRequest<'a> {
         to: &'a str,
         limit: u32,
         stream_id: &'a str,
+        provenance: bool,
     },
     /// Jenkins job or folder with its last builds (read-only; empty job = root).
     JenkinsJob {
@@ -975,6 +980,17 @@ impl ReadRequest<'_> {
                 }
                 Ok(args)
             }
+            Self::GraylogSourceId { environment } => {
+                if !crate::trace::valid_token(environment) {
+                    bail!("Explicit Graylog environment required");
+                }
+                Ok(vec![
+                    "--graylog-environment".into(),
+                    (*environment).into(),
+                    "graylog".into(),
+                    "source-id".into(),
+                ])
+            }
             Self::GraylogSearchAbsolute {
                 environment,
                 query,
@@ -982,6 +998,7 @@ impl ReadRequest<'_> {
                 to,
                 limit,
                 stream_id,
+                provenance,
             } => {
                 if query.trim().is_empty() || query.len() > 4000 || query.contains(['\n', '\r']) {
                     bail!("Graylog query must be a non-empty single line");
@@ -1014,6 +1031,12 @@ impl ReadRequest<'_> {
                     }
                     args.push("--stream-id".into());
                     args.push((*stream_id).into());
+                }
+                if *provenance {
+                    if environment.is_empty() || stream_id.is_empty() {
+                        bail!("Graylog provenance requires explicit scope");
+                    }
+                    args.push("--provenance".into());
                 }
                 Ok(args)
             }
@@ -1168,6 +1191,17 @@ impl ReadRequest<'_> {
             Self::SonarStatus { .. } => {
                 if !data.is_object() {
                     bail!("Radar returned an invalid SonarQube status");
+                }
+            }
+            Self::GraylogSourceId { .. } => {
+                if data["version"] != 2
+                    || !data["source_id"]
+                        .as_str()
+                        .is_some_and(crate::analyzer::valid_provenance_digest)
+                    || data.get("_radar_cache").is_some()
+                    || data.get("_error").is_some()
+                {
+                    bail!("Radar source identity unavailable");
                 }
             }
             Self::GraylogSearch { .. } | Self::GraylogSearchAbsolute { .. } => {

@@ -6,6 +6,50 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+/// Endpoint identity for opt-in saved-report receipts. No credential, URL or
+/// profile name is returned. The source is the selected configured API endpoint,
+/// not a proof of the credential's account or current server access.
+pub fn provenance_source_id(
+    cfg: &ServiceEndpoint,
+    profile: &str,
+    environment: &str,
+    network: &crate::config::NetworkConfig,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    if environment.is_empty() || profile.is_empty() {
+        anyhow::bail!("Graylog provenance requires an explicit scope");
+    }
+    let api_base = normalize_api_base(&cfg.base_url("Graylog")?, "/api");
+    let (url, _) = crate::client::graylog_provenance_endpoint(&api_base, network)?;
+    let data = serde_json::to_vec(&json!([
+        "radar-graylog-source-v1",
+        profile,
+        environment,
+        url.as_str()
+    ]))?;
+    Ok(format!("{:x}", Sha256::digest(data)))
+}
+
+/// Bound to the exact explicit absolute-window arguments used by TED.
+pub fn provenance_window_id(
+    query: &str,
+    from: &str,
+    to: &str,
+    limit: u32,
+    stream: &str,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let data = serde_json::to_vec(&json!([
+        "radar-graylog-window-v1",
+        query,
+        from,
+        to,
+        limit,
+        stream
+    ]))?;
+    Ok(format!("{:x}", Sha256::digest(data)))
+}
+
 pub struct GraylogClient<'a> {
     http: &'a RadarHttp,
     api_base: String,
@@ -70,6 +114,31 @@ impl<'a> GraylogClient<'a> {
         fields: Option<&str>,
         stream_id: Option<&str>,
     ) -> Result<Value> {
+        let req = self.absolute_request(query, from, to, limit, fields, stream_id)?;
+        self.http.send_json(req, "Graylog").await
+    }
+
+    pub async fn search_absolute_provenance(
+        &self,
+        query: &str,
+        from: &str,
+        to: &str,
+        limit: u32,
+        stream_id: &str,
+    ) -> Result<Value> {
+        let req = self.absolute_request(query, from, to, limit, None, Some(stream_id))?;
+        self.http.send_graylog_provenance_json(req).await
+    }
+
+    fn absolute_request(
+        &self,
+        query: &str,
+        from: &str,
+        to: &str,
+        limit: u32,
+        fields: Option<&str>,
+        stream_id: Option<&str>,
+    ) -> Result<reqwest::RequestBuilder> {
         if from.trim().is_empty() || to.trim().is_empty() {
             anyhow::bail!("Graylog mutlak arama için --from ve --to birlikte verilmelidir");
         }
@@ -90,7 +159,7 @@ impl<'a> GraylogClient<'a> {
             .basic_auth(&*self.token, Some("token"))
             .header("Accept", "application/json")
             .query(&params);
-        self.http.send_json(req, "Graylog").await
+        Ok(req)
     }
 
     fn add_stream_filter(params: &mut Vec<(&str, String)>, stream_id: Option<&str>) -> Result<()> {

@@ -30,9 +30,12 @@ constitute that evidence.
 - #116 typed `work analysis get/start/save/retry` CLI; legacy approve fails
   closed. Existing source/root checks and same-session storage retained.
 - #138 typed workspace CLI restricted to reads and explicit local session prepare,
-  existing aggregate-only Trace/Analyzer parity already main #178. Saved-report
-  metadata listing/read is **held**: old draft selected reports by configured
-  environment and report ID, without immutable source/query provenance.
+  existing aggregate-only Trace/Analyzer parity already main #178. The old
+  saved-report metadata path is still held: it selected records by environment
+  and report ID without immutable source/query provenance. The separate
+  [saved report evidence contract](SAVED-REPORT-EVIDENCE.md) adds only local
+  aggregate metadata for newly run, verified scope-bound records; legacy/raw
+  reports and report mutations remain excluded.
 - #139 bounded local receipt inventory already main #170. The old recovery/
   correction preview and apply are **not included**: separate positive remote
   evidence, immutable receipt identity, consent and legacy compatibility review

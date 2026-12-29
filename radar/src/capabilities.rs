@@ -123,6 +123,7 @@ const LOCAL: &[&str] = &[
     "setup",
     "doctor",
     "jenkins endpoint",
+    "graylog source-id",
     "update",
     "cache status",
     "cache clear",

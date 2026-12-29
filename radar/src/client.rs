@@ -469,6 +469,71 @@ impl RadarHttp {
         }
     }
 
+    /// Dedicated Graylog provenance client. Ordinary Graylog and worklog
+    /// traffic retain their existing transport policies.
+    pub(crate) fn exact_graylog_provenance_copy(&self, api: &str) -> Result<Self> {
+        let (_, loopback) = graylog_provenance_endpoint(api, &self.network)?;
+        let mut copy = self.fresh_copy();
+        if loopback {
+            copy.network.bypass_proxy = true;
+        }
+        copy.client = build_reqwest_client_policy(&copy.network, false)?;
+        copy.cache = None;
+        Ok(copy)
+    }
+
+    /// Complete, fresh, bounded GET observation. Reject an aged or ambiguous
+    /// HTTP response before consuming any payload, and never read error bodies.
+    pub(crate) async fn send_graylog_provenance_json(&self, req: RequestBuilder) -> Result<Value> {
+        let request = req
+            .header(reqwest::header::CACHE_CONTROL, "no-cache, no-store")
+            .build()
+            .map_err(|_| anyhow!("Invalid Graylog provenance request"))?;
+        anyhow::ensure!(
+            request.method() == reqwest::Method::GET
+                && request.url().path().ends_with("/search/universal/absolute"),
+            "Graylog provenance requires exact absolute read"
+        );
+        let _permit = self
+            .request_limit
+            .acquire()
+            .await
+            .context("Graylog provenance unavailable")?;
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(|_| anyhow!("Graylog provenance request unavailable"))?;
+        anyhow::ensure!(
+            response.status() == reqwest::StatusCode::OK
+                && !response
+                    .headers()
+                    .contains_key(reqwest::header::CONTENT_RANGE)
+                && !response.headers().contains_key(reqwest::header::LINK),
+            "Graylog provenance requires a complete HTTP 200 observation"
+        );
+        let ages = response.headers().get_all(reqwest::header::AGE);
+        let mut ages = ages.iter();
+        let fresh_age = ages.next().is_none_or(|age| {
+            let value = age.as_bytes();
+            !value.is_empty() && value.iter().all(|b| *b == b'0')
+        });
+        anyhow::ensure!(
+            !response.headers().contains_key(reqwest::header::WARNING)
+                && fresh_age
+                && ages.next().is_none(),
+            "Graylog provenance refuses aged, ambiguous or warning-bearing responses"
+        );
+        let text = read_bounded_text(response, "Graylog provenance", 4 * 1024 * 1024).await?;
+        anyhow::ensure!(
+            !text.contains('�'),
+            "Invalid UTF-8 Graylog provenance response"
+        );
+        serde_json::from_str::<UniqueJson>(&text)
+            .map(|v| v.0)
+            .map_err(|_| anyhow!("Invalid or ambiguous Graylog provenance JSON"))
+    }
+
     async fn send_upstream(
         &self,
         request: Request,
@@ -613,6 +678,36 @@ impl RadarHttp {
     }
 }
 
+/// Canonical configured endpoint and whether direct loopback transport is
+/// required. Metadata lookup verifies the same network policy as capture.
+pub(crate) fn graylog_provenance_endpoint(
+    api: &str,
+    network: &NetworkConfig,
+) -> Result<(reqwest::Url, bool)> {
+    let url =
+        reqwest::Url::parse(api).map_err(|_| anyhow!("Invalid Graylog provenance endpoint"))?;
+    let loopback = url
+        .host_str()
+        .and_then(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .ok()
+        })
+        .is_some_and(|ip| ip.is_loopback());
+    anyhow::ensure!(
+        url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && ((url.scheme() == "https" && !network.accept_invalid_certs)
+                || (url.scheme() == "http" && loopback))
+            && network.timeout_seconds > 0,
+        "Graylog provenance requires verified HTTPS or literal loopback HTTP"
+    );
+    Ok((url, loopback))
+}
+
 /// Evidence JSON must not use a duplicate key to hide contradictory facts
 /// (Value normally accepts the last occurrence). Strict only for proof reads,
 /// not the legacy Radar display/parser contract.
@@ -666,7 +761,7 @@ impl<'de> serde::Deserialize<'de> for UniqueJson {
                 let mut out = serde_json::Map::new();
                 while let Some((k, UniqueJson(v))) = a.next_entry::<String, UniqueJson>()? {
                     if out.insert(k, v).is_some() {
-                        return Err(de::Error::custom("Duplicate worklog evidence field"));
+                        return Err(de::Error::custom("Duplicate evidence field"));
                     }
                 }
                 Ok(UniqueJson(Value::Object(out)))
@@ -1058,6 +1153,34 @@ mod tests {
                 .network
                 .accept_invalid_certs
         );
+    }
+
+    #[test]
+    fn graylog_provenance_network_policy_is_local_only_for_http() {
+        let net = crate::config::NetworkConfig {
+            accept_invalid_certs: false,
+            timeout_seconds: 3,
+            bypass_proxy: false,
+        };
+        for api in [
+            "http://192.0.2.1/api",
+            "http://localhost/api",
+            "https://user@example.invalid/api",
+            "https://example.invalid/api?secret=fixture",
+            "https://example.invalid/api#fragment",
+        ] {
+            assert!(super::graylog_provenance_endpoint(api, &net).is_err());
+        }
+        for api in ["http://127.0.0.1/api", "http://[::1]/api"] {
+            assert!(super::graylog_provenance_endpoint(api, &net).unwrap().1);
+        }
+        let secure = "https://example.invalid/api";
+        assert!(!super::graylog_provenance_endpoint(secure, &net).unwrap().1);
+        let insecure = crate::config::NetworkConfig {
+            accept_invalid_certs: true,
+            ..net
+        };
+        assert!(super::graylog_provenance_endpoint(secure, &insecure).is_err());
     }
 
     use super::normalize_api_base;

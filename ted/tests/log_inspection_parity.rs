@@ -172,7 +172,9 @@ max_requests=1
             "ted_trace_config",
             "ted_trace_search",
             "ted_analyzer_config",
-            "ted_analyzer_run"
+            "ted_analyzer_run",
+            "ted_analyzer_report_inventory",
+            "ted_analyzer_report_summary"
         ])
     );
     for t in specs
