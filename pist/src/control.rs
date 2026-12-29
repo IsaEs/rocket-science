@@ -94,7 +94,10 @@ pub fn forget() {
     }
     STOPPING.store(true, Ordering::SeqCst);
     // accept döngüsünü uyandır.
-    let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_millis(500));
+    let _ = TcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        Duration::from_millis(500),
+    );
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while IN_FLIGHT.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
@@ -103,7 +106,10 @@ pub fn forget() {
         let mine = fs::read_to_string(&path)
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .is_some_and(|v| v["pid"].as_u64() == Some(u64::from(std::process::id())) && v["port"].as_u64() == Some(u64::from(port)));
+            .is_some_and(|v| {
+                v["pid"].as_u64() == Some(u64::from(std::process::id()))
+                    && v["port"].as_u64() == Some(u64::from(port))
+            });
         if mine {
             let _ = fs::remove_file(path);
         }

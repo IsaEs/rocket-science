@@ -127,7 +127,9 @@ pub fn free_exact(port: u16, expected: &[Owner]) -> Result<Vec<Owner>, String> {
     let now = owners(port);
     let same = now.len() == expected.len() && expected.iter().all(|e| now.contains(e));
     if !same {
-        return Err(format!("{port} portunu tutan süreçler değişti; yeniden kontrol edip onaylayın."));
+        return Err(format!(
+            "{port} portunu tutan süreçler değişti; yeniden kontrol edip onaylayın."
+        ));
     }
     for owner in &now {
         kill(owner.pid);
