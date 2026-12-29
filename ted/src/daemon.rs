@@ -627,6 +627,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/settings", get(get_settings).put(put_settings))
         .route("/config", get(get_config).put(put_config))
         .route("/doctor", get(local_doctor))
+        .route("/doctor/summary", get(local_doctor_summary))
         .route("/update", get(update_status))
         .route("/update/check", post(update_check))
         .route("/update/install", post(update_install))
@@ -942,6 +943,11 @@ async fn update_action(
 
 async fn local_doctor(State(app): State<Arc<App>>) -> Response {
     Json(crate::doctor::local(&app.config, &app.config_path, &app.radar_cwd).await).into_response()
+}
+
+async fn local_doctor_summary(State(app): State<Arc<App>>) -> Response {
+    Json(crate::doctor::summary(&app.config, &app.config_path, &app.radar_cwd).await)
+        .into_response()
 }
 
 async fn doctor_connections(State(app): State<Arc<App>>) -> Response {

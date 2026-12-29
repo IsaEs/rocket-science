@@ -635,3 +635,22 @@ doğrulanmış ID eşlemesi varsayılmaz.
 Geçerli bir plan digest'i yazma izni/insan onayı değildir. Legacy CLI ile
 Development Task oluşturma, yapılandırılmış proje için de toplu generic subtask
 oluşturma kapalıdır; güvenli insan onayı ve makbuzla reconcile/apply ayrı iş.
+
+
+### Yerel kurulum teşhisi (CLI / MCP / HTTP)
+`ted doctor [--config ted.toml] [--cwd .]`, MCP `ted_doctor_local` (argüman yok)
+ve auth HTTP `GET /api/doctor/summary` Settings'teki yerel kontrolün aynı
+sabit teşhislerinden (Radar/Pist `--version`, Radar
+`--json --no-daemon doctor`) yararlanır. Uzak Jira/Jenkins bağlantı probe'u,
+kurulum, config oluşturma/yazma, yetki veya deployment kanıtı yoktur. Yerel
+doctor mevcut config dosyasını yalnızca 1 MiB sınırında doğrular; geçersiz,
+kayıp, linkli veya fazla büyük dosyada Radar çalıştırılmaz. Açık daemon/MCP
+başlangıçtan sonra değişen Radar executable veya workflow dizinini kendiliğinden
+benimsemez: `changed` ve `not_checked` döner, hiçbir child probe başlatmaz.
+Çıktı sabit araç/config durumları, sayısal sürümler (varsa doğrulanmış tarih biçimli release etiketi) ve hizmet/durum adetleriyle
+sınırlı; URL, raw stderr/config, profil/instance etiketleri, özel release tag'leri
+ve credential detayları yoktur. Desktop'a özel mevcut instance etiketleri
+`/api/doctor` ekranında kalır; agent özetinde açıkça redacted. Başarısız,
+oversize veya çelişkili Radar doctor cevabı `unavailable`, çalıştırılmayan
+teşhis `not_checked` olarak görünür. Başarılı JSON dönmesi servisin gerçekten
+erişilebilir olduğunu kanıtlamaz; bağlantı testi ayrı kullanıcı eylemidir.
