@@ -8191,6 +8191,7 @@ const DOCTOR_STATUS = {
     present: "Bulundu",
     missing: "Bulunamadı",
     invalid: "Geçersiz",
+    changed: "Ayar değişti; yeniden başlatın",
     unavailable: "Doğrulanamadı",
     timeout: "Zaman aşımı",
     not_checked: "Kontrol edilmedi",

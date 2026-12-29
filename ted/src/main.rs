@@ -324,6 +324,13 @@ enum Command {
         #[arg(long, hide = true)]
         keep_session: bool,
     },
+    /// Read-only local installation diagnostics (no network probe or config creation).
+    Doctor {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
     /// Collect the shared error logs, versions and masked settings into one zip to share.
     Support {
         #[command(subcommand)]
@@ -1659,6 +1666,23 @@ async fn run(command: Command) -> Result<()> {
                     }
                 }
             }
+        }
+        Command::Doctor { config, cwd } => {
+            // Unlike default_config_path(), diagnostics must not create a file.
+            let path = config.unwrap_or_else(|| {
+                let local = PathBuf::from("ted.toml");
+                if local.exists() {
+                    return local;
+                }
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|dir| dir.join("ted.toml")))
+                    .filter(|beside| beside.exists())
+                    .unwrap_or(local)
+            });
+            emit(&serde_json::to_value(
+                ted::doctor::summary_from_file(&path, &cwd).await,
+            )?)?;
         }
         Command::Support {
             command: SupportCommand::Bundle { out, days, config },
