@@ -17,6 +17,7 @@ fn digest(value: &Value) -> String {
     format!("{:x}", Sha256::digest(serde_json::to_vec(value).unwrap()))
 }
 
+#[cfg(windows)]
 fn rss_bytes() -> u64 {
     use windows_sys::Win32::System::{
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
@@ -30,6 +31,11 @@ fn rss_bytes() -> u64 {
     } else {
         0
     }
+}
+
+#[cfg(not(windows))]
+fn rss_bytes() -> u64 {
+    0
 }
 
 #[derive(Clone, Copy, Debug)]

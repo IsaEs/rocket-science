@@ -314,8 +314,22 @@ impl ReadAhead {
     }
 
     pub(super) fn stop(&self) {
-        self.state.lock().unwrap().stop = true;
+        // Poison-tolerant: this also runs while unwinding, and the workers must still be released.
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stop = true;
         self.wake.notify_all();
+    }
+}
+
+/// Releases the read-ahead workers on every exit from the scan scope, including a panic of the
+/// consumer; `thread::scope` would otherwise wait forever for workers parked on the window.
+pub(super) struct StopOnDrop<'a>(pub(super) &'a ReadAhead);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
     }
 }
 
@@ -589,6 +603,7 @@ fn scan(
     });
     let mut eligible = 0usize;
     let looped: Result<()> = std::thread::scope(|scope| {
+        let _release = ahead.as_ref().map(StopOnDrop);
         if let Some(ahead) = &ahead {
             for _ in 0..workers {
                 scope.spawn(|| ahead.work(&dir, limits.max_bytes));
