@@ -271,20 +271,22 @@ fn make_index(key: &str, bytes: &[u8], limit: usize) -> Result<WorkIndex> {
     }
     let analysis = record.analysis.as_ref().map(|a| {
         let updated_at = a.updated_at.as_deref().and_then(timestamp);
-        let reviewed_at = a.approval.as_ref().and_then(|a| timestamp(&a.reviewed_at));
+        let reviewed_at = a
+            .recorded_approval()
+            .and_then(|a| timestamp(&a.reviewed_at));
         if (a.updated_at.is_some() && updated_at.is_none())
-            || (a.approval.is_some() && reviewed_at.is_none())
+            || (a.has_approval_record() && reviewed_at.is_none())
         {
             invalid += 1;
         }
         Analysis {
             revision: a.revision,
             updated_at,
-            approval_revision: a.approval.as_ref().map(|a| a.revision),
+            approval_revision: a.recorded_approval().map(|a| a.revision),
             reviewed_at,
             current_approval: a.ready(),
             open_questions: !a.draft.open_questions.trim().is_empty(),
-            accepted_questions: a.approval.as_ref().map(|a| a.accepted_questions),
+            accepted_questions: a.recorded_approval().map(|a| a.accepted_questions),
         }
     });
     Ok(WorkIndex {
