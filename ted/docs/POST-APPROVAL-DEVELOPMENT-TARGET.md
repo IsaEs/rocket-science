@@ -24,19 +24,23 @@ unchanged. No new terminal/instruction/record is created by the preview.
   intent and potentially discard on downgrade. Current behavior is therefore
   deliberately unchanged, including CLI/MCP/HTTP.
 
-## Future target authorization (not implemented)
+## New jobs: two-phase first target (implemented; actual Windows acceptance pending)
 
-Separate immutable analysis approval from a new append-only target grant.
+Separate immutable analysis content approval from first target selection.
 For new jobs, first approve only the business content using exact native
 revision/digest evidence and persist it in a versioned, protected content-only
-slot (both legacy active approval slots absent). No development session,
+receipt list in the existing story-locked work record (both legacy active approval slots absent). No development session,
 target grant or prompt is prepared yet. The UI then shows **two actual choices**
-at development stage; after the person selects one, use a separate exact
-native target approval. If the user selects same-session, preserve the original
+at development stage; after the person selects one, use the existing separate exact
+native target approval (now also bound to the current receipt digest). If the user selects same-session, preserve the original
 analysis UUID/context; if separate, reserve a new UUID. This design avoids
 the unsafe need to revoke an existing target before the first choice.
 Do not import old approvals automatically; a previously prepared separate
 target is still fenced until independent ownership evidence exists.
+
+The new content receipt list is bounded at sixteen and prior receipts are retained by this version. Changes of draft/revision/package digest invalidate pending content; repeat native review is required. Older readers see no active approval pending target selection; an older writer can drop new metadata, so downgrade can require re-review. A currently approved target is never overridden by the new operation. The existing target creation/approval protocol is reused; no exclusive writer lease, new protected journal, old-binary writer exclusion or actual native crash guarantee is established here.
+
+## Future existing-target reassignment (not implemented)
 
 The synthetic `post_approval_target_model` test demonstrates content-only
 first phase, exact later target CAS, immutable history and modeled vacancy/
@@ -89,5 +93,5 @@ native proof, crash and lost-reply at each journal boundary, concurrent
 competing choice+launch/retry/close, post-switch inactive target denial in
 all entrypoints, downgrade/old executable, actual Windows ACL/handle/ConPTY
 proof, CLI/MCP/HTTP read parity and no mutation outside native authority.
-No production target switch, real session/provider, or user worktree was
-accessed or tested by this preview.
+No production target reassignment, real session/provider, or user worktree was
+accessed or tested by this feature. The new first-target workflow is not a replacement for the held E2 lease/fence.

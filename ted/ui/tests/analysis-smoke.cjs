@@ -17,7 +17,7 @@ const path=require("node:path"),fs=require("node:fs");
   const developmentUuid="8bafb3ab-7ab1-4cd6-b0f4-ff10ff231222";
   const base={agent:"Claude",url:"",package:"",started_at:"2026-12-23T05:00:00Z",ended_at:null,note:"",cwd};
   let bindingPending=false,invalidTarget=false,driftFingerprint=false,driftDigest=false,driftMode=false,driftIdentity=false;
-  let nativeApprovals=0;
+  let nativeApprovals=0,contentApprovals=0;
   const recorded=()=>same?work.analysis?.same_session_approval:work.analysis?.approval;
   const ready=()=>!!recorded()&&work.analysis.revision===recorded().revision&&!bindingPending&&!(same&&invalidTarget);
   const candidate=()=>sessions.length===1&&!invalidTarget?{binding:{record_id:"s1",provider:"copilot",external_id:analysisUuid,cwd,canonical_cwd:driftIdentity?"C:/fixture/other repo":cwd},fingerprint:(driftFingerprint?"c":"a").repeat(64)}:null;
@@ -32,11 +32,23 @@ const path=require("node:path"),fs=require("node:fs");
   const browserSettled=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   const draftDigest=()=>require("node:crypto").createHash("sha256").update(JSON.stringify(work.analysis?.draft??{})).digest("hex");
   const bindingDigest="b".repeat(64);
+  const currentContent=()=>work.analysis?.content_approvals?.at(-1);
+  const contentDigest=()=>!!currentContent()&&currentContent().revision===work.analysis?.revision&&currentContent().package_digest===bindingDigest
+    ?require("node:crypto").createHash("sha256").update(JSON.stringify(currentContent())).digest("hex"):null;
+  await page.exposeFunction("fixtureNativeContentApproval",async req=>{
+    contentApprovals++;
+    assert.equal(req.expected_revision,work.analysis.revision);assert.equal(req.expected_draft_digest,draftDigest());assert.equal(req.expected_package_digest,bindingDigest);
+    assert.equal(req.mode,undefined);assert.equal(req.provider,undefined);assert.equal(req.expected_same_session,undefined);
+    assert.equal(req.accept_questions,true);assert.ok(req.question_reason.trim());
+    assert.equal(sessions.length,1);assert.ok(!recorded());
+    work.analysis.content_approvals=[...(work.analysis.content_approvals??[]),{revision:work.analysis.revision,reviewed_at:"2026-12-23T05:14:00Z",draft:{...work.analysis.draft},package_digest:bindingDigest,accepted_questions:req.accept_questions,question_reason:req.question_reason}];
+  });
   await page.exposeFunction("fixtureNativeApproval",async (req)=>{
      nativeApprovals++;
 
      assert.equal(req.expected_revision,work.analysis.revision);assert.equal(req.expected_draft_digest,draftDigest());assert.equal(req.expected_package_digest,bindingDigest);
      if(work.analysis.draft.open_questions){assert.equal(req.accept_questions,true);assert.ok(req.question_reason.trim());}
+     assert.equal(req.expected_content_digest,recorded()?null:contentDigest());
      assert.equal(req.mode,same?"same_session":"new_session");
      assert.equal(req.provider,same?"copilot":"claude");
      assert.equal(req.expected_same_session,same?candidate().fingerprint:null);
@@ -48,6 +60,7 @@ const path=require("node:path"),fs=require("node:fs");
     window.fixtureClipboardWrites=[];
     Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{window.fixtureClipboardWrites.push(text);}}});
     window.__TAURI__={core:{invoke:async (command,args)=>{
+     if(command==="analysis_approve_content_native")return window.fixtureNativeContentApproval(args.review);
      if(command!=="analysis_approve_native")throw new Error("Unexpected native call");
      await window.fixtureNativeApproval(args.review);
   }}}});
@@ -63,7 +76,7 @@ const path=require("node:path"),fs=require("node:fs");
    if(url.pathname==="/api/issues/DEMO-1/dev")return send({prs:[],warnings:[]});
    if(url.pathname==="/api/work/DEMO-1"){
     if(failNextWorkRead){failNextWorkRead=false;return send({error:"Synthetic reload failure"},502);}
-    return send({work,draft_digest:draftDigest(),package_binding_digest:bindingDigest,development_ready:ready(),development_error:invalidTarget?"Hedef değişti":null,same_session_candidate:candidate(),package_bindings_need_review:bindingPending,plan:"Old plan",events:[{at:"2026-12-22T10:00:00Z",kind:"note",text:"Prior local note remains"}]});
+    return send({work,draft_digest:draftDigest(),content_review_digest:contentDigest(),package_binding_digest:bindingDigest,development_ready:ready(),development_error:invalidTarget?"Hedef değişti":null,same_session_candidate:candidate(),package_bindings_need_review:bindingPending,plan:"Old plan",events:[{at:"2026-12-22T10:00:00Z",kind:"note",text:"Prior local note remains"}]});
    }
    if(url.pathname!=="/api/workspace")return send({},404);
    const req=r.request().postDataJSON();requests.push(req);
@@ -75,7 +88,7 @@ const path=require("node:path"),fs=require("node:fs");
      sessions.push({...base,agent:"Copilot",id:"s1",external_id:analysisUuid,analysis_session:{stage:"analysis",launched:false}});
      return send({id:"s1",work});
     case "analysis_get":{
-      const snapshot=JSON.parse(JSON.stringify({analysis:work.analysis,draft_digest:draftDigest(),package_binding_digest:driftDigest?"d".repeat(64):bindingDigest,development_mode:driftMode?"new_session":same?"same_session":"new_session",package_bindings_need_review:bindingPending,ready:ready(),development_error:invalidTarget?"Hedef değişti":null,same_session_candidate:candidate(),
+      const snapshot=JSON.parse(JSON.stringify({analysis:work.analysis,draft_digest:draftDigest(),content_review_digest:contentDigest(),package_binding_digest:driftDigest?"d".repeat(64):bindingDigest,development_mode:driftMode?"new_session":same?"same_session":"new_session",package_bindings_need_review:bindingPending,ready:ready(),development_error:invalidTarget?"Hedef değişti":null,same_session_candidate:candidate(),
         analysis_prompt:"Claude ile iş kurallarını çıkar, TED MCP analysis_save ile kaydet. Kod değiştirme.",
         development_prompt:ready()?`Onaylı r${work.analysis.revision}: ${work.analysis.draft.requirements}; ${recorded().question_reason}`:null}));
       const held=holdNextAnalysis;
@@ -111,7 +124,7 @@ const path=require("node:path"),fs=require("node:fs");
   assert.match(await panel.getByRole("textbox",{name:"Copilot analiz yönergesi"}).inputValue(),/TED MCP analysis_save/);
   await panel.getByRole("button",{name:"Analiz terminalini aç"}).click();
   await panel.getByText("copilot --session-id "+analysisUuid,{exact:true}).waitFor();
-  assert.equal(await panel.getByRole("button",{name:/^(Aynı oturumda development’a geç|Yeni development oturumu onayla)$/}).isDisabled(),true);
+  assert.equal(await panel.getByRole("button",{name:/^(Analiz içeriğini onayla|Aynı oturumda development’a geç|Yeni development oturumu onayla)$/}).isDisabled(),true);
   assert.equal(await panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"}).isVisible(),false);
   await panel.getByRole("button",{name:"Sonraki adım"}).click();
   assert.equal(await panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"}).isVisible(),true);
@@ -131,7 +144,7 @@ const path=require("node:path"),fs=require("node:fs");
   const formBox=await panel.locator(".analysis-fields").boundingBox();
   assert.ok(box.width>=formBox.width*.9&&box.height>=180,"active field must use the available width and readable height");
   if(process.env.TED_SCREENSHOT_DIR)await panel.locator(".analysis-draft").screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"analysis-saved-desktop.png")});
-  let advance=panel.getByRole("button",{name:/^(Aynı oturumda development’a geç|Yeni development oturumu onayla)$/});
+  let advance=panel.getByRole("button",{name:/^(Analiz içeriğini onayla|Aynı oturumda development’a geç|Yeni development oturumu onayla)$/});
   await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
   assert.equal(await advance.isDisabled(),true,"unresolved questions block development");
   await panel.getByRole("checkbox",{name:"Açık soruları kabul et"}).check();
@@ -155,7 +168,18 @@ const path=require("node:path"),fs=require("node:fs");
   await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
   await panel.getByRole("checkbox",{name:"Açık soruları kabul et"}).check();
   await panel.getByRole("textbox",{name:"Açık sorularla devam etme gerekçesi"}).fill("Accepted default threshold");
+  assert.equal(await panel.getByLabel("Development oturum seçimi").isVisible(),false);
+  await panel.getByRole("button",{name:"Analiz içeriğini onayla",exact:true}).click();
+  await panel.getByText("Onaylı analiz içeriği · r2",{exact:true}).waitFor();
+  assert.equal(contentApprovals,1);assert.equal(nativeApprovals,0);
+  assert.equal(sessions.length,1);assert.ok(!recorded(),"content approval alone must not create target approval");
+  assert.equal(await panel.getByRole("button",{name:"Development terminalini aç"}).count(),0);
+  assert.equal(await panel.getByRole("button",{name:"Aynı oturumda development’a devam et"}).count(),0);
   assert.equal(await panel.getByLabel("Development oturum seçimi").inputValue(),"same_session");
+  assert.equal(await panel.getByLabel("Development oturum seçimi").isVisible(),true);
+  assert.equal(await panel.getByRole("checkbox",{name:"Açık soruları kabul et"}).isDisabled(),true);
+  assert.equal(await panel.getByRole("textbox",{name:"Açık sorularla devam etme gerekçesi"}).inputValue(),"Accepted default threshold");
+  await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
   if(!same){
     await panel.getByLabel("Development sağlayıcısı").selectOption("claude");
     assert.equal(await panel.getByLabel("Development oturum seçimi").inputValue(),"new_session","cross-provider must use separate session");

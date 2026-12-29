@@ -218,6 +218,27 @@ pub struct AnalysisApproval {
     pub same_session: Option<SameSessionBinding>,
 }
 
+/// A business-content decision only. No target, resume or launch authority.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ContentApproval {
+    pub revision: u64,
+    pub reviewed_at: String,
+    pub draft: AnalysisDraft,
+    pub package_digest: String,
+    pub accepted_questions: bool,
+    pub question_reason: String,
+}
+impl ContentApproval {
+    fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(self).expect("content serializable"))
+        )
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 pub struct AnalysisState {
     pub revision: u64,
@@ -228,6 +249,10 @@ pub struct AnalysisState {
     pub approval: Option<AnalysisApproval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub same_session_approval: Option<AnalysisApproval>,
+    /// Content-only receipts never populate either historical target slot.
+    /// A legacy reader therefore sees an unapproved analysis, not a launch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content_approvals: Vec<ContentApproval>,
 }
 
 impl AnalysisState {
@@ -265,6 +290,28 @@ impl AnalysisState {
                         || a.accepted_questions && !a.question_reason.trim().is_empty())
             })
     }
+}
+
+const MAX_CONTENT_RECEIPTS: usize = 16;
+fn current_content_approval(w: &Work) -> Option<&ContentApproval> {
+    let state = w.analysis.as_ref()?;
+    let receipt = state.content_approvals.last()?;
+    if state.approval_conflict()
+        || state.content_approvals.len() > MAX_CONTENT_RECEIPTS
+        || receipt.revision != state.revision
+        || receipt.draft != state.draft
+        || receipt.package_digest != w.package_binding_digest()
+        || !state.draft.required_complete()
+        || (!state.draft.open_questions.trim().is_empty()
+            && (!receipt.accepted_questions || receipt.question_reason.trim().is_empty()))
+    {
+        return None;
+    }
+    Some(receipt)
+}
+/// Read-only current content receipt; this is never development readiness.
+pub(crate) fn content_review_digest(w: &Work) -> Option<String> {
+    current_content_approval(w).map(ContentApproval::digest)
 }
 
 fn session_for(w: &Work, stage: AnalysisStage) -> Option<&AgentSession> {
@@ -543,6 +590,10 @@ pub fn draft_digest(state: &AnalysisState) -> String {
 #[serde(deny_unknown_fields)]
 pub struct NativeApproval {
     pub expected_revision: u64,
+    /// When selecting a first target after a content-only review, bind that
+    /// precise receipt as well as the fresh draft and package identities.
+    #[serde(default)]
+    pub expected_content_digest: Option<String>,
     pub expected_draft_digest: String,
     pub expected_package_digest: String,
     pub expected_same_session: Option<String>,
@@ -573,6 +624,24 @@ fn native_review(w: &Work, key: &str, r: &NativeApproval) -> Result<([u8; 32], S
             && (!r.accept_questions || r.question_reason.trim().is_empty()))
     {
         bail!("Analiz veya açık soru onayı eksik");
+    }
+    let deferred = !state.has_approval_record() && !state.content_approvals.is_empty();
+    if deferred {
+        let content = current_content_approval(w)
+            .context("İçerik onayı güncel değil; önce analizi tekrar onaylayın")?;
+        let source =
+            session_for(w, AnalysisStage::Analysis).context("Özgün analiz oturumu bulunamadı")?;
+        let provider = CliProvider::for_session(source).context("Analiz sağlayıcısı bilinmiyor")?;
+        SameSessionBinding::capture(w, source, provider)?;
+        if r.expected_content_digest.as_deref() != Some(content.digest().as_str())
+            || r.accept_questions != content.accepted_questions
+            || r.question_reason.trim() != content.question_reason
+            || session_for(w, AnalysisStage::Development).is_some()
+        {
+            bail!("İçerik onayı veya ilk development hedefi değişti; yeniden inceleyin");
+        }
+    } else if r.expected_content_digest.is_some() {
+        bail!("Bu işlem bekleyen içerik onayına bağlı değil");
     }
     if r.mode == DevelopmentMode::SameSession {
         let c = same_session_candidate(w).context("Aynı oturum hedefi doğrulanamadı")?;
@@ -641,6 +710,7 @@ fn native_review(w: &Work, key: &str, r: &NativeApproval) -> Result<([u8; 32], S
         &r.expected_draft_digest,
         &r.expected_package_digest,
         &r.expected_same_session,
+        &r.expected_content_digest,
         r.provider,
         r.mode,
         r.accept_questions,
@@ -683,8 +753,102 @@ fn native_review(w: &Work, key: &str, r: &NativeApproval) -> Result<([u8; 32], S
         },
         fields
     );
+    let preview = if let Some(digest) = &r.expected_content_digest {
+        format!("İlk development hedefi · onaylı içerik receipt SHA256 {digest}\n\n{preview}")
+    } else {
+        preview
+    };
     // The native dialog must never silently truncate the actual effect/reason.
     // Long drafts may be shortened explicitly, but not the action target/reason.
+    if preview.chars().count() > 6200 || r.question_reason.chars().count() > 1000 {
+        bail!("Onay etkisi güvenle gösterilemiyor; açık soru gerekçesini kısaltın");
+    }
+    Ok((binding, preview))
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct NativeContentApproval {
+    pub expected_revision: u64,
+    pub expected_draft_digest: String,
+    pub expected_package_digest: String,
+    pub accept_questions: bool,
+    pub question_reason: String,
+}
+fn native_content_review(
+    w: &Work,
+    key: &str,
+    r: &NativeContentApproval,
+) -> Result<([u8; 32], String)> {
+    let state = w
+        .analysis
+        .as_ref()
+        .context("Önce analiz taslağını hazırlayın")?;
+    if w.key != key
+        || state.has_approval_record()
+        || session_for(w, AnalysisStage::Development).is_some()
+        || session_for(w, AnalysisStage::Analysis).is_none()
+        || state.revision != r.expected_revision
+        || draft_digest(state) != r.expected_draft_digest
+        || w.package_binding_digest() != r.expected_package_digest
+        || state.content_approvals.len() >= MAX_CONTENT_RECEIPTS
+    {
+        bail!("İçerik onayı yalnız güncel, henüz hedef seçilmemiş analizde verilebilir");
+    }
+    state.draft.validate()?;
+    let has_questions = !state.draft.open_questions.trim().is_empty();
+    if !state.draft.required_complete()
+        || r.question_reason.len() > 4000
+        || !safe_text(&r.question_reason)
+        || (has_questions && (!r.accept_questions || r.question_reason.trim().is_empty()))
+        || (!has_questions && (r.accept_questions || !r.question_reason.trim().is_empty()))
+    {
+        bail!("Analiz veya açık soru onayı eksik ya da çelişkili");
+    }
+    if current_content_approval(w).is_some() {
+        bail!("Bu içerik zaten onaylı; development hedefini seçin");
+    }
+    let work_json = serde_json::to_string(w)?;
+    let review_json = serde_json::to_string(&(
+        r.expected_revision,
+        &r.expected_draft_digest,
+        &r.expected_package_digest,
+        r.accept_questions,
+        &r.question_reason,
+    ))?;
+    let binding = crate::approval_proof::binding(
+        "analysis.content.approve.v1",
+        &[key, &work_json, &review_json],
+    );
+    let fields = state
+        .draft
+        .fields()
+        .iter()
+        .map(|(label, text)| {
+            let len = text.chars().count();
+            if len > 600 {
+                format!(
+                    "{label} [KISALTILDI: ilk 400 / toplam {len} karakter]:\n{}…",
+                    text.chars().take(400).collect::<String>()
+                )
+            } else {
+                format!("{label}:\n{text}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let preview = format!(
+        "{key} · r{} · taslak SHA256 {}\nPaket bağ digest: {} (paket inceleme ayrı)\nAçık soru kabulü: {}\n\n{}\n\nYalnız analiz içeriği onaylanır. Development hedefi daha sonra ayrı onaylanır. Oturum, terminal, yönerge veya Jira değişikliği oluşturulmaz. Varsayılan Hayır.",
+        state.revision,
+        r.expected_draft_digest,
+        r.expected_package_digest,
+        if has_questions {
+            r.question_reason.as_str()
+        } else {
+            "yok"
+        },
+        fields
+    );
     if preview.chars().count() > 6200 || r.question_reason.chars().count() > 1000 {
         bail!("Onay etkisi güvenle gösterilemiyor; açık soru gerekçesini kısaltın");
     }
@@ -721,6 +885,7 @@ impl Store {
         Ok(json!({
             "analysis": state,
             "draft_digest": draft_digest(&state),
+            "content_review_digest":content_review_digest(&w),
             "ready": ready,
             "package_binding_digest":w.package_binding_digest(),
             "package_bindings_need_review":w.package_bindings_need_review(),
@@ -948,6 +1113,50 @@ impl Store {
         )
     }
 
+    pub fn native_content_approval_prepare(
+        &self,
+        key: &str,
+        r: &NativeContentApproval,
+    ) -> Result<([u8; 32], String)> {
+        native_content_review(&self.load(key)?, key, r)
+    }
+
+    pub fn native_content_approval_apply(
+        &self,
+        key: &str,
+        r: &NativeContentApproval,
+        proof: &str,
+    ) -> Result<Work> {
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        let (binding, _) = native_content_review(&w, key, r)?;
+        crate::approval_proof::redeem(Some(proof), binding)?;
+        let state = w.analysis.as_mut().expect("review validated");
+        let has_questions = !state.draft.open_questions.trim().is_empty();
+        state.content_approvals.push(ContentApproval {
+            revision: state.revision,
+            reviewed_at: now(),
+            draft: state.draft.clone(),
+            package_digest: r.expected_package_digest.clone(),
+            accepted_questions: has_questions,
+            question_reason: if has_questions {
+                r.question_reason.trim().into()
+            } else {
+                String::new()
+            },
+        });
+        self.save(&w)?;
+        self.log(
+            key,
+            "analysis",
+            &format!(
+                "Analiz r{} içeriği onaylandı; development hedefi henüz seçilmedi",
+                r.expected_revision
+            ),
+        );
+        Ok(w)
+    }
+
     pub fn native_approval_prepare(
         &self,
         key: &str,
@@ -1101,7 +1310,11 @@ impl Store {
                 crate::approval_proof::redeem(Some(proof), exact)?;
             }
             #[cfg(test)]
-            ApprovalAuthorization::Fixture => {}
+            ApprovalAuthorization::Fixture => {
+                if !state.has_approval_record() && !state.content_approvals.is_empty() {
+                    bail!("İçerik onayı sonrası hedef için ayrı native onay gerekli");
+                }
+            }
         }
         if state.ready() && (existing_new.is_some() || existing_same.is_some()) {
             if has_questions
@@ -1223,6 +1436,127 @@ mod tests {
     }
 
     #[test]
+    fn content_only_review_defers_first_target_and_preserves_receipts() {
+        for mode in [DevelopmentMode::SameSession, DevelopmentMode::NewSession] {
+            let t = tempfile::tempdir().unwrap();
+            let store = Store::new(t.path());
+            let key = "DEMO-89";
+            store
+                .analysis_start_provider(key, None, Some(CliProvider::Copilot))
+                .unwrap();
+            store.analysis_save(key, 0, draft()).unwrap();
+            let w = store.load(key).unwrap();
+            let mut content = NativeContentApproval {
+                expected_revision: 1,
+                expected_draft_digest: draft_digest(w.analysis.as_ref().unwrap()),
+                expected_package_digest: w.package_binding_digest(),
+                accept_questions: true,
+                question_reason: "Reviewed threshold".into(),
+            };
+            let (binding, summary) = store
+                .native_content_approval_prepare(key, &content)
+                .unwrap();
+            assert!(summary.contains("Development hedefi daha sonra ayrı onaylanır"));
+            let proof = crate::approval_proof::mint(binding).unwrap();
+            let mut wrong = content.clone();
+            wrong.question_reason = "Different".into();
+            assert!(
+                store
+                    .native_content_approval_apply(key, &wrong, &proof)
+                    .is_err()
+            );
+            assert_eq!(store.load(key).unwrap().analysis, w.analysis);
+            let proof = crate::approval_proof::mint(binding).unwrap();
+            let approved = store
+                .native_content_approval_apply(key, &content, &proof)
+                .unwrap();
+            assert_eq!(approved.sessions, w.sessions);
+            assert!(!approved.development_ready());
+            assert!(approved.analysis.as_ref().unwrap().approval.is_none());
+            assert!(
+                approved
+                    .analysis
+                    .as_ref()
+                    .unwrap()
+                    .same_session_approval
+                    .is_none()
+            );
+            assert_eq!(
+                store.analysis_get(key).unwrap()["development_prompt"],
+                Value::Null
+            );
+            assert!(
+                store
+                    .native_content_approval_apply(key, &content, &proof)
+                    .is_err()
+            );
+            let old = approved.analysis.as_ref().unwrap().content_approvals[0].clone();
+            let mut revised = draft();
+            revised.requirements = "Changed".into();
+            let updated = store.analysis_save(key, 1, revised).unwrap();
+            assert!(content_review_digest(&updated).is_none());
+            let candidate = same_session_candidate(&updated).unwrap();
+            let mut target = NativeApproval {
+                expected_revision: 2,
+                expected_draft_digest: draft_digest(updated.analysis.as_ref().unwrap()),
+                expected_package_digest: updated.package_binding_digest(),
+                expected_content_digest: Some(old.digest()),
+                expected_same_session: (mode == DevelopmentMode::SameSession)
+                    .then_some(candidate.fingerprint),
+                provider: if mode == DevelopmentMode::SameSession {
+                    CliProvider::Copilot
+                } else {
+                    CliProvider::Claude
+                },
+                mode,
+                accept_questions: true,
+                question_reason: "Reviewed threshold".into(),
+            };
+            assert!(store.native_approval_prepare(key, &target).is_err());
+            content.expected_revision = 2;
+            content.expected_draft_digest = target.expected_draft_digest.clone();
+            content.expected_package_digest = target.expected_package_digest.clone();
+            let (binding, _) = store
+                .native_content_approval_prepare(key, &content)
+                .unwrap();
+            let proof = crate::approval_proof::mint(binding).unwrap();
+            let rereview = store
+                .native_content_approval_apply(key, &content, &proof)
+                .unwrap();
+            assert_eq!(
+                rereview.analysis.as_ref().unwrap().content_approvals[0],
+                old
+            );
+            target.expected_content_digest = content_review_digest(&rereview);
+            let mut tampered = target.clone();
+            tampered.question_reason = "Different".into();
+            assert!(store.native_approval_prepare(key, &tampered).is_err());
+            let (binding, _) = store.native_approval_prepare(key, &target).unwrap();
+            let proof = crate::approval_proof::mint(binding).unwrap();
+            let (final_work, _) = store.native_approval_apply(key, &target, &proof).unwrap();
+            assert_eq!(
+                final_work.sessions.len(),
+                if mode == DevelopmentMode::SameSession {
+                    1
+                } else {
+                    2
+                }
+            );
+            assert_eq!(
+                final_work.analysis.as_ref().unwrap().content_approvals,
+                rereview.analysis.unwrap().content_approvals
+            );
+            assert!(final_work.development_ready());
+            assert!(store.native_approval_apply(key, &target, &proof).is_err());
+            assert!(
+                store
+                    .native_content_approval_prepare(key, &content)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn native_proof_binds_exact_draft_packages_and_target_and_consumes_once() {
         let t = tempfile::tempdir().unwrap();
         let store = Store::new(t.path());
@@ -1234,6 +1568,7 @@ mod tests {
         let w = store.load(key).unwrap();
         let candidate = same_session_candidate(&w).unwrap();
         let review = NativeApproval {
+            expected_content_digest: None,
             expected_revision: 1,
             expected_draft_digest: draft_digest(w.analysis.as_ref().unwrap()),
             expected_package_digest: w.package_binding_digest(),

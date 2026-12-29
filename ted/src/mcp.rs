@@ -1139,6 +1139,7 @@ mod tests {
         let store = crate::work::Store::new(dir);
         let w = store.load(key).unwrap();
         let review = crate::analysis_work::NativeApproval {
+            expected_content_digest: None,
             expected_revision: 1,
             expected_draft_digest: crate::analysis_work::draft_digest(w.analysis.as_ref().unwrap()),
             expected_package_digest: w.package_binding_digest(),

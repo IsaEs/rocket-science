@@ -2041,6 +2041,7 @@ fn native_approval_origin_is_exact_and_untrusted_routes_are_denied() {
 /// Add the command here and in `build.rs` (nothing else is copied per action).
 pub const DASHBOARD_PERMISSIONS: &[&str] = &[
     "allow-analysis-approve-native",
+    "allow-analysis-approve-content-native",
     "allow-prompt-review-native",
     "allow-prompt-improve-native",
     "allow-worklog-record-evidence-native",
@@ -2465,6 +2466,40 @@ pub async fn worklog_record_evidence_native(
     ted::worklog::native_evidence_record(&bridge, &store, &request, &expected_id, &proof)
         .await
         .map_err(|_| "Yerel kanıt kaydı sonucu doğrulanamadı; kaydı yenileyin.".to_string())?;
+    Ok(())
+}
+
+/// Native content-only approval, independent of a later target selection.
+#[tauri::command]
+pub async fn analysis_approve_content_native(
+    window: Webview,
+    host: State<'_, TerminalHost>,
+    key: String,
+    review: ted::analysis_work::NativeContentApproval,
+) -> Result<(), String> {
+    let epoch = ted::approval_proof::epoch();
+    if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
+        return Err("Onay yalnızca TED penceresinden verilebilir.".into());
+    }
+    let config = std::fs::read_to_string(&host.config_path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| ted::config::TedConfig::parse(&t).map_err(|e| e.to_string()))?;
+    let store =
+        ted::work::Store::new(&host.state_dir).with_session_root(&config.agent.session_root);
+    let (binding, preview) = store
+        .native_content_approval_prepare(&key, &review)
+        .map_err(|e| e.to_string())?;
+    let proof = confirm_and_mint(
+        &window,
+        "TED · Analiz içeriği onayı",
+        preview,
+        binding,
+        epoch,
+    )
+    .await?;
+    store
+        .native_content_approval_apply(&key, &review, &proof)
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
