@@ -1228,6 +1228,18 @@ enum WorkCommand {
         #[arg(long, default_value_t = 4000)]
         max_chars: usize,
     },
+    /// Read-only exact Development Task plan; never creates, binds or launches.
+    DevelopmentPreflight {
+        key: String,
+        #[arg(long = "service", required = true)]
+        services: Vec<String>,
+        #[arg(long)]
+        expected_revision: u64,
+        #[arg(long)]
+        expected_draft_digest: String,
+        #[arg(long)]
+        expected_binding: String,
+    },
     /// Jira sub-tasks for the plan's packages. Without --approve only shows what would be created.
     Subtasks {
         key: String,
@@ -2738,6 +2750,9 @@ async fn run(command: Command) -> Result<()> {
                 WorkCommand::Show { key } => {
                     let work = store.load(&key)?;
                     let mut value = serde_json::to_value(&work)?;
+                    value["draft_digest"] = serde_json::to_value(
+                        work.analysis.as_ref().map(ted::analysis_work::draft_digest),
+                    )?;
                     value["package_binding_digest"] = work.package_binding_digest().into();
                     value["package_bindings_need_review"] =
                         work.package_bindings_need_review().into();
@@ -2770,12 +2785,39 @@ async fn run(command: Command) -> Result<()> {
                         );
                     }
                 }
+                WorkCommand::DevelopmentPreflight {
+                    key,
+                    services,
+                    expected_revision,
+                    expected_draft_digest,
+                    expected_binding,
+                } => emit(
+                    &ted::workspace::execute(
+                        ted::workspace::Request::DevelopmentPreflight {
+                            key,
+                            services,
+                            expected_revision,
+                            expected_draft_digest,
+                            expected_binding,
+                        },
+                        &settings,
+                        &cwd,
+                        &state_dir,
+                    )
+                    .await?,
+                )?,
                 WorkCommand::Subtasks {
                     key,
                     packages,
                     issue_type,
                     approve,
                 } => {
+                    if approve {
+                        settings
+                            .jira
+                            .development
+                            .guard_legacy_create(&key, &issue_type)?;
+                    }
                     let proposal = store.subtask_proposal(&key, &packages)?;
                     if proposal.is_empty() {
                         println!("No package waits for a sub-task.");

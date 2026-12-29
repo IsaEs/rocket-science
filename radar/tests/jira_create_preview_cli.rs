@@ -109,6 +109,17 @@ fn reply(path: &str, scenario: &str) -> (&'static str, &'static str, String) {
                         .unwrap()
                         .remove("required");
                 }
+                "option_valid" | "option_disabled" | "option_duplicate" | "option_malformed" => {
+                    data["values"][3]["schema"] = json!({"type":"option"});
+                    data["values"][3]["allowedValues"] = match scenario {
+                        "option_valid" => {
+                            json!([{"id":"10","value":"synthetic-private-label","disabled":false},{"id":"11","value":"other"}])
+                        }
+                        "option_disabled" => json!([{"id":"10","disabled":true}]),
+                        "option_duplicate" => json!([{"id":"10"},{"id":"10"}]),
+                        _ => json!([{"id":"10","disabled":"false"}]),
+                    };
+                }
                 "bad_default_flag" => data["values"][3]["hasDefaultValue"] = json!("false"),
                 "bad_field_id" => data["values"][3]["fieldId"] = json!(""),
                 "empty_fields" => {
@@ -371,5 +382,43 @@ async fn incomplete_or_ambiguous_metadata_cannot_pass_and_no_write_occurs() {
         let c = check(scenario, &supplied, &[TYPES, LEGACY]).await;
         assert_eq!(c["metadata_complete"], false, "{scenario}: {c}");
         assert_eq!(c["ok"], false, "{scenario}: {c}");
+    }
+}
+
+#[tokio::test]
+async fn allowed_value_evidence_accepts_only_explicit_unique_enabled_option_ids() {
+    let valid = json!({"customfield_42":{"id":"10"}});
+    let c = check("option_valid", &valid, &[TYPES, FIELDS]).await;
+    assert_eq!(c["value_check_version"], 1);
+    assert_eq!(
+        c["value_checks"]["customfield_42"],
+        json!({"kind":"option","status":"verified"})
+    );
+    assert!(!c.to_string().contains("synthetic-private-label"));
+    for v in [
+        json!({"id":"99"}),
+        json!({"value":"other"}),
+        json!({"id":"10","value":"other"}),
+        json!({"id":10}),
+    ] {
+        let c = check(
+            "option_valid",
+            &json!({"customfield_42":v}),
+            &[TYPES, FIELDS],
+        )
+        .await;
+        assert_eq!(c["value_checks"]["customfield_42"]["status"], "invalid");
+    }
+    for (mode, status) in [
+        ("option_disabled", "invalid"),
+        ("option_duplicate", "unverified"),
+        ("option_malformed", "unverified"),
+        ("modern", "unverified"),
+    ] {
+        let c = check(mode, &valid, &[TYPES, FIELDS]).await;
+        assert_eq!(c["value_checks"]["customfield_42"]["status"], status);
+        // Presence remains a separate backward-compatible signal.
+        assert_eq!(c["scope"], "field_presence_only");
+        assert_eq!(c["ok"], true);
     }
 }

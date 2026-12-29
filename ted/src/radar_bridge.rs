@@ -17,6 +17,13 @@ pub enum ReadRequest<'a> {
         key: &'a str,
         extra_fields: &'a [String],
     },
+    JiraDevelopmentPreview {
+        parent: &'a str,
+        summary: &'a str,
+        description: &'a str,
+        issue_type: &'a str,
+        fields: &'a serde_json::Map<String, Value>,
+    },
     ConfluencePage {
         id: &'a str,
     },
@@ -565,6 +572,38 @@ impl ReadRequest<'_> {
                     (*key).into(),
                 ])
             }
+            Self::JiraDevelopmentPreview {
+                parent,
+                summary,
+                description,
+                issue_type,
+                fields,
+            } => {
+                if !valid_issue_key(parent)
+                    || ![summary, description, issue_type].iter().all(|s| {
+                        !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)
+                    })
+                    || fields.len() > 30
+                {
+                    bail!("Invalid development preview request");
+                }
+                let encoded = serde_json::to_string(fields)?;
+                if encoded.len() > 64 * 1024 {
+                    bail!("Development preview fields too large");
+                }
+                let project = parent.split_once('-').expect("validated key").0;
+                Ok(vec![
+                    "jira".into(),
+                    "create".into(),
+                    "--dry-run".into(),
+                    format!("--project={project}"),
+                    format!("--parent={parent}"),
+                    format!("--summary={summary}"),
+                    format!("--description={description}"),
+                    format!("--issue-type={issue_type}"),
+                    format!("--fields={encoded}"),
+                ])
+            }
             Self::BitbucketBuilds { commit } => {
                 crate::git_diff::validate_object_id(commit)?;
                 Ok(vec!["bb".into(), "builds".into(), (*commit).into()])
@@ -942,6 +981,14 @@ impl ReadRequest<'_> {
             Self::JiraIssue { key } | Self::JiraIssueFields { key, .. } => {
                 if data["key"].as_str() != Some(*key) || !data["fields"].is_object() {
                     bail!("Radar returned an invalid or mismatched Jira issue");
+                }
+            }
+            Self::JiraDevelopmentPreview { .. } => {
+                if data["dry_run"] != true
+                    || !data["body"].is_object()
+                    || !data["check"].is_object()
+                {
+                    bail!("Radar returned an invalid development preview");
                 }
             }
             Self::ConfluencePage { id } => {

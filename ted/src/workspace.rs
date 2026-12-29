@@ -335,6 +335,13 @@ pub enum Request {
     WorkGet {
         key: String,
     },
+    DevelopmentPreflight {
+        key: String,
+        services: Vec<String>,
+        expected_revision: u64,
+        expected_draft_digest: String,
+        expected_binding: String,
+    },
     ProjectMemory {
         key: String,
         #[serde(default = "default_memory_limit")]
@@ -524,6 +531,27 @@ pub async fn execute(
         FocusAdd { key } => focus_edit(state_dir, &key, true),
         FocusRemove { key } => focus_edit(state_dir, &key, false),
         WorkGet { key } => store.context(&key),
+        DevelopmentPreflight {
+            key,
+            services,
+            expected_revision,
+            expected_draft_digest,
+            expected_binding,
+        } => {
+            crate::development_preflight::preflight(
+                config,
+                cwd,
+                state_dir,
+                crate::development_preflight::PlanRequest {
+                    key,
+                    services,
+                    expected_revision,
+                    expected_draft_digest,
+                    expected_binding,
+                },
+            )
+            .await
+        }
         ProjectMemory { key, limit } => {
             let state_dir = state_dir.to_owned();
             let memory = tokio::task::spawn_blocking(move || {
