@@ -1,0 +1,9 @@
+{
+  "schema":"ted.operation-contract",
+  "schema_version":1,
+  "group":"worklog_inventory",
+  "operations":[
+    {"id":"worklog.inventory","http":"GET /api/worklog/{date}/inventory","cli":"ted worklog --config ted.toml inventory --date YYYY-MM-DD","mcp":"ted_worklog_inventory","mcp_required":["date"],"effect":"read","confirmation":null}
+  ],
+  "boundary":"Validated saved local draft metadata only, no remote proof or retry permission. No claim, Radar call, local/remote state write, or approval effect. Bounded single-link state read (16 MiB, 1000 rows, issue key <=128 bytes); raw diagnostics, identity, comments, payload, token and errors withheld. Unknown or malformed evidence cannot authorize dispatch; failure/retry semantics not changed."
+}
