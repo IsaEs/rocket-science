@@ -26,6 +26,7 @@ pub mod jenkins;
 pub mod mcp;
 pub mod mcp_approvals;
 pub mod mcp_compare;
+pub mod mcp_log_inspection;
 pub mod mcp_monitoring;
 pub mod mcp_pr;
 pub mod mcp_workflow;

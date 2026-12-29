@@ -249,11 +249,12 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
       types: "Bilinen log türlerinin value, label, color, direction (in/out/boş) eşleme listesi; Dosyada düzenlenir.",
       "environments.name": "UI'de benzersiz ortam adı.",
       "environments.graylog_environment": "Radar'daki Graylog ortam adı (--graylog-environment). Boşsa Radar varsayılan ortamı kullanır.",
+      "environments.mcp_summary": "Varsayılan false; Trace/Analyzer CLI/MCP/HTTP sayısal özetleri için açık ortam/stream seçimi. Ham log ve eski kayıtlar paylaşılmaz.",
       "environments.streams": "Stream ID ve etiket listesi; örn. [{ id = \"000000000000000000000001\", label = \"Uygulama\" }].",
       "environments.streams.id": "Graylog stream kimliği.",
       "environments.streams.label": "Stream için görünen isim.",
     },
-    example: `[trace]\nrange_seconds = 3600\nlimit = 300\ngroup_by = ["correlationId"]\n\n[[trace.environments]]\nname = "test"\ngraylog_environment = "test"\nstreams = [{ id = "000000000000000000000001", label = "Uygulama" }]`,
+    example: `[trace]\nrange_seconds = 3600\nlimit = 300\ngroup_by = ["correlationId"]\n\n[[trace.environments]]\nname = "test"\ngraylog_environment = "test"\nmcp_summary = false\nstreams = [{ id = "000000000000000000000001", label = "Uygulama" }]`,
   },
   {
     id: "analyzer", title: "Analiz · hata örüntüleri",
