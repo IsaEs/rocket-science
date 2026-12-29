@@ -15,6 +15,7 @@ mod mirror;
 mod mirror_agent;
 mod mirror_graph;
 mod mirror_md;
+mod mirror_sync_preview;
 mod mirror_wiki;
 mod output;
 mod payload;
@@ -292,6 +293,13 @@ worklog-add yazma işlemidir. --dry-run ve --idempotency-key seçeneklerini ince
         /// Yalnız seçili profilin birebir mutlak kökü ile yerel ayna ajan okumalarını etkinleştir.
         #[arg(long, value_name = "ABSOLUTE_ROOT")]
         allow_local_mirror: Option<PathBuf>,
+        /// Ek olarak bir Confluence endpoint doğrula. Yalnız salt-okuma uzak ayna önizlemesi.
+        #[arg(
+            long,
+            value_name = "CONFIRMED_ENDPOINT",
+            requires = "allow_local_mirror"
+        )]
+        allow_mirror_remote_preview: Option<String>,
     },
     /// Örnek settings.json yapılandırma dosyasını oluşturur
     Init {
@@ -808,6 +816,14 @@ enum ConfluenceAction {
         /// Profildeki mutlak kökün aynısı; alternatif kök seçmez.
         #[arg(long, value_name = "ABSOLUTE_ROOT")]
         confirm_root: PathBuf,
+    },
+    /// Compare one exact page ID with a separately confirmed endpoint; no sync/write.
+    SyncPreview {
+        page_id: String,
+        #[arg(long, value_name = "ABSOLUTE_ROOT")]
+        confirm_root: PathBuf,
+        #[arg(long, value_name = "CONFIRMED_ENDPOINT")]
+        confirm_endpoint: String,
     },
     /// page.md ile son çekilen sürüm arasındaki farkı gösterir (ağ gerekmez)
     Diff {
@@ -1666,6 +1682,7 @@ async fn run() -> Result<std::process::ExitCode> {
     if let Commands::Mcp {
         cwd,
         allow_local_mirror,
+        allow_mirror_remote_preview,
     } = &cli.command
     {
         if let Some(dir) = cwd {
@@ -1682,6 +1699,7 @@ async fn run() -> Result<std::process::ExitCode> {
             cli.cluster.clone(),
             cli.fresh,
             allow_local_mirror.as_deref(),
+            allow_mirror_remote_preview.as_deref(),
         )
         .await?;
         return Ok(std::process::ExitCode::SUCCESS);
@@ -1825,6 +1843,7 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
                 | ConfluenceAction::Show { .. }
                 | ConfluenceAction::LocalSearch { .. }
                 | ConfluenceAction::LocalPage { .. }
+                | ConfluenceAction::SyncPreview { .. }
                 | ConfluenceAction::Diff { .. }
                 | ConfluenceAction::Push { .. }
                 | ConfluenceAction::Migrate { .. }
@@ -2158,6 +2177,32 @@ async fn execute_cli(
             let data = scope.page(&page_id, start_line, line_count)?;
             print_json(&data)?;
             return local_mirror_result(&data);
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::SyncPreview {
+                    page_id,
+                    confirm_root,
+                    confirm_endpoint,
+                },
+        } => {
+            if settings_path.is_some() {
+                anyhow::bail!("Mirror preview requires direct CLI");
+            }
+            let settings = mirror_agent::load_settings(Some(&cwd))?;
+            let local = mirror_agent::Scope::from_settings(
+                &settings,
+                cli.profile.as_deref(),
+                &confirm_root,
+            )?;
+            let remote = mirror_sync_preview::RemoteScope::from_settings(
+                &settings,
+                cli.profile.as_deref(),
+                &confirm_endpoint,
+            )?;
+            let evidence = remote.preview(&local, &page_id).await?;
+            print_json(&evidence)?;
+            return local_mirror_result(&evidence);
         }
         Commands::Confluence {
             action: ConfluenceAction::Show { target, mirror },
@@ -2656,6 +2701,7 @@ async fn execute_cli(
                 | ConfluenceAction::Show { .. }
                 | ConfluenceAction::LocalSearch { .. }
                 | ConfluenceAction::LocalPage { .. }
+                | ConfluenceAction::SyncPreview { .. }
                 | ConfluenceAction::Diff { .. }
                 | ConfluenceAction::Migrate { .. }
                 | ConfluenceAction::Graph { .. }

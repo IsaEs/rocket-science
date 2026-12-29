@@ -76,6 +76,12 @@ impl Scope {
         })
     }
 
+    /// Read-only sync comparison uses the same startup-pinned root, not a new
+    /// user path or a reload of the profile after MCP launch.
+    pub(crate) fn sync_preview_snapshot(&self, id: &str) -> Result<mirror::SyncLocalEvidence> {
+        mirror::sync_local_snapshot(&self.root, id)
+    }
+
     pub fn search(&self, term: &str, limit: usize) -> Result<Value> {
         if term.trim().is_empty() || term.len() > MAX_TERM_BYTES || !(1..=MAX_HITS).contains(&limit)
         {
