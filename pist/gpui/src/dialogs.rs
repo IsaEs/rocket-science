@@ -17,6 +17,7 @@ pub enum Dialog {
     Versions,
     Layout,
     Settings,
+    FreePort,
 }
 
 #[derive(Default)]
@@ -271,7 +272,7 @@ impl PistApp {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.vers.open = None;
                                     let (s, val) = (svc.clone(), value.clone());
-                                    this.run_bg(cx, move || ui_api::set_live(s, val));
+                                    this.run_state(cx, move || ui_api::set_live(s, val), None);
                                 }))
                         })),
                 );
@@ -324,10 +325,19 @@ impl PistApp {
             .collect();
         let hidden: BTreeSet<String> = hidden.into_iter().collect();
         self.layout_result.clear();
+        self.data.groups = groups
+            .iter()
+            .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
+            .collect();
+        self.data.hidden = hidden.iter().cloned().collect();
+        self.rebuild_services(cx);
+        let ticket = crate::ui::state_ticket();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { ui_api::save_layout(groups, hidden) })
+                .spawn(async move {
+                    crate::ui::state_turn(ticket, || ui_api::save_layout(groups, hidden))
+                })
                 .await;
             let _ = this.update(cx, |t, cx| {
                 t.layout_result = result.err().unwrap_or_default();
@@ -523,6 +533,36 @@ impl PistApp {
                     .child(table)
             }
             Dialog::Settings => div().child(self.settings_body(p, cx)),
+            Dialog::FreePort => {
+                let req = self.free_req.clone();
+                let lines: Vec<String> = req
+                    .as_ref()
+                    .map(|r| {
+                        r.who
+                            .iter()
+                            .map(|(pid, n)| format!("{n} ({pid})"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let title = req.as_ref().map_or(String::new(), |r| {
+                    format!("{} portunu tutan süreç kapatılsın mı?", r.port)
+                });
+                div()
+                    .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).child(title))
+                    .child(div().my(px(8.)).flex().flex_col().gap(px(3.)).children(lines))
+                    .child(div().text_size(px(12.)).text_color(p.muted).child("Yalnız burada görünen süreçler kapatılır; liste değiştiyse işlem yapılmaz."))
+                    .child(
+                        div().flex().justify_end().gap(px(8.)).mt(px(10.)).child(
+                            pill(p, "Kapat ve başlat").text_color(p.bad).on_click(cx.listener(|this, _, _, cx| {
+                                let Some(r) = this.free_req.take() else { return };
+                                this.dialog = Dialog::None;
+                                let runner = this.runner.clone();
+                                this.run_bg(cx, move || ui_api::free_confirmed_and_start(&runner, r.profile, r.service, r.who));
+                                cx.notify();
+                            })),
+                        ),
+                    )
+            }
             Dialog::None => div(),
         };
         Some(

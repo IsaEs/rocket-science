@@ -12,11 +12,30 @@ use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_REQUEST: u64 = 64 * 1024;
+
+/// Bu sürecin dinlediği port (0: hiç dinlemedi, dosyaya dokunulmaz).
+static PORT: AtomicU16 = AtomicU16::new(0);
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+struct Flight;
+impl Flight {
+    fn enter() -> Flight {
+        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        Flight
+    }
+}
+impl Drop for Flight {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 fn file() -> io::Result<std::path::PathBuf> {
     Ok(config::home()?.join("control.json"))
@@ -44,11 +63,18 @@ pub fn serve(runner: Arc<Runner>) -> io::Result<()> {
     let key = token();
     let info = json!({ "port": port, "token": key, "pid": std::process::id() });
     config::write_atomic(&file()?, info.to_string().as_bytes())?;
+    STOPPING.store(false, Ordering::SeqCst);
+    PORT.store(port, Ordering::SeqCst);
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            if STOPPING.load(Ordering::SeqCst) {
+                break;
+            }
+            let flight = Flight::enter();
             let runner = runner.clone();
             let key = key.clone();
             thread::spawn(move || {
+                let _flight = flight;
                 let _ = answer(&runner, &key, stream);
             });
         }
@@ -57,9 +83,30 @@ pub fn serve(runner: Arc<Runner>) -> io::Result<()> {
 }
 
 /// Pencere kapanırken: eski dosya başka bir sürece yönlendirmesin.
+///
+/// Önce yeni bağlantı almayı bırakır ve süren istekleri (en çok 3 sn) bekler; sonra yalnız kendi
+/// yazdığı uç noktayı siler. Hiç dinlemediyse (ör. `serve` başarısız oldu) başka bir örneğin
+/// dosyasına dokunmaz.
 pub fn forget() {
+    let port = PORT.swap(0, Ordering::SeqCst);
+    if port == 0 {
+        return;
+    }
+    STOPPING.store(true, Ordering::SeqCst);
+    // accept döngüsünü uyandır.
+    let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_millis(500));
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while IN_FLIGHT.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
     if let Ok(path) = file() {
-        let _ = fs::remove_file(path);
+        let mine = fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .is_some_and(|v| v["pid"].as_u64() == Some(u64::from(std::process::id())) && v["port"].as_u64() == Some(u64::from(port)));
+        if mine {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 

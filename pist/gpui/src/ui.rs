@@ -21,6 +21,31 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Durum yazan işlemler (profil, düzen, sürüm) gönderildiği sırayla çalışır; uzun süren start/stop
+/// bu sıraya girmez.
+static STATE_QUEUE: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) =
+    (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
+
+pub(crate) fn state_ticket() -> u64 {
+    let mut q = STATE_QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+    let t = q.0;
+    q.0 += 1;
+    t
+}
+
+pub(crate) fn state_turn<T>(ticket: u64, work: impl FnOnce() -> T) -> T {
+    let mut q = STATE_QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+    while q.1 != ticket {
+        q = STATE_QUEUE.1.wait(q).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(q);
+    let out = work();
+    let mut q = STATE_QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+    q.1 += 1;
+    STATE_QUEUE.1.notify_all();
+    out
+}
+
 pub(crate) const ROW_H: f32 = 35.0; // 32 px satır + 3 px boşluk (.row margin-bottom)
 pub(crate) const SANS: &str = "Segoe UI";
 const MONO: &str = "Cascadia Mono";
@@ -100,6 +125,9 @@ pub struct PistApp {
     pub(crate) tip: Option<Tip>,
     pub(crate) tip_gen: u64,
     pub(crate) issues: std::collections::HashMap<String, Value>,
+    pub(crate) members_cache: BTreeMap<String, String>,
+    pub(crate) trees_gen: u64,
+    pub(crate) free_req: Option<FreeReq>,
     pub(crate) dialog: crate::dialogs::Dialog,
     pub(crate) settings: crate::settings::SettingsState,
     pub(crate) vers: crate::dialogs::VersionsState,
@@ -109,6 +137,15 @@ pub struct PistApp {
 }
 
 /// Jira anahtarına benzeyen profilin üzerine gelince açılan task özeti.
+/// Bekleyen "Portu boşalt" onayı.
+#[derive(Clone)]
+pub(crate) struct FreeReq {
+    pub profile: String,
+    pub service: String,
+    pub port: u64,
+    pub who: Vec<(u32, String)>,
+}
+
 pub(crate) struct Tip {
     pub y: f32,
     pub body: Option<Result<Value, String>>,
@@ -212,6 +249,9 @@ impl PistApp {
             tip: None,
             tip_gen: 0,
             issues: Default::default(),
+            members_cache: BTreeMap::new(),
+            trees_gen: 0,
+            free_req: None,
             dialog: crate::dialogs::Dialog::None,
             settings: crate::settings::SettingsState::new(cx),
             vers: Default::default(),
@@ -245,16 +285,34 @@ impl PistApp {
             return;
         }
         input.update(cx, |i, cx| i.set_text("", window, cx));
-        let exists = self.data.profiles.contains_key(&name);
-        self.profile = name.clone();
-        self.trees.clear();
-        if exists {
-            self.rebuild_services(cx);
-            self.load_trees(cx);
-            cx.notify();
-        } else {
-            self.run_bg(cx, move || ui_api::save_profile(name, BTreeMap::new()));
+        if self.data.profiles.contains_key(&name) {
+            self.select_profile(name, cx);
+            return;
         }
+        // Profil, kayıt doğrulanınca seçilir; hata olursa seçili profil değişmez.
+        let ticket = state_ticket();
+        let wanted = name.clone();
+        cx.spawn(async move |this, cx| {
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        state_turn(ticket, || ui_api::save_profile(name, BTreeMap::new()))
+                    })
+                    .await;
+            let _ = this.update(cx, |t, cx| {
+                match result {
+                    Ok(()) => {
+                        t.data.profiles.insert(wanted.clone(), BTreeMap::new());
+                        t.select_profile(wanted, cx);
+                    }
+                    Err(e) => t.banner = Some(e),
+                }
+                t.rendered.clear();
+                t.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // ---- veri ----
@@ -347,6 +405,8 @@ impl PistApp {
             return;
         }
         let wanted = self.profile.clone();
+        self.trees_gen += 1;
+        let generation = self.trees_gen;
         cx.spawn(async move |this, cx| {
             let name = wanted.clone();
             let result = cx
@@ -354,7 +414,7 @@ impl PistApp {
                 .spawn(async move { ui_api::worktrees(name) })
                 .await;
             let _ = this.update(cx, |t, cx| {
-                if t.profile != wanted {
+                if t.profile != wanted || t.trees_gen != generation {
                     return;
                 }
                 match result {
@@ -395,6 +455,20 @@ impl PistApp {
             });
         })
         .detach();
+    }
+
+    /// Durum değiştiren işi sıraya koyar; `then` yalnız `save` başarılıysa çalışır.
+    pub(crate) fn run_state(
+        &mut self,
+        cx: &mut Context<Self>,
+        save: impl FnOnce() -> Result<(), String> + Send + 'static,
+        then: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
+    ) {
+        let ticket = state_ticket();
+        self.run_bg(cx, move || {
+            state_turn(ticket, save)?;
+            then.map_or(Ok(()), |f| f())
+        });
     }
 
     // ---- profil mantığı (app.js ile aynı kurallar) ----
@@ -452,7 +526,22 @@ impl PistApp {
                 (k, src)
             })
             .collect();
-        self.run_bg(cx, move || ui_api::save_profile(target, typed));
+        self.data.profiles.insert(
+            target.clone(),
+            typed
+                .iter()
+                .map(|(k, v)| {
+                    let s = match v {
+                        Source::Feature => "feature",
+                        Source::Off => "off",
+                        Source::Live => "live",
+                    };
+                    (k.clone(), s.to_owned())
+                })
+                .collect(),
+        );
+        self.rebuild_services(cx);
+        self.run_state(cx, move || ui_api::save_profile(target, typed), None);
     }
 
     fn matches_selection(
@@ -520,6 +609,7 @@ impl PistApp {
 
     // ---- servis listesi ----
     pub(crate) fn rebuild_services(&mut self, cx: &App) {
+        self.members_cache = self.members();
         let query = self.svc_search.read(cx).text().trim().to_lowercase();
         let d = &self.data;
         let mut rows: Vec<SvcRow> = Vec::new();
@@ -916,41 +1006,50 @@ impl Render for PistApp {
                     .py(px(4.))
                     .child("Profiller"),
             )
-            .children(names.into_iter().map(|name| {
-                let active = name == profile;
-                let label = if name == LIVE {
-                    "Canlı".to_owned()
-                } else {
-                    name.clone()
-                };
+            .child(
                 div()
-                    .id(SharedString::from(format!("profile:{name}")))
-                    .px(px(11.))
-                    .py(px(6.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.bg(p.accent_soft)
-                            .text_color(p.accent)
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .hover(|d| d.border_color(p.accent))
-                    .child(label)
-                    .on_hover({
-                        let key = name.clone();
-                        cx.listener(move |this, hovered: &bool, window, cx| {
-                            this.hover_issue(
-                                &key,
-                                *hovered,
-                                f32::from(window.mouse_position().y),
-                                cx,
-                            )
-                        })
-                    })
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.select_profile(name.clone(), cx)),
-                    )
-            }))
+                    .id("profile-list")
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .children(names.into_iter().map(|name| {
+                        let active = name == profile;
+                        let label = if name == LIVE {
+                            "Canlı".to_owned()
+                        } else {
+                            name.clone()
+                        };
+                        div()
+                            .id(SharedString::from(format!("profile:{name}")))
+                            .px(px(11.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .when(active, |d| {
+                                d.bg(p.accent_soft)
+                                    .text_color(p.accent)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .hover(|d| d.border_color(p.accent))
+                            .child(label)
+                            .on_hover({
+                                let key = name.clone();
+                                cx.listener(move |this, hovered: &bool, window, cx| {
+                                    this.hover_issue(
+                                        &key,
+                                        *hovered,
+                                        f32::from(window.mouse_position().y),
+                                        cx,
+                                    )
+                                })
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_profile(name.clone(), cx)
+                            }))
+                    })),
+            )
             .child(
                 div()
                     .flex()
@@ -1033,7 +1132,7 @@ impl Render for PistApp {
                             this.confirm_delete = None;
                             let name = this.profile.clone();
                             this.profile = LIVE.to_owned();
-                            this.run_bg(cx, move || ui_api::delete_profile(name));
+                            this.run_state(cx, move || ui_api::delete_profile(name), None);
                         })),
                 )
             })
@@ -1169,12 +1268,13 @@ impl Render for PistApp {
                         );
                         d.child(
                             div()
+                                .id("filter-list")
                                 .absolute()
                                 .top(px(36.))
                                 .left_0()
                                 .min_w(px(160.))
                                 .max_h(px(320.))
-                                .overflow_hidden()
+                                .overflow_y_scroll()
                                 .occlude()
                                 .bg(p.panel)
                                 .border_1()
@@ -1478,10 +1578,12 @@ impl PistApp {
         let service = self.data.services[si].clone();
         let name = service.name.clone();
         let target = self.profile.clone();
-        let set = self.members();
-        let included = Self::in_profile(&set, &name);
+        let included = Self::in_profile(&self.members_cache, &name);
         let source = if included {
-            set.get(&name).cloned().unwrap_or_else(|| "live".into())
+            self.members_cache
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| "live".into())
         } else {
             "live".to_owned()
         };
@@ -1567,15 +1669,14 @@ impl PistApp {
         } else {
             None
         };
-        let free_who = status
+        let free_who: Option<Vec<(u32, String)>> = status
             .as_ref()
             .filter(|s| s.state == "failed" && !s.blocked_by.is_empty())
             .map(|s| {
                 s.blocked_by
                     .iter()
-                    .map(|(n, pid)| format!("{n} ({pid})"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                    .map(|(n, pid)| (*pid as u32, n.clone()))
+                    .collect()
             });
         let action_label = if blocked.is_some() && !is_busy {
             "Doğrulama gerekli"
@@ -1684,11 +1785,31 @@ impl PistApp {
                         "feature".into()
                     },
                 );
-                this.save_members(next, pick_target.clone(), cx);
                 if pick_busy {
+                    // Önce kaydet, başarılıysa seçilen kaynakla yeniden başlat.
+                    let typed: BTreeMap<String, Source> = next
+                        .iter()
+                        .map(|(k, v)| {
+                            let s = match v.as_str() {
+                                "feature" => Source::Feature,
+                                "off" => Source::Off,
+                                _ => Source::Live,
+                            };
+                            (k.clone(), s)
+                        })
+                        .collect();
+                    this.data.profiles.insert(pick_target.clone(), next);
+                    this.rebuild_services(cx);
                     let runner = this.runner.clone();
                     let (profile, service) = (pick_target.clone(), pick_name.clone());
-                    this.run_bg(cx, move || ui_api::start(&runner, profile, service));
+                    let target = pick_target.clone();
+                    this.run_state(
+                        cx,
+                        move || ui_api::save_profile(target, typed),
+                        Some(Box::new(move || ui_api::start(&runner, profile, service))),
+                    );
+                } else {
+                    this.save_members(next, pick_target.clone(), cx);
                 }
             }));
 
@@ -1725,18 +1846,22 @@ impl PistApp {
                 let (profile, service) = (restart_target.clone(), restart_name.clone());
                 this.run_bg(cx, move || ui_api::start(&runner, profile, service));
             }));
-        let _free = free_who.map(|who| {
-            let (free_target, free_name) = (target.clone(), name.clone());
+        let free = free_who.map(|who| {
+            let (free_target, free_name, port) = (target.clone(), name.clone(), service.port);
             pill(p, "Portu boşalt")
                 .id(SharedString::from(format!("fr:{name}")))
                 .text_color(p.bad)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let runner = this.runner.clone();
-                    let (profile, service) = (free_target.clone(), free_name.clone());
-                    let _ = &who;
-                    this.run_bg(cx, move || {
-                        ui_api::free_port_and_start(&runner, profile, service)
+                    // Kapatılacak süreçler (pid ve ad) gösterilir; onay verilince aynıları hâlâ portu
+                    // tutuyorsa kapatılır.
+                    this.free_req = Some(FreeReq {
+                        profile: free_target.clone(),
+                        service: free_name.clone(),
+                        port,
+                        who: who.clone(),
                     });
+                    this.dialog = crate::dialogs::Dialog::FreePort;
+                    cx.notify();
                 }))
         });
 
@@ -1788,8 +1913,7 @@ impl PistApp {
                     .flex_none()
                     .justify_end()
                     .gap(px(4.))
-                    // "Portu boşalt" doğrulama ve onay akışı eklenene kadar kapalı.
-                    .children(None::<gpui::AnyElement>)
+                    .children(free)
                     .when(is_busy, |d| d.child(restart))
                     .child(action),
             )
@@ -1805,6 +1929,7 @@ impl PistApp {
         match row {
             LogRow::Group { start, end, open } => {
                 let service = self.visible[start].service.clone();
+                let (first_seq, last_seq) = (self.visible[start].seq, self.visible[end - 1].seq);
                 let label = format!(
                     "{} ⋯ {} framework satırı · {service}",
                     if open { "▾" } else { "▸" },
@@ -1827,6 +1952,12 @@ impl PistApp {
                             .hover(|d| d.text_color(p.accent))
                             .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                // Dizinler yoklama/süzgeçle kayar; grup kararlı seq aralığından bulunur.
+                                let start = this.visible.partition_point(|l| l.seq < first_seq);
+                                let end = this.visible.partition_point(|l| l.seq <= last_seq);
+                                if start >= end {
+                                    return;
+                                }
                                 data::toggle_group(&this.visible, start, end, &mut this.expanded);
                                 let searching = !this.log_search.read(cx).text().is_empty();
                                 this.relayout_logs(searching, false, cx);

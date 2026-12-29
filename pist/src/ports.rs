@@ -121,6 +121,26 @@ pub fn free(port: u16) -> Vec<Owner> {
     found
 }
 
+/// Yalnız kullanıcının onayladığı süreçleri kapatır: şu an portu tutanlar (pid ve ad) onaylanan
+/// listeyle aynı değilse hiçbir şey kapatılmaz.
+pub fn free_exact(port: u16, expected: &[Owner]) -> Result<Vec<Owner>, String> {
+    let now = owners(port);
+    let same = now.len() == expected.len() && expected.iter().all(|e| now.contains(e));
+    if !same {
+        return Err(format!("{port} portunu tutan süreçler değişti; yeniden kontrol edip onaylayın."));
+    }
+    for owner in &now {
+        kill(owner.pid);
+    }
+    for _ in 0..50 {
+        if owners(port).is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Ok(now)
+}
+
 fn kill(pid: u32) {
     #[cfg(windows)]
     let mut command = {

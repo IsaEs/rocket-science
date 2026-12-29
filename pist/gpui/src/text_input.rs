@@ -72,6 +72,7 @@ pub struct TextInput {
     last_layout: Option<InputLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    scroll_x: f32,
 }
 
 struct InputLine {
@@ -92,6 +93,7 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            scroll_x: 0.0,
         }
     }
 
@@ -125,6 +127,10 @@ impl TextInput {
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        // IME birleştirmesi sürerken Enter yalnız adayı onaylar, formu göndermez.
+        if self.marked_range.is_some() {
+            return;
+        }
         cx.emit(TextInputEvent::Submit);
     }
 
@@ -277,7 +283,8 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.shaped.closest_index_for_x(position.x - bounds.left())
+        line.shaped
+            .closest_index_for_x(position.x - bounds.left() + px(self.scroll_x))
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -571,7 +578,7 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.closest_index_for_x(line_point.x);
+        let utf8_index = last_layout.closest_index_for_x(line_point.x + px(self.scroll_x));
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -584,6 +591,7 @@ struct PrepaintState {
     line: Option<InputLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll: f32,
 }
 
 impl Element for TextElement {
@@ -622,6 +630,8 @@ impl Element for TextElement {
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
         let content = input.content.clone();
+        let input_empty = content.is_empty();
+        let prev_scroll = input.scroll_x;
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let style = window.text_style();
@@ -640,7 +650,20 @@ impl Element for TextElement {
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
 
-        let cursor_pos = line.x_for_index(cursor);
+        let cursor_x = line.x_for_index(cursor);
+        let view_w = bounds.size.width;
+        let mut sx = if input_empty { 0.0 } else { prev_scroll };
+        if f32::from(cursor_x) - sx > f32::from(view_w) - 2.0 {
+            sx = f32::from(cursor_x) - f32::from(view_w) + 2.0;
+        }
+        if f32::from(cursor_x) < sx {
+            sx = f32::from(cursor_x);
+        }
+        if f32::from(line.width) <= f32::from(view_w) {
+            sx = 0.0;
+        }
+        let shift = px(sx);
+        let cursor_pos = cursor_x - shift;
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
@@ -657,11 +680,11 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line.x_for_index(selected_range.start),
+                            bounds.left() + line.x_for_index(selected_range.start) - shift,
                             bounds.top(),
                         ),
                         point(
-                            bounds.left() + line.x_for_index(selected_range.end),
+                            bounds.left() + line.x_for_index(selected_range.end) - shift,
                             bounds.bottom(),
                         ),
                     ),
@@ -674,6 +697,7 @@ impl Element for TextElement {
             line: Some(InputLine { shaped: line, font }),
             cursor,
             selection,
+            scroll: sx,
         }
     }
 
@@ -700,7 +724,7 @@ impl Element for TextElement {
         layout
             .shaped
             .paint(
-                bounds.origin,
+                point(bounds.left() - px(prepaint.scroll), bounds.top()),
                 window.line_height(),
                 gpui::TextAlign::Left,
                 None,
@@ -718,6 +742,7 @@ impl Element for TextElement {
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(layout);
             input.last_bounds = Some(bounds);
+            input.scroll_x = prepaint.scroll;
         });
     }
 }
@@ -729,7 +754,7 @@ impl Render for TextInput {
         div()
             .flex()
             .key_context("TextInput")
-            .track_focus(&self.focus_handle(cx))
+            .track_focus(&self.focus_handle(cx).tab_stop(true))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))

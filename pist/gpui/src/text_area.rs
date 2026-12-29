@@ -855,7 +855,7 @@ impl Render for TextArea {
         let focused = self.focus_handle.is_focused(window);
         div()
             .key_context("TextArea")
-            .track_focus(&self.focus_handle(cx))
+            .track_focus(&self.focus_handle(cx).tab_stop(true))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))

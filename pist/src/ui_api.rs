@@ -83,6 +83,29 @@ pub fn free_port_and_start(runner: &Arc<Runner>, profile: String, service: Strin
     })
 }
 
+/// `free_port_and_start`'ın onaylı sürümü: yalnız `expected` (pid, ad) süreçleri hâlâ portu tutuyorsa
+/// onları kapatır ve servisi başlatır.
+pub fn free_confirmed_and_start(
+    runner: &Arc<Runner>,
+    profile: String,
+    service: String,
+    expected: Vec<(u32, String)>,
+) -> Result<()> {
+    let runner = runner.clone();
+    blocking(move || {
+        let config = Config::load()?;
+        let state = State::load()?;
+        Runner::preflight_start(&config, &state, &profile, &service, None)?;
+        let port = config.service(&service)?.port;
+        let expected: Vec<crate::ports::Owner> = expected
+            .into_iter()
+            .map(|(pid, name)| crate::ports::Owner { pid, name })
+            .collect();
+        crate::ports::free_exact(port, &expected).map_err(err)?;
+        runner.start(config, &state, &profile, &service)
+    })
+}
+
 pub fn stop(runner: &Arc<Runner>, service: String) {
     runner.stop(&service);
 }
