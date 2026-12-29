@@ -489,6 +489,46 @@ fn register_bound(
     Ok(Registration { evidence })
 }
 
+/// True only when the OS shows this exact child (pid + creation token) gone: absent, or the pid
+/// now belongs to a different process instance. Unavailable probes are never "exited".
+pub fn child_exited(pid: u32, process_token: u64) -> bool {
+    match probe(pid) {
+        Probe::Absent => true,
+        Probe::Present(t) => t != process_token,
+        Probe::Unavailable => false,
+    }
+}
+
+/// The exact process proof a registration of this claim left behind, if it did register: the
+/// evidence on disk must carry this claim token and this child's pid.
+pub(crate) fn handoff_process_for_claim(
+    state_dir: &Path,
+    claim: &Claim,
+    token: &str,
+    pid: u32,
+) -> Option<HandoffProcess> {
+    let id = claim.native_session_id.as_deref()?;
+    let dir = pinned(state_dir, false).ok()?;
+    let _guard = lock(&dir).ok()?;
+    match load(Some(&dir), id) {
+        Loaded::Found(e)
+            if e.handoff_claim.as_deref() == Some(token)
+                && e.pid == pid
+                && claim.kind == e.kind
+                && claim.record_id == e.record_id
+                && claim.issue == e.issue =>
+        {
+            Some(HandoffProcess {
+                claim_token: token.to_owned(),
+                pid: e.pid,
+                process_token: e.process_token,
+                registered_at: e.registered_at.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Durable proof of which exact native launch completed a handoff. No
 /// identity from an older process or another claim can release this record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

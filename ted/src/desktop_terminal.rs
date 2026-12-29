@@ -1175,6 +1175,16 @@ fn start_terminal(
     };
     // Verified live-state evidence for the Agent Manager. A failure never
     // blocks the session; the row then simply stays `recorded`.
+    // Identity of the exact spawned child, captured before anything can fail: a resume that
+    // fails after the spawn may only be released once the OS shows exactly this child gone.
+    let child_identity =
+        terminal
+            .child
+            .process_id()
+            .and_then(|pid| match ted::agent_live::probe(pid) {
+                ted::agent_live::Probe::Present(token) => Some((pid, token)),
+                _ => None,
+            });
     let live_error = terminal.child.process_id().map(|pid| {
         let spec = ted::agent_live::Spec {
             native_session_id: session_id.clone(),
@@ -1212,6 +1222,18 @@ fn start_terminal(
             terminal.live = Some((host.state_dir.clone(), registration.clone()));
             if let Some(t) = &token {
                 if !matches!(terminal.child.try_wait(), Ok(None)) {
+                    if !actual_new {
+                        let note = settle_failed_resume(
+                            &host.state_dir,
+                            &selection.key,
+                            &selection.id,
+                            &session_id,
+                            t,
+                            child_identity,
+                            terminal,
+                        );
+                        return Err(format!("Handoff child no longer verified alive; {note}"));
+                    }
                     return Err("Handoff child no longer verified alive; claim held".into());
                 }
                 // Only this exact native registration can finish the claim.
@@ -1222,8 +1244,21 @@ fn start_terminal(
                     t,
                     &registration,
                 ) {
-                    // Drop stops the owned native child. Never release the
-                    // durable Starting claim on evidence/completion failure.
+                    // Drop stops the owned native child. A first launch never releases the
+                    // durable Starting claim on evidence/completion failure; a resume does
+                    // only after the OS confirms this exact child exited.
+                    if !actual_new {
+                        let note = settle_failed_resume(
+                            &host.state_dir,
+                            &selection.key,
+                            &selection.id,
+                            &session_id,
+                            t,
+                            child_identity,
+                            terminal,
+                        );
+                        return Err(format!("Handoff evidence completion failed; {note}: {e:#}"));
+                    }
                     return Err(format!(
                         "Handoff evidence completion failed; claim held: {e:#}"
                     ));
@@ -1231,6 +1266,18 @@ fn start_terminal(
             }
         }
         Some(Err(e)) if token.is_some() => {
+            if !actual_new && let Some(t) = &token {
+                let note = settle_failed_resume(
+                    &host.state_dir,
+                    &selection.key,
+                    &selection.id,
+                    &session_id,
+                    t,
+                    child_identity,
+                    terminal,
+                );
+                return Err(format!("Handoff process evidence failed; {note}: {e:#}"));
+            }
             return Err(format!(
                 "Handoff process evidence failed; claim held: {e:#}"
             ));
@@ -1379,6 +1426,41 @@ pub fn terminal_close(
     // The PTY's handles are released outside the state lock and UI thread.
     thread::spawn(move || drop(terminal));
     Ok(())
+}
+
+/// A handoff *resume* that failed after its process was spawned: stop the child (drop), then
+/// release the claim only when the OS confirms that exact child exited; otherwise the record
+/// stays `starting`. Returns a short note for the error message.
+fn settle_failed_resume(
+    state_dir: &std::path::Path,
+    key: &str,
+    id: &str,
+    uuid: &str,
+    claim_token: &str,
+    identity: Option<(u32, u64)>,
+    terminal: Terminal,
+) -> &'static str {
+    drop(terminal);
+    let Some((pid, process_token)) = identity else {
+        return "claim held (child identity unknown)";
+    };
+    for _ in 0..20 {
+        if ted::agent_live::child_exited(pid, process_token) {
+            return match ted::work::Store::new(state_dir).handoff_release_resume_after_exit(
+                key,
+                id,
+                uuid,
+                claim_token,
+                pid,
+                process_token,
+            ) {
+                Ok(()) => "child exited, claim released; resume can be retried",
+                Err(_) => "claim held",
+            };
+        }
+        thread::sleep(std::time::Duration::from_millis(150));
+    }
+    "claim held (child exit not verified)"
 }
 
 #[cfg(test)]

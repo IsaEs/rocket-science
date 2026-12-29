@@ -2537,6 +2537,60 @@ impl Store {
         Ok(())
     }
 
+    /// Safe way out of a *resume* that failed after the process was spawned: only when the OS
+    /// confirms that exact child (pid + creation token) has exited. The record returns to `live`;
+    /// if the child had registered under this claim, its registration becomes the completed proof
+    /// (so the next resume checks the right process), otherwise the earlier proof stays. Any
+    /// other situation (child still running or unknown, first launch, other token) keeps `starting`.
+    pub fn handoff_release_resume_after_exit(
+        &self,
+        key: &str,
+        id: &str,
+        uuid: &str,
+        claim_token: &str,
+        pid: u32,
+        process_token: u64,
+    ) -> Result<()> {
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        let row = w
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id && s.external_id.eq_ignore_ascii_case(uuid))
+            .context("Handoff row missing")?;
+        let claim = Self::handoff_process_claim(key, row);
+        let h = row.handoff.as_mut().context("Handoff row missing")?;
+        ensure!(
+            h.state() == LaunchState::Starting
+                && h.claim_from == Some(LaunchState::Live)
+                && h.completed_process.is_some()
+                && h.claim_token == claim_token
+                && !claim_token.is_empty(),
+            "Not the holder of a resume claim"
+        );
+        ensure!(
+            crate::agent_live::child_exited(pid, process_token),
+            "The spawned child is not verified exited; claim remains held"
+        );
+        if let Some(proof) = crate::agent_live::handoff_process_for_claim(
+            &self.state_dir(),
+            &claim,
+            claim_token,
+            pid,
+        ) {
+            h.completed_process = Some(proof);
+        }
+        h.set_state(LaunchState::Live, String::new());
+        row.last_seen_at = Some(now());
+        self.save(&w)?;
+        self.log(
+            key,
+            "session",
+            &format!("Claude {id} resume claim released after exact child exit"),
+        );
+        Ok(())
+    }
+
     /// Why a launch claim was refused, with the way out: names the state and offers the
     /// read-only `resume-info`/`clear-start` evidence commands instead of a bare refusal.
     pub fn launch_refusal(&self, key: &str, id: &str) -> String {

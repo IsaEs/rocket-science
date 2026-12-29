@@ -2954,3 +2954,108 @@ fn native_resume_needs_verified_exit_and_replaces_the_process_proof() {
     kill(second);
     rollback(&store, &state, 1, true).unwrap();
 }
+
+#[test]
+fn failed_resume_releases_only_after_the_exact_child_exited() {
+    use ted::work::LaunchClaim;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let preview = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    let (work, target) = store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "text",
+            true,
+            preview["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let uuid = work.sessions[1].external_id.clone();
+    let LaunchClaim::Claimed(token) = claim_current_handoff(&store, "DEMO-1", &target).unwrap()
+    else {
+        panic!("claim expected");
+    };
+    let first = sleeper();
+    let registration = agent_live::register_handoff(
+        &state,
+        &spec(&uuid, "DEMO-1", &target, &repo),
+        first.id(),
+        &token,
+    )
+    .unwrap();
+    store
+        .handoff_complete_launch("DEMO-1", &target, &uuid, &token, &registration)
+        .unwrap();
+    kill(first);
+    assert!(agent_live::mark_ended(&state, &registration).unwrap());
+    // Resume claim, then the spawned child "fails": it is still running at first.
+    let LaunchClaim::Claimed(token2) = claim_current_handoff(&store, "DEMO-1", &target).unwrap()
+    else {
+        panic!("resume claim expected");
+    };
+    let child = sleeper();
+    let pid = child.id();
+    let process_token = match agent_live::probe(pid) {
+        agent_live::Probe::Present(t) => t,
+        other => panic!("child must be present: {other:?}"),
+    };
+    assert!(
+        store
+            .handoff_release_resume_after_exit(
+                "DEMO-1",
+                &target,
+                &uuid,
+                &token2,
+                pid,
+                process_token
+            )
+            .is_err(),
+        "a running child never releases the claim"
+    );
+    // A foreign token never releases either.
+    assert!(
+        store
+            .handoff_release_resume_after_exit(
+                "DEMO-1",
+                &target,
+                &uuid,
+                "not-the-token",
+                pid,
+                process_token
+            )
+            .is_err()
+    );
+    assert_eq!(
+        claim_current_handoff(&store, "DEMO-1", &target).unwrap(),
+        LaunchClaim::AlreadyLaunched
+    );
+    kill(child);
+    store
+        .handoff_release_resume_after_exit("DEMO-1", &target, &uuid, &token2, pid, process_token)
+        .unwrap();
+    // Back to live with the earlier proof: resume is possible again, exactly once.
+    let spec_now = ted::workspace::resume_spec(&state, "DEMO-1", &target).unwrap();
+    assert_eq!(spec_now.args, vec!["--resume".to_string(), uuid.clone()]);
+    // A first launch (no earlier proof) is never released this way.
+    assert!(
+        store
+            .handoff_release_resume_after_exit(
+                "DEMO-1",
+                &target,
+                &uuid,
+                &token2,
+                pid,
+                process_token
+            )
+            .is_err()
+    );
+}
