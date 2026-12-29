@@ -268,6 +268,7 @@ async fn read_ahead_stops_when_the_request_is_dropped() {
         assert!(busy < 100.0, "scan still burning CPU after drop: {busy} ms");
     }
 }
+#[cfg(windows)]
 fn junction(link: &Path, target: &Path) -> bool {
     crate::background_process::command("cmd")
         .args(["/C", "mklink", "/J"])
@@ -278,7 +279,28 @@ fn junction(link: &Path, target: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Through the real entry points with workers: a tracked directory replaced by a junction,
+#[cfg(unix)]
+fn junction(link: &Path, target: &Path) -> bool {
+    // POSIX directory symlink exercises the corresponding no-follow boundary.
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[cfg(windows)]
+fn unlink_junction(link: &Path) -> bool {
+    crate::background_process::command("cmd")
+        .args(["/C", "rmdir"])
+        .arg(link.to_string_lossy().replace('/', "\\"))
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn unlink_junction(link: &Path) -> bool {
+    std::fs::remove_file(link).is_ok()
+}
+
+/// Through the real entry points with workers: a tracked directory replaced by a junction (Windows) or symlink (Unix),
 /// and parents swapped while the search runs, never return bytes from outside the tree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_ahead_never_follows_junctions_or_swapped_parents() {
@@ -364,6 +386,7 @@ async fn read_ahead_never_follows_junctions_or_swapped_parents() {
     // 2) race: swap parents while searching with workers
     let stop = AtomicBool::new(false);
     let swaps = std::sync::atomic::AtomicUsize::new(0);
+    let restore_failed = AtomicBool::new(false);
     let mut searched = 0usize;
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -376,13 +399,31 @@ async fn read_ahead_never_follows_junctions_or_swapped_parents() {
                 if std::fs::rename(&live, &away).is_ok() {
                     if junction(&live, &outside.join(format!("pkg{n}"))) {
                         swaps.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(10));
+                        // Concurrent readers can hold handles briefly on Windows.
+                        let until = Instant::now() + Duration::from_secs(1);
+                        while !unlink_junction(&live) {
+                            if Instant::now() >= until {
+                                restore_failed.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(10));
-                    let _ = crate::background_process::command("cmd")
-                        .args(["/C", "rmdir"])
-                        .arg(live.to_string_lossy().replace('/', "\\"))
-                        .output();
-                    let _ = std::fs::rename(&away, &live);
+                    if restore_failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let until = Instant::now() + Duration::from_secs(1);
+                    while std::fs::rename(&away, &live).is_err() {
+                        if Instant::now() >= until {
+                            restore_failed.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if restore_failed.load(Ordering::Relaxed) {
+                        break;
+                    }
                 }
                 k += 1;
             }
@@ -408,7 +449,15 @@ async fn read_ahead_never_follows_junctions_or_swapped_parents() {
         "race: searches {searched}, swaps to junction {}",
         swaps.load(Ordering::Relaxed)
     );
-    assert!(swaps.load(Ordering::Relaxed) > 0 || searched > 0);
+    assert!(
+        !restore_failed.load(Ordering::Relaxed),
+        "could not restore swapped fixture"
+    );
+    assert!(
+        swaps.load(Ordering::Relaxed) > 0,
+        "no test directory link was installed"
+    );
+    assert!(searched > 0, "no searches overlapped the swap experiment");
 }
 
 /// Measurements: A/A then ABBA with two workers at 500, 2,000 and 20,000 files for text and
