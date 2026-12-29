@@ -969,6 +969,168 @@ pub(super) fn agent_page(
     Ok(response)
 }
 
+/// Internal one-page sync comparison evidence. Never directly serialized:
+/// title, relative path, space and ancestry are used only for comparison.
+#[derive(Debug)]
+pub(crate) struct SyncLocalSnapshot {
+    pub meta: PageMeta,
+    pub content_sha256: String,
+    pub revision: String,
+}
+
+pub(crate) enum SyncLocalEvidence {
+    Active(Box<SyncLocalSnapshot>),
+    Missing,
+    Stale,
+    Ambiguous,
+    Incomplete,
+}
+
+fn sync_page_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.as_bytes()[0] != b'0'
+        && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_sync_meta(meta: &PageMeta) -> bool {
+    let mut ancestors = BTreeSet::new();
+    let hash = |s: &str| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let text = |s: &str, max: usize| {
+        !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
+    };
+    sync_page_id(&meta.id)
+        && meta.version > 0
+        && meta.render_version == super::RENDER_VERSION
+        && hash(&meta.content_hash)
+        && hash(&meta.baseline_hash)
+        && text(&meta.title, 2048)
+        && text(&meta.space, 256)
+        && meta.ancestors.len() <= DEPTH_LIMIT
+        && meta.ancestors.iter().all(|a| {
+            sync_page_id(&a.id)
+                && a.id != meta.id
+                && text(&a.title, 2048)
+                && ancestors.insert(&a.id)
+        })
+        && meta.parent_id.as_deref() == meta.ancestors.last().map(|a| a.id.as_str())
+}
+
+/// Use the same bounded and link-checked Reader as local agent browsing. A
+/// complete active AND retired catalog is required before comparing a page;
+/// a retired copy is never treated as an eligible active source. The existing
+/// reader boundary is a trusted root, not a hostile concurrent-FS sandbox.
+pub(super) fn sync_local_snapshot(root: &AgentRoot, page_id: &str) -> Result<SyncLocalEvidence> {
+    ensure_sync_page_id(page_id)?;
+    let mut reader = Reader::new_pinned(root)?;
+    let mut active = reader.pages();
+    // The root and reserved _stale container are not themselves page dirs.
+    for rel in ["meta.json", "page.md", "_stale/meta.json", "_stale/page.md"] {
+        if reader.checked(Path::new(rel))?.is_some() {
+            return Ok(SyncLocalEvidence::Incomplete);
+        }
+    }
+    let mut stale_matches = 0usize;
+    let mut scanned = active.len();
+    for path in reader.dirs(Path::new(STALE_DIR), true) {
+        match reader.checked(&path.join("meta.json")) {
+            Ok(Some(_)) => {
+                if scanned >= PAGE_COUNT_LIMIT {
+                    return Ok(SyncLocalEvidence::Incomplete);
+                }
+                scanned += 1;
+                let meta = reader.meta(&path)?;
+                if !sync_page_id(&meta.id) {
+                    return Ok(SyncLocalEvidence::Incomplete);
+                }
+                if meta.id == page_id {
+                    stale_matches += 1;
+                }
+            }
+            Ok(None) => {
+                if reader.checked(&path.join("page.md"))?.is_some()
+                    || reader.checked(&path.join(STALE_NOTE))?.is_some()
+                {
+                    return Ok(SyncLocalEvidence::Incomplete);
+                }
+            }
+            Err(_) => return Ok(SyncLocalEvidence::Incomplete),
+        }
+    }
+    if active.iter().any(|(_, meta)| !sync_page_id(&meta.id)) {
+        return Ok(SyncLocalEvidence::Incomplete);
+    }
+    let active_matches = active.iter().filter(|(_, meta)| meta.id == page_id).count();
+    if active_matches + stale_matches > 1 {
+        return Ok(SyncLocalEvidence::Ambiguous);
+    }
+    if !reader.complete() {
+        return Ok(SyncLocalEvidence::Incomplete);
+    }
+    if stale_matches == 1 {
+        return Ok(SyncLocalEvidence::Stale);
+    }
+    let Some((path, meta)) = active.drain(..).find(|(_, m)| m.id == page_id) else {
+        return Ok(SyncLocalEvidence::Missing);
+    };
+    if !valid_sync_meta(&meta) {
+        return Ok(SyncLocalEvidence::Incomplete);
+    }
+
+    let marker = reader.read_text(Path::new(MARKER), MARKER_LIMIT)?;
+    let marker_view: Marker = serde_json::from_str(&marker)?;
+    if marker_view.schema != MARKER_SCHEMA {
+        return Ok(SyncLocalEvidence::Incomplete);
+    }
+    let meta_text = reader.read_text(&path.join("meta.json"), META_LIMIT)?;
+    let current_meta: PageMeta = serde_json::from_str(&meta_text)?;
+    if serde_json::to_vec(&meta)? != serde_json::to_vec(&current_meta)? {
+        return Ok(SyncLocalEvidence::Incomplete);
+    }
+    let raw = reader.read_text(&path.join("raw.xhtml"), PAGE_LIMIT)?;
+    let markdown = reader.read_text(&path.join("page.md"), PAGE_LIMIT)?;
+    // Reconstruct the known baseline rather than trusting a changed stored
+    // markdown digest or a corrupted raw.xhtml. No writes, even on divergence.
+    if sha_hex(&raw) != meta.baseline_hash || !crate::mirror_md::bounded_local_render_input(&raw) {
+        return Ok(SyncLocalEvidence::Incomplete);
+    }
+    let (rendered, _) = render_page(&json!({
+      "id":meta.id,"title":meta.title,"space":{"key":meta.space},"version":{"number":meta.version},
+      "body":{"storage":{"value":raw}}
+    }))?;
+    if rendered.len() > PAGE_LIMIT || sha_hex(&rendered) != meta.content_hash {
+        return Ok(SyncLocalEvidence::Incomplete);
+    }
+    reader
+        .checked(Path::new(""))?
+        .context("Pinned mirror root unavailable")?;
+    let content_sha256 = sha_hex(&markdown);
+    let revision = sha_hex(&serde_json::to_string(&(
+        "mirror-sync-preview-local-v1",
+        sha_hex(&marker),
+        relative_name(&path),
+        sha_hex(&meta_text),
+        &content_sha256,
+        &meta.baseline_hash,
+    ))?);
+    Ok(SyncLocalEvidence::Active(Box::new(SyncLocalSnapshot {
+        meta,
+        content_sha256,
+        revision,
+    })))
+}
+
+fn ensure_sync_page_id(page_id: &str) -> Result<()> {
+    if !sync_page_id(page_id) {
+        bail!("Canonical positive numeric page ID required");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

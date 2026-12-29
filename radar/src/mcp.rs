@@ -36,6 +36,7 @@ pub struct McpContext {
     pub cluster: Option<String>,
     fresh: bool,
     local_mirror: Option<crate::mirror_agent::Scope>,
+    remote_mirror_preview: Option<crate::mirror_sync_preview::RemoteScope>,
     http_client: Arc<Mutex<Option<CachedHttpClient>>>,
 }
 
@@ -51,6 +52,7 @@ impl McpContext {
             cluster,
             fresh: false,
             local_mirror: None,
+            remote_mirror_preview: None,
             http_client: Arc::new(Mutex::new(None)),
         }
     }
@@ -109,8 +111,12 @@ pub async fn run_mcp_server(
     cluster: Option<String>,
     fresh: bool,
     local_mirror_root: Option<&Path>,
+    mirror_preview_endpoint: Option<&str>,
 ) -> Result<()> {
     let mut ctx = McpContext::new(profile_override, graylog_environment, cluster).with_fresh(fresh);
+    if mirror_preview_endpoint.is_some() && local_mirror_root.is_none() {
+        anyhow::bail!("Remote mirror preview requires a separately confirmed pinned local root");
+    }
     if let Some(root) = local_mirror_root {
         // The user's separate absolute-root launch confirmation and enabled
         // profile are both required. Pin once, never reload a broader root
@@ -121,6 +127,14 @@ pub async fn run_mcp_server(
             ctx.profile_override.as_deref(),
             root,
         )?);
+        if let Some(endpoint) = mirror_preview_endpoint {
+            ctx.remote_mirror_preview =
+                Some(crate::mirror_sync_preview::RemoteScope::from_settings(
+                    &settings,
+                    ctx.profile_override.as_deref(),
+                    endpoint,
+                )?);
+        }
     }
     eprintln!(
         "Radar MCP Server v{} STDIO modunda dinliyor...",
@@ -205,6 +219,9 @@ pub async fn handle_jsonrpc_line(line: &str, ctx: &McpContext) -> Option<Value> 
             if ctx.local_mirror.is_some() {
                 tools.extend(crate::mirror_agent::specs());
             }
+            if ctx.remote_mirror_preview.is_some() {
+                tools.push(crate::mirror_sync_preview::spec());
+            }
             Some(json!({"jsonrpc":"2.0", "id":req_id,"result":{"tools":tools}}))
         }
         "tools/call" => {
@@ -226,7 +243,7 @@ pub async fn handle_jsonrpc_line(line: &str, ctx: &McpContext) -> Option<Value> 
                         serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                     json!({
                         "content": [{ "type": "text", "text": text }],
-                        "isError": tool_name.starts_with("confluence_local_") && val["issue_count"].as_u64().unwrap_or(0) > 0
+                        "isError": (tool_name.starts_with("confluence_local_") || tool_name == crate::mirror_sync_preview::TOOL) && val["issue_count"].as_u64().unwrap_or(0) > 0
                     })
                 }
                 Err(err) => json!({
@@ -250,6 +267,17 @@ pub async fn handle_jsonrpc_line(line: &str, ctx: &McpContext) -> Option<Value> 
 }
 
 async fn execute_mcp_tool(tool_name: &str, args: &Value, ctx: &McpContext) -> Result<Value> {
+    if tool_name == crate::mirror_sync_preview::TOOL {
+        let remote = ctx
+            .remote_mirror_preview
+            .as_ref()
+            .context("Remote mirror preview not separately enabled")?;
+        let local = ctx
+            .local_mirror
+            .as_ref()
+            .context("Local mirror not pinned")?;
+        return remote.call(local, args).await;
+    }
     if tool_name.starts_with("confluence_local_") {
         return ctx.local_mirror.as_ref()
             .context("Yerel ayna ajan aracı etkin değil; profil ve kesin kök ile MCP yeniden başlatılmalı")?
@@ -290,6 +318,17 @@ pub async fn dispatch_tool(
     args: &Value,
     ctx: &McpContext,
 ) -> Result<Value> {
+    if tool_name == crate::mirror_sync_preview::TOOL {
+        let remote = ctx
+            .remote_mirror_preview
+            .as_ref()
+            .context("Remote mirror preview not separately enabled")?;
+        let local = ctx
+            .local_mirror
+            .as_ref()
+            .context("Local mirror not pinned")?;
+        return remote.call(local, args).await;
+    }
     if tool_name.starts_with("confluence_local_") {
         // Never interpret optional local names as remote Confluence requests,
         // even when a caller bypasses the normal STDIO routing helper.

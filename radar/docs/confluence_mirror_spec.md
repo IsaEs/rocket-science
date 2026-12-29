@@ -228,3 +228,50 @@ ajana özel araçlar MCP listesinde görünmez ve adını tahmin etmek erişim v
 
 Bu aşama doğrudan CLI ve STDIO MCP içindir; TED arayüzü, indeks ve kullanıcı
 iş akışı ayrı tasarım/kabul adımlarıdır.
+
+### Read-only sync preflight (one page)
+
+This is a **preview, not sync**. It does not pull, push, edit, move, retire,
+delete or authorize any operation, even when the observation matches. Run
+with the configured mirror root and separately confirmed endpoint:
+
+```sh
+radar --json confluence sync-preview 123 --confirm-root /absolute/mirror --confirm-endpoint https://confluence.example.com
+radar mcp --allow-local-mirror /absolute/mirror --allow-mirror-remote-preview https://confluence.example.com
+```
+
+The optional MCP tool `confluence_mirror_sync_preview` accepts exactly
+`{"page_id":"123"}`; starting MCP with only the local root does not expose
+or authorize this tool. Root and endpoint/profile credentials are captured
+at launch. No caller-supplied URL, path or alternate profile is accepted.
+The direct CLI bypasses daemon and caches. HTTPS must validate certificates;
+HTTP is allowed only for numeric loopback fixtures. Redirects are denied.
+
+A complete local catalog, including retired records, must prove exactly one
+active page. A matching raw XHTML baseline and reconstructed original
+Markdown hash establish a local comparison baseline. The current Markdown
+hash independently detects local edits. Two fresh bounded remote GETs
+must agree on page ID, current status, type, version, full storage body,
+space, title and ancestors. A second local snapshot must match the first.
+Missing, stale, duplicate, malformed, inaccessible and changed-during-check
+evidence remains incomplete (nonzero CLI result / MCP isError). A 404 is
+not proof of deletion. A 403/401, partial response, malformed or excessive
+body, remote revision drift and local drift all fail closed.
+
+The result contains fixed outcomes, flags, version numbers and hashes only,
+not title/body/path/token/error payload. Stable observations distinguish
+matching, local dirty, remote ahead, both changed, same-version drift,
+remote location changed and remote version regressed. `complete` means
+only the bounded observation completed, not that the state is safe to
+apply. `origin_verified`, `apply_available` and `write_allowed` are always
+false: legacy migrated mirror metadata does not prove historic server
+identity. No destructive or write action is implemented here.
+
+Bounds: existing local reader limits per snapshot (20,000 entries, 2,000
+pages, depth 64, total 32 MiB read, 1 MiB page, 64 KiB metadata, 256 KiB
+marker); remote decoded 2 MiB response, 1 MiB XHTML, at most 64 ancestors,
+two requests, at most 10 seconds each and 20 seconds combined. Two matching
+observations are not an atomic cross-system transaction. Existing pinned
+reader assumes a trusted local filesystem (not hostile concurrent path
+replacement); actual Windows reparse/ACL behavior and an immutable
+origin/generation/approval transaction are separate future gates.

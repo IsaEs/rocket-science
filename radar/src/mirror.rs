@@ -948,7 +948,11 @@ pub fn find(dir: &Path, term: &str, limit: usize) -> Result<Value> {
     local::find(dir, term, limit)
 }
 
-pub(crate) use local::AgentRoot;
+pub(crate) use local::{AgentRoot, SyncLocalEvidence, SyncLocalSnapshot};
+
+pub(crate) fn sync_local_snapshot(root: &AgentRoot, id: &str) -> Result<SyncLocalEvidence> {
+    local::sync_local_snapshot(root, id)
+}
 
 pub(crate) fn pin_local_agent_root(dir: &Path) -> Result<AgentRoot> {
     local::pin_agent_root(dir)
