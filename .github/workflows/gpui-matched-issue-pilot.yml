@@ -50,6 +50,21 @@ jobs:
             $objectSpec = "${Ref}:${Path}"
             $blob = (& git -C $repoPath rev-parse --verify $objectSpec).Trim()
             if ($LASTEXITCODE -ne 0 -or $blob -notmatch '^[0-9a-f]{40}$') { throw 'Pinned lock blob missing.' }
+            $headTree = (& git -C $repoPath rev-parse --verify 'HEAD^{tree}').Trim()
+            if ($LASTEXITCODE -ne 0) { throw 'HEAD tree proof failed.' }
+            $indexTree = (& git -C $repoPath write-tree).Trim()
+            if ($LASTEXITCODE -ne 0 -or $indexTree -ne $headTree) { throw 'Index differs from HEAD before lock restoration.' }
+            # Log the exact effective attributes before fixing the disposable
+            # checkout's lock-only conversion policy. The lab requires raw
+            # pinned bytes, not workstation-local smudge/clean conversion.
+            & git -C $repoPath check-attr text eol filter ident working-tree-encoding -- $Path
+            if ($LASTEXITCODE -ne 0) { throw 'Lock attribute inspection failed.' }
+            $attrs = (& git -C $repoPath rev-parse --path-format=absolute --git-path info/attributes).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not [IO.Path]::IsPathRooted($attrs)) { throw 'Local lock attributes unavailable.' }
+            $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $attrs)
+            [IO.File]::AppendAllText($attrs, "`n/$Path -text -eol -filter -ident -working-tree-encoding`n", [Text.Encoding]::ASCII)
+            & git -C $repoPath check-attr text eol filter ident working-tree-encoding -- $Path
+            if ($LASTEXITCODE -ne 0) { throw 'Lock attribute verification failed.' }
             $temp = Join-Path $env:RUNNER_TEMP ("lock-blob-" + [guid]::NewGuid().ToString('N'))
             $p = [Diagnostics.Process]::new()
             try {
@@ -74,10 +89,19 @@ jobs:
                   (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExpectedSha) {
                 throw 'Materialized lock bytes mismatch.'
               }
-              & git -C $repoPath update-index --refresh -- $Path
-              if ($LASTEXITCODE -ne 0) { throw 'Pinned lock index stat refresh failed.' }
+              $filteredBlob = (& git -C $repoPath hash-object "--path=$Path" -- $Path).Trim()
+              if ($LASTEXITCODE -ne 0 -or $filteredBlob -ne $blob) { throw 'Lock clean-filter identity differs from pinned blob.' }
+              # Refresh the exact proven blob's stat metadata through normal
+              # Git staging, then prove the *entire* staged tree unchanged.
+              # No skip-worktree, assume-unchanged or ignored dirty status.
+              & git -C $repoPath add -- $Path
+              if ($LASTEXITCODE -ne 0) { throw 'Pinned lock index update failed.' }
               $indexedBlob = (& git -C $repoPath rev-parse --verify (":$Path")).Trim()
               if ($LASTEXITCODE -ne 0 -or $indexedBlob -ne $blob) { throw 'Pinned lock index proof failed.' }
+              $afterTree = (& git -C $repoPath write-tree).Trim()
+              if ($LASTEXITCODE -ne 0 -or $afterTree -ne $headTree) { throw 'Staged tree changed during lock restoration.' }
+              & git -C $repoPath diff --quiet HEAD -- $Path
+              if ($LASTEXITCODE -ne 0) { throw 'Lock worktree differs after index update.' }
               Write-Host "Pinned raw lock restored: $Path $ExpectedSha"
             } finally {
               $p.Dispose()

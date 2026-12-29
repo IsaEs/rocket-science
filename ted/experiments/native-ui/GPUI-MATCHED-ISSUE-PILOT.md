@@ -85,10 +85,15 @@ protocol. It requires an interactive Windows x64 ephemeral runner, validates
 pinned source/lockfiles before build and guards tracked bytes afterwards.
 The disposable checkout restores both lockfiles from raw Git blob streams
 (no text pipeline), verifies expected SHA-256 before and after writing,
-verifies the exact blob and index identity, and refreshes index stat
-metadata. Windows checkout occasionally returns CRLF via stat caching
+sets a lock-only repository-local raw-byte attribute policy in the disposable
+Git metadata, verifies unfiltered and clean-filter blob identity, stages only
+the proven blob to refresh index stat metadata, verifies the entire staged
+tree remains identical to HEAD, then checks the worktree diff and normal
+source-cleanliness gates. No tracked attributes or skip/assume flags change. Windows checkout occasionally returns CRLF via stat caching
 ([52595591625](https://github.com/IsaEs/rocket-science/actions/runs/52595591625));
-the byte-level gate is retained, not weakened.
+a later raw restore passed the byte checks but failed Git stat refresh
+([52596551822](https://github.com/IsaEs/rocket-science/actions/runs/52596551822)).
+Both exact byte and ordinary Git clean-tree gates remain required.
 Source example copies in the disposable checkout are intentional; no
 tracked upstream modification is accepted. On a missing frontend, compile,
 keyboard, scroll, focus or observation error, the JSON explicitly reports
