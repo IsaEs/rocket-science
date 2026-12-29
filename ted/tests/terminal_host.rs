@@ -473,7 +473,12 @@ fn a_new_host_cannot_start_or_publish_while_the_update_lease_is_held() {
     assert!(!state.path().join("terminal-host").exists());
     guard.check().unwrap();
     drop(guard);
-    let client = Client::connect_or_start(state.path(), exe).unwrap();
+    // Reuse the same state after refusal. The preceding real private-executable
+    // regression covers the expensive copy/start; this fixture exercises
+    // actual listener publication without a second debug-binary copy.
+    let server = host(state.path(), Duration::from_secs(600));
+    let client = wait_for_host(state.path());
     assert!(ted::terminal_host::status(state.path()).spawn_admission_fenced);
     client.shutdown(false).unwrap();
+    server.join().unwrap();
 }
