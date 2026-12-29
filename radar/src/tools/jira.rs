@@ -6,7 +6,7 @@ use crate::tools::{
     opt_bool, opt_object, opt_str, opt_string_array, opt_u32, path_segment, req_str, McpToolSpec,
     ServiceTool,
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 use zeroize::Zeroizing;
@@ -160,12 +160,26 @@ impl<'a> JiraClient<'a> {
         }))
     }
 
-    /// Reports required fields that `fields` lacks and field ids Jira does not
-    /// offer for this project and issue type. Read-only.
+    /// Read-only evidence of field names and presence against one complete, fresh
+    /// create screen. This is not schema/allowed-value validation or authorization.
     pub async fn create_check(&self, project: &str, issue_type: &str, fields: &Value) -> Value {
-        match self.create_fields(project, issue_type).await {
-            Ok(meta) => field_check(&meta, fields, true),
-            Err(e) => json!({ "checked": false, "error": format!("{e:#}") }),
+        let result = async {
+            // Do not use a stale cache or follow redirects to an unintended site.
+            // The same configured TLS, proxy and timeout policy is preserved.
+            let live = self.http.exact_worklog_copy()?;
+            let exact = JiraClient {
+                http: &live,
+                api_base: self.api_base.clone(),
+                token: self.token.clone(),
+            };
+            exact.create_fields(project, issue_type).await
+        }
+        .await;
+        match result {
+            Ok(meta) => meta.check(fields),
+            Err(e) => {
+                json!({"checked":false,"ok":false,"metadata_complete":false,"error":format!("{e:#}")})
+            }
         }
     }
 
@@ -193,83 +207,135 @@ impl<'a> JiraClient<'a> {
         }
     }
 
-    /// (field id, name, required without default) for a create screen.
-    async fn create_fields(
-        &self,
-        project: &str,
-        issue_type: &str,
-    ) -> Result<Vec<(String, String, bool)>> {
+    /// Never read partial or ambiguous create metadata as proof of field absence.
+    /// Only a definite 404/405 on the new type-list endpoint permits the old,
+    /// expanded metadata endpoint. The client passed here has no redirects/cache.
+    async fn create_fields(&self, project: &str, issue_type: &str) -> Result<CreateMetadata> {
         let types_url = format!(
             "{}/issue/createmeta/{}/issuetypes",
             self.api_base,
             path_segment(project)
         );
         let types = self
-            .http
-            .send_json(
+            .metadata_get(
                 self.http
                     .get(&types_url)
                     .bearer_auth(&*self.token)
                     .query(&[("maxResults", "200")]),
-                "Jira",
             )
             .await;
-        let row = |id: &str, f: &Value| {
-            (
-                id.to_string(),
-                f["name"].as_str().unwrap_or(id).to_string(),
-                f["required"].as_bool().unwrap_or(false)
-                    && !f["hasDefaultValue"].as_bool().unwrap_or(false),
-            )
-        };
-        if let Ok(types) = types {
-            let list = types["values"].as_array().cloned().unwrap_or_default();
-            let found = list
-                .iter()
-                .find(|t| {
-                    t["name"]
-                        .as_str()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(issue_type))
-                })
-                .ok_or_else(|| anyhow!("{project} projesinde '{issue_type}' issue tipi yok"))?;
-            let id = found["id"].as_str().unwrap_or_default();
-            let url = format!("{types_url}/{}", path_segment(id));
-            let data = self
-                .http
-                .send_json(
-                    self.http
-                        .get(&url)
-                        .bearer_auth(&*self.token)
-                        .query(&[("maxResults", "500")]),
-                    "Jira",
+        match types {
+            Ok(data) => {
+                let list = complete_meta_page(&data, 200)?;
+                let mut ids = std::collections::BTreeSet::new();
+                for row in list {
+                    ensure!(
+                        ids.insert(meta_issue_id(row)?),
+                        "Duplicate Jira issue type ID"
+                    );
+                    meta_name(row)?;
+                }
+                let matching: Vec<_> = list
+                    .iter()
+                    .filter(|t| {
+                        t["name"]
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(issue_type))
+                    })
+                    .collect();
+                ensure!(
+                    matching.len() == 1,
+                    "Expected exactly one Jira create issue type"
+                );
+                let selected = matching[0];
+                let id = meta_issue_id(selected)?;
+                let fields_url = format!("{types_url}/{}", path_segment(id));
+                let data = self
+                    .metadata_get(
+                        self.http
+                            .get(&fields_url)
+                            .bearer_auth(&*self.token)
+                            .query(&[("maxResults", "500")]),
+                    )
+                    .await?;
+                let rows = complete_meta_page(&data, 500)?;
+                CreateMetadata::new(
+                    selected,
+                    rows.iter()
+                        .map(|f| CreateField::new(f["fieldId"].as_str().unwrap_or_default(), f))
+                        .collect::<Result<Vec<_>>>()?,
                 )
-                .await?;
-            return Ok(data["values"]
-                .as_array()
-                .map(|v| {
-                    v.iter()
-                        .map(|f| row(f["fieldId"].as_str().unwrap_or_default(), f))
-                        .collect()
-                })
-                .unwrap_or_default());
+            }
+            Err(e)
+                if e.downcast_ref::<crate::client::HttpStatusError>()
+                    .is_some_and(|error| matches!(error.status, 404 | 405)) =>
+            {
+                let legacy_url = format!("{}/issue/createmeta", self.api_base);
+                let data =
+                    self.metadata_get(self.http.get(&legacy_url).bearer_auth(&*self.token).query(
+                        &[
+                            ("projectKeys", project),
+                            ("issuetypeNames", issue_type),
+                            ("expand", "projects.issuetypes.fields"),
+                        ],
+                    ))
+                    .await?;
+                ensure!(
+                    data["_radar_cache"]["status"] != "stale",
+                    "Stale Jira create metadata"
+                );
+                ensure!(
+                    [
+                        "startAt",
+                        "maxResults",
+                        "total",
+                        "isLast",
+                        "isLastPage",
+                        "nextPage",
+                        "nextPageStart"
+                    ]
+                    .iter()
+                    .all(|name| data.get(name).is_none()),
+                    "Unexpected paging markers on expanded Jira create metadata"
+                );
+                let projects = data["projects"]
+                    .as_array()
+                    .context("Missing Jira create projects")?;
+                ensure!(
+                    projects.len() == 1 && projects[0]["key"] == project,
+                    "Ambiguous Jira create project"
+                );
+                let types = projects[0]["issuetypes"]
+                    .as_array()
+                    .context("Missing Jira create issue types")?;
+                ensure!(
+                    types.len() == 1 && meta_name(&types[0])?.eq_ignore_ascii_case(issue_type),
+                    "Ambiguous Jira create issue type"
+                );
+                let fields = types[0]["fields"]
+                    .as_object()
+                    .context("Missing Jira create fields")?;
+                ensure!(fields.len() <= 500, "Oversized Jira create field metadata");
+                CreateMetadata::new(
+                    &types[0],
+                    fields
+                        .iter()
+                        .map(|(id, v)| CreateField::new(id, v))
+                        .collect::<Result<Vec<_>>>()?,
+                )
+            }
+            Err(e) => Err(e).context("Exact Jira create metadata unavailable"),
         }
-        // Older Jira: one call with expanded fields.
-        let url = format!("{}/issue/createmeta", self.api_base);
-        let data = self
+    }
+
+    async fn metadata_get(&self, request: reqwest::RequestBuilder) -> Result<Value> {
+        // Allowed-value arrays can be large. Bound decoded bytes, not just the
+        // requested metadata row count, and don't emit the raw response.
+        let body = self
             .http
-            .send_json(
-                self.http.get(&url).bearer_auth(&*self.token).query(&[
-                    ("projectKeys", project),
-                    ("issuetypeNames", issue_type),
-                    ("expand", "projects.issuetypes.fields"),
-                ]),
-                "Jira",
-            )
+            .send_bounded_text(request, "Jira", 8 * 1024 * 1024)
             .await?;
-        let fields = data["projects"][0]["issuetypes"][0]["fields"]
-            .as_object()
-            .ok_or_else(|| anyhow!("{project} / {issue_type} için oluşturma alanları okunamadı"))?;
-        Ok(fields.iter().map(|(id, f)| row(id, f)).collect())
+        strict_meta_json(&body)
     }
 
     pub async fn view_issue(&self, key: &str) -> Result<Value> {
@@ -1123,6 +1189,242 @@ impl<'a> ServiceTool for JiraClient<'a> {
             _ => Err(anyhow!("Bilinmeyen Jira aracı: {tool_name}")),
         }
     }
+}
+
+// Metadata is evidence only when all rows, identity and required flags are explicit.
+struct CreateField {
+    id: String,
+    name: String,
+    required: bool,
+    has_default: bool,
+}
+
+impl CreateField {
+    fn new(id: &str, value: &Value) -> Result<Self> {
+        ensure!(
+            !id.is_empty()
+                && id.len() <= 80
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "Malformed Jira create field ID"
+        );
+        let name = meta_name(value)?.to_owned();
+        let required = value["required"]
+            .as_bool()
+            .context("Missing Jira required-field evidence")?;
+        let has_default = match value.get("hasDefaultValue") {
+            None => false,
+            Some(default) => default
+                .as_bool()
+                .context("Malformed Jira field default flag")?,
+        };
+        Ok(Self {
+            id: id.to_owned(),
+            name,
+            required,
+            has_default,
+        })
+    }
+}
+
+struct CreateMetadata {
+    issue_type_id: String,
+    issue_type_name: String,
+    subtask: bool,
+    fields: Vec<CreateField>,
+}
+
+impl CreateMetadata {
+    fn new(issue_type: &Value, mut fields: Vec<CreateField>) -> Result<Self> {
+        ensure!(!fields.is_empty(), "Empty Jira create field metadata");
+        fields.sort_by(|a, b| a.id.cmp(&b.id));
+        ensure!(
+            !fields.windows(2).any(|w| w[0].id == w[1].id),
+            "Duplicate Jira create field ID"
+        );
+        Ok(Self {
+            issue_type_id: meta_issue_id(issue_type)?.to_owned(),
+            issue_type_name: meta_name(issue_type)?.to_owned(),
+            subtask: issue_type["subtask"]
+                .as_bool()
+                .context("Missing Jira subtask type evidence")?,
+            fields,
+        })
+    }
+    fn check(&self, fields: &Value) -> Value {
+        let metadata: Vec<_> = self
+            .fields
+            .iter()
+            .map(|f| (f.id.clone(), f.name.clone(), f.required && !f.has_default))
+            .collect();
+        let mut result = field_check(&metadata, fields, true);
+        let missing: Vec<_> = self
+            .fields
+            .iter()
+            .filter(|f| {
+                f.required
+                    && match fields.get(&f.id) {
+                        None => !f.has_default,
+                        Some(v) => !metadata_field_present(v),
+                    }
+            })
+            .map(|f| json!({"id":f.id,"name":f.name}))
+            .collect();
+        result["ok"] = json!(
+            fields.is_object()
+                && missing.is_empty()
+                && result["unknown_fields"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+        );
+        result["missing_required"] = json!(missing);
+        result["metadata_complete"] = json!(true);
+        result["issue_type_id"] = json!(self.issue_type_id);
+        result["issue_type_name"] = json!(self.issue_type_name);
+        result["subtask"] = json!(self.subtask);
+        result["field_names"] = json!(self
+            .fields
+            .iter()
+            .map(|f| (&f.id, &f.name))
+            .collect::<std::collections::BTreeMap<_, _>>());
+        result["required_fields"] = json!(self
+            .fields
+            .iter()
+            .filter(|f| f.required)
+            .map(|f| json!({"id":f.id,"name":f.name,"has_default":f.has_default}))
+            .collect::<Vec<_>>());
+        result["scope"] = json!("field_presence_only");
+        result
+    }
+}
+
+/// Only field presence, not custom-field schemas/allowed values. False and zero
+/// are present, as are descriptions containing legitimate newlines.
+fn metadata_field_present(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty() && a.iter().all(metadata_field_present),
+        Value::Object(o) => !o.is_empty() && o.values().all(metadata_field_present),
+        _ => true,
+    }
+}
+
+fn meta_issue_id(value: &Value) -> Result<&str> {
+    value["id"]
+        .as_str()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 80
+                && !s.starts_with('0')
+                && s.bytes().all(|b| b.is_ascii_digit())
+        })
+        .context("Invalid Jira issue type ID")
+}
+fn meta_name(value: &Value) -> Result<&str> {
+    value["name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+        .context("Missing or invalid Jira metadata name")
+}
+fn complete_meta_page(value: &Value, limit: usize) -> Result<&Vec<Value>> {
+    ensure!(
+        value["_radar_cache"]["status"] != "stale",
+        "Stale Jira create metadata"
+    );
+    let rows = value["values"]
+        .as_array()
+        .context("Missing Jira create metadata values")?;
+    ensure!(
+        rows.len() <= limit && value["startAt"].as_u64() == Some(0),
+        "Incomplete or oversized Jira create metadata page"
+    );
+    let total = value
+        .get("total")
+        .map(|v| v.as_u64().context("Malformed Jira metadata total"))
+        .transpose()?;
+    let max = value
+        .get("maxResults")
+        .map(|v| v.as_u64().context("Malformed Jira metadata maxResults"))
+        .transpose()?;
+    ensure!(
+        total.is_none_or(|t| t == rows.len() as u64) && max.is_none_or(|m| m >= rows.len() as u64),
+        "Inconsistent Jira create metadata page"
+    );
+    let mut last = false;
+    for field in ["isLast", "isLastPage"] {
+        if let Some(v) = value.get(field) {
+            ensure!(
+                v.as_bool() == Some(true),
+                "Incomplete or malformed Jira create metadata page"
+            );
+            last = true;
+        }
+    }
+    ensure!(
+        (total.is_some() || last)
+            && value.get("nextPage").is_none_or(Value::is_null)
+            && value.get("nextPageStart").is_none_or(Value::is_null),
+        "Incomplete Jira create metadata page"
+    );
+    Ok(rows)
+}
+
+/// Respect JSON object uniqueness in metadata (serde_json::Value alone silently
+/// keeps the last duplicate key, which could hide a required legacy field).
+fn strict_meta_json(input: &str) -> Result<Value> {
+    use serde::de::{self, MapAccess, SeqAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+    use std::fmt;
+    struct Unique(Value);
+    struct UniqueVisitor;
+    impl<'de> Visitor<'de> for UniqueVisitor {
+        type Value = Unique;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("unique-key JSON metadata")
+        }
+        fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Unique, E> {
+            Ok(Unique(json!(v)))
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Unique, E> {
+            Ok(Unique(json!(v)))
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Unique, E> {
+            Ok(Unique(json!(v)))
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Unique, E> {
+            Ok(Unique(json!(v)))
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Unique, E> {
+            Ok(Unique(json!(v)))
+        }
+        fn visit_unit<E: de::Error>(self) -> std::result::Result<Unique, E> {
+            Ok(Unique(Value::Null))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> std::result::Result<Unique, A::Error> {
+            let mut values = Vec::new();
+            while let Some(Unique(v)) = a.next_element()? {
+                values.push(v);
+            }
+            Ok(Unique(Value::Array(values)))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> std::result::Result<Unique, A::Error> {
+            let mut values = Map::new();
+            while let Some((key, Unique(value))) = a.next_entry::<String, Unique>()? {
+                if values.insert(key, value).is_some() {
+                    return Err(de::Error::custom("Duplicate Jira metadata JSON key"));
+                }
+            }
+            Ok(Unique(Value::Object(values)))
+        }
+    }
+    impl<'de> Deserialize<'de> for Unique {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            d.deserialize_any(UniqueVisitor)
+        }
+    }
+    serde_json::from_str::<Unique>(input)
+        .map(|v| v.0)
+        .context("Malformed Jira create metadata JSON")
 }
 
 /// Jira dev-status yanıtındaki depo/commit ağacını düz listeye çevirir.

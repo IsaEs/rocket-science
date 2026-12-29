@@ -171,6 +171,8 @@ radar cache status
 radar cache clear
 ```
 
+`jira create --dry-run` (MCP: `jira_create`, `dry_run: true`) yalnızca okuma yapar. `check.metadata_complete: true` ancak tek ve tam Jira oluşturma ekranı doğrulandığında döner. `field_names`, `required_fields`, issue type kimliği ve `subtask` alanı mevcut ekranın kanıtıdır; eksik, boş, belirsiz veya sayfalı metadata `checked: false`/`ok: false` verir. Zorunlu değer kontrolü yalnızca alanın dolu olmasını sınar, geçerli seçenek veya Jira yazma izni/başarı garantisi değildir. Kurumsal Content Type alanı Jira metadata'da görünüyorsa adı/kimliğiyle listelenir; Jira'da zorunlu olduğu belirtiliyorsa boş değeri reddedilir. Gerçek oluşturma davranışı değişmedi.
+
 `jira search` sonucu `total`, `returned`, `complete`, `next_start` ve `error`
 alanlarını içerir. `complete: true` yalnız sorgunun kalan sonucu yoksa ve hiçbir
 sayfa hata vermediyse döner. İlk sayfadan sonra bir sayfa hata verirse okunan
