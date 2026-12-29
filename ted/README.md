@@ -132,7 +132,38 @@ kullanıcı onaylar. Panelin üst sınırını sürükleyerek veya ok tuşların
 Claude uygulamasında açıksa önce orada normal çıkış yapın. Sekmeler aynı
 Claude UUID ile tekrar açılır, panel kapatılınca
 gizlenir ve çalışan oturumlar kalır. Aktif terminali kapatmak Claude sürecini
-durdurur, sohbeti veya TED kayıtlarını silmez. Windows ConPTY ve Unix PTY,
+durdurur, sohbeti veya TED kayıtlarını silmez. **Kalıcı terminal hostu:** yeni terminaller, kullanıcıya özel küçük bir arka plan sürecinde
+(`ted terminal-host`, aynı `ted` ikilisinin `<state>/terminal-host/` altındaki kopyası; ek EXE yok)
+çalışır. Tasarımın hedefi pencereyi kapatıp açınca ya da TED'i güncelleyip yeniden başlatınca
+aynı süreçlerin (aynı PID) ve çıktının korunmasıdır; gerçek iki sürümlü Windows geçişi henüz doğrulanmış değildir.
+Windows ortamının mevcut job'ı bağımsız başlatmaya izin vermezse host normal biçimde aynı job içinde başlar;
+`survives_app_exit=false` kaydı tutulur ve terminaller TED ile birlikte kapanabilir. Job politikası değiştirilmez.
+Host açık Kapat işlemiyle sonlandırılır, hiç terminal ve
+istemci kalmayınca 2 dakika sonra kendiliğinden çıkar. Bağlantı yerel Windows named pipe veya
+Unix socket ve `host.json` içindeki rastgele jetonla kurulur. Host uyumsuz, yanıt vermiyor veya
+kimliği okunamıyorsa otomatik olarak ikinci bir uygulama içi terminal başlatılmaz; işlem ertelenir.
+Kapatma sonucu belirsizse oturum kaydı ve geçmiş korunur. İşletim sistemi yeniden başlayınca süreçler
+kalmaz. Eski, uygulama içindeki terminaller olduğu gibi çalışır ve uygulamayla birlikte kapanır.
+`TED_TERMINAL_HOST=0` yalnız host bulunmadığında açıkça yerel mod seçer;
+`ted terminal-host status --state-dir <dir>` / `stop [--force]` durumu gösterir veya durdurur.
+Otomatik güncelleme artık yalnız yeni sürümü duyurur; CLI'da önce `ted update --check`,
+sonra `ted update` ile açıkça kurulur. Ayarlarda görülen yayın etiketi, kaynak parmak izi
+ve SHA256SUMS dosyasının SHA-256 özeti kurulum isteğine birlikte bağlanır. Kurulum öncesi
+manifest bir kez yeniden okunur; aynı etikette içerik değişmişse tekrar kontrol/onay gerekir.
+TED, Radar ve Pist için tek değişmez manifestteki platforma uygun tek dosya doğrulanır;
+seçilen dosya indirilemezse başka dosyaya geçilmez. Diskteki sürümle çalışan TED ayrı gösterilir;
+diğer çalışan süreçlerin sürümü bilinmiyorsa böyle belirtilir. Bu içerik bağı bir insan
+onayı kanıtı veya imza değildir; yerel erişim sınırları ve Windows/terminal koruma yayın
+testleri ayrıca gereklidir.
+Güncelleme yalnız `https://` kaynaktan, yayındaki `SHA256SUMS` ile doğrulanarak kurulur. **Bilinen sınır:** yayınlar imzalı değildir; doğrulama aynı yayın kaynağına güvenir (kaynak ele geçirilirse dosya ve özet birlikte değişebilir). İmza ayrı bir iş olarak bekliyor. İndirme boyut ve süre sınırlıdır, curl kullanıcı ayarlarını (`-q`) okumaz, yönlendirmeler yalnız https olabilir; yönlendirilen son sunucu ayrıca sabitlenmemiştir. Aynı hedef için tek güncelleme çalışır (`<ad>.update-lock` işletim sistemi kilidi).
+Sürüm kontrolü, hazırlanan dosya, değiştirme, geri alma ve kendi hazırlık dosyasının temizlenmesi
+bu kilit altındadır. Önceki güncellemelerin kime ait olduğu doğrulanamayan `.old` / `.new`
+dosyaları otomatik silinmez; eski sürüm benzersiz bir yedek adında tutulur.
+
+**İlk güvenli güncelleme geçişi:** Ayarlardan yayın kontrolü yapılabilir. Kurulum için açık terminal oturumlarını kapatın, TED'i tepsiden tamamen kapatın ve aynı yapılandırmayla `ted update --check`, ardından `ted update` çalıştırın. Aynı state_dir kullanan masaüstü kilidi kuruluma baştan sona tutulur; eski sayım dosyasındaki sıfır değerine güvenilmez. Açık veya durumunun doğrulanamadığı terminal hostu varsa uyumlu protokol bile kuruluma izin vermez. Yeni masaüstü açılışı eski çalışan masaüstünü otomatik kapatmaz. Bu, başka state_dir kullanan süreçlere veya dışarıdan değiştirilen state klasörüne yönelik genel bir sahiplik garantisi değildir.
+
+**Terminal hostu bilinen sınırları:** host kimliği kayıtlı pid ve uç noktaya dayanır (işletim sistemi başlangıç zamanı parmak izi yok); gelecekteki açık masaüstünde güncelleme için terminal başlatma/kaydetme ile ortak canlı sahiplik yetkisi henüz yok; Windows host klasörü izinlerinin doğrulanması ve pipe yazma/flush süre sınırları ayrı işlerdir. Metaveri klasörü veya kilidi dışarıdan silinirse süreç kimliğinin bağımsız doğrulaması yoktur. İki sürümlü gerçek Windows GUI geçişi henüz uçtan uca denenmedi; bunlar çözülmeden terminal koruma garantisi veya yayına hazır sayılmaz.
+Windows ConPTY ve Unix PTY,
 xterm.js ile yerelde çalışır. Aynı pencereyi paylaşan ayrı güvenilir webview yalnız terminale özel IPC kullanır; yeni HTTP/MCP shell veya terminal girdi API'si yoktur. Windows çift tıklamada OS konsolu kısa süre gösterebilir; TED masaüstü komutu yapılandırma ve daemon başlangıcından önce kendi konsolunu gizler ve ayırır, mevcut CLI terminalini etkilemez.
 Windows'ta Claude CLI native veya npm kurulumunu ve PATH'i kontrol edin.
 Dizini olmayan eski kayıt için aynı UUID ile orijinal klasörü bağlayın.

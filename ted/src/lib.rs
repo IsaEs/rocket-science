@@ -53,6 +53,8 @@ pub mod sessions;
 pub mod statusbar;
 pub mod story;
 pub mod support;
+pub mod terminal_host;
+mod terminal_host_transport;
 pub mod trace;
 pub mod triage;
 pub mod update;

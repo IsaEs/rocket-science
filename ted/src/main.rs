@@ -62,6 +62,34 @@ enum ClaudeMcpCommand {
 }
 
 #[derive(Subcommand)]
+enum TerminalHostAction {
+    /// Run the host in this process (started by TED from its private copy).
+    #[command(hide = true)]
+    Run {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// The host was started inside the caller's job (breakaway refused).
+        #[arg(long)]
+        in_caller_job: bool,
+    },
+    /// Print the terminal protocol number of this binary (used by update checks).
+    #[command(hide = true)]
+    Protocol,
+    /// Print the host state and number of running terminals as JSON.
+    Status {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Stop the host. Refused while terminals run, unless --force (which ends them).
+    Stop {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Launch TED's desktop window and keep monitoring in the system tray.
     Desktop {
@@ -77,6 +105,11 @@ enum Command {
         quit: bool,
         #[arg(long, hide = true)]
         keep_session: bool,
+    },
+    /// Persistent terminal host: owns the terminal tabs' processes so they survive closing or updating TED.
+    TerminalHost {
+        #[command(subcommand)]
+        action: TerminalHostAction,
     },
     /// Çevrimdışı kullanım kılavuzu; config, örnekler ve güvenlik.
     Manual {
@@ -253,6 +286,9 @@ enum Command {
         /// Also replace a local (untagged) build.
         #[arg(long)]
         force: bool,
+        /// Print the stored update status and terminal host state as JSON; no network.
+        #[arg(long, conflicts_with_all = ["check", "force"])]
+        status: bool,
     },
     /// Prepare, review and send the day's worklog.
     #[command(
@@ -1483,6 +1519,22 @@ async fn run(command: Command) -> Result<()> {
     match command {
         Command::Desktop { .. } => bail!("Desktop must run on the main thread"),
         Command::Manual { topic } => print!("{}", manual::render(topic)),
+        Command::TerminalHost { action } => match action {
+            TerminalHostAction::Protocol => println!("{}", ted::terminal_host::PROTOCOL),
+            TerminalHostAction::Run {
+                state_dir,
+                in_caller_job,
+            } => ted::terminal_host::run_process(&state_dir, in_caller_job)?,
+            TerminalHostAction::Status { state_dir } => emit(&serde_json::to_value(
+                ted::terminal_host::status(&state_dir),
+            )?)?,
+            TerminalHostAction::Stop { state_dir, force } => {
+                match ted::terminal_host::Client::connect(&state_dir) {
+                    Ok(client) => client.shutdown(force).map_err(|e| anyhow::anyhow!(e))?,
+                    Err(e) => bail!("{e}"),
+                }
+            }
+        },
         Command::Project {
             config,
             cwd,
@@ -2085,15 +2137,21 @@ async fn run(command: Command) -> Result<()> {
             config,
             check,
             force,
+            status,
         } => {
             let config = match config {
                 Some(path) => path,
                 None => default_config_path()?,
             };
-            let (settings, _) = load_config(&config)?;
-            let report =
-                tokio::task::spawn_blocking(move || ted::update::run(&settings, check, force))
-                    .await??;
+            let (settings, state_dir) = load_config(&config)?;
+            if status {
+                emit(&serde_json::to_value(ted::update::status(&state_dir))?)?;
+                return Ok(());
+            }
+            let report = tokio::task::spawn_blocking(move || {
+                ted::update::run(&settings, &state_dir, check, force)
+            })
+            .await??;
             println!(
                 "Latest release: {} (this ted: {})",
                 report.latest,
