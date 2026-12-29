@@ -2072,6 +2072,21 @@ impl Store {
         }
     }
 
+    /// The exact process proof of the handoff's earlier native launch (for a resume).
+    pub fn handoff_completed_process(
+        &self,
+        key: &str,
+        id: &str,
+    ) -> Result<crate::agent_live::HandoffProcess> {
+        self.load(key)?
+            .sessions
+            .into_iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.handoff)
+            .and_then(|h| h.completed_process)
+            .context("Handoff has no completed native process proof")
+    }
+
     pub(crate) fn completed_exit_verified(&self, key: &str, session: &AgentSession) -> bool {
         session
             .handoff
