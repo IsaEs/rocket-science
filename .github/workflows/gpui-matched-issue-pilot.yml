@@ -42,6 +42,50 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Failed to configure file mode.' }
           git -C .gpui-matched-source checkout-index --force --all --index
           if ($LASTEXITCODE -ne 0) { throw 'Upstream materialization failed.' }
+          # Git checkout can retain CRLF bytes through index stat caching.
+          # Read the exact pinned blob, bypassing all worktree text filters.
+          # PowerShell text pipelines/redirection are deliberately not used.
+          function Restore-PinnedLock([string]$Repo, [string]$Path, [string]$Ref, [string]$ExpectedSha) {
+            $repoPath = (Resolve-Path -LiteralPath $Repo).Path
+            $objectSpec = "${Ref}:${Path}"
+            $blob = (& git -C $repoPath rev-parse --verify $objectSpec).Trim()
+            if ($LASTEXITCODE -ne 0 -or $blob -notmatch '^[0-9a-f]{40}$') { throw 'Pinned lock blob missing.' }
+            $temp = Join-Path $env:RUNNER_TEMP ("lock-blob-" + [guid]::NewGuid().ToString('N'))
+            $p = [Diagnostics.Process]::new()
+            try {
+              $p.StartInfo.FileName = 'git.exe'
+              $p.StartInfo.WorkingDirectory = $repoPath
+              $p.StartInfo.UseShellExecute = $false
+              $p.StartInfo.RedirectStandardOutput = $true
+              foreach ($arg in @('cat-file','blob',$blob)) { $p.StartInfo.ArgumentList.Add($arg) }
+              $stream = [IO.File]::Open($temp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+              try {
+                if (-not $p.Start()) { throw 'Pinned lock blob read failed to start.' }
+                $p.StandardOutput.BaseStream.CopyTo($stream)
+              } finally { $stream.Dispose() }
+              $p.WaitForExit()
+              if ($p.ExitCode -ne 0 -or (Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExpectedSha) {
+                throw 'Raw Git lock blob hash mismatch.'
+              }
+              $destination = Join-Path $repoPath $Path
+              [IO.File]::Move($temp, $destination, $true)
+              $actualBlob = (& git -C $repoPath hash-object --no-filters -- $Path).Trim()
+              if ($LASTEXITCODE -ne 0 -or $actualBlob -ne $blob -or
+                  (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExpectedSha) {
+                throw 'Materialized lock bytes mismatch.'
+              }
+              & git -C $repoPath update-index --refresh -- $Path
+              if ($LASTEXITCODE -ne 0) { throw 'Pinned lock index stat refresh failed.' }
+              $indexedBlob = (& git -C $repoPath rev-parse --verify (":$Path")).Trim()
+              if ($LASTEXITCODE -ne 0 -or $indexedBlob -ne $blob) { throw 'Pinned lock index proof failed.' }
+              Write-Host "Pinned raw lock restored: $Path $ExpectedSha"
+            } finally {
+              $p.Dispose()
+              if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
+            }
+          }
+          Restore-PinnedLock '.' 'ted/Cargo.lock' 'HEAD' 'fb041ec4548b050dd40f586963f7729fa2ebb42ab58d69fc10923573209ff499'
+          Restore-PinnedLock '.gpui-matched-source' 'Cargo.lock' 'dae5f99965b8da7f845223060411f6ad9058de72' '2a749f4339da8908907e2d3e88ab28f15edab8b24cd5cda210289f7370607944'
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: 1.100.0

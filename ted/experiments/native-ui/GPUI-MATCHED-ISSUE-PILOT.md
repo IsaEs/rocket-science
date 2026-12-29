@@ -83,6 +83,12 @@ TED feature parity**.
 The draft's `Matched native issue UI pilot` workflow is the executable
 protocol. It requires an interactive Windows x64 ephemeral runner, validates
 pinned source/lockfiles before build and guards tracked bytes afterwards.
+The disposable checkout restores both lockfiles from raw Git blob streams
+(no text pipeline), verifies expected SHA-256 before and after writing,
+verifies the exact blob and index identity, and refreshes index stat
+metadata. Windows checkout occasionally returns CRLF via stat caching
+([52595591625](https://github.com/IsaEs/rocket-science/actions/runs/52595591625));
+the byte-level gate is retained, not weakened.
 Source example copies in the disposable checkout are intentional; no
 tracked upstream modification is accepted. On a missing frontend, compile,
 keyboard, scroll, focus or observation error, the JSON explicitly reports
