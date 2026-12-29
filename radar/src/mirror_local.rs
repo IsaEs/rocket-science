@@ -1265,6 +1265,361 @@ pub(super) fn agent_context(
     Ok(response)
 }
 
+// Wiki is derived evidence, not a mirror page. Keep all names/body/hash
+// strings private inside this operation and never perform a writer action.
+const WIKI_NOTE_LIMIT: usize = 128;
+const WIKI_SOURCE_PER_NOTE: usize = 16;
+const WIKI_SOURCE_TOTAL: usize = 256;
+const WIKI_NOTE_BYTES: usize = 128 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+struct WikiSource {
+    id: String,
+    version: u64,
+    hash: Option<String>,
+}
+
+fn wiki_source(text: &str) -> Option<WikiSource> {
+    // Legacy page:ID@VERSION stays valid syntax, but cannot prove content
+    // freshness. New records may voluntarily include an exact local SHA-256.
+    let (id, rest) = text.trim().strip_prefix("page:")?.split_once('@')?;
+    let (ver, hash) = match rest.split_once('#') {
+        Some((ver, hash)) if crate::mirror_agent::valid_hash(hash) => (ver, Some(hash.to_owned())),
+        Some(_) => return None,
+        None => (rest, None),
+    };
+    if !crate::mirror_agent::valid_page_id(id)
+        || ver.is_empty()
+        || !ver.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let version = ver.parse().ok()?;
+    if version == 0 {
+        return None;
+    }
+    Some(WikiSource {
+        id: id.to_owned(),
+        version,
+        hash,
+    })
+}
+
+fn wiki_sources(text: &str) -> std::result::Result<Vec<WikiSource>, &'static str> {
+    let mut lines = text.lines();
+    if lines.next() != Some("---") {
+        return Err("missing_frontmatter");
+    }
+    let mut found = false;
+    let mut block = false;
+    let mut closed = false;
+    let mut refs = Vec::new();
+    let mut fields = BTreeSet::new();
+    for line in lines {
+        if line == "---" {
+            closed = true;
+            break;
+        }
+        let line_trim = line.trim();
+        if line_trim.is_empty() || line_trim.starts_with('#') {
+            continue;
+        }
+        if let Some(item) = line_trim.strip_prefix("- ") {
+            if !block {
+                return Err("invalid_source_list");
+            }
+            refs.push(wiki_source(item).ok_or("invalid_source_reference")?);
+        } else if let Some((k, v)) = line.split_once(':') {
+            // This is a deliberately small plain-frontmatter grammar, not a
+            // general YAML processor. Refuse quoted/complex/merge keys and
+            // duplicate fields instead of missing an equivalent sources key.
+            if k.is_empty()
+                || !k
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return Err("unsupported_frontmatter");
+            }
+            if !fields.insert(k) {
+                return Err(if k == "sources" {
+                    "ambiguous_sources_field"
+                } else {
+                    "ambiguous_frontmatter"
+                });
+            }
+            if k == "sources" {
+                found = true;
+                let v = v.trim();
+                block = v.is_empty();
+                if !block {
+                    let inline = v
+                        .strip_prefix('[')
+                        .and_then(|v| v.strip_suffix(']'))
+                        .ok_or("invalid_source_list")?;
+                    if !inline.trim().is_empty() {
+                        for item in inline.split(',') {
+                            refs.push(wiki_source(item).ok_or("invalid_source_reference")?);
+                            if refs.len() > WIKI_SOURCE_PER_NOTE {
+                                return Err("source_limit");
+                            }
+                        }
+                    }
+                }
+            } else {
+                block = false;
+            }
+        } else {
+            return Err("unsupported_frontmatter");
+        }
+        if refs.len() > WIKI_SOURCE_PER_NOTE {
+            return Err("source_limit");
+        }
+    }
+    if !closed {
+        return Err("unterminated_frontmatter");
+    }
+    if !found || refs.is_empty() {
+        return Err("missing_sources");
+    }
+    let mut ids = BTreeSet::new();
+    if refs.iter().any(|r| !ids.insert(&r.id)) {
+        return Err("duplicate_source");
+    }
+    Ok(refs)
+}
+
+fn wiki_paths(reader: &mut Reader) -> std::result::Result<Vec<PathBuf>, &'static str> {
+    let root = Path::new("_wiki");
+    match reader.checked(root) {
+        Ok(Some(m)) if m.is_dir() => {}
+        Ok(None) => return Err("wiki_missing"),
+        _ => return Err("wiki_unsafe"),
+    }
+    let before_issues = reader.issue_count;
+    let dirs = reader.dirs(root, true);
+    if reader.issue_count != before_issues {
+        return Err("wiki_scan_incomplete");
+    }
+    let mut files = Vec::new();
+    for dir in std::iter::once(root.to_path_buf()).chain(dirs) {
+        if !reader
+            .checked(&dir)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.is_dir())
+        {
+            return Err("wiki_scan_incomplete");
+        }
+        let entries = fs::read_dir(reader.root.join(&dir)).map_err(|_| "wiki_scan_incomplete")?;
+        for entry in entries {
+            if reader.entries >= ENTRY_LIMIT {
+                return Err("wiki_entry_limit");
+            }
+            reader.entries += 1;
+            let entry = entry.map_err(|_| "wiki_scan_incomplete")?;
+            let name = entry.file_name();
+            let name = name.to_str().ok_or("wiki_scan_incomplete")?;
+            let path = dir.join(name);
+            let meta = entry.metadata().map_err(|_| "wiki_scan_incomplete")?;
+            if link_like(&meta) {
+                return Err("wiki_unsafe");
+            }
+            if !meta.is_file() || path.extension().and_then(|v| v.to_str()) != Some("md") {
+                continue;
+            }
+            if dir == root && matches!(name, "SCHEMA.md" | "index.md" | "log.md") {
+                continue;
+            }
+            if files.len() >= WIKI_NOTE_LIMIT {
+                return Err("wiki_note_limit");
+            }
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn wiki_note_ref(path: &Path) -> Option<String> {
+    let rel = path.strip_prefix("_wiki").ok()?;
+    // Hash only the normalized relative path, not title, note bytes or
+    // credentials. Reject aliases from backslash names on Unix and invalid
+    // paths before serialization; nothing caller-controlled is opened.
+    if rel
+        .components()
+        .any(|p| p.as_os_str().to_str().is_none_or(|s| s.contains('\\')))
+    {
+        return None;
+    }
+    Some(sha_hex(&relative_name(rel)))
+}
+
+fn wiki_page_observation(
+    reader: &mut Reader,
+    path: &Path,
+    meta: &PageMeta,
+) -> std::result::Result<(String, bool), &'static str> {
+    if meta.version == 0 || !crate::mirror_agent::valid_hash(&meta.content_hash) {
+        return Err("invalid_page_metadata");
+    }
+    let text = reader
+        .read_text(&path.join("page.md"), PAGE_LIMIT)
+        .map_err(|_| "source_unreadable")?;
+    let hash = sha_hex(&text);
+    let current = reader
+        .meta(path)
+        .map_err(|_| "source_metadata_unreadable")?;
+    let previous = serde_json::to_vec(meta).map_err(|_| "invalid_page_metadata")?;
+    let current_bytes = serde_json::to_vec(&current).map_err(|_| "invalid_page_metadata")?;
+    if current_bytes != previous {
+        return Err("source_metadata_changed");
+    }
+    let dirty = hash != current.content_hash;
+    Ok((hash, dirty))
+}
+
+fn wiki_unknown(reason: &'static str, catalog_complete: bool, wiki_scan_complete: bool) -> Value {
+    json!({"source":"derived_local_wiki","authoritative":false,"remote_checked":false,
+        "consistency":"bounded_local_observations","source_generation_verified":false,
+        "catalog_complete":catalog_complete,"wiki_scan_complete":wiki_scan_complete,
+        "all_recorded_sources_match_local_observation":false,"complete":false,"issue_count":1,
+        "status":reason,"notes":[]})
+}
+
+/// The only agent-facing wiki read. A successful source comparison means
+/// only that a note's recorded version/hash match observed local Markdown;
+/// it says nothing about the correctness of derived claims or remote state.
+/// Never expose note names/body, raw references, hashes, or error strings.
+pub(super) fn agent_wiki_provenance(root: &AgentRoot) -> Result<Value> {
+    let mut reader =
+        Reader::new_pinned(root).map_err(|_| anyhow!("Yerel wiki kökü doğrulanamadı"))?;
+    let pages = reader.pages();
+    if !reader.complete() {
+        return Ok(wiki_unknown("catalog_incomplete", false, false));
+    }
+    let catalog: BTreeMap<_, _> = pages
+        .iter()
+        .map(|(path, meta)| (meta.id.as_str(), (path, meta)))
+        .collect();
+    let paths = match wiki_paths(&mut reader) {
+        Ok(paths) => paths,
+        Err(reason) => return Ok(wiki_unknown(reason, true, false)),
+    };
+    if paths.is_empty() {
+        return Ok(wiki_unknown("no_notes", true, true));
+    }
+    let mut note_ids = BTreeSet::new();
+    let mut source_count = 0usize;
+    let mut observations = BTreeMap::new();
+    let mut results = Vec::new();
+    let mut issues = 0usize;
+    for path in paths {
+        let Some(note_ref) = wiki_note_ref(&path) else {
+            return Ok(wiki_unknown("ambiguous_note_identity", true, false));
+        };
+        if !note_ids.insert(note_ref.clone()) {
+            return Ok(wiki_unknown("ambiguous_note_identity", true, false));
+        }
+        let text = match reader.read_text(&path, WIKI_NOTE_BYTES) {
+            Ok(text) => text,
+            Err(_) => {
+                issues += 1;
+                results.push(json!({"note_ref":note_ref,"status":"unknown","reason":"note_unreadable","sources":[]}));
+                continue;
+            }
+        };
+        let refs = match wiki_sources(&text) {
+            Ok(refs) => refs,
+            Err(reason) => {
+                issues += 1;
+                results.push(
+                    json!({"note_ref":note_ref,"status":"unknown","reason":reason,"sources":[]}),
+                );
+                continue;
+            }
+        };
+        source_count += refs.len();
+        if source_count > WIKI_SOURCE_TOTAL {
+            return Ok(wiki_unknown("total_source_limit", true, false));
+        }
+        let mut rows = Vec::new();
+        for (index, source) in refs.iter().enumerate() {
+            let (page_id, status, dirty) = match catalog.get(source.id.as_str()) {
+                None => (None, "source_missing", None),
+                Some((_, meta)) if meta.version == 0 => {
+                    (Some(meta.id.as_str()), "invalid_page_metadata", None)
+                }
+                Some((_, meta)) if meta.version > source.version => {
+                    (Some(meta.id.as_str()), "stale_version", None)
+                }
+                Some((_, meta)) if meta.version < source.version => {
+                    (Some(meta.id.as_str()), "source_version_ahead", None)
+                }
+                Some((_, meta)) if source.hash.is_none() => {
+                    (Some(meta.id.as_str()), "source_hash_missing", None)
+                }
+                Some((page, meta)) => {
+                    let observation = observations
+                        .entry(source.id.clone())
+                        .or_insert_with(|| wiki_page_observation(&mut reader, page, meta));
+                    match observation {
+                        Ok((hash, dirty)) if Some(hash.as_str()) == source.hash.as_deref() => (
+                            Some(meta.id.as_str()),
+                            "matches_local_observation",
+                            Some(*dirty),
+                        ),
+                        Ok((_, dirty)) => (Some(meta.id.as_str()), "stale_content", Some(*dirty)),
+                        Err(status) => (Some(meta.id.as_str()), *status, None),
+                    }
+                }
+            };
+            rows.push(json!({"source_index":index+1,"page_id":page_id,"status":status,"local_dirty":dirty}));
+        }
+        // Do not label a changed note's old front-matter as its current
+        // observation. Per-page and per-note rechecks are not a global
+        // transaction; this operation still deliberately says so.
+        if reader.read_text(&path, WIKI_NOTE_BYTES).ok().as_deref() != Some(text.as_str()) {
+            issues += 1;
+            results.push(json!({"note_ref":note_ref,"status":"unknown","reason":"note_changed_or_unreadable","sources":[]}));
+            continue;
+        }
+        let stale = rows.iter().any(|r| {
+            matches!(
+                r["status"].as_str(),
+                Some("stale_version" | "stale_content")
+            )
+        });
+        let unknown = rows.iter().any(|r| {
+            !matches!(
+                r["status"].as_str(),
+                Some("matches_local_observation" | "stale_version" | "stale_content")
+            )
+        });
+        let status = match (stale, unknown) {
+            (false, false) => "matches_local_observation",
+            (true, false) => "stale",
+            (false, true) => "unknown",
+            (true, true) => "stale_and_unknown",
+        };
+        issues += usize::from(status != "matches_local_observation");
+        results.push(json!({"note_ref":note_ref,"status":status,"sources":rows}));
+    }
+    reader
+        .checked(Path::new(""))
+        .map_err(|_| anyhow!("Yerel wiki kökü değişti"))?
+        .ok_or_else(|| anyhow!("Yerel wiki kökü kayboldu"))?;
+    let response = json!({"source":"derived_local_wiki","authoritative":false,"remote_checked":false,
+        "consistency":"bounded_local_observations","source_generation_verified":false,
+        "catalog_complete":true,"wiki_scan_complete":true,"complete":issues==0,
+        "all_recorded_sources_match_local_observation":issues==0,
+        "issue_count":issues,"status":if issues==0{"local_observations_match"}else{"stale_or_unknown"},
+        "notes":results});
+    if serde_json::to_string_pretty(&response)?.len() > AGENT_OUTPUT_BYTES - 1024 {
+        return Ok(wiki_unknown("output_limit", true, true));
+    }
+    Ok(response)
+}
+
 /// Derived graph files are fixed names, never caller-controlled paths. No
 /// build, sync, migration or wiki write in this read route. Reuse the Stage A
 /// bounded, no-link/single-link reader and Stage B optional pinned root.
