@@ -14,6 +14,15 @@ use ted::{
     workflow_agent::{Finding, Findings},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+/// The approval queue claim (`approvals::CLAIM`) is one process-wide mutex, by design: a ted
+/// process serves one state directory. These tests run several daemons and stores with separate
+/// state directories inside ONE test process, so they would contend on that mutex and an
+/// in-process call (the HTTP daemon) can answer "Approval queue busy; retry" as HTTP 502. They
+/// therefore run one at a time. (Spawned CLI and MCP processes have their own mutex.)
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    LOCK.lock().await
+}
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 
 fn radar(root: &Path) -> PathBuf {
@@ -139,6 +148,7 @@ fn expected(v: &Value) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exact_preview_crosses_all_surfaces_without_duplicate_or_uncertain_replay() {
+    let _serial = serial().await;
     use chrono::Datelike;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -677,6 +687,7 @@ fn pr_cli(root: &Path, args: &[&str]) -> Output {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_selected_publication_exact_preview_and_shared_receipt_across_all_surfaces() {
+    let _serial = serial().await;
     use chrono::Datelike;
     use ted::prs::{Draft, DraftStore, Drafts};
     let tmp = tempfile::tempdir().unwrap();
@@ -774,7 +785,7 @@ async fn direct_selected_publication_exact_preview_and_shared_receipt_across_all
     assert_eq!(preview, tool_ok(mcp_preview(json!([0, 1]))));
     let (status, http_preview) =
         http(port, token, &preview_path, Some(json!({"indexes":[1,0]}))).await;
-    assert_eq!(status, 200);
+    assert_eq!(status, 200, "{http_preview}");
     assert_eq!(preview, http_preview);
     assert_eq!(preview["head"], HEAD);
     assert_eq!(
@@ -1167,6 +1178,7 @@ async fn direct_selected_publication_exact_preview_and_shared_receipt_across_all
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_ledger_failure_before_dispatch_does_not_mislabel_queue_write() {
+    let _serial = serial().await;
     use chrono::Datelike;
     use ted::prs::DraftStore;
     let tmp = tempfile::tempdir().unwrap();
@@ -1370,6 +1382,7 @@ async fn local_ledger_failure_before_dispatch_does_not_mislabel_queue_write() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_pr_approval_preview_lock_and_replay_across_surfaces() {
+    let _serial = serial().await;
     use chrono::Datelike;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -1721,6 +1734,7 @@ async fn direct_pr_approval_preview_lock_and_replay_across_surfaces() {
 
 #[tokio::test]
 async fn automatic_exact_gate_receipt_blocks_manual_retry_and_lost_auto() {
+    let _serial = serial().await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let fake = radar(root);
@@ -1787,6 +1801,7 @@ async fn automatic_exact_gate_receipt_blocks_manual_retry_and_lost_auto() {
 
 #[tokio::test]
 async fn automatic_gate_rechecks_complete_policy_evidence_after_preview() {
+    let _serial = serial().await;
     for (scenario, expected_writes) in [
         ("unchanged", 1),
         ("removed", 0),
@@ -1840,6 +1855,7 @@ async fn automatic_gate_rechecks_complete_policy_evidence_after_preview() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn automatic_gate_closed_window_denies_cli_and_http_but_manual_and_dry_run_work() {
+    let _serial = serial().await;
     use chrono::Datelike;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
