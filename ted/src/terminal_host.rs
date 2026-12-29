@@ -1,6 +1,7 @@
 //! Per-user terminal host: a small background process that owns the PTYs of
-//! TED's terminal tabs so they survive closing, updating and reopening the
-//! desktop window.
+//! TED's terminal tabs so they can survive closing and reopening the desktop
+//! window. Live Windows update survival is not yet verified; the conservative
+//! first-migration updater refuses while desktop/host sessions may run.
 //!
 //! * It is the same `ted` binary (`ted terminal-host run`), started from a
 //!   private copy under `<state>/terminal-host/`, so replacing the installed
@@ -1628,75 +1629,46 @@ fn cleanup_old_copies(dir: &Path, keep: &str) {
     }
 }
 
-/// Protocol number of another TED binary (`ted terminal-host protocol`), e.g. a
-/// downloaded update that has not replaced the installed one yet.
-pub fn protocol_of(exe: &Path) -> Option<u32> {
-    let out = crate::background_process::command(exe)
-        .args(["terminal-host", "protocol"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().parse().ok())
-        .flatten()
+/// Conservative first-migration update lease. Its held desktop lock prevents
+/// another cooperating desktop of this same configured state from starting
+/// during *all* bundle swaps, rollback, or refusal. A count written by a
+/// legacy desktop is never proof of safety. Until real native host survival
+/// is verified, even a protocol-compatible live host defers installation.
+pub struct UpdateGuard {
+    _desktop: FileLock,
+    state_dir: PathBuf,
 }
 
-/// Whether TED may be replaced while terminals are held by the host. A new GUI
-/// can keep driving running terminals only when it speaks the host's protocol;
-/// otherwise the update waits until they end.
-pub fn update_gate(state_dir: &Path, staged: &Path) -> Result<(), String> {
-    desktop_gate(state_dir)?;
-    gate_decision(&status(state_dir), protocol_of(staged))
-}
-
-/// Terminals that live inside a running desktop (the pre-host kind) die with it,
-/// so an update waits for them; an unreadable count counts as "some".
-fn desktop_gate(state_dir: &Path) -> Result<(), String> {
-    let running = FileLock::try_acquire_in_existing_dir(&state_dir.join("desktop.lock"))
-        .map(|lock| lock.is_none())
-        .unwrap_or(true);
-    if !running {
-        return Ok(());
+impl UpdateGuard {
+    pub fn acquire(state_dir: &Path) -> Result<Self, String> {
+        let desktop = FileLock::try_acquire_desktop(state_dir)
+            .map_err(|_| "ertelendi: TED masaüstü kilidi güvenilir biçimde doğrulanamadı".to_string())?
+            .ok_or_else(|| "ertelendi: TED masaüstü açık veya başka bir güncelleme çalışıyor. Açık terminalleri kapatın, tepsiden TED'den tamamen çıkın ve aynı yapılandırmayla CLI üzerinden güncelleyin.".to_string())?;
+        let guard = Self {
+            _desktop: desktop,
+            state_dir: state_dir.to_path_buf(),
+        };
+        guard.check()?;
+        Ok(guard)
     }
-    match std::fs::read_to_string(state_dir.join("desktop.sessions"))
-        .ok()
-        .and_then(|t| t.trim().parse::<usize>().ok())
-    {
-        Some(0) => Ok(()),
-        Some(n) => Err(format!(
-            "ertelendi: TED penceresinde {n} uygulama içi terminal var ve güncellemeyle kapanır; önce kapatın"
-        )),
-        None => Err("ertelendi: açık TED penceresindeki terminal sayısı okunamadı".into()),
+
+    /// Recheck immediately before each tool's replacement. The guard remains
+    /// owned by the caller through rename/rollback, rather than a released
+    /// check-then-act probe. Hidden local host CLI/other configs are not a
+    /// globally exclusive lease or same-user malicious-process boundary.
+    pub fn check(&self) -> Result<(), String> {
+        gate_decision(&status(&self.state_dir))
     }
 }
 
-fn gate_decision(host: &HostStatus, new_protocol: Option<u32>) -> Result<(), String> {
+fn gate_decision(host: &HostStatus) -> Result<(), String> {
     match host.state {
         "none" if host.live_known => Ok(()),
-        "compatible" if !host.live_known => Err(
-            "ertelendi: terminal hostundaki açık oturumlar okunamadı; okunana kadar güncelleme yapılmaz"
-                .to_string(),
-        ),
-        "compatible" if host.live_sessions == 0 => Ok(()),
-        // A host that ends with the app (started inside its job, or an old record
-        // without the field) would take the open terminals down with the restart.
-        "compatible" if host.survives_app_exit != Some(true) => Err(format!(
-            "ertelendi: {} açık terminal var ve terminal hostu uygulamayla birlikte kapanabilir (host uygulamanın job'ı içinde başladı); terminaller bitince tekrar deneyin",
-            host.live_sessions
+        "compatible" if host.live_known && host.live_sessions == 0 => Ok(()),
+        "compatible" if host.live_known => Err(format!(
+            "ertelendi: terminal hostunda {} açık oturum var. Terminal koruması doğrulanana kadar önce oturumları kapatın.", host.live_sessions
         )),
-        "compatible" if new_protocol.is_some() && new_protocol == host.host_protocol => Ok(()),
-        "compatible" => Err(format!(
-            "ertelendi: {} açık terminal var ve yeni sürümün terminal protokolü ({}) host ile ({}) uyumsuz; terminaller bitince tekrar deneyin",
-            host.live_sessions,
-            new_protocol.map_or("bilinmiyor".to_string(), |p| p.to_string()),
-            host.host_protocol.unwrap_or(0)
-        )),
-        // Its sessions cannot be counted from here: never assume there are none.
-        _ => Err(format!(
-            "ertelendi: çalışan terminal hostu (sürüm {}) bu TED ile uyumsuz veya yanıt vermiyor; açık terminal olabilir, kapanınca tekrar deneyin",
-            host.host_version.as_deref().unwrap_or("?")
-        )),
+        _ => Err("ertelendi: terminal hostu uyumsuz veya açık oturum durumu doğrulanamadı; güncelleme yapılmaz".into()),
     }
 }
 
@@ -1802,28 +1774,55 @@ mod tests {
     }
 
     #[test]
-    fn update_gate_defers_only_when_running_terminals_would_be_stranded() {
-        assert!(gate_decision(&host("none", 0, 0), None).is_ok());
-        assert!(gate_decision(&host("compatible", 0, 1), Some(2)).is_ok());
-        assert!(gate_decision(&host("compatible", 2, 1), Some(1)).is_ok());
-        assert!(gate_decision(&host("compatible", 2, 1), Some(2)).is_err());
-        assert!(gate_decision(&host("compatible", 2, 1), None).is_err());
-        assert!(gate_decision(&host("incompatible", 0, 9), Some(1)).is_err());
-        // Terminals that would end with the app are never updated under.
-        let mut inside_job = host("compatible", 2, 1);
+    fn update_gate_defers_until_no_live_host_is_verified() {
+        assert!(gate_decision(&host("none", 0, 0)).is_ok());
+        assert!(gate_decision(&host("compatible", 0, 1)).is_ok());
+        // Matching protocol or an affirmative launch flag is not proof of
+        // successful Windows restart survival; deny every live host.
+        assert!(gate_decision(&host("compatible", 2, PROTOCOL)).is_err());
+        assert!(gate_decision(&host("incompatible", 0, 9)).is_err());
+        let mut inside_job = host("compatible", 2, PROTOCOL);
         inside_job.survives_app_exit = Some(false);
-        assert!(gate_decision(&inside_job, Some(1)).is_err());
+        assert!(gate_decision(&inside_job).is_err());
         inside_job.survives_app_exit = None;
-        assert!(gate_decision(&inside_job, Some(1)).is_err());
+        assert!(gate_decision(&inside_job).is_err());
         inside_job.live_sessions = 0;
-        assert!(gate_decision(&inside_job, Some(1)).is_ok());
+        assert!(gate_decision(&inside_job).is_ok());
+
         let mut unknown = host("compatible", 0, 1);
         unknown.live_known = false;
-        assert!(gate_decision(&unknown, Some(1)).is_err());
-        // A process that is there but cannot be asked is never "no host".
+        assert!(gate_decision(&unknown).is_err());
         let mut silent = host("unknown", 0, 1);
         silent.live_known = false;
-        assert!(gate_decision(&silent, Some(1)).is_err());
+        assert!(gate_decision(&silent).is_err());
+    }
+
+    #[test]
+    fn legacy_desktop_count_is_not_permission_and_first_launch_is_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("new-state");
+        let guard = UpdateGuard::acquire(&state).unwrap();
+        assert!(state.join("desktop.lock").is_file());
+        // Simulate the published .28.2 desktop's exact fs2 lock entry point.
+        assert!(
+            FileLock::try_acquire(&state.join("desktop.lock"))
+                .unwrap()
+                .is_none()
+        );
+        guard.check().unwrap();
+        drop(guard);
+        let legacy = FileLock::try_acquire(&state.join("desktop.lock"))
+            .unwrap()
+            .unwrap();
+        for count in ["0", "3", "junk"] {
+            std::fs::write(state.join("desktop.sessions"), count).unwrap();
+            assert!(UpdateGuard::acquire(&state).is_err());
+            assert!(!state.join("desktop.quit").exists());
+        }
+        std::fs::remove_file(state.join("desktop.sessions")).unwrap();
+        assert!(UpdateGuard::acquire(&state).is_err());
+        drop(legacy);
+        assert!(UpdateGuard::acquire(&state).is_ok());
     }
 
     #[test]
@@ -1862,13 +1861,13 @@ mod tests {
         let before = status(state.path());
         assert_eq!(before.state, "unknown");
         assert!(!before.live_known);
-        assert!(gate_decision(&before, Some(PROTOCOL)).is_err());
+        assert!(gate_decision(&before).is_err());
         let path = info_path(state.path());
         std::fs::write(&path, b"broken metadata").unwrap();
         let broken = status(state.path());
         assert_eq!(broken.state, "unknown");
         assert!(!broken.live_known);
-        assert!(gate_decision(&broken, Some(PROTOCOL)).is_err());
+        assert!(gate_decision(&broken).is_err());
         std::fs::remove_file(&path).unwrap();
         drop(lock);
         assert_eq!(
@@ -1910,7 +1909,7 @@ mod tests {
         let pending = status(state.path());
         assert_eq!(pending.state, "unknown");
         assert!(!pending.live_known);
-        assert!(gate_decision(&pending, Some(PROTOCOL)).is_err());
+        assert!(gate_decision(&pending).is_err());
         drop(lock);
         assert!(matches!(
             Client::connect(state.path()),

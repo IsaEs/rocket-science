@@ -380,8 +380,18 @@ fn a_host_started_inside_the_callers_job_says_it_does_not_survive_the_app() {
     let status = ted::terminal_host::status(state.path());
     assert_eq!(status.survives_app_exit, Some(false));
     assert_eq!(status.live_sessions, 1);
+    // Actual synthetic host with an open PTY and an absent desktop still
+    // defers. A failed guard must release its desktop lease rather than
+    // obstructing a later manually closed install.
+    assert!(ted::terminal_host::UpdateGuard::acquire(state.path()).is_err());
+    assert!(
+        ted::file_lock::FileLock::try_acquire_desktop(state.path())
+            .unwrap()
+            .is_some()
+    );
     client.shutdown(true).unwrap();
     server.join().unwrap();
+    assert!(ted::terminal_host::UpdateGuard::acquire(state.path()).is_ok());
 
     // The normal host records that it survives (own state dir: a pipe name of a
     // host that just ended can stay reserved for a moment on Windows).

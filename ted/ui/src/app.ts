@@ -5675,6 +5675,139 @@ const DOCTOR_SERVICES: Record<string, string> = {
   fortify: "Fortify", jenkins: "Jenkins", openshift: "OpenShift", graylog: "Graylog",
 };
 
+type UpdateToolStatus = { tool: string; result: string; installed_version?:string|null; installed_tag?:string|null; running_tag?:string|null };
+type UpdateHostStatus = { state: "none" | "compatible" | "incompatible" | "unknown"; live_sessions: number; live_known: boolean; host_version: string | null; host_protocol: number | null; survives_app_exit: boolean | null };
+type UpdateStatus = {
+  installed_version: string; installed_tag: string | null; latest: string | null;
+  running_version?: string; running_tag?: string | null;
+  manifest_sha256?: string | null; source_id?: string | null;
+  state: "unknown" | "up_to_date" | "available" | "deferred" | "installed_restart_needed" | "partial" | "failed";
+  detail: string | null; notes_url: string | null; checked_at: string | null;
+  tools: UpdateToolStatus[]; terminal_host: UpdateHostStatus | null;
+};
+const UPDATE_STATE: Record<UpdateStatus["state"], [string, string]> = {
+  unknown: ["Henüz kontrol edilmedi", ""],
+  up_to_date: ["Güncel", "done"],
+  available: ["Yeni sürüm hazır", "indeterminate"],
+  deferred: ["Ertelendi", "indeterminate"],
+  installed_restart_needed: ["Kuruldu, yeniden açın", "done"],
+  partial: ["Kısmen güncellendi", "failed"],
+  failed: ["Başarısız", "failed"],
+};
+const TOOL_NAMES: Record<string, string> = { ted: "TED", radar: "Radar", pist: "Pist" };
+const TOOL_RESULTS: Record<string, string> = {
+  current: "Güncel", available: "Yeni sürüm var", installed: "Kuruldu",
+  restart_needed: "Kuruldu, yeniden açın",
+};
+
+function updatesPanel(): HTMLElement {
+  const body = h("div", { ariaLive: "polite" });
+  const check = h("button", { type: "button", textContent: "Güncellemeleri kontrol et" });
+  const install = h("button", { type: "button", class: "primary", textContent: "İndir ve kur", hidden: true });
+  let armed: number | undefined;
+  // The release the person was shown; installing names exactly this tag.
+  let shownRelease: {tag:string;manifest_sha256:string;source_id:string} | null = null;
+  const disarm = () => {
+    window.clearTimeout(armed);
+    armed = undefined;
+    install.textContent = "İndir ve kur";
+  };
+  const draw = (status: UpdateStatus) => {
+    const [label, tone] = UPDATE_STATE[status.state] ?? UPDATE_STATE.unknown;
+    const host = status.terminal_host;
+    const hostText = !host || host.state === "none"
+      ? "Çalışan terminal hostu yok."
+      : host.state === "unknown"
+        ? "Terminal hostu durumu okunamadı; açık terminal olabilir. Güncelleme ertelenir."
+      : host.state === "incompatible"
+        ? `Terminal hostu (${host.host_version ?? "?"}) bu sürümle uyumsuz; açık terminal olabilir.`
+        : !host.live_known
+          ? "Terminal hostu çalışıyor; açık terminal sayısı okunamadı."
+          : host.survives_app_exit !== true && host.live_sessions > 0
+            ? `Terminal hostu çalışıyor (${host.live_sessions} açık terminal) ama TED'den bağımsız kalacağı doğrulanmadı: terminaller TED ile birlikte kapanabilir. Açık terminal varken güncelleme ertelenir.`
+            : `Terminal hostu çalışıyor: ${host.live_sessions} açık terminal. Windows üzerinde terminal koruması henüz doğrulanmadı.`;
+    const notes = status.notes_url && status.notes_url.startsWith("https://")
+      ? h("a", { href: status.notes_url, target: "_blank", rel: "noopener noreferrer", textContent: "Sürüm notları" })
+      : null;
+    const digest = (s:string|null|undefined): s is string => typeof s === "string" && /^[a-f0-9]{64}$/.test(s);
+    shownRelease = status.state === "available" && status.latest && digest(status.manifest_sha256) && digest(status.source_id)
+      ? {tag:status.latest,manifest_sha256:status.manifest_sha256,source_id:status.source_id} : null;
+    // Conservative first migration: an open native desktop cannot prove
+    // that legacy terminals survive. The backend also enforces the lock.
+    install.hidden = shownRelease === null || isDesktop;
+    body.replaceChildren(...compact([
+      h("div", { class: "srow" },
+        h("div", { class: "grow" },
+          h("strong", { textContent: "Kurulu TED" }),
+          h("div", { class: "muted small", textContent: status.installed_version || "Bilinmiyor" }),
+          h("div", { class: "muted small", textContent: "Çalışan TED: " + (status.running_version || "Bilinmiyor") }),
+        ),
+        pill(label, tone),
+      ),
+      h("div", { class: "srow" },
+        h("div", { class: "grow" },
+          h("strong", { textContent: "Son yayın" }),
+          h("div", { class: "muted small", textContent: status.latest ?? "Bilinmiyor" }),
+        ),
+        ...compact([notes]),
+      ),
+      status.manifest_sha256 ? h("p", { class: "muted small", textContent: "SHA256SUMS: " + status.manifest_sha256 }) : null,
+      status.checked_at ? h("p", { class: "muted small", textContent: "Son kontrol: " + new Date(status.checked_at).toLocaleString("tr-TR") }) : null,
+      status.detail ? h("p", { class: "small", textContent: status.detail }) : null,
+      status.tools.length
+        ? h("ul", { class: "small" }, ...status.tools.map((t) =>
+          h("li", {}, h("span", {textContent: `${TOOL_NAMES[t.tool] ?? t.tool}: ${TOOL_RESULTS[t.result] ?? t.result.replace(/^failed: /, "Başarısız: ")}` }),
+            t.installed_version ? h("div", {class:"muted small",textContent:`Diskte: ${t.installed_version} · Çalışan sürüm: ${t.running_tag ?? "Bilinmiyor"}`}) : null)))
+        : null,
+      status.state === "installed_restart_needed"
+        ? h("p", { class: "small", textContent: "Yeni sürüm kuruldu. Açık terminalleri kontrol edin; terminal koruması doğrulanmadan yeniden başlatmayın." })
+        : null,
+      h("p", { class: "muted small", textContent: hostText }),
+      isDesktop ? h("p", { class: "small", textContent: "Masaüstü açıkken kurulum ertelenir. Açık terminalleri kapatın, tepsiden TED'den tamamen çıkın; aynı yapılandırmayla ted update --check ve ted update çalıştırın." }) : null,
+      h("p", { class: "muted small", textContent: "Kurulum yalnızca yayımlanmış sürümü ve SHA256SUMS özetini doğruladıktan sonra yapılır; kendiliğinden kurulmaz ve yeniden başlatılmaz. Çevrimdışıysanız kontrol başarısız olur ve mevcut sürüm çalışmaya devam eder." }),
+    ]));
+  };
+  const load = async (path: string, method: "GET" | "POST", payload?: unknown) => {
+    check.disabled = true;
+    install.disabled = true;
+    try {
+      draw(await api<UpdateStatus>(path, method === "POST"
+        ? { method, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) }
+        : undefined));
+    } catch (error) {
+      showError(body, error);
+    } finally {
+      check.disabled = false;
+      install.disabled = false;
+    }
+  };
+  check.addEventListener("click", () => {
+    disarm();
+    body.replaceChildren(h("p", { class: "muted", textContent: "Yayınlar kontrol ediliyor…" }));
+    void load("/update/check", "POST");
+  });
+  // Installing replaces ted.exe: a second click within a few seconds confirms.
+  install.addEventListener("click", () => {
+    if (armed === undefined) {
+      install.textContent = "Emin misiniz? Tekrar tıklayın";
+      armed = window.setTimeout(disarm, 6000);
+      return;
+    }
+    disarm();
+    if (!shownRelease) return;
+    const confirmed = shownRelease;
+    body.replaceChildren(h("p", { class: "muted", textContent: "İndiriliyor, özet ve sürüm doğrulanıyor…" }));
+    void load("/update/install", "POST", confirmed);
+  });
+  const section = h("section", { class: "card" },
+    h("h2", { textContent: "Güncellemeler" }),
+    h("div", { class: "bar" }, check, install),
+    body,
+  );
+  void load("/update", "GET");
+  return section;
+}
+
 function doctorPanel(): HTMLElement {
   const local = h("div", { ariaLive: "polite" });
   const remote = h("div", { ariaLive: "polite" });
@@ -6279,6 +6412,7 @@ async function renderConfig(): Promise<void> {
     guide,
     editor,
     hint,
+    updatesPanel(),
     claudeMcpPanel(),
     doctorPanel(),
   );

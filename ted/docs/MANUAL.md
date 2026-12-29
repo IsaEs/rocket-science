@@ -37,8 +37,10 @@ Config dosyasının tamamı: ted manual ayarlar.
   ted daemon --config ted.toml --cwd "." eski tarayıcı modunu korur;
   --no-open sadece sunucuyu çalıştırır. Bu mod açıkken desktop'a
   geçmeden önce eski daemon'u durdurun.
-- ted update --check yeni release'i kontrol eder; ted update aynı
-  klasördeki araçları güncelleyebilir ve daemon yeniden başlatılabilir.
+- ted update --check yeni release'i kontrol eder. Kurulum için açık terminal
+  oturumlarını kapatın ve TED'i tepsiden tamamen kapatın; aynı yapılandırmayla
+  ted update çalıştırın. Açık veya durumu bilinmeyen masaüstü/hostta kurulum
+  ertelenir; hiçbir süreç otomatik kapatılmaz.
 
 ## ayarlar
 
