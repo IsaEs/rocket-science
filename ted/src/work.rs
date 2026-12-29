@@ -519,19 +519,8 @@ pub fn digest_of(bytes: &[u8]) -> String {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("Cannot create {}", dir.display()))?;
-    }
-    let tmp = path.with_extension("tmp");
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&tmp)
-            .with_context(|| format!("Cannot write {}", tmp.display()))?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .with_context(|| format!("Cannot write {}", tmp.display()))?;
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("Cannot replace {}", path.display()))
+    crate::atomic_file::write_atomic(path, bytes)
+        .with_context(|| format!("Cannot atomically write {}", path.display()))
 }
 
 pub(crate) fn now() -> String {
@@ -1816,7 +1805,6 @@ impl Store {
             .context("No handoff target for rollback")?;
         let (_checkout_lock, locked_top) = self.worktree_claim_lock(key, &first.id)?;
         let _lock = self.lock(key)?;
-        let dir = self.dir(key)?;
         let snapshot = crate::handoff_recovery::RecoverySnapshot::read(&self.state_dir(), key)?;
         let current = snapshot.current_work(key)?;
         let epoch = snapshot.epoch()?;
@@ -1905,34 +1893,17 @@ impl Store {
         }
         // All deterministic refusal conditions, including invalid/exhausted
         // epoch and a stale recovery point, precede the post-handoff archive.
-        snapshot.recheck(&self.state_dir(), key)?;
-        let keep = dir.join(format!(
+        let keep = format!(
             "work.post-handoff-{expected_generation}-{}.json",
-            &expected_digest[..12.min(expected_digest.len())]
-        ));
-        {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&keep)
-                .context("Mevcut kayıt zaten saklanmış; elle inceleyin")?;
-            file.write_all(current_bytes)
-                .and_then(|()| file.sync_all())?;
-        }
-        // Epoch first: a crash after this only invalidates earlier approvals, never reuses them.
-        write_atomic(
-            &dir.join("handoff-epoch"),
-            next_epoch.to_string().as_bytes(),
-        )?;
-        write_atomic(&dir.join("work.json"), bytes)?;
-        // The restored record is the new baseline; a later handoff must take a fresh recovery point.
-        let _ = std::fs::remove_file(dir.join("work.pre-handoff.json"));
-        self.log(
-            key,
-            "session",
-            &format!("Aktarım geri alındı (generation {expected_generation} → 0)"),
+            &expected_digest[..12]
         );
+        let mut event = serde_json::to_vec(&Event {
+            at: now(),
+            kind: "session".into(),
+            text: format!("Aktarım geri alındı (generation {expected_generation} → 0)"),
+        })?;
+        event.push(b'\n');
+        snapshot.restore(&self.state_dir(), key, &keep, next_epoch, &event)?;
         Ok(())
     }
 
@@ -2228,9 +2199,6 @@ impl Store {
     }
 
     fn preserve_pre_handoff(&self, key: &str) -> Result<()> {
-        use std::io::Write;
-        let dir = self.dir(key)?;
-        let backup = dir.join("work.pre-handoff.json");
         let snapshot = crate::handoff_recovery::RecoverySnapshot::read(&self.state_dir(), key)?;
         let current = snapshot.current_work(key)?;
         ensure!(
@@ -2246,23 +2214,7 @@ impl Store {
             );
             return Ok(());
         }
-        snapshot.recheck(&self.state_dir(), key)?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&backup)?;
-        if let Err(e) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
-            drop(file);
-            let _ = std::fs::remove_file(&backup);
-            return Err(e.into());
-        }
-        drop(file);
-        // The recovery point counts only if it reads back as exactly the bytes it protects.
-        if std::fs::read(&backup).ok().as_deref() != Some(bytes.as_slice()) {
-            let _ = std::fs::remove_file(&backup);
-            bail!("Geri dönüş kaydı doğrulanamadı; aktarım yazılmadı");
-        }
-        Ok(())
+        snapshot.preserve(&self.state_dir(), key)
     }
 
     /// Before the first launch (or a retry of it) of an approved handoff target: the source

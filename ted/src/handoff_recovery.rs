@@ -1,8 +1,9 @@
-//! Bounded, read-only inspection of local handoff recovery records. This
+//! Bounded inspection and pinned publication of local handoff recovery records. Inspection
 //! deliberately returns neither launch/rollback tokens nor provider IDs,
 //! contexts, paths, or raw process evidence. An observation never grants
 //! rollback, clear, launch, or workspace ownership authority.
 use crate::{
+    atomic_file::{self, Staged},
     radar_bridge::valid_issue_key,
     work::{LaunchState, Store, Work},
 };
@@ -15,7 +16,8 @@ use cap_std::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
-    io::{ErrorKind, Read},
+    ffi::OsStr,
+    io::{ErrorKind, Read, Write},
     path::Path,
 };
 
@@ -160,13 +162,17 @@ pub(crate) struct RecoverySnapshot {
 impl RecoverySnapshot {
     pub(crate) fn read(root: &Path, key: &str) -> Result<Self> {
         let dir = open_issue(root, key)?;
+        Self::read_at(&dir)
+    }
+
+    fn read_at(dir: &Dir) -> Result<Self> {
         let m = dir.dir_metadata()?;
         Ok(Self {
             dir_identity: (m.dev(), m.ino()),
-            current: read(&dir, "work.json", WORK_LIMIT)?
+            current: read(dir, "work.json", WORK_LIMIT)?
                 .context("Handoff work record not found")?,
-            backup: read(&dir, "work.pre-handoff.json", WORK_LIMIT)?,
-            epoch: read(&dir, "handoff-epoch", EPOCH_LIMIT)?,
+            backup: read(dir, "work.pre-handoff.json", WORK_LIMIT)?,
+            epoch: read(dir, "handoff-epoch", EPOCH_LIMIT)?,
         })
     }
     pub(crate) fn current_work(&self, key: &str) -> Result<Work> {
@@ -196,6 +202,135 @@ impl RecoverySnapshot {
     pub(crate) fn epoch(&self) -> Result<u64> {
         parse_epoch(self.epoch.as_ref())
     }
+    fn pin(&self, root: &Path, key: &str) -> Result<Dir> {
+        let dir = open_issue(root, key)?;
+        ensure!(
+            *self == Self::read_at(&dir)?,
+            "Handoff record, recovery point or epoch changed; inspect again"
+        );
+        Ok(dir)
+    }
+
+    fn check_scope(&self, root: &Path, key: &str) -> Result<()> {
+        let dir = open_issue(root, key)?;
+        ensure!(
+            atomic_file::identity(&dir.dir_metadata()?) == self.dir_identity,
+            "Handoff issue directory identity changed; inspect recovery records"
+        );
+        Ok(())
+    }
+
+    /// Create the generation-zero recovery point inside the exact pinned
+    /// directory. A partial exclusive write remains a manual recovery/hold
+    /// condition, never followed or silently removed.
+    pub(crate) fn preserve(&self, root: &Path, key: &str) -> Result<()> {
+        let dir = self.pin(root, key)?;
+        ensure!(self.backup.is_none(), "Recovery point already exists");
+        self.check_scope(root, key)?;
+        let identity = atomic_file::write_new(
+            &dir,
+            OsStr::new("work.pre-handoff.json"),
+            &self.current.bytes,
+        )
+        .context("Cannot preserve recovery point; inspect partial recovery files")?;
+        let fact = read(&dir, "work.pre-handoff.json", WORK_LIMIT)?
+            .context("Recovery point missing after creation")?;
+        ensure!(
+            fact.identity == identity && fact.bytes == self.current.bytes,
+            "Recovery point could not be verified; inspect manually"
+        );
+        self.check_scope(root, key)?;
+        Ok(())
+    }
+
+    /// Single-file replacements inside one pinned directory. This is not a
+    /// crash-atomic multi-file transaction: after archival or epoch advance,
+    /// a failure is explicitly a recovery condition. Never erase unknown
+    /// files or roll the epoch backwards.
+    pub(crate) fn restore(
+        &self,
+        root: &Path,
+        key: &str,
+        archive: &str,
+        next_epoch: u64,
+        event: &[u8],
+    ) -> Result<()> {
+        let dir = self.pin(root, key)?;
+        let backup = self.backup.as_ref().context("Recovery point missing")?;
+        ensure!(
+            next_fence(self.epoch()?)? == next_epoch,
+            "Rollback epoch changed"
+        );
+        ensure!(
+            atomic_file::leaf_identity(&dir, OsStr::new(archive))?.is_none(),
+            "Existing rollback archive; inspect manually"
+        );
+
+        // Stage both complete replacements before touching archive/epoch/work.
+        let epoch_bytes = next_epoch.to_string().into_bytes();
+        let staged_epoch = Staged::new(&dir, &epoch_bytes)?;
+        let staged_work = Staged::new(&dir, &backup.bytes)?;
+        self.check_scope(root, key)?;
+        ensure!(
+            *self == Self::read_at(&dir)?,
+            "Rollback record changed while staging"
+        );
+        let archive_id = atomic_file::write_new(&dir, OsStr::new(archive), &self.current.bytes)
+            .context("Rollback archive creation failed; inspect recovery records")?;
+        let archived = read(&dir, archive, WORK_LIMIT)?.context("Rollback archive missing")?;
+        ensure!(
+            archived.identity == archive_id && archived.bytes == self.current.bytes,
+            "Rollback archive could not be verified; inspect recovery records"
+        );
+
+        self.check_scope(root, key)?;
+        ensure!(
+            *self == Self::read_at(&dir)?,
+            "Rollback record changed after archive; inspect recovery records"
+        );
+        // Advance epoch first, never undo it after a partial failure.
+        let epoch_id = staged_epoch
+            .publish(
+                OsStr::new("handoff-epoch"),
+                self.epoch.as_ref().map(|f| f.identity),
+            )
+            .context("Rollback epoch publication failed; inspect recovery records")?;
+        let epoch_now = FileFact {
+            bytes: epoch_bytes,
+            identity: epoch_id,
+        };
+        self.check_scope(root, key)?;
+        ensure!(
+            read(&dir, "handoff-epoch", EPOCH_LIMIT)?.as_ref() == Some(&epoch_now)
+                && read(&dir, "work.json", WORK_LIMIT)?.as_ref() == Some(&self.current)
+                && read(&dir, "work.pre-handoff.json", WORK_LIMIT)?.as_ref() == Some(backup)
+                && read(&dir, archive, WORK_LIMIT)?.as_ref() == Some(&archived),
+            "Rollback state changed after epoch advance; inspect recovery records"
+        );
+        let work_id = staged_work
+            .publish(OsStr::new("work.json"), Some(self.current.identity))
+            .context("Rollback restore failed after epoch advance; inspect recovery records")?;
+        let work_now = FileFact {
+            bytes: backup.bytes.clone(),
+            identity: work_id,
+        };
+        self.check_scope(root, key)?;
+        ensure!(
+            read(&dir, "work.json", WORK_LIMIT)?.as_ref() == Some(&work_now)
+                && read(&dir, "handoff-epoch", EPOCH_LIMIT)?.as_ref() == Some(&epoch_now)
+                && read(&dir, "work.pre-handoff.json", WORK_LIMIT)?.as_ref() == Some(backup)
+                && read(&dir, archive, WORK_LIMIT)?.as_ref() == Some(&archived),
+            "Restored rollback state changed; inspect recovery records"
+        );
+        dir.remove_file("work.pre-handoff.json")
+            .context("Rollback applied; recovery point cleanup failed, inspect manually")?;
+        self.check_scope(root, key)?;
+        // Timeline is best effort and conveys no authority. Never append via
+        // a stale or linked leaf, even when the core restore succeeded.
+        let _ = append_event(&dir, event);
+        Ok(())
+    }
+
     pub(crate) fn recheck(&self, root: &Path, key: &str) -> Result<()> {
         ensure!(
             *self == Self::read(root, key)?,
@@ -204,6 +339,25 @@ impl RecoverySnapshot {
         Ok(())
     }
 }
+fn append_event(dir: &Dir, bytes: &[u8]) -> Result<()> {
+    let name = OsStr::new("events.jsonl");
+    let expected = atomic_file::leaf_identity(dir, name)?;
+    if let Some(expected) = expected {
+        let mut options = OpenOptions::new();
+        options.append(true).follow(FollowSymlinks::No);
+        let mut file = dir.open_with(name, &options)?;
+        ensure!(
+            atomic_file::regular_identity(&file.metadata()?)? == expected
+                && atomic_file::leaf_identity(dir, name)? == Some(expected),
+            "Timeline identity changed"
+        );
+        file.write_all(bytes)?;
+    } else {
+        atomic_file::write_new(dir, name, bytes)?;
+    }
+    Ok(())
+}
+
 /// Bounded rollback is only supported for an unchanged ordinary-session
 /// baseline plus a single explicitly bound handoff target. Restoring the
 /// whole backup otherwise could erase a new ordinary writer or rewind its

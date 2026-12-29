@@ -4160,3 +4160,112 @@ fn rollback_refuses_changed_source_generation_and_live_source_without_writes() {
     );
     assert!(fixture.children[0].try_wait().unwrap().is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn rollback_never_writes_through_predictable_old_temp_links() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let dir = state.join("work/DEMO-1");
+    let original = std::fs::read(dir.join("work.json")).unwrap();
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "text",
+            true,
+            p["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let outside_epoch = temp.path().join("epoch-sentinel");
+    let outside_work = temp.path().join("work-sentinel");
+    std::fs::write(&outside_epoch, "epoch sentinel").unwrap();
+    std::fs::write(&outside_work, "work sentinel").unwrap();
+    std::os::unix::fs::symlink(&outside_epoch, dir.join("handoff-epoch.tmp")).unwrap();
+    std::fs::hard_link(&outside_work, dir.join("work.tmp")).unwrap();
+    let p = store.handoff_rollback_plan("DEMO-1").unwrap();
+    store
+        .handoff_rollback("DEMO-1", 1, p["digest"].as_str().unwrap(), true)
+        .unwrap();
+    assert_eq!(std::fs::read(&outside_epoch).unwrap(), b"epoch sentinel");
+    assert_eq!(std::fs::read(&outside_work).unwrap(), b"work sentinel");
+    assert!(
+        std::fs::symlink_metadata(dir.join("handoff-epoch.tmp"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read(dir.join("work.tmp")).unwrap(),
+        b"work sentinel"
+    );
+    assert_eq!(std::fs::read(dir.join("work.json")).unwrap(), original);
+    assert_eq!(std::fs::read(dir.join("handoff-epoch")).unwrap(), b"1");
+}
+
+#[test]
+fn rollback_archive_collision_and_linked_timeline_never_write_outside_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let dir = state.join("work/DEMO-1");
+    let original = std::fs::read(dir.join("work.json")).unwrap();
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "text",
+            true,
+            p["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let p = store.handoff_rollback_plan("DEMO-1").unwrap();
+    let digest = p["digest"].as_str().unwrap();
+    let archive = dir.join(format!("work.post-handoff-1-{}.json", &digest[..12]));
+    let outside = temp.path().join("archive-sentinel");
+    std::fs::write(&outside, "untouched").unwrap();
+    std::fs::hard_link(&outside, &archive).unwrap();
+    let before = handoff_files(&dir);
+    assert!(store.handoff_rollback("DEMO-1", 1, digest, true).is_err());
+    assert_eq!(handoff_files(&dir), before);
+    assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
+    std::fs::remove_file(&archive).unwrap();
+    std::fs::hard_link(&outside, dir.join("work.tmp")).unwrap();
+    std::fs::remove_file(dir.join("events.jsonl")).unwrap();
+    std::fs::hard_link(&outside, dir.join("events.jsonl")).unwrap();
+    store.handoff_rollback("DEMO-1", 1, digest, true).unwrap();
+    assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
+    assert_eq!(std::fs::read(dir.join("work.tmp")).unwrap(), b"untouched");
+    assert_eq!(
+        std::fs::read(dir.join("events.jsonl")).unwrap(),
+        b"untouched"
+    );
+    assert_eq!(std::fs::read(dir.join("work.json")).unwrap(), original);
+    assert_eq!(std::fs::read(dir.join("handoff-epoch")).unwrap(), b"1");
+    assert!(!dir.join("work.pre-handoff.json").exists());
+    assert!(archive.is_file());
+    assert!(!std::fs::read_dir(&dir).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".ted-state-")
+    }));
+}
