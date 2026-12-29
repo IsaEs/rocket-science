@@ -125,6 +125,9 @@ pub struct PistApp {
     pub(crate) tip: Option<Tip>,
     pub(crate) tip_gen: u64,
     pub(crate) issues: std::collections::HashMap<String, Value>,
+    pub(crate) root_focus: gpui::FocusHandle,
+    pub(crate) log_focus: gpui::FocusHandle,
+    pub(crate) sel: Option<(u64, u64)>,
     pub(crate) members_cache: BTreeMap<String, String>,
     pub(crate) trees_gen: u64,
     pub(crate) free_req: Option<FreeReq>,
@@ -155,6 +158,8 @@ pub(crate) fn pill(p: &Palette, label: impl Into<SharedString>) -> Stateful<Div>
     let label: SharedString = label.into();
     div()
         .id(label.clone())
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
         .px(px(11.))
         .py(px(5.))
         .border_1()
@@ -163,6 +168,8 @@ pub(crate) fn pill(p: &Palette, label: impl Into<SharedString>) -> Stateful<Div>
         .bg(p.panel)
         .text_color(p.text)
         .cursor_pointer()
+        .tab_index(0)
+        .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
         .hover(|d| d.border_color(p.accent))
         .child(label)
 }
@@ -249,6 +256,9 @@ impl PistApp {
             tip: None,
             tip_gen: 0,
             issues: Default::default(),
+            root_focus: cx.focus_handle(),
+            log_focus: cx.focus_handle(),
+            sel: None,
             members_cache: BTreeMap::new(),
             trees_gen: 0,
             free_req: None,
@@ -259,6 +269,7 @@ impl PistApp {
             layout_result: String::new(),
             armed_group: None,
         };
+        window.focus(&app.root_focus, cx);
         app.refresh(cx);
         cx.spawn(async move |this, cx| {
             loop {
@@ -811,6 +822,159 @@ impl PistApp {
         cx.notify();
     }
 
+    /// Sağ kenarda ince kaydırma çubuğu: sürükleme ve tıklayarak atlama. `log`: log listesi, değilse servis listesi.
+    fn scrollbar(
+        &self,
+        log: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let (scrolled, max, view_h, top) = if log {
+            let s = &self.log_state;
+            let b = s.viewport_bounds();
+            (
+                -f32::from(s.scroll_px_offset_for_scrollbar().y),
+                f32::from(s.max_offset_for_scrollbar().y),
+                f32::from(b.size.height),
+                f32::from(b.origin.y),
+            )
+        } else {
+            let h = self.svc_scroll.0.borrow().base_handle.clone();
+            let b = h.bounds();
+            (
+                -f32::from(h.offset().y),
+                f32::from(h.max_offset().y),
+                f32::from(b.size.height),
+                f32::from(b.origin.y),
+            )
+        };
+        if max <= 1.0 || view_h <= 0.0 {
+            return None;
+        }
+        let thumb_h = (view_h / (view_h + max)).clamp(0.08, 1.0);
+        let thumb_top = (scrolled / max).clamp(0.0, 1.0) * (1.0 - thumb_h);
+        let jump = move |this: &mut PistApp, y: f32| {
+            let frac = (((y - top) / view_h) - thumb_h / 2.0) / (1.0 - thumb_h).max(0.01);
+            let target = frac.clamp(0.0, 1.0) * max;
+            if log {
+                this.log_state
+                    .set_offset_from_scrollbar(gpui::point(px(0.), px(-target)));
+            } else {
+                this.svc_scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(gpui::point(px(0.), px(-target)));
+            }
+        };
+        Some(
+            div()
+                .id(if log {
+                    "log-scrollbar"
+                } else {
+                    "svc-scrollbar"
+                })
+                .absolute()
+                .right(px(2.))
+                .top(px(2.))
+                .bottom(px(2.))
+                .w(px(10.))
+                .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        jump(this, f32::from(ev.position.y));
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                    if ev.dragging() {
+                        jump(this, f32::from(ev.position.y));
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(2.))
+                        .w(px(6.))
+                        .top(gpui::relative(thumb_top))
+                        .h(gpui::relative(thumb_h))
+                        .rounded_full()
+                        .bg(p.muted.opacity(0.45)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Log panelinde klavye: Yukarı/Aşağı (Shift ile genişlet) seçer, Ctrl+A tümünü, Ctrl+C kopyalar,
+    /// Esc seçimi kaldırır. Seçim kararlı seq değerleriyle tutulur.
+    fn log_key(&mut self, ev: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let ctrl = ev.keystroke.modifiers.control;
+        let shift = ev.keystroke.modifiers.shift;
+        if self.visible.is_empty() {
+            return;
+        }
+        match key {
+            "a" if ctrl => {
+                self.sel = Some((
+                    self.visible[0].seq,
+                    self.visible[self.visible.len() - 1].seq,
+                ));
+            }
+            "c" if ctrl => {
+                if let Some((a, b)) = self.sel {
+                    let (lo, hi) = (a.min(b), a.max(b));
+                    let picked: Vec<LogLine> = self
+                        .visible
+                        .iter()
+                        .filter(|l| l.seq >= lo && l.seq <= hi)
+                        .cloned()
+                        .collect();
+                    if !picked.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(data::copy_text(&picked)));
+                    }
+                }
+                return;
+            }
+            "escape" => self.sel = None,
+            "up" | "down" | "pageup" | "pagedown" => {
+                let step: isize = match key {
+                    "up" => -1,
+                    "down" => 1,
+                    "pageup" => -20,
+                    _ => 20,
+                };
+                let head = self
+                    .sel
+                    .map_or(self.visible[self.visible.len() - 1].seq, |(_, h)| h);
+                let at = self
+                    .visible
+                    .partition_point(|l| l.seq < head)
+                    .min(self.visible.len() - 1);
+                let to = (at as isize + step).clamp(0, self.visible.len() as isize - 1) as usize;
+                let seq = self.visible[to].seq;
+                self.sel = Some(match (shift, self.sel) {
+                    (true, Some((a, _))) => (a, seq),
+                    _ => (seq, seq),
+                });
+                // Seçili satırı görünür tut.
+                if let Some(row) = self
+                    .log_rows
+                    .iter()
+                    .position(|r| matches!(r, LogRow::Line(i) if self.visible[*i].seq == seq))
+                {
+                    self.log_state.scroll_to_reveal_item(row);
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
     fn hover_issue(&mut self, key: &str, hovered: bool, y: f32, cx: &mut Context<Self>) {
         self.tip_gen += 1;
         if !hovered {
@@ -1027,6 +1191,8 @@ impl Render for PistApp {
                             .py(px(6.))
                             .rounded(px(8.))
                             .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                             .when(active, |d| {
                                 d.bg(p.accent_soft)
                                     .text_color(p.accent)
@@ -1069,6 +1235,8 @@ impl Render for PistApp {
                     .py(px(6.))
                     .rounded(px(8.))
                     .cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                     .child("Canlı sürümler")
                     .on_click(cx.listener(|this, _, _, cx| this.open_versions(None, cx))),
             )
@@ -1079,6 +1247,8 @@ impl Render for PistApp {
                     .py(px(6.))
                     .rounded(px(8.))
                     .cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                     .child("Ayarlar")
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
             );
@@ -1109,6 +1279,8 @@ impl Render for PistApp {
                     .py(px(5.))
                     .rounded(px(8.))
                     .cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                     .child("Grupla / gizle")
                     .on_click(cx.listener(|this, _, _, cx| this.open_layout(cx))),
             )
@@ -1122,6 +1294,8 @@ impl Render for PistApp {
                         .py(px(5.))
                         .text_color(p.bad)
                         .cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                         .child(if armed { "Emin misin?" } else { "Profili sil" })
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.confirm_delete.is_none() {
@@ -1153,7 +1327,11 @@ impl Render for PistApp {
                     .bg(p.accent)
                     .text_color(p.on_accent)
                     .when(count == 0, |d| d.opacity(0.5))
-                    .when(count > 0, |d| d.cursor_pointer())
+                    .when(count > 0, |d| {
+                        d.cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
+                    })
                     .child(format!("Seçilenleri başlat ({count})"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let sel = this.selected();
@@ -1171,6 +1349,8 @@ impl Render for PistApp {
                 .bg(p.accent_soft)
                 .text_color(p.bad)
                 .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                 .child(b)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.banner = None;
@@ -1226,10 +1406,16 @@ impl Render for PistApp {
             let p = Palette::of(window);
             view.update(cx, |this, cx| this.log_row(ix, &p, cx))
         })
-        .flex_1()
-        .px(px(16.))
-        .pt(px(4.))
-        .pb(px(12.));
+        .size_full();
+        let logs = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .px(px(16.))
+            .pt(px(4.))
+            .pb(px(12.))
+            .child(logs)
+            .children(self.scrollbar(true, &p, cx));
 
         let at_end = self.log_state.is_following_tail();
         let filter_label = if self.service_filter.is_empty() {
@@ -1293,6 +1479,10 @@ impl Render for PistApp {
                                         .px(px(11.))
                                         .py(px(4.))
                                         .cursor_pointer()
+                                        .tab_index(0)
+                                        .focus_visible(|s| {
+                                            s.border_1().border_color(crate::theme::FOCUS_RING)
+                                        })
                                         .when(current, |d| d.bg(p.accent_soft).text_color(p.accent))
                                         .hover(|d| d.bg(p.accent_soft))
                                         .child(label)
@@ -1321,6 +1511,8 @@ impl Render for PistApp {
                     .px(px(11.))
                     .py(px(5.))
                     .cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                     .child(if copied { "Kopyalandı" } else { "Kopyala" })
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.visible.is_empty() {
@@ -1339,6 +1531,8 @@ impl Render for PistApp {
                     .px(px(11.))
                     .py(px(5.))
                     .cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                     .child("Temizle")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.lines.clear();
@@ -1347,6 +1541,9 @@ impl Render for PistApp {
             );
 
         let log_panel = div()
+            .id("log-panel")
+            .track_focus(&self.log_focus.clone().tab_stop(true))
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| this.log_key(ev, cx)))
             .relative()
             .flex_1()
             .min_h(px(0.))
@@ -1372,6 +1569,8 @@ impl Render for PistApp {
                         .font_family(SANS)
                         .text_size(px(14.))
                         .cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                         .child("En alta ↓")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.log_state.set_follow_mode(FollowMode::Tail);
@@ -1413,7 +1612,13 @@ impl Render for PistApp {
                     .flex_none()
                     .px(px(16.))
                     .py(px(8.))
-                    .child(services),
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .child(services)
+                            .children(self.scrollbar(false, &p, cx)),
+                    ),
             )
             .child(split)
             .child(log_panel);
@@ -1423,6 +1628,19 @@ impl Render for PistApp {
             .relative()
             .size_full()
             .flex()
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && this.dialog != crate::dialogs::Dialog::None {
+                    if this.vers.open.is_some() || this.settings.select_open.is_some() {
+                        this.vers.open = None;
+                        this.settings.select_open = None;
+                        cx.notify();
+                    } else {
+                        this.close_dialog(cx);
+                    }
+                    window.focus(&this.root_focus, cx);
+                }
+            }))
             .bg(p.bg)
             .text_color(p.text)
             .font_family(SANS)
@@ -1446,6 +1664,8 @@ impl PistApp {
                 .px(px(10.))
                 .text_color(p.muted)
                 .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                 .child(format!("{n} servis gizli · göster / düzenle"))
                 .on_click(cx.listener(|this, _, _, cx| this.open_layout(cx)))
                 .into_any_element(),
@@ -1505,6 +1725,8 @@ impl PistApp {
                             .px(px(10.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                             .child(format!(
                                 "{} {label} ({count})",
                                 if open { "▾" } else { "▸" }
@@ -1693,6 +1915,13 @@ impl PistApp {
         let check_target = target.clone();
         let check = div()
             .id(SharedString::from(format!("chk:{name}")))
+            .role(gpui::Role::CheckBox)
+            .aria_label(format!("{name} profile dahil"))
+            .aria_toggled(if included {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
             .w(px(18.))
             .h(px(18.))
             .flex_none()
@@ -1706,6 +1935,8 @@ impl PistApp {
             .items_center()
             .justify_center()
             .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
             .child(if included { "✓" } else { "" })
             .on_click(cx.listener(move |this, _, _, cx| {
                 let mut next = this.members();
@@ -1737,6 +1968,8 @@ impl PistApp {
                 .font_weight(FontWeight::SEMIBOLD)
                 .truncate()
                 .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                 .child(name.clone())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let next = if this.service_filter == n {
@@ -1770,6 +2003,8 @@ impl PistApp {
             })
             .truncate()
             .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
             .child(pick_label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if pick_target == LIVE {
@@ -1947,6 +2182,8 @@ impl PistApp {
                             .px(px(8.))
                             .rounded(px(5.))
                             .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                             .text_color(if open { p.accent } else { p.muted })
                             .bg(if open { p.accent_soft } else { p.bg })
                             .hover(|d| d.text_color(p.accent))
@@ -1999,9 +2236,25 @@ impl PistApp {
                         });
                     },
                 );
+                let seq = l.seq;
+                let selected = self
+                    .sel
+                    .is_some_and(|(a, b)| seq >= a.min(b) && seq <= a.max(b));
                 div()
                     .id(("log", ix))
                     .min_h(h)
+                    .when(selected, |d| d.bg(p.selection))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                            window.focus(&this.log_focus, cx);
+                            this.sel = match (ev.modifiers.shift, this.sel) {
+                                (true, Some((a, _))) => Some((a, seq)),
+                                _ => Some((seq, seq)),
+                            };
+                            cx.notify();
+                        }),
+                    )
                     .when(nested, |d| {
                         d.ml(px(2.)).pl(px(7.)).border_l_2().border_color(p.line)
                     })

@@ -854,6 +854,9 @@ impl Render for TextArea {
         let p = Palette::of(window);
         let focused = self.focus_handle.is_focused(window);
         div()
+            .id("text-area")
+            .role(gpui::Role::MultilineTextInput)
+            .aria_label("Metin alanı")
             .key_context("TextArea")
             .track_focus(&self.focus_handle(cx).tab_stop(true))
             .cursor(CursorStyle::IBeam)

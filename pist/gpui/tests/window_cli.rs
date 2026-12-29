@@ -1,0 +1,126 @@
+//! Pencere (GPUI) açıkken CLI ve MCP, Tauri sürümüyle aynı çekirdekten çalışmalı. Gerçek bir pencere
+//! açtığı için etkileşimli masaüstü gerekir: `cargo test --test window_cli -- --ignored`.
+#![cfg(windows)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Window {
+    child: Child,
+    home: PathBuf,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn pist(home: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_pist"))
+        .env("PIST_HOME", home)
+        .env("LIVE_VERSIONS_FILE", home.join("live.toml"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn text(o: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+fn synthetic_home(tag: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("pist-gpui-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("work/repos/shop")).unwrap();
+    let ws = root.join("work").to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        root.join("pist.toml"),
+        format!(
+            "workspace = '{ws}'\n[update]\nauto = false\n[services.shop]\nport = 18999\n\
+             run = \"powershell -NoProfile -Command while($true){{Write-Output tick;Start-Sleep 1}}\"\n"
+        ),
+    )
+    .unwrap();
+    root
+}
+
+#[test]
+fn version_matches_the_default_build() {
+    let out = pist(&std::env::temp_dir(), &["--version"]);
+    assert_eq!(
+        text(&out).trim(),
+        format!("pist {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn binary_declares_its_interface() {
+    let bytes = std::fs::read(env!("CARGO_BIN_EXE_pist")).unwrap();
+    let needle = b"PIST_UI_BACKEND=gpui";
+    assert!(bytes.windows(needle.len()).any(|w| w == needle));
+}
+
+#[test]
+#[ignore = "needs an interactive desktop session"]
+fn cli_and_mcp_work_while_the_window_is_open() {
+    let home = synthetic_home("win");
+    let child = Command::new(env!("CARGO_BIN_EXE_pist"))
+        .env("PIST_HOME", &home)
+        .env("LIVE_VERSIONS_FILE", home.join("live.toml"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _window = Window {
+        child,
+        home: home.clone(),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !home.join("control.json").exists() {
+        assert!(Instant::now() < deadline, "control.json never appeared");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let started = pist(&home, &["start", "canli", "shop"]);
+    assert!(started.status.success(), "{}", text(&started));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = text(&pist(&home, &["status"]));
+        if status.contains("shop") && !status.contains("stopped") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "service never started: {status}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    use std::io::Write;
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_pist"))
+        .env("PIST_HOME", &home)
+        .env("LIVE_VERSIONS_FILE", home.join("live.toml"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    writeln!(
+        mcp.stdin.as_mut().unwrap(),
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"t","version":"0"}}}}}}"#
+    )
+    .unwrap();
+    drop(mcp.stdin.take());
+    let out = mcp.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\"result\""));
+
+    let stopped = pist(&home, &["stop", "shop"]);
+    assert!(stopped.status.success(), "{}", text(&stopped));
+}

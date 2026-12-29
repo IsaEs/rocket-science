@@ -752,6 +752,9 @@ impl Render for TextInput {
         let palette = Palette::of(window);
         let focused = self.focus_handle.is_focused(window);
         div()
+            .id(self.aria.clone())
+            .role(gpui::Role::TextInput)
+            .aria_label(self.aria.clone())
             .flex()
             .key_context("TextInput")
             .track_focus(&self.focus_handle(cx).tab_stop(true))

@@ -66,3 +66,11 @@ impl Palette {
         }
     }
 }
+
+/// Klavye odak halkası (iki temada da okunur mavi).
+pub const FOCUS_RING: gpui::Hsla = gpui::Hsla {
+    h: 0.6,
+    s: 0.8,
+    l: 0.55,
+    a: 1.0,
+};

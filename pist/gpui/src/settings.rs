@@ -821,6 +821,8 @@ impl PistApp {
                 .px(px(10.))
                 .text_color(p.bad)
                 .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                 .child("Kaldır")
                 .on_click(cx.listener(move |this, _, _, cx| this.remove_entry(kind, &n1, cx)));
             let mut details = div()
@@ -839,6 +841,8 @@ impl PistApp {
                         .py(px(5.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                         .child(
                             div()
                                 .text_color(p.muted)
@@ -1052,6 +1056,8 @@ impl PistApp {
                             .id(SharedString::from(format!("vmrm:{i}")))
                             .text_color(p.bad)
                             .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                             .child("Kaldır")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(m) = this.settings.vm.as_mut() {
@@ -1185,6 +1191,8 @@ impl PistApp {
                 .bg(p.panel)
                 .truncate()
                 .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings.select_open =
@@ -1221,6 +1229,8 @@ impl PistApp {
                             .px(px(11.))
                             .py(px(3.))
                             .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                             .when(cur, |d| d.bg(p.accent_soft).text_color(p.accent))
                             .hover(|d| d.bg(p.accent_soft))
                             .child(l)

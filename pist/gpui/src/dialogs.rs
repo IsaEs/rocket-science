@@ -45,6 +45,12 @@ fn toggled(list: &[String], name: &str, on: bool) -> Vec<String> {
 fn checkbox(p: &Palette, id: impl Into<SharedString>, on: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id.into())
+        .role(gpui::Role::CheckBox)
+        .aria_toggled(if on {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
         .w(px(18.))
         .h(px(18.))
         .flex_none()
@@ -58,6 +64,8 @@ fn checkbox(p: &Palette, id: impl Into<SharedString>, on: bool) -> gpui::Statefu
         .items_center()
         .justify_center()
         .cursor_pointer()
+        .tab_index(0)
+        .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
         .child(if on { "✓" } else { "" })
 }
 
@@ -137,7 +145,7 @@ impl PistApp {
         }
     }
 
-    fn close_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_dialog(&mut self, cx: &mut Context<Self>) {
         if self.dialog == Dialog::Settings && !self.close_settings(cx) {
             return;
         }
@@ -213,7 +221,11 @@ impl PistApp {
                 .rounded(px(8.))
                 .bg(p.panel)
                 .truncate()
-                .when(!disabled, |d| d.cursor_pointer())
+                .when(!disabled, |d| {
+                    d.cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
+                })
                 .when(disabled, |d| d.opacity(0.5))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -262,6 +274,10 @@ impl PistApp {
                                 .px(px(11.))
                                 .py(px(3.))
                                 .cursor_pointer()
+                                .tab_index(0)
+                                .focus_visible(|s| {
+                                    s.border_1().border_color(crate::theme::FOCUS_RING)
+                                })
                                 .when(current, |d| d.bg(p.accent_soft).text_color(p.accent))
                                 .hover(|d| d.bg(p.accent_soft))
                                 .child(if v.is_empty() {
@@ -393,6 +409,8 @@ impl PistApp {
                             .px(px(8.))
                             .text_color(p.bad)
                             .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                             .child(if armed { "Emin misin?" } else { "×" })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let armed = this.armed_group.as_ref().is_some_and(|(x, t)| {
