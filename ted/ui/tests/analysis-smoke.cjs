@@ -171,6 +171,24 @@ const path=require("node:path"),fs=require("node:fs");
   await panel.getByRole("button",{name:/^(Aynı oturumda development’a geç|Yeni development oturumu onayla)$/}).click();
   await panel.getByRole("heading",{name:same?"Aynı analiz oturumunda development":"Claude development oturumu"}).waitFor();
   await panel.getByText("Onaylı analiz · r2",{exact:true}).waitFor();
+  // After approval, both alternatives are visible. This version is a
+  // read-only target preview, never an implicit override of native approval.
+  const targetPreview=panel.getByLabel("Development hedefi önizlemesi");
+  const currentMode=same?"same_session":"new_session";
+  const alternateMode=same?"new_session":"same_session";
+  const workBeforePreview=JSON.stringify(work);
+  const approvalCountBeforePreview=nativeApprovals;
+  assert.equal(await targetPreview.inputValue(),currentMode);
+  await targetPreview.selectOption(alternateMode);
+  await panel.getByText("Alternatif önizleme · onaylı hedef değişmedi",{exact:true}).waitFor();
+  assert.ok(await panel.getByText(/Hedef değişikliği şu an bloke/).isVisible());
+  if(!same)assert.ok(await panel.locator(".analysis-target-preview").getByText(new RegExp(analysisUuid)).isVisible());
+  else assert.ok(await panel.getByText(/Ayrı development kaydı henüz yok/).isVisible());
+  assert.equal(JSON.stringify(work),workBeforePreview);
+  assert.equal(nativeApprovals,approvalCountBeforePreview);
+  assert.equal(await panel.getByRole("button",{name:same?"Aynı oturumda development’a devam et":"Development terminalini aç",exact:true}).count(),0,"alternate preview cannot execute old target controls");
+  await targetPreview.selectOption(currentMode);
+  await panel.getByText("Mevcut onaylı hedef",{exact:true}).waitFor();
   await panel.getByRole("button",{name:same?"Aynı oturumda development’a devam et":"Onaylı özeti göster",exact:true}).click();
   await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).waitFor();
   assert.match(await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).inputValue(),/Revised business rule/);
