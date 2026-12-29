@@ -6224,7 +6224,23 @@ async function drawIssueDeploy(box, getDev, retry) {
     }
 }
 const deployOpen = new Set();
+const deployDetailsOpen = new Set();
 let deployOnlyAction = false;
+const DEPLOY_COMPACT_PREF = "ted.deploy.compact";
+let deployCompact = false;
+try {
+    deployCompact = localStorage.getItem(DEPLOY_COMPACT_PREF) === "1";
+}
+catch { /* optional display preference */ }
+// This opens TED's existing read-only Jira issue view; that view supplies the
+// validated external Jira URL. Never invent a browse URL from a Git ref.
+function deployIssueLink(key) {
+    if (!/^[A-Z][A-Z0-9]*-\d+$/.test(key))
+        return h("span", { textContent: key });
+    const link = h("button", { type: "button", class: "linkish deploy-issue-link", textContent: key, title: key + " Jira işini aç" });
+    link.addEventListener("click", () => openWorkspaceIssue(key));
+    return link;
+}
 async function renderDeploy() {
     if (activeScreen !== 'deploy')
         return;
@@ -6234,7 +6250,8 @@ async function renderDeploy() {
     const refresh = h("button", { type: "button", textContent: "Şimdi kontrol et" });
     const auto = h("input", { type: "checkbox" });
     const only = h("input", { type: "checkbox", checked: deployOnlyAction });
-    target.replaceChildren(h("div", { class: "bar" }, h("label", { class: "toggle" }, auto, " Otomatik deploy"), h("label", { class: "toggle" }, only, " Yalnız aksiyon gerekenler"), h("span", { class: "grow" }), info, refresh), body);
+    const compactCards = h("input", { type: "checkbox", checked: deployCompact });
+    target.replaceChildren(h("div", { class: "bar" }, h("label", { class: "toggle" }, auto, " Otomatik deploy"), h("label", { class: "toggle" }, only, " Yalnız aksiyon gerekenler"), h("label", { class: "toggle" }, compactCards, " Küçük kartlar"), h("span", { class: "grow" }), info, refresh), body);
     let data = null;
     let checkingId = null;
     let fullBusy = false;
@@ -6260,7 +6277,7 @@ async function renderDeploy() {
                 .filter((i) => i.env === env.name && (!deployOnlyAction || i.phase !== "up_to_date"))
                 .sort((a, b) => PHASES[a.phase][2] - PHASES[b.phase][2] || b.pending_count - a.pending_count || a.service.localeCompare(b.service));
             out.push(h("div", { class: "grp", textContent: `${env.label} · ${items.length}${env.auto ? "" : " · otomatik deploy kapalı"}` }));
-            out.push(h("div", { class: "list" }, ...(items.length ? items.map(card) : [h("p", { class: "muted pad", textContent: "Görev yok." })])));
+            out.push(h("div", { class: deployCompact && items.length ? "deploy-compact-grid" : "list" }, ...(items.length ? items.map(card) : [h("p", { class: "muted pad", textContent: "Görev yok." })])));
         }
         body.replaceChildren(...out);
     };
@@ -6269,7 +6286,11 @@ async function renderDeploy() {
         const [label, kind] = deployDisplayPhase(i);
         const open = deployOpen.has(id);
         const lines = [];
-        lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}${i.checked_at ? ` · görev kontrolü ${secAgo(i.checked_at)} önce` : ""}`));
+        const epicKey = /^(?:refs\/heads\/)?epic\/([A-Z][A-Z0-9]*-\d+)(?:[_-][^/]+)?$/.exec(i.branch ?? "")?.[1];
+        // The backend's task key remains authoritative for task check/deploy.
+        // If a custom branch mapping differs, label the branch's Jira task separately.
+        const otherEpic = epicKey && epicKey !== i.key ? epicKey : null;
+        lines.push(h("div", { class: "sub deploy-identity" }, deployCompact ? null : deployIssueLink(i.key), `${deployCompact ? "" : " · "}${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}`, !deployCompact && otherEpic ? h("span", {}, " · Epic işi: ", deployIssueLink(otherEpic)) : null, i.checked_at ? ` · görev kontrolü ${secAgo(i.checked_at)} önce` : ""));
         if (i.head)
             lines.push(h("div", { class: "sub" }, `${i.verification_required ? "Doğrulanan commit" : "deploy"}: ${short(i.deployed)} → branch: ${short(i.head)}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`));
         if (i.deploy_tag)
@@ -6334,6 +6355,21 @@ async function renderDeploy() {
             b.addEventListener("click", () => void deployNow(i));
             actions.push(b);
         }
+        if (deployCompact) {
+            // Keep the summary short. All evidence and deploy controls remain in the
+            // expanded card, so compact mode never encourages hidden-warning actions.
+            const details = h("details", { class: "deploy-compact-details", open: deployDetailsOpen.has(id) }, h("summary", { textContent: "Ayrıntılar" }), h("div", { class: "deploy-detail-body" }, ...lines, h("div", { class: "actions" }, ...actions.slice(1))));
+            details.addEventListener("toggle", () => {
+                if (!details.isConnected)
+                    return;
+                if (details.open)
+                    deployDetailsOpen.add(id);
+                else
+                    deployDetailsOpen.delete(id);
+            });
+            return h("div", { class: "row deploy deploy-compact-card" }, h("div", { class: "deploy-card-head" }, h("span", { class: "key", textContent: i.service }), pill(label, kind)), h("div", { class: "sub deploy-identity" }, deployIssueLink(i.key), otherEpic ? h("span", {}, " · Epic işi: ", deployIssueLink(otherEpic)) : null, ` · ${i.status}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`), i.error || i.verification_error || i.attempt || (i.last && !i.last.ok && i.phase !== "up_to_date") ?
+                h("div", { class: "sub warn", textContent: "Ayrıntılarda doğrulama veya deploy uyarısı var." }) : null, h("div", { class: "actions" }, check), details);
+        }
         return h("div", { class: "row deploy" }, h("span", { class: "key", textContent: i.service }), pill(label, kind), h("span", { class: "actions" }, ...actions), ...lines);
     };
     const deployNow = async (i) => {
@@ -6378,6 +6414,14 @@ async function renderDeploy() {
     });
     only.addEventListener("change", () => {
         deployOnlyAction = only.checked;
+        draw();
+    });
+    compactCards.addEventListener("change", () => {
+        deployCompact = compactCards.checked;
+        try {
+            localStorage.setItem(DEPLOY_COMPACT_PREF, deployCompact ? "1" : "0");
+        }
+        catch { /* optional display preference */ }
         draw();
     });
     refresh.addEventListener("click", async () => {
