@@ -455,8 +455,20 @@ fn run_gui(
             crate::desktop_terminal::terminal_resize,
             crate::desktop_terminal::terminal_close,
             crate::desktop_terminal::terminal_dock,
+            crate::desktop_terminal::analysis_approve_native,
         ])
         .build(tauri::generate_context!())?;
+    crate::desktop_terminal::set_dashboard_port(port);
+    app.add_capability(
+        serde_json::json!({
+            "identifier": "dashboard",
+            "description": "Native human analysis approval from this exact dashboard.",
+            "webviews": [crate::desktop_terminal::MAIN],
+            "remote": {"urls": [format!("http://127.0.0.1:{port}/")]},
+            "permissions": crate::desktop_terminal::DASHBOARD_PERMISSIONS,
+        })
+        .to_string(),
+    )?;
     let terminal_app = app.handle().clone();
     let (external_tx, external_rx) = mpsc::sync_channel::<Url>(16);
     let external_stop = Arc::new(AtomicBool::new(false));
@@ -575,6 +587,7 @@ fn run_gui(
     let theme_app = window.app_handle().clone();
     let dashboard = WebviewBuilder::new(crate::desktop_terminal::MAIN, WebviewUrl::External(url))
         .initialization_script(DESKTOP_NAVIGATION)
+        .on_page_load(|_, _| ted::approval_proof::cancel_all())
         .on_navigation(move |url| {
             if let Some(theme) = crate::desktop_status::theme_url(url, port) {
                 // Applied from a short-lived thread on the main loop, never
@@ -712,6 +725,7 @@ fn run_gui(
     let secondary_host = terminal_host.clone();
     secondary.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
+            ted::approval_proof::cancel_all();
             api.prevent_close();
             if let Err(e) =
                 crate::desktop_terminal::request_transition(&secondary_app, &secondary_host, false)

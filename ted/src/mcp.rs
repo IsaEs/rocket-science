@@ -346,7 +346,7 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "analysis_approve",
-        "Only after the user reviews the exact current analysis and explicitly approves development: save approval and prepare manual development instructions. mode same_session reuses the exact analysis record (explicit selection, same provider only). Read analysis_get.same_session_candidate, show the exact binding to the user, and supply expected_same_session equal to that fingerprint; fingerprint is not authorization. new_session reserves a distinct UUID in the original cwd, required for different providers. Omitting mode retains the existing choice or defaults to separate development UUID for API compatibility. If unresolved questions remain, user must explicitly accept them with their reason. Never launch or transition Jira.",
+        "Always fails closed: analysis approval requires the person in the TED native desktop confirmation. A confirmed flag or same-session fingerprint is not authorization. Use analysis_get to read the current draft and instructions; agent cannot approve.",
         json!({"key":strg(),"expected_revision":{"type":"integer","minimum":0},"confirmed":flag(),"accept_questions":flag(),"question_reason":strg(),"provider":{"type":"string","enum":["claude","copilot"]},"mode":{"type":"string","enum":["same_session","new_session"]},"expected_same_session":strg()}),
         &["key", "expected_revision", "confirmed"],
         false,
@@ -988,9 +988,31 @@ mod tests {
         )
         .await;
         assert_eq!(denied["isError"], true);
-        let accepted=invoke("ted_workspace_analysis_approve",json!({"key":key,"expected_revision":1,"confirmed":true,"accept_questions":true,"question_reason":"fixture accepted"})).await;
-        assert_eq!(accepted["isError"], false);
-        let dev_id = data(&accepted)["id"].clone();
+        let before = std::fs::read(dir.join("work").join(key).join("work.json")).unwrap();
+        let denied=invoke("ted_workspace_analysis_approve",json!({"key":key,"expected_revision":1,"confirmed":true,"accept_questions":true,"question_reason":"fixture accepted"})).await;
+        assert_eq!(denied["isError"], true);
+        assert_eq!(
+            std::fs::read(dir.join("work").join(key).join("work.json")).unwrap(),
+            before
+        );
+        // Exercise subsequent MCP reads using the real native proof path in a
+        // unit fixture; no proof is obtainable through an MCP command.
+        let store = crate::work::Store::new(dir);
+        let w = store.load(key).unwrap();
+        let review = crate::analysis_work::NativeApproval {
+            expected_revision: 1,
+            expected_draft_digest: crate::analysis_work::draft_digest(w.analysis.as_ref().unwrap()),
+            expected_package_digest: w.package_binding_digest(),
+            expected_same_session: None,
+            provider: crate::workspace::CliProvider::Claude,
+            mode: crate::analysis_work::DevelopmentMode::NewSession,
+            accept_questions: true,
+            question_reason: "fixture accepted".into(),
+        };
+        let (binding, _) = store.native_approval_prepare(key, &review).unwrap();
+        let proof = crate::approval_proof::mint(binding).unwrap();
+        let (_, dev_id) = store.native_approval_apply(key, &review, &proof).unwrap();
+        let dev_id = json!(dev_id);
         assert_ne!(start_id, dev_id);
         let spec = invoke("ted_workspace_resume_info", json!({"key":key,"id":dev_id})).await;
         assert_eq!(data(&spec)["args"][0], "--session-id");

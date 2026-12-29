@@ -4,6 +4,7 @@ mod agent_resource;
 pub mod agent_run;
 pub mod analysis_work;
 pub mod analyzer;
+pub mod approval_proof;
 pub mod approvals;
 pub mod background_process;
 pub mod claude_mcp_setup;

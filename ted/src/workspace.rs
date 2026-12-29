@@ -722,27 +722,10 @@ pub async fn execute(
             expected_revision,
             draft
         )?)),
-        AnalysisApprove {
-            key,
-            expected_revision,
-            confirmed,
-            accept_questions,
-            question_reason,
-            provider,
-            mode,
-            expected_same_session,
-        } => {
-            let (work, id) = store.analysis_approve_mode(
-                &key,
-                expected_revision,
-                confirmed,
-                accept_questions,
-                &question_reason,
-                provider,
-                mode,
-                expected_same_session.as_deref(),
-            )?;
-            Ok(json!({"id":id,"work":work}))
+        AnalysisApprove { .. } => {
+            bail!(
+                "Analiz onayı yalnız TED masaüstündeki yerel insan onayıyla verilir; CLI ve MCP onaylayamaz"
+            )
         }
         AnalysisRetry {
             key,

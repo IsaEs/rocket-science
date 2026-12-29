@@ -17,6 +17,7 @@ fn main() {
             "terminal_resize",
             "terminal_close",
             "terminal_dock",
+            "analysis_approve_native",
         ]),
     ))
     .expect("TED desktop build metadata");

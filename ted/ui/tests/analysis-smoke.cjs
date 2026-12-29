@@ -22,6 +22,23 @@ const path=require("node:path"),fs=require("node:fs");
   const candidate=()=>sessions.length===1&&!invalidTarget?{binding:{record_id:"s1",provider:"copilot",external_id:analysisUuid,cwd,canonical_cwd:cwd},fingerprint:"a".repeat(64)}:null;
   const shell=path.join(__dirname,".."), requests=[], errors=[];
   let failRefreshAfterSave=false, failNextWorkRead=false;
+  const draftDigest=()=>require("node:crypto").createHash("sha256").update(JSON.stringify(work.analysis?.draft??{})).digest("hex");
+  const bindingDigest="b".repeat(64);
+  await page.exposeFunction("fixtureNativeApproval",async (req)=>{
+
+     assert.equal(req.expected_revision,work.analysis.revision);assert.equal(req.expected_draft_digest,draftDigest());assert.equal(req.expected_package_digest,bindingDigest);
+     if(work.analysis.draft.open_questions){assert.equal(req.accept_questions,true);assert.ok(req.question_reason.trim());}
+     assert.equal(req.mode,same?"same_session":"new_session");
+     assert.equal(req.provider,same?"copilot":"claude");
+     assert.equal(req.expected_same_session,same?candidate().fingerprint:null);
+     work.analysis[same?"same_session_approval":"approval"]={revision:work.analysis.revision,reviewed_at:"2026-12-23T05:15:00Z",draft:{...work.analysis.draft},accepted_questions:!!work.analysis.draft.open_questions,question_reason:req.question_reason,...(same?{same_session:{record_id:"s1",provider:"copilot",external_id:analysisUuid,cwd,canonical_cwd:cwd}}:{})};
+     if(!same&&sessions.length===1)sessions.push({...base,id:"s2",external_id:developmentUuid,analysis_session:{stage:"development",launched:false,source_record_id:"s1"}});
+     return;
+  });
+  await page.addInitScript(()=>{window.__TAURI__={core:{invoke:async (command,args)=>{
+     if(command!=="analysis_approve_native")throw new Error("Unexpected native call");
+     await window.fixtureNativeApproval(args.review);
+  }}}});
   page.on("pageerror",e=>errors.push(e.message));
   await page.route("**/*",async r=>{
    const url=new URL(r.request().url());if(url.hostname!=="ted.test")return r.abort();
@@ -34,7 +51,7 @@ const path=require("node:path"),fs=require("node:fs");
    if(url.pathname==="/api/issues/DEMO-1/dev")return send({prs:[],warnings:[]});
    if(url.pathname==="/api/work/DEMO-1"){
     if(failNextWorkRead){failNextWorkRead=false;return send({error:"Synthetic reload failure"},502);}
-    return send({work,development_ready:ready(),development_error:invalidTarget?"Hedef değişti":null,same_session_candidate:candidate(),package_bindings_need_review:bindingPending,plan:"Old plan",events:[{at:"2026-12-22T10:00:00Z",kind:"note",text:"Prior local note remains"}]});
+    return send({work,draft_digest:draftDigest(),package_binding_digest:bindingDigest,development_ready:ready(),development_error:invalidTarget?"Hedef değişti":null,same_session_candidate:candidate(),package_bindings_need_review:bindingPending,plan:"Old plan",events:[{at:"2026-12-22T10:00:00Z",kind:"note",text:"Prior local note remains"}]});
    }
    if(url.pathname!=="/api/workspace")return send({},404);
    const req=r.request().postDataJSON();requests.push(req);
@@ -45,7 +62,7 @@ const path=require("node:path"),fs=require("node:fs");
      work.analysis={revision:0,draft:{...blank},updated_at:null,approval:null};
      sessions.push({...base,agent:"Copilot",id:"s1",external_id:analysisUuid,analysis_session:{stage:"analysis",launched:false}});
      return send({id:"s1",work});
-    case "analysis_get":return send({analysis:work.analysis,ready:ready(),development_error:invalidTarget?"Hedef değişti":null,same_session_candidate:candidate(),
+    case "analysis_get":return send({analysis:work.analysis,draft_digest:draftDigest(),package_binding_digest:bindingDigest,ready:ready(),development_error:invalidTarget?"Hedef değişti":null,same_session_candidate:candidate(),
       analysis_prompt:"Claude ile iş kurallarını çıkar, TED MCP analysis_save ile kaydet. Kod değiştirme.",
       development_prompt:ready()?`Onaylı r${work.analysis.revision}: ${work.analysis.draft.requirements}; ${recorded().question_reason}`:null});
     case "analysis_save":
@@ -53,15 +70,7 @@ const path=require("node:path"),fs=require("node:fs");
      work.analysis={...work.analysis,revision:work.analysis.revision+1,draft:req.draft,updated_at:"2026-12-23T05:10:00Z"};
      if(failRefreshAfterSave){failRefreshAfterSave=false;failNextWorkRead=true;}
      return send(work);
-    case "analysis_approve":
-     assert.equal(req.expected_revision,work.analysis.revision);assert.equal(req.confirmed,true);
-     if(work.analysis.draft.open_questions){assert.equal(req.accept_questions,true);assert.ok(req.question_reason.trim());}
-     assert.equal(req.mode,same?"same_session":"new_session");
-     assert.equal(req.provider,same?"copilot":"claude");
-     assert.equal(req.expected_same_session,same?candidate().fingerprint:undefined);
-     work.analysis[same?"same_session_approval":"approval"]={revision:work.analysis.revision,reviewed_at:"2026-12-23T05:15:00Z",draft:{...work.analysis.draft},accepted_questions:!!work.analysis.draft.open_questions,question_reason:req.question_reason,...(same?{same_session:{record_id:"s1",provider:"copilot",external_id:analysisUuid,cwd,canonical_cwd:cwd}}:{})};
-     if(!same&&sessions.length===1)sessions.push({...base,id:"s2",external_id:developmentUuid,analysis_session:{stage:"development",launched:false,source_record_id:"s1"}});
-     return send({id:same?"s1":"s2",work});
+    case "analysis_approve":throw new Error("HTTP approval must not be used");
     case "resume_info":{
       const s=sessions.find(s=>s.id===req.id);
       if(s.analysis_session.stage==="development")assert.ok(ready());

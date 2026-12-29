@@ -2894,7 +2894,7 @@ impl Store {
             )
         };
         Ok(
-            json!({"package_binding_digest": work.package_binding_digest(), "package_bindings_need_review":work.package_bindings_need_review(),"planning_only_packages":work.planning_only_package_ids(),"development_ready":development_ready, "development_error":development_error, "same_session_candidate":same_session_candidate, "work": work, "plan":self.plan(key)?, "events":self.timeline(key)?}),
+            json!({"draft_digest": work.analysis.as_ref().map(crate::analysis_work::draft_digest),"package_binding_digest": work.package_binding_digest(), "package_bindings_need_review":work.package_bindings_need_review(),"planning_only_packages":work.planning_only_package_ids(),"development_ready":development_ready, "development_error":development_error, "same_session_candidate":same_session_candidate, "work": work, "plan":self.plan(key)?, "events":self.timeline(key)?}),
         )
     }
 

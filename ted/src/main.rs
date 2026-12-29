@@ -1,8 +1,10 @@
+mod analysis_cli;
 mod desktop;
 mod desktop_status;
 mod desktop_terminal;
 mod manual;
 mod project_cli;
+mod workspace_cli;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -221,6 +223,19 @@ enum Command {
         key: String,
         #[command(subcommand)]
         command: project_cli::ProjectCommand,
+    },
+    /// Typed workspace reads and local session preparation (no native launch).
+    Workspace {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// Reviewed UTF-8 JSON request (max 64 KiB), or '-' for stdin.
+        #[arg(long)]
+        request: PathBuf,
+        /// Allow local session preparation; not a human approval.
+        #[arg(long)]
+        yes: bool,
     },
     /// Per-story plan, work packages and agent session log.
     Work {
@@ -1264,6 +1279,11 @@ enum AgentCommand {
 
 #[derive(Subcommand)]
 enum WorkCommand {
+    /// Structured local analysis (approval only in the desktop).
+    Analysis {
+        #[command(subcommand)]
+        command: analysis_cli::AnalysisCommand,
+    },
     /// Stories that have work records.
     List,
     /// Plan, packages and agent sessions of one story (JSON).
@@ -2848,6 +2868,16 @@ async fn run(command: Command) -> Result<()> {
                 print!("{}", launcher.read_log(&run, 0)?.0);
             }
         }
+        Command::Workspace {
+            config,
+            cwd,
+            request,
+            yes,
+        } => {
+            let req = workspace_cli::request(&request, yes)?;
+            let (settings, state_dir) = load_config(&config)?;
+            emit(&ted::workspace::execute(req, &settings, &cwd, &state_dir).await?)?;
+        }
         Command::Work {
             config,
             cwd,
@@ -2860,6 +2890,10 @@ async fn run(command: Command) -> Result<()> {
                 Ok(())
             };
             match command {
+                WorkCommand::Analysis { command } => emit(
+                    &ted::workspace::execute(command.into_request()?, &settings, &cwd, &state_dir)
+                        .await?,
+                )?,
                 WorkCommand::List => println!("{}", serde_json::to_string_pretty(&store.keys()?)?),
                 WorkCommand::Show { key } => {
                     let work = store.load(&key)?;
