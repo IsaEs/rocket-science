@@ -5979,7 +5979,7 @@ type UpdateHostStatus = { state: "none" | "compatible" | "incompatible" | "unkno
 type UpdateStatus = {
   installed_version: string; installed_tag: string | null; latest: string | null;
   running_version?: string; running_tag?: string | null;
-  manifest_sha256?: string | null; source_id?: string | null;
+  manifest_sha256?: string | null; source_id?: string | null; target_digest?: string | null; target_paths?: [string,string][];
   state: "unknown" | "up_to_date" | "available" | "deferred" | "installed_restart_needed" | "partial" | "failed";
   detail: string | null; notes_url: string | null; checked_at: string | null;
   tools: UpdateToolStatus[]; terminal_host: UpdateHostStatus | null;
@@ -6005,13 +6005,14 @@ function updatesPanel(): HTMLElement {
   const install = h("button", { type: "button", class: "primary", textContent: "İndir ve kur", hidden: true });
   let armed: number | undefined;
   // The release the person was shown; installing names exactly this tag.
-  let shownRelease: {tag:string;manifest_sha256:string;source_id:string} | null = null;
+  let shownRelease: {tag:string;manifest_sha256:string;source_id:string;target_digest:string} | null = null;
   const disarm = () => {
     window.clearTimeout(armed);
     armed = undefined;
     install.textContent = "İndir ve kur";
   };
   const draw = (status: UpdateStatus) => {
+    disarm();
     const [label, tone] = UPDATE_STATE[status.state] ?? UPDATE_STATE.unknown;
     const host = status.terminal_host;
     const hostText = !host || host.state === "none"
@@ -6031,8 +6032,8 @@ function updatesPanel(): HTMLElement {
       ? h("a", { href: status.notes_url, target: "_blank", rel: "noopener noreferrer", textContent: "Sürüm notları" })
       : null;
     const digest = (s:string|null|undefined): s is string => typeof s === "string" && /^[a-f0-9]{64}$/.test(s);
-    shownRelease = status.state === "available" && status.latest && digest(status.manifest_sha256) && digest(status.source_id)
-      ? {tag:status.latest,manifest_sha256:status.manifest_sha256,source_id:status.source_id} : null;
+    shownRelease = status.state === "available" && status.latest && digest(status.manifest_sha256) && digest(status.source_id) && digest(status.target_digest)
+      ? {tag:status.latest,manifest_sha256:status.manifest_sha256,source_id:status.source_id,target_digest:status.target_digest} : null;
     // Conservative first migration: an open native desktop cannot prove
     // that legacy terminals survive. The backend also enforces the lock.
     install.hidden = shownRelease === null || isDesktop;
@@ -6053,6 +6054,9 @@ function updatesPanel(): HTMLElement {
         ...compact([notes]),
       ),
       status.manifest_sha256 ? h("p", { class: "muted small", textContent: "SHA256SUMS: " + status.manifest_sha256 }) : null,
+      status.target_digest ? h("p", { class: "muted small", textContent: "Paket hedef özeti: " + status.target_digest }) : null,
+      status.target_paths?.length ? h("ul", { class: "small" }, ...status.target_paths.map(([tool,path]) =>
+        h("li", {textContent: `${TOOL_NAMES[tool] ?? tool}: ${path}`}))) : null,
       status.checked_at ? h("p", { class: "muted small", textContent: "Son kontrol: " + new Date(status.checked_at).toLocaleString("tr-TR") }) : null,
       status.detail ? h("p", { class: "small", textContent: status.detail }) : null,
       status.tools.length
@@ -6076,6 +6080,9 @@ function updatesPanel(): HTMLElement {
         ? { method, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) }
         : undefined));
     } catch (error) {
+      disarm();
+      shownRelease = null;
+      install.hidden = true;
       showError(body, error);
     } finally {
       check.disabled = false;

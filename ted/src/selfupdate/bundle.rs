@@ -687,7 +687,7 @@ fn rollback_target(
     Ok(())
 }
 
-fn build_targets(entries: &[(&'static str, PathBuf)], manifest: &Manifest) -> Result<Vec<Target>> {
+fn pin_targets(entries: &[(&'static str, PathBuf)], manifest: &Manifest) -> Result<Vec<Target>> {
     if entries.is_empty() || entries.len() > 3 || !entries.iter().any(|(tool, _)| *tool == "ted") {
         return Err("Paket hedef listesi geçersiz".into());
     }
@@ -704,6 +704,43 @@ fn build_targets(entries: &[(&'static str, PathBuf)], manifest: &Manifest) -> Re
         }
         targets.push(target);
     }
+    Ok(targets)
+}
+
+// The reviewed target set includes exact canonical identity and old bytes.
+// No target paths/identities can be substituted by a fresh manifest check.
+fn digest_targets(targets: &[Target]) -> Result<String> {
+    let mut ordered: Vec<_> = targets.iter().collect();
+    ordered.sort_by_key(|t| t.tool);
+    let entries = ordered
+        .iter()
+        .map(|t| -> Result<_> {
+            Ok(serde_json::json!({
+                "tool": t.tool,
+                "canonical_path": t.path().to_str().ok_or("Paket yolu geçersiz")?,
+                "configured_path": t.configured.to_str().ok_or("Paket yolu geçersiz")?,
+                "parent_id": t.parent_id,
+                "file": t.original,
+            }))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let bytes =
+        serde_json::to_vec(&serde_json::json!({"schema":1,"targets":entries})).map_err(err)?;
+    if bytes.len() > MAX_INTENT {
+        return Err("Paket hedef kanıtı sınırı aşıyor".into());
+    }
+    Ok(sha256_hex(&bytes))
+}
+
+pub(crate) fn target_digest(
+    entries: &[(&'static str, PathBuf)],
+    manifest: &Manifest,
+) -> Result<String> {
+    digest_targets(&pin_targets(entries, manifest)?)
+}
+
+fn build_targets(entries: &[(&'static str, PathBuf)], manifest: &Manifest) -> Result<Vec<Target>> {
+    let mut targets = pin_targets(entries, manifest)?;
     // Independent standalone updaters take one of these same locks. A
     // cooperating bundle holds all in canonical deterministic order.
     let mut order: Vec<_> = (0..targets.len()).collect();
@@ -796,6 +833,7 @@ impl Intent {
             "source_id": source_id(source),
             "tag": tag,
             "manifest_sha256": manifest.digest,
+            "target_digest": digest_targets(targets)?,
             "targets": entries,
         }))
         .map_err(err)?;
@@ -860,6 +898,7 @@ pub(crate) fn install_gated(
     entries: &[(&'static str, PathBuf)],
     state_dir: &Path,
     gate: &dyn Fn() -> Result<()>,
+    approval: (&str, &dyn Fn() -> Result<()>),
 ) -> std::result::Result<Vec<Installed>, Failure> {
     run(
         source,
@@ -868,6 +907,7 @@ pub(crate) fn install_gated(
         entries,
         state_dir,
         gate,
+        approval,
         &mut |_, _, _| Ok(()),
     )
 }
@@ -882,9 +922,20 @@ pub(super) fn install_with_hook(
     gate: &dyn Fn() -> Result<()>,
     hook: &mut Hook<'_>,
 ) -> std::result::Result<Vec<Installed>, Failure> {
-    run(source, tag, manifest, entries, state_dir, gate, hook)
+    let digest = target_digest(entries, manifest).map_err(Failure::refused)?;
+    run(
+        source,
+        tag,
+        manifest,
+        entries,
+        state_dir,
+        gate,
+        (&digest, &|| Ok(())),
+        hook,
+    )
 }
 
+#[allow(clippy::too_many_arguments)] // single internal operation; gate, approval and hook stay distinct
 fn run(
     source: &Source,
     tag: &str,
@@ -892,6 +943,7 @@ fn run(
     entries: &[(&'static str, PathBuf)],
     state_dir: &Path,
     gate: &dyn Fn() -> Result<()>,
+    approval: (&str, &dyn Fn() -> Result<()>),
     hook: &mut Hook<'_>,
 ) -> std::result::Result<Vec<Installed>, Failure> {
     gate().map_err(Failure::refused)?;
@@ -900,6 +952,12 @@ fn run(
         .verify_context(source, tag)
         .map_err(Failure::refused)?;
     let mut targets = build_targets(entries, manifest).map_err(Failure::refused)?;
+    if digest_targets(&targets).map_err(Failure::refused)? != approval.0 {
+        return Err(Failure::refused(
+            "Onaylanan paket hedef kimliği değişti".into(),
+        ));
+    }
+    (approval.1)().map_err(Failure::refused)?;
     // Establish every original tool version and exact candidate before any
     // rename. Download/verify sequentially, retaining only one bounded asset
     // buffer in memory while all target locks stay held.
@@ -939,6 +997,7 @@ fn run(
         .collect::<Result<Vec<_>>>()
         .map_err(Failure::refused)?;
     gate().map_err(Failure::refused)?;
+    (approval.1)().map_err(Failure::refused)?;
     if targets.iter().all(|t| t.stage.is_none()) {
         return Ok(observed);
     }

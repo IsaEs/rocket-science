@@ -12,6 +12,7 @@ pub struct Report {
     pub latest: String,
     pub manifest_sha256: String,
     pub source_id: String,
+    pub target_digest: Option<String>,
     pub tools: Vec<ToolReport>,
 }
 
@@ -81,6 +82,21 @@ pub fn targets(config: &TedConfig) -> Result<Vec<(&'static str, PathBuf)>> {
 /// target that does not already report that tag. A local (untagged) ted only installs
 /// with `force`.
 pub fn run(config: &TedConfig, state_dir: &Path, check_only: bool, force: bool) -> Result<Report> {
+    run_with_target_digest(config, state_dir, check_only, force, None)
+}
+
+/// CLI can either explicitly approve the target digest it saw, or
+/// deliberately install the current valid stored review. Both use run_tag.
+pub fn run_with_target_digest(
+    config: &TedConfig,
+    state_dir: &Path,
+    check_only: bool,
+    force: bool,
+    target_digest: Option<&str>,
+) -> Result<Report> {
+    if check_only && target_digest.is_some() {
+        return Err(anyhow!("Hedef özeti yalnız kurulum onayında kullanılır"));
+    }
     let expected = if check_only {
         None
     } else {
@@ -88,6 +104,13 @@ pub fn run(config: &TedConfig, state_dir: &Path, check_only: bool, force: bool) 
             anyhow!("Önce ted update --check ile sürüm ve SHA256SUMS manifestini doğrulayın")
         })?)
     };
+    if let Some(digest) = target_digest {
+        if !valid_digest(digest)
+            || expected.as_ref().map(|e| e.target_digest.as_str()) != Some(digest)
+        {
+            return Err(anyhow!("Onaylanan hedef özeti son denetimle eşleşmiyor"));
+        }
+    }
     run_tag(config, state_dir, check_only, force, expected.as_ref())
 }
 
@@ -115,11 +138,16 @@ pub struct ExpectedRelease {
     pub tag: String,
     pub manifest_sha256: String,
     pub source_id: String,
+    #[serde(default)]
+    pub target_digest: String,
 }
 
 impl ExpectedRelease {
     pub fn valid(&self) -> bool {
-        valid_tag(&self.tag) && valid_digest(&self.manifest_sha256) && valid_digest(&self.source_id)
+        valid_tag(&self.tag)
+            && valid_digest(&self.manifest_sha256)
+            && valid_digest(&self.source_id)
+            && valid_digest(&self.target_digest)
     }
 }
 
@@ -186,6 +214,17 @@ pub fn run_tag(
             return Err(anyhow!("Paket hedefleri değişti; önce tekrar kontrol edin"));
         }
     }
+    let observed_target_digest = selfupdate::bundle::target_digest(&target_entries, &manifest);
+    if let Some(exact) = expect {
+        if observed_target_digest.as_ref().ok() != Some(&exact.target_digest) {
+            return Err(anyhow!(
+                "Onaylanan paket hedef kimliği değişti; önce tekrar kontrol edin"
+            ));
+        }
+        if recorded_status(state_dir).expected_release().as_ref() != Some(exact) {
+            return Err(anyhow!("Onaylanan paket hedefi son denetimle eşleşmiyor"));
+        }
+    }
     // Only the unchanged product guard can admit a bundle installation. The
     // bundle owns every existing target lock and verifies every candidate before
     // the first rename; check-only and deferral never enter that path.
@@ -197,6 +236,17 @@ pub fn run_tag(
             &target_entries,
             state_dir,
             &|| guard.check(),
+            (
+                &expect
+                    .expect("install requires reviewed release")
+                    .target_digest,
+                &|| {
+                    if recorded_status(state_dir).expected_release().as_ref() != expect {
+                        return Err("Onaylanan paket hedefi son denetimle eşleşmiyor".into());
+                    }
+                    Ok(())
+                },
+            ),
         )),
         _ => None,
     };
@@ -270,6 +320,7 @@ pub fn run_tag(
         latest,
         manifest_sha256: manifest.digest,
         source_id,
+        target_digest: observed_target_digest.ok(),
         tools,
     };
     record(config, state_dir, &report)?;
@@ -299,6 +350,8 @@ pub struct Status {
     pub manifest_sha256: Option<String>,
     #[serde(default)]
     pub source_id: Option<String>,
+    #[serde(default)]
+    pub target_digest: Option<String>,
     /// `up_to_date`, `available`, `deferred`, `installed_restart_needed`, `partial`,
     /// `failed` or `unknown`.
     pub state: String,
@@ -340,6 +393,7 @@ impl Status {
             tag: self.latest.clone()?,
             manifest_sha256: self.manifest_sha256.clone()?,
             source_id: self.source_id.clone()?,
+            target_digest: self.target_digest.clone()?,
         };
         expected.valid().then_some(expected)
     }
@@ -439,6 +493,7 @@ pub fn record(config: &TedConfig, state_dir: &Path, report: &Report) -> Result<(
         latest: Some(report.latest.clone()),
         manifest_sha256: Some(report.manifest_sha256.clone()),
         source_id: Some(report.source_id.clone()),
+        target_digest: report.target_digest.clone(),
         state: state.into(),
         detail,
         notes_url: source(config)
@@ -485,6 +540,7 @@ fn recorded_status(state_dir: &Path) -> Status {
         status.latest = None;
         status.manifest_sha256 = None;
         status.source_id = None;
+        status.target_digest = None;
         for tool in &mut status.tools {
             tool.installed_version = None;
             tool.installed_tag = None;
@@ -554,6 +610,7 @@ mod tests {
             latest: "v1".into(),
             manifest_sha256: "a".repeat(64),
             source_id: "b".repeat(64),
+            target_digest: Some("c".repeat(64)),
             tools: vec![ToolReport {
                 tool: "ted",
                 path: PathBuf::from("ted"),
@@ -584,6 +641,7 @@ mod tests {
             latest: Some("v1".into()),
             manifest_sha256: Some("a".repeat(64)),
             source_id: Some("b".repeat(64)),
+            target_digest: Some("c".repeat(64)),
             ..Status::default()
         };
         assert!(status.expected_release().is_none());
@@ -646,6 +704,8 @@ mod tests {
         let mut checked = old;
         checked.manifest_sha256 = Some("a".repeat(64));
         checked.source_id = Some("b".repeat(64));
+        assert!(checked.expected_release().is_none());
+        checked.target_digest = Some("c".repeat(64));
         assert_eq!(checked.expected_release().unwrap().tag, "v2");
         checked.manifest_sha256 = Some("z".repeat(64));
         assert!(checked.expected_release().is_none());
@@ -669,6 +729,7 @@ mod tests {
             latest: Some("v1".into()),
             manifest_sha256: Some("a".repeat(64)),
             source_id: Some("b".repeat(64)),
+            target_digest: Some("c".repeat(64)),
             state: "installed_restart_needed".into(),
             tools: vec![
                 ToolStatus {

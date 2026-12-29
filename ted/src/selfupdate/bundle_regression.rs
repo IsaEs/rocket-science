@@ -131,6 +131,26 @@ impl Fixture {
     }
 }
 
+fn approved_install(
+    source: &Source,
+    tag: &str,
+    manifest: &Manifest,
+    entries: &[(&'static str, PathBuf)],
+    state: &Path,
+    gate: &dyn Fn() -> Result<()>,
+) -> std::result::Result<Vec<bundle::Installed>, bundle::Failure> {
+    let digest = bundle::target_digest(entries, manifest).unwrap_or_default();
+    bundle::install_gated(
+        source,
+        tag,
+        manifest,
+        entries,
+        state,
+        gate,
+        (&digest, &|| Ok(())),
+    )
+}
+
 #[test]
 fn corrupt_late_asset_never_partially_installs_bundle() {
     let f = Fixture::build();
@@ -141,7 +161,7 @@ fn corrupt_late_asset_never_partially_installs_bundle() {
     )
     .unwrap();
     let guard = crate::terminal_host::UpdateGuard::acquire(&f.state).unwrap();
-    let result = bundle::install_gated(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
+    let result = approved_install(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
         guard.check()
     })
     .unwrap_err();
@@ -157,7 +177,7 @@ fn held_later_target_and_duplicate_alias_refuse_before_staging() {
     let guard = crate::terminal_host::UpdateGuard::acquire(&f.state).unwrap();
     // Actual standalone updater lock, same OS advisory lock name.
     let standalone = UpdateLock::acquire(&f.targets[2].1).unwrap();
-    let err = bundle::install_gated(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
+    let err = approved_install(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
         guard.check()
     })
     .unwrap_err();
@@ -169,7 +189,7 @@ fn held_later_target_and_duplicate_alias_refuse_before_staging() {
         ("ted", f.targets[0].1.clone()),
         ("radar", f.targets[0].1.clone()),
     ];
-    let err = bundle::install_gated(&f.source, N1, &manifest, &duplicated, &f.state, &|| {
+    let err = approved_install(&f.source, N1, &manifest, &duplicated, &f.state, &|| {
         guard.check()
     })
     .unwrap_err();
@@ -178,7 +198,7 @@ fn held_later_target_and_duplicate_alias_refuse_before_staging() {
     f.assert_no_owned_staging();
     let alias = f.targets[0].1.with_file_name("hardlink-alias");
     fs::hard_link(&f.targets[0].1, &alias).unwrap();
-    let err = bundle::install_gated(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
+    let err = approved_install(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
         guard.check()
     })
     .unwrap_err();
@@ -214,7 +234,7 @@ fn guarded_bundle_install_and_rollback_keep_running_fixture_and_exact_backups() 
     let pid = child.0.id();
     let token = crate::agent_live::probe(pid);
     assert!(matches!(token, crate::agent_live::Probe::Present(_)));
-    let result = bundle::install_gated(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
+    let result = approved_install(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
         guard.check()
     })
     .unwrap();
@@ -229,14 +249,14 @@ fn guarded_bundle_install_and_rollback_keep_running_fixture_and_exact_backups() 
     assert_eq!(crate::agent_live::probe(pid), token);
     assert!(child.0.try_wait().unwrap().is_none());
     // Already-current retains exact installed versions and never swaps.
-    let same = bundle::install_gated(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
+    let same = approved_install(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
         guard.check()
     })
     .unwrap();
     assert!(same.iter().all(|r| r.outcome == Outcome::AlreadyCurrent));
     let old = fetch_manifest(&f.source, N).unwrap();
     let result =
-        bundle::install_gated(&f.source, N, &old, &f.targets, &f.state, &|| guard.check()).unwrap();
+        approved_install(&f.source, N, &old, &f.targets, &f.state, &|| guard.check()).unwrap();
     assert!(result.iter().all(|r| r.outcome == Outcome::Installed));
     f.assert_prior();
     assert_eq!(crate::agent_live::probe(pid), token);
@@ -347,6 +367,7 @@ fn available_report(f: &Fixture, manifest: &Manifest) -> crate::update::Report {
         latest: N1.into(),
         manifest_sha256: manifest.digest.clone(),
         source_id: source_id(&f.source),
+        target_digest: Some(bundle::target_digest(&f.targets, manifest).unwrap()),
         tools: f
             .targets
             .iter()
@@ -532,7 +553,7 @@ fn malformed_or_stale_intent_is_never_removed() {
         fs::write(&marker, bytes).unwrap();
         let guard = crate::terminal_host::UpdateGuard::acquire(&f.state).unwrap();
         assert!(
-            bundle::install_gated(&f.source, N1, &manifest, &f.targets, &f.state, &|| guard
+            approved_install(&f.source, N1, &manifest, &f.targets, &f.state, &|| guard
                 .check())
             .is_err()
         );
@@ -542,5 +563,142 @@ fn malformed_or_stale_intent_is_never_removed() {
         assert_eq!(crate::update::status(&f.state).state, "partial");
         assert_eq!(fs::read(&marker).unwrap(), bytes);
         f.assert_prior();
+    }
+}
+
+#[test]
+fn stale_review_cannot_authorize_rechecked_different_target_even_same_release() {
+    let f = Fixture::build();
+    let manifest = fetch_manifest(&f.source, N1).unwrap();
+    let config_a = fixture_config(&f);
+    let mut config_b = config_a.clone();
+    let radar_b = f.targets[1]
+        .1
+        .with_file_name(format!("radar-b{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(&config_a.radar.executable, &radar_b).unwrap();
+    config_b.radar.executable = radar_b.clone();
+    let report = |config: &crate::config::TedConfig| {
+        let entries = crate::update::targets(config).unwrap();
+        let mut report = available_report(&f, &manifest);
+        report.target_digest = Some(bundle::target_digest(&entries, &manifest).unwrap());
+        report.tools = entries
+            .iter()
+            .map(|(tool, path)| crate::update::ToolReport {
+                tool,
+                path: path.clone(),
+                result: "available".into(),
+                installed_version: None,
+                installed_tag: None,
+                running_tag: None,
+            })
+            .collect();
+        report
+    };
+    crate::update::record(&config_a, &f.state, &report(&config_a)).unwrap();
+    let a = crate::update::status(&f.state).expected_release().unwrap();
+    // Hold the actual synthetic-state update guard; even a tagged test build
+    // cannot replace the currently executing test binary.
+    let guard = crate::terminal_host::UpdateGuard::acquire(&f.state).unwrap();
+    let status_path = f.state.join("update-status.json");
+    assert!(crate::update::run_tag(&config_b, &f.state, false, false, Some(&a)).is_err());
+    crate::update::record(&config_b, &f.state, &report(&config_b)).unwrap();
+    let b = crate::update::status(&f.state).expected_release().unwrap();
+    assert_eq!(a.tag, b.tag);
+    assert_eq!(a.manifest_sha256, b.manifest_sha256);
+    assert_eq!(a.source_id, b.source_id);
+    assert_ne!(a.target_digest, b.target_digest);
+    let before = fs::read(&status_path).unwrap();
+    assert!(crate::update::run_tag(&config_b, &f.state, false, false, Some(&a)).is_err());
+    assert_eq!(fs::read(&status_path).unwrap(), before);
+    assert!(crate::update::run_tag(&config_b, &f.state, false, false, Some(&b)).is_ok());
+    let mut malformed = b.clone();
+    malformed.target_digest = "invalid".into();
+    assert!(crate::update::run_tag(&config_b, &f.state, false, false, Some(&malformed)).is_err());
+    // Same lexical path and bytes, distinct file identity must invalidate it.
+    let old_b = radar_b.with_extension("previous-fixture");
+    fs::rename(&radar_b, &old_b).unwrap();
+    fs::copy(&old_b, &radar_b).unwrap();
+    assert!(crate::update::run_tag(&config_b, &f.state, false, false, Some(&b)).is_err());
+    drop(guard);
+    f.assert_prior();
+    assert!(installed_checksum_matches(&radar_b, &f.prior[1]));
+}
+
+#[test]
+fn locked_target_digest_and_latest_review_are_rechecked_before_staging() {
+    let f = Fixture::build();
+    let manifest = fetch_manifest(&f.source, N1).unwrap();
+    let approved = bundle::target_digest(&f.targets, &manifest).unwrap();
+    let guard = crate::terminal_host::UpdateGuard::acquire(&f.state).unwrap();
+    // Exact target bytes on a different inode are not the approved target.
+    let radar = &f.targets[1].1;
+    let old = radar.with_extension("old-fixture");
+    fs::rename(radar, &old).unwrap();
+    fs::copy(&old, radar).unwrap();
+    let refused = bundle::install_gated(
+        &f.source,
+        N1,
+        &manifest,
+        &f.targets,
+        &f.state,
+        &|| guard.check(),
+        (&approved, &|| Ok(())),
+    )
+    .unwrap_err();
+    assert_eq!(refused.kind, bundle::FailureKind::Refused);
+    assert!(refused.detail.contains("hedef kimliği değişti"));
+    f.assert_prior();
+    f.assert_no_owned_staging();
+    // A still-matching exact target set with a replaced approval record must
+    // also refuse before any staging or rename.
+    let current = bundle::target_digest(&f.targets, &manifest).unwrap();
+    let refused = bundle::install_gated(
+        &f.source,
+        N1,
+        &manifest,
+        &f.targets,
+        &f.state,
+        &|| guard.check(),
+        (&current, &|| Err("approval replaced".into())),
+    )
+    .unwrap_err();
+    assert_eq!(refused.detail, "approval replaced");
+    f.assert_prior();
+    f.assert_no_owned_staging();
+    let checks = std::cell::Cell::new(0);
+    let refused = bundle::install_gated(
+        &f.source,
+        N1,
+        &manifest,
+        &f.targets,
+        &f.state,
+        &|| guard.check(),
+        (&current, &|| {
+            checks.set(checks.get() + 1);
+            if checks.get() == 1 {
+                Ok(())
+            } else {
+                Err("approval changed while staging".into())
+            }
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(checks.get(), 2);
+    assert_eq!(refused.detail, "approval changed while staging");
+    f.assert_prior();
+    f.assert_no_owned_staging();
+    let installed = bundle::install_gated(
+        &f.source,
+        N1,
+        &manifest,
+        &f.targets,
+        &f.state,
+        &|| guard.check(),
+        (&current, &|| Ok(())),
+    )
+    .unwrap();
+    assert!(installed.iter().all(|r| r.outcome == Outcome::Installed));
+    for ((_, p), sha) in f.targets.iter().zip(&f.next) {
+        assert!(installed_checksum_matches(p, sha));
     }
 }

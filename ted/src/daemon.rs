@@ -906,7 +906,7 @@ async fn update_check(State(app): State<Arc<App>>) -> Response {
     update_action(app, true, None).await
 }
 
-/// Installs only the exact source/tag/manifest shown by the last successful
+/// Installs only the exact source/tag/manifest/targets shown by the last successful
 /// check. No new independent approval mechanism; existing release gates remain.
 async fn update_install(
     State(app): State<Arc<App>>,
@@ -916,7 +916,7 @@ async fn update_install(
     if !request.valid() || checked.as_ref() != Some(&request) {
         return error(
             StatusCode::CONFLICT,
-            "Onaylanan sürüm veya manifest son denetimle eşleşmiyor; önce güncellemeleri tekrar denetleyin",
+            "Onaylanan sürüm, manifest veya paket hedefi son denetimle eşleşmiyor; önce güncellemeleri tekrar denetleyin",
         );
     }
     update_action(app, false, Some(request)).await

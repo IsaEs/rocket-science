@@ -57,7 +57,15 @@ Config dosyasının tamamı: ted manual ayarlar.
   yeniden deneme veya kurtarma yoktur. Uzman incelemesiyle tüm hedefler ve
   yedekler doğrulanana kadar güncelleme durur. Mutlak yapılandırılmış Radar
   hedefi kayıp olsa da listeden atılmaz; onaylanan hedef yolları değişirse
-  kurulum reddedilir. Başarılı değişimde özgün
+  kurulum reddedilir. Onay ayrıca tam yapılandırılmış/kanonik hedef yolları,
+  dizin ve dosya kimliği ile mevcut SHA256 kanıtını bağlayan hedef özetini
+  içerir. Eski özet bulunmayan kontroller yeniden yapılır; aynı yayın/manifest
+  ile başka hedef kontrolü eski onayı geçersiz kılar. UI özet ve hedef
+  yollarını gösterir; CLI son kayıtlı kontrolün hedef özetini yazdırır. `ted update --target-digest <özet>`
+  önceki kontrolde görülen hedef özetini açıkça onaylar; yalnız `ted update`
+  o anki son geçerli kayıtlı kontrolü onaylar. Her iki yol kilit altında
+  aynı hedef ve onay kaydını yeniden doğrular.
+  Başarılı değişimde özgün
   dosya *.bundle-<rastgele>/previous.exe (platform uzantısı) altında korunur.
   Bu bir güç kesintisine dayanıklı çok dosyalı atomik transaction değildir;
   bağımsız eski sürümler/başka düzenleyiciler veya harici süreçler için ortak
