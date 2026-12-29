@@ -4,6 +4,16 @@ version = "0.3.3"
 edition = "2021"
 description = "Feature servislerini çalıştırır, loglarını toplar ve hatalarını özetler"
 
+[features]
+# Pencere arayüzü derleme sırasında seçilir. GPUI sürümü ayrı pist/gpui paketidir.
+default = ["tauri-ui"]
+tauri-ui = ["dep:tauri", "dep:tauri-build"]
+
+[[bin]]
+name = "pist"
+path = "src/main.rs"
+required-features = ["tauri-ui"]
+
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 regex = "1"
@@ -12,10 +22,10 @@ serde_json = "1.0"
 toml = "0.8"
 toml_edit = "0.22"
 sha2 = "0.10"
-tauri = { version = "2", features = ["custom-protocol"] }
+tauri = { version = "2", features = ["custom-protocol"], optional = true }
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", features = [], optional = true }
 
 [profile.release]
 lto = true
