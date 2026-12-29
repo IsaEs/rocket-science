@@ -60,6 +60,17 @@ impl FileLock {
     /// first desktop launch cannot race the updater. Existing older builds
     /// lock the same ordinary `desktop.lock` file with fs2.
     pub fn try_acquire_desktop(state: &Path) -> Result<Option<Self>> {
+        Self::try_acquire_state_leaf(state, "desktop.lock")
+    }
+
+    /// Cooperating terminal starts and the bundle updater use a second lock.
+    /// It must be independent of desktop.lock: the desktop holds that lease
+    /// while requesting a spawn from another (host) process.
+    pub(crate) fn try_acquire_terminal_admission(state: &Path) -> Result<Option<Self>> {
+        Self::try_acquire_state_leaf(state, "terminal-admission.lock")
+    }
+
+    fn try_acquire_state_leaf(state: &Path, name: &'static str) -> Result<Option<Self>> {
         use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
         use cap_std::{
             ambient_authority,
@@ -79,9 +90,8 @@ impl FileLock {
         // its opened directory, and never follow a linked lock-file leaf.
         fs::create_dir_all(state).context("Cannot create TED state directory")?;
         let dir = Dir::open_ambient_dir(state, ambient_authority())?;
-        let name = "desktop.lock";
         match dir.symlink_metadata(name) {
-            Ok(meta) if !plain(&meta) => anyhow::bail!("Invalid desktop lock file"),
+            Ok(meta) if !plain(&meta) => anyhow::bail!("Invalid {name} file"),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -94,14 +104,14 @@ impl FileLock {
             .follow(FollowSymlinks::No);
         let file = dir.open_with(name, &opts)?;
         let initial = file.metadata()?;
-        anyhow::ensure!(plain(&initial), "Invalid opened desktop lock file");
+        anyhow::ensure!(plain(&initial), "Invalid opened {name} file");
         let Some(lock) = Self::try_from_file(file.into_std())? else {
             return Ok(None);
         };
         let named = dir.symlink_metadata(name)?;
         anyhow::ensure!(
             plain(&named) && (initial.dev(), initial.ino()) == (named.dev(), named.ino()),
-            "Desktop lock identity changed"
+            "{name} identity changed"
         );
         let opened_dir = dir.dir_metadata()?;
         let current_dir = Dir::open_ambient_dir(state, ambient_authority())?.dir_metadata()?;
@@ -221,6 +231,37 @@ mod tests {
             assert!(FileLock::try_acquire_desktop(state.path()).is_err());
         }
         assert_eq!(fs::read(&other).unwrap(), b"preserve");
+    }
+
+    #[test]
+    fn terminal_admission_is_independent_and_refuses_linked_leaf() {
+        let state = tempfile::tempdir().unwrap();
+        let desktop = FileLock::try_acquire_desktop(state.path())
+            .unwrap()
+            .unwrap();
+        let guard = FileLock::try_acquire_terminal_admission(state.path())
+            .unwrap()
+            .unwrap();
+        assert!(
+            FileLock::try_acquire_terminal_admission(state.path())
+                .unwrap()
+                .is_none()
+        );
+        drop(guard);
+        drop(desktop);
+        let path = state.path().join("terminal-admission.lock");
+        fs::remove_file(&path).unwrap();
+        let other = state.path().join("unrelated");
+        fs::write(&other, b"preserve").unwrap();
+        fs::hard_link(&other, &path).unwrap();
+        assert!(FileLock::try_acquire_terminal_admission(state.path()).is_err());
+        fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&other, &path).unwrap();
+            assert!(FileLock::try_acquire_terminal_admission(state.path()).is_err());
+        }
+        assert_eq!(fs::read(other).unwrap(), b"preserve");
     }
 
     #[cfg(unix)]

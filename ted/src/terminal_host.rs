@@ -250,6 +250,10 @@ pub struct Reply {
     pub existed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<Vec<SessionInfo>>,
+    /// Affirmative capability on an authenticated List response. Older
+    /// protocol-1 hosts omit it and cannot fence new spawns during updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_admission_v1: Option<bool>,
     /// Base64 output starting at absolute offset `seq`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<String>,
@@ -515,6 +519,21 @@ impl Host {
         if !safe_id(&spec.id) || !safe_id(&spec.launch) {
             return Reply::fail("invalid", "invalid session or launch id");
         }
+        // Lock ordering: admission first, then sessions. The updater holds
+        // admission while asking this host for a read-only List, and must be
+        // able to observe any spawn that completed before it acquired the lock.
+        let _admission = match FileLock::try_acquire_terminal_admission(&self.state_dir) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                return Reply::fail(
+                    "busy",
+                    "terminal launch deferred: update or another launch in progress",
+                );
+            }
+            Err(_) => {
+                return Reply::fail("failed", "terminal admission lock could not be verified");
+            }
+        };
         let Ok(mut sessions) = self.sessions.lock() else {
             return Reply::fail("failed", "session lock poisoned");
         };
@@ -659,6 +678,7 @@ impl Host {
                 Reply {
                     ok: true,
                     sessions: Some(list),
+                    update_admission_v1: Some(true),
                     ..Reply::default()
                 }
             }
@@ -877,6 +897,35 @@ pub fn serve(state_dir: &Path, idle_exit: Duration) -> Result<bool> {
 /// `survives_app_exit` is recorded in `host.json`; `false` when the host had to
 /// start inside the caller's job.
 pub fn serve_with(state_dir: &Path, idle_exit: Duration, survives_app_exit: bool) -> Result<bool> {
+    serve_under_admission(
+        state_dir,
+        idle_exit,
+        survives_app_exit,
+        acquire_host_admission(state_dir)?,
+    )
+}
+
+fn acquire_host_admission(state_dir: &Path) -> Result<FileLock> {
+    // The parent holds this lock while starting our private executable. Wait
+    // briefly for that launch to finish; a running updater never gets bypassed.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match FileLock::try_acquire_terminal_admission(state_dir)? {
+            Some(guard) => return Ok(guard),
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            None => {
+                anyhow::bail!("terminal host launch deferred: update or another launch in progress")
+            }
+        }
+    }
+}
+
+fn serve_under_admission(
+    state_dir: &Path,
+    idle_exit: Duration,
+    survives_app_exit: bool,
+    admission: FileLock,
+) -> Result<bool> {
     let dir = state_dir.join(DIR);
     harden_dir(&dir)?;
     harden_dir(&state_dir.join(HISTORY_DIR))?;
@@ -910,6 +959,9 @@ pub fn serve_with(state_dir: &Path, idle_exit: Duration, survives_app_exit: bool
         connections: std::sync::atomic::AtomicUsize::new(0),
         stop: AtomicBool::new(false),
     });
+    // Identity has been published. A later installer can now authenticate
+    // and List; its admission lease will exclude new requests to Spawn.
+    drop(admission);
     // Blocking accept on its own thread; the main loop watches idleness/stop and
     // wakes it with one last connection when it is time to leave.
     {
@@ -970,8 +1022,9 @@ pub fn serve_with(state_dir: &Path, idle_exit: Duration, survives_app_exit: bool
 /// lifetime on Windows, then serves. Failing to confine is fatal: a host whose
 /// children could outlive it would orphan terminals nobody can reach.
 pub fn run_process(state_dir: &Path, in_caller_job: bool) -> Result<()> {
+    let admission = acquire_host_admission(state_dir)?;
     confine_children()?;
-    serve_with(state_dir, IDLE_EXIT, !in_caller_job).map(|_| ())
+    serve_under_admission(state_dir, IDLE_EXIT, !in_caller_job, admission).map(|_| ())
 }
 
 /// Windows: a kill-on-close job object so no child outlives the host, even if
@@ -1339,10 +1392,17 @@ impl Client {
         }
     }
 
-    pub fn list(&self) -> Result<Vec<SessionInfo>, String> {
-        self.ok(&Request::List, true)?
+    fn list_with_admission(&self) -> Result<(Vec<SessionInfo>, bool), String> {
+        let reply = self.ok(&Request::List, true)?;
+        let fenced = reply.update_admission_v1 == Some(true);
+        let sessions = reply
             .sessions
-            .ok_or_else(|| "terminal host sent no session list".into())
+            .ok_or_else(|| "terminal host sent no session list".to_string())?;
+        Ok((sessions, fenced))
+    }
+
+    pub fn list(&self) -> Result<Vec<SessionInfo>, String> {
+        self.list_with_admission().map(|(sessions, _)| sessions)
     }
 
     /// Output from absolute offset `from`.
@@ -1480,6 +1540,11 @@ pub struct ReadOutput {
 /// Starts the host. Returns whether it can outlive the app: `false` when the
 /// caller's job did not allow breakaway and the host runs inside that job.
 pub fn start_host(state_dir: &Path, exe: &Path) -> Result<bool> {
+    // The installed executable cannot be copied while a cooperating installer
+    // replaces it. A newly started host separately acquires this same lease
+    // before publishing its identity (the parent releases after spawn).
+    let _admission = FileLock::try_acquire_terminal_admission(state_dir)?
+        .context("terminal host launch deferred: update or another launch in progress")?;
     let dir = state_dir.join(DIR);
     harden_dir(&dir)?;
     // Named by content: a different or tampered file can never pass as the copy.
@@ -1636,6 +1701,7 @@ fn cleanup_old_copies(dir: &Path, keep: &str) {
 /// is verified, even a protocol-compatible live host defers installation.
 pub struct UpdateGuard {
     _desktop: FileLock,
+    _admission: FileLock,
     state_dir: PathBuf,
 }
 
@@ -1644,8 +1710,16 @@ impl UpdateGuard {
         let desktop = FileLock::try_acquire_desktop(state_dir)
             .map_err(|_| "ertelendi: TED masaüstü kilidi güvenilir biçimde doğrulanamadı".to_string())?
             .ok_or_else(|| "ertelendi: TED masaüstü açık veya başka bir güncelleme çalışıyor. Açık terminalleri kapatın, tepsiden TED'den tamamen çıkın ve aynı yapılandırmayla CLI üzerinden güncelleyin.".to_string())?;
+        let admission = FileLock::try_acquire_terminal_admission(state_dir)
+            .map_err(|_| {
+                "ertelendi: terminal başlatma kilidi güvenilir biçimde doğrulanamadı".to_string()
+            })?
+            .ok_or_else(|| {
+                "ertelendi: terminal başlatma işlemi sürüyor; tekrar deneyin".to_string()
+            })?;
         let guard = Self {
             _desktop: desktop,
+            _admission: admission,
             state_dir: state_dir.to_path_buf(),
         };
         guard.check()?;
@@ -1654,8 +1728,10 @@ impl UpdateGuard {
 
     /// Recheck immediately before each tool's replacement. The guard remains
     /// owned by the caller through rename/rollback, rather than a released
-    /// check-then-act probe. Hidden local host CLI/other configs are not a
-    /// globally exclusive lease or same-user malicious-process boundary.
+    /// check-then-act probe. The admission lock excludes cooperating host
+    /// starts and spawns even when desktop is absent. Old hidden host CLI
+    /// binaries/other configs and malicious same-user processes are outside
+    /// this state-local cooperative lease.
     pub fn check(&self) -> Result<(), String> {
         gate_decision(&status(&self.state_dir))
     }
@@ -1664,7 +1740,10 @@ impl UpdateGuard {
 fn gate_decision(host: &HostStatus) -> Result<(), String> {
     match host.state {
         "none" if host.live_known => Ok(()),
-        "compatible" if host.live_known && host.live_sessions == 0 => Ok(()),
+        "compatible" if host.live_known && host.live_sessions == 0 && host.spawn_admission_fenced => Ok(()),
+        "compatible" if host.live_known && host.live_sessions == 0 => Err(
+            "ertelendi: eski terminal hostu yeni oturum başlatmaya karşı kilidi desteklemiyor. Hostun kendiliğinden kapanmasını bekleyin.".into()
+        ),
         "compatible" if host.live_known => Err(format!(
             "ertelendi: terminal hostunda {} açık oturum var. Terminal koruması doğrulanana kadar önce oturumları kapatın.", host.live_sessions
         )),
@@ -1685,12 +1764,17 @@ pub struct HostStatus {
     /// `Some(false)`: the host ends with the app that started it (job fallback or
     /// an old record), so terminals are not safe across a restart.
     pub survives_app_exit: Option<bool>,
+    /// Advertised by this authenticated, current host List only; never inferred
+    /// from the on-disk version or from the matching protocol number.
+    pub spawn_admission_fenced: bool,
 }
 
 pub fn status(state_dir: &Path) -> HostStatus {
     match Client::connect(state_dir) {
         Ok(client) => {
-            let live = client.list().map(|l| l.iter().filter(|s| s.alive).count());
+            let result = client.list_with_admission();
+            let fenced = result.as_ref().is_ok_and(|(_, fenced)| *fenced);
+            let live = result.map(|(l, _)| l.iter().filter(|s| s.alive).count());
             HostStatus {
                 state: "compatible",
                 live_known: live.is_ok(),
@@ -1698,6 +1782,7 @@ pub fn status(state_dir: &Path) -> HostStatus {
                 host_version: Some(client.info.version.clone()),
                 host_protocol: Some(client.info.protocol),
                 survives_app_exit: Some(client.info.survives_app_exit),
+                spawn_admission_fenced: fenced,
             }
         }
         Err(ConnectError::Incompatible {
@@ -1711,6 +1796,7 @@ pub fn status(state_dir: &Path) -> HostStatus {
             host_version: Some(host_version),
             host_protocol: Some(host_protocol),
             survives_app_exit: None,
+            spawn_admission_fenced: false,
         },
         // Anything but a proven absence: a host may be running and owning terminals.
         Err(ConnectError::Other(_) | ConnectError::IdentityPending) => HostStatus {
@@ -1720,6 +1806,7 @@ pub fn status(state_dir: &Path) -> HostStatus {
             host_version: None,
             host_protocol: None,
             survives_app_exit: None,
+            spawn_admission_fenced: false,
         },
         Err(ConnectError::NotRunning) => HostStatus {
             state: "none",
@@ -1728,6 +1815,7 @@ pub fn status(state_dir: &Path) -> HostStatus {
             host_version: None,
             host_protocol: None,
             survives_app_exit: None,
+            spawn_admission_fenced: false,
         },
     }
 }
@@ -1770,6 +1858,7 @@ mod tests {
             host_version: Some("x".into()),
             host_protocol: Some(protocol),
             survives_app_exit: Some(true),
+            spawn_admission_fenced: true,
         }
     }
 
@@ -1777,6 +1866,9 @@ mod tests {
     fn update_gate_defers_until_no_live_host_is_verified() {
         assert!(gate_decision(&host("none", 0, 0)).is_ok());
         assert!(gate_decision(&host("compatible", 0, 1)).is_ok());
+        let mut old = host("compatible", 0, PROTOCOL);
+        old.spawn_admission_fenced = false;
+        assert!(gate_decision(&old).is_err());
         // Matching protocol or an affirmative launch flag is not proof of
         // successful Windows restart survival; deny every live host.
         assert!(gate_decision(&host("compatible", 2, PROTOCOL)).is_err());
@@ -1795,6 +1887,69 @@ mod tests {
         let mut silent = host("unknown", 0, 1);
         silent.live_known = false;
         assert!(gate_decision(&silent).is_err());
+    }
+
+    #[test]
+    fn authenticated_legacy_idle_host_is_not_permission_to_install() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join(DIR);
+        harden_dir(&dir).unwrap();
+        let _lock = FileLock::try_acquire(&dir.join(LOCK_FILE))
+            .unwrap()
+            .unwrap();
+        let (listener, endpoint) = transport::bind(&dir, state.path()).unwrap();
+        let token = "1".repeat(64);
+        let info = HostInfo {
+            protocol: PROTOCOL,
+            version: "old-compatible-host".into(),
+            pid: std::process::id(),
+            endpoint,
+            token: token.clone(),
+            exe: String::new(),
+            started_at: String::new(),
+            survives_app_exit: true,
+        };
+        write_private(
+            &info_path(state.path()),
+            &serde_json::to_vec(&info).unwrap(),
+        )
+        .unwrap();
+        let server = thread::spawn(move || {
+            let mut stream = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let hello: Request =
+                serde_json::from_str(&read_line(&mut reader).unwrap().unwrap()).unwrap();
+            assert!(
+                matches!(hello, Request::Hello { token: t, protocol, .. } if t == token && protocol == PROTOCOL)
+            );
+            send_line(&mut stream, &Reply::ok()).unwrap();
+            let list: Request =
+                serde_json::from_str(&read_line(&mut reader).unwrap().unwrap()).unwrap();
+            assert!(matches!(list, Request::List));
+            // Exact shape produced by the published protocol-1 host before
+            // this capability: known, empty list, no admission field.
+            send_line(
+                &mut stream,
+                &serde_json::json!({"ok": true, "sessions": []}),
+            )
+            .unwrap();
+        });
+        let error = UpdateGuard::acquire(state.path())
+            .err()
+            .expect("must defer old host");
+        assert!(error.contains("eski terminal hostu"), "{error}");
+        server.join().unwrap();
+        assert!(
+            FileLock::try_acquire_desktop(state.path())
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            FileLock::try_acquire_terminal_admission(state.path())
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

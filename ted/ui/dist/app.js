@@ -7904,9 +7904,11 @@ function updatesPanel() {
                     ? `Terminal hostu (${host.host_version ?? "?"}) bu sürümle uyumsuz; açık terminal olabilir.`
                     : !host.live_known
                         ? "Terminal hostu çalışıyor; açık terminal sayısı okunamadı."
-                        : host.survives_app_exit !== true && host.live_sessions > 0
-                            ? `Terminal hostu çalışıyor (${host.live_sessions} açık terminal) ama TED'den bağımsız kalacağı doğrulanmadı: terminaller TED ile birlikte kapanabilir. Açık terminal varken güncelleme ertelenir.`
-                            : `Terminal hostu çalışıyor: ${host.live_sessions} açık terminal. Windows üzerinde terminal koruması henüz doğrulanmadı.`;
+                        : host.live_sessions === 0 && host.spawn_admission_fenced !== true
+                            ? "Eski terminal hostu başlatma kilidini desteklemiyor; kendiliğinden kapanmasını bekleyin. Güncelleme ertelenir."
+                            : host.survives_app_exit !== true && host.live_sessions > 0
+                                ? `Terminal hostu çalışıyor (${host.live_sessions} açık terminal) ama TED'den bağımsız kalacağı doğrulanmadı: terminaller TED ile birlikte kapanabilir. Açık terminal varken güncelleme ertelenir.`
+                                : `Terminal hostu çalışıyor: ${host.live_sessions} açık terminal. Windows üzerinde terminal koruması henüz doğrulanmadı.`;
         const notes = status.notes_url && status.notes_url.startsWith("https://")
             ? h("a", { href: status.notes_url, target: "_blank", rel: "noopener noreferrer", textContent: "Sürüm notları" })
             : null;
