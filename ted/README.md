@@ -202,23 +202,26 @@ taslağı kaydeder; `Analizi yenile` ile gör ve gerekirse düzenle. MCP yoksa C
 özetini elle kaydet. Amaç, gereksinimler ve kabul kriterleri zorunlu; varsayımlar,
 açık sorular, karar/risk alanları ihtiyaca göre doldurulur. Bir açık soru kaldıysa
 çöz veya gerekçesiyle açıkça kabul et. Kaydedilmiş tam revizyonu inceleyip onayla,
-`Development’a geç` ile seçilen sağlayıcı için aynı özgün dizinde farklı development UUID'si
-hazırlanır; analiz oturumu ve eski iş kayıtları korunur. Onaylı özeti göster,
-kopyala ve development terminaline kendin yapıştır. Her ikisi de ilk açılışta
-`--session-id`, daha sonra `--resume` ile aynı UUID'yi kullanır. İlk açılış hiç
-konuşma oluşturmadıysa kapalı terminalden tekrar hazırlama mümkündür.
-Analiz düzenlenirse bir önceki onay geçerliliğini yitirir, development yeniden
-başlatma bloke olur (çalışan süreç durdurulmaz); yeniden onay aynı development
-kaydını kullanır. Önceki onaylı özet yeni onaya kadar saklanır. İş planı,
+`Development’a geç` ile arayüzde aynı sağlayıcıda varsayılan özgün analiz oturumunda
+devam etmektir; isteğe bağlı ayrı development UUID hazırlanabilir, farklı
+sağlayıcıda ayrı oturum zorunludur. Analiz kaydı ve eski iş kayıtları korunur.
+Onaylı özeti göster, kopyala ve seçilen özgün/ayrı terminale kendin yapıştır.
+Aynı oturum seçimi yeni terminal açmaz ve sohbet geçmişi/tek yazıcı kanıtı değildir.
+İlk açık başlatma `--session-id`, daha sonra `--resume` ile aynı UUID'yi kullanır;
+ilk açılış hiç konuşma oluşturmadıysa kapalı terminalden tekrar hazırlama mümkündür.
+Analiz düzenlenirse eski onay geçersiz olur: development yönergesi kapanır,
+ayrı development kaydının yeniden başlatılması bloke edilir; özgün analiz kaydı
+analiz için kullanılabilir. Çalışan süreç durdurulmaz; yeniden onay aynı seçilmiş
+hedefi kullanır. Önceki onaylı özet yeni onaya kadar saklanır. İş planı,
 mevcut oturumlar ve eski timeline girdileri korunur; yalnız yeni yerel analiz
 olayları eklenir. Jira veri/akışları değiştirilmez. TED otomatik
 doğrudan model API çağırmaz; yalnız onaylı ilk analiz CLI açılışında sabit yönerge ile başlar. Jira geçişi veya alt görev oluşturmaz.
 Development prompt'u sabit başlangıç kuralları içerir: microservis başına bir development alt görevi (eksikler yalnız onayınla `ted work subtasks --approve` ile açılır), servisin canlı sürümü `radar live list`'ten okunur (kayıt yoksa sorar), her alt görev kendi worktree'sinde (`pist worktree`) çalışır; yeni branch seçilen ortamın canlı ref’inden çözülen sabit commit SHA’sıyla, katı modla (`pist worktree <ÜST-KEY> <servis> --from <SHA> --origin-url <url> --branch <paketteki branch>`; paket branch'i aşağıdaki exact digest/child/repo + açık onay korumalı `ted work package set` ile bağlanır ve ayrı paket incelemesi gerekir; fallback yok; beklenen origin URL’si `[agent.repos.<servis>] origin_url` ayarından, yoksa `path` klonundan okunup “ayarla doğrulanmadı” notuyla prompt’a yazılır (`path` yedeği yanlış klona karşı koruma sağlamaz; yalnız ayarlı `origin_url` sağlar), kimlik bilgisi asla yazılmaz) açılır ve HEAD doğrulanır. Mevcut worktree ve yerel değişiklikler korunur. Yalnız planlama paketleri development hedefi değildir. TED yalnız onaylı work kaydından komut örneği üretir, Pist sürecini doğrudan başlatmaz: ajan her prepare/start öncesinde güncel digest ve ready durumunu yeniden doğrular, yalnız Pist ayarında [services] altında çalıştırılabilir olarak tanımlanan tek servis için `pist start <ÜST-KEY> <servis> --expect <servis>=<tam-paket-branch>` (MCP start: profile, services ve expect eşlemesi) kullanır; yalnız [libs] girdisi için katı worktree hazırlığı yapılabilir, doğrudan start yapılmaz; eski digest veya belirsizlikte durur. Pist yerel worktree/legacy bağını doğrular; GUI tek başına TED onayı değildir. Mevcut worktree katı benimsemesi veya eski yerin taşınması açık kullanıcı kararı ve kaydedilmiş/devam ettirilebilir cwd incelemesi gerektirir; taşıma yalnız CLI kullanıcı eylemidir. Bu, ayrı iki yerel araç arasında prompt/ajan sözleşmesidir, atomik canlı Jira/Git/insan onayı ispatı veya typed TED→Pist execution bridge değildir.
 MCP işlemleri: `ted_workspace_analysis_get(key)`, `ted_workspace_analysis_start(key,cwd?,provider?)`,
 `ted_workspace_analysis_save(key,expected_revision,draft)`,
-`ted_workspace_analysis_approve(key,expected_revision,confirmed,accept_questions?,question_reason?,provider?)`,
+`ted_workspace_analysis_approve(key,expected_revision,confirmed,accept_questions?,question_reason?,provider?,mode?,expected_same_session?)`,
 `ted_workspace_analysis_retry(key,id,external_id,confirmed)`. Eski revizyon üzerinden
-yazma reddedilir. Analiz onayı kullanıcıya aittir, MCP ajanı kendi başına onaylamaz.
+yazma reddedilir. Analiz onayı kullanıcıya aittir, MCP ajanı kendi başına onaylamaz. mode değerleri: `same_session` (açık seçim, aynı sağlayıcı) / `new_session` (farklı sağlayıcıda zorunlu). API üzerinden mode belirtilmezse eski seçimi korur, ilk onayda uyumluluk için ayrı oturum kullanır. Eski ayrı development kaydı değiştirilmeden korunur. Aynı oturum için önce `analysis_get.same_session_candidate.binding` içindeki özgün/kanonik dizin ve UUID kullanıcıya gösterilmeli, `expected_same_session` alanına güncel fingerprint verilmelidir. Bu fingerprint insan onayı ispatı değildir. Aynı oturum hedefi kapanmış, değişmiş veya belirsizse development yönergesi verilmez; eski kayıt otomatik taşınmaz, dönüştürülmez veya silinmez. Yeni typed CLI approval yüzeyi bu değişiklikte açılmaz. Aynı-oturum onayı `same_session_approval` alanında, eski `approval` alanı boş kalacak şekilde saklanır. Böylece eski TED sürümü aynı oturum onayını ayrı development onayı olarak algılamaz. Eski sürümle yazma yeni alanı düşürebilir; güncel sürüme dönünce yeniden inceleme gerekir, analiz taslağı ve özgün oturum kaydı korunur.
 
 **Copilot → Claude aktarımı.** İşler → ilgili Jira işi → Claude ve Copilot oturumları.
 Mevcut Copilot kaydı TED'den başlatıldıysa karttaki ID ve dizin korunur;

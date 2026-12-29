@@ -409,6 +409,10 @@ pub enum Request {
     },
     AnalysisApprove {
         key: String,
+        #[serde(default)]
+        mode: Option<crate::analysis_work::DevelopmentMode>,
+        #[serde(default)]
+        expected_same_session: Option<String>,
         expected_revision: u64,
         confirmed: bool,
         #[serde(default)]
@@ -643,14 +647,18 @@ pub async fn execute(
             accept_questions,
             question_reason,
             provider,
+            mode,
+            expected_same_session,
         } => {
-            let (work, id) = store.analysis_approve_provider(
+            let (work, id) = store.analysis_approve_mode(
                 &key,
                 expected_revision,
                 confirmed,
                 accept_questions,
                 &question_reason,
                 provider,
+                mode,
+                expected_same_session.as_deref(),
             )?;
             Ok(json!({"id":id,"work":work}))
         }

@@ -320,7 +320,7 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "analysis_get",
-        "Read current structured Jira work analysis, exact revision, reviewed status, prepared Claude analysis/development sessions, and manually copyable prompts. Local only; no Jira/network.",
+        "Read current structured Jira work analysis, exact revision, prepared Claude/Copilot sessions and manually copyable prompts. Check ready and development_mode, not the presence of the historical approval field alone: same-session approvals use analysis.same_session_approval and a matching exact source. same_session_candidate is local target evidence only, not approval or a live session claim. Local only; no Jira/network.",
         json!({"key":strg()}),
         &["key"],
         true,
@@ -341,8 +341,8 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "analysis_approve",
-        "Only after the user reviews the exact current analysis and explicitly approves development: save approval and prepare a linked Claude or Copilot development UUID in the same cwd. If unresolved questions remain, user must explicitly accept them with their reason. Never launch or transition Jira.",
-        json!({"key":strg(),"expected_revision":{"type":"integer","minimum":0},"confirmed":flag(),"accept_questions":flag(),"question_reason":strg(),"provider":{"type":"string","enum":["claude","copilot"]}}),
+        "Only after the user reviews the exact current analysis and explicitly approves development: save approval and prepare manual development instructions. mode same_session reuses the exact analysis record (explicit selection, same provider only). Read analysis_get.same_session_candidate, show the exact binding to the user, and supply expected_same_session equal to that fingerprint; fingerprint is not authorization. new_session reserves a distinct UUID in the original cwd, required for different providers. Omitting mode retains the existing choice or defaults to separate development UUID for API compatibility. If unresolved questions remain, user must explicitly accept them with their reason. Never launch or transition Jira.",
+        json!({"key":strg(),"expected_revision":{"type":"integer","minimum":0},"confirmed":flag(),"accept_questions":flag(),"question_reason":strg(),"provider":{"type":"string","enum":["claude","copilot"]},"mode":{"type":"string","enum":["same_session","new_session"]},"expected_same_session":strg()}),
         &["key", "expected_revision", "confirmed"],
         false,
     );
