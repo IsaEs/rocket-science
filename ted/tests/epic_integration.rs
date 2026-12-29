@@ -1262,3 +1262,6 @@ async fn scoped_http_advisory_matches_cli_and_mcp_and_requires_token() {
     let _ = stop_tx.send(());
     server.await.unwrap().unwrap();
 }
+
+#[path = "epic_integration/rehearsal.rs"]
+mod remote_merge_rehearsal;

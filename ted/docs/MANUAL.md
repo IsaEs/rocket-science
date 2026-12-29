@@ -418,3 +418,7 @@ Henüz PR yoksa eski epic PR advisory yolu çağrılmaz: PR ve sonraki teknik
 kontroller ayrı aşamadır. Canlı dosyadaki ref deploy edilmiş sürüm kanıtı
 olarak sunulmaz. Yerel iş dosyası, Git ref/config/index ve Jira değişmez;
 yalnız bounded read, geçici Git gözlem alanı ve normal tanı akışı.
+
+PR → epic → deploy/test → release sırasının gerçek Git ile yalnız geçici fixture’da
+provası: [sentetik epic merge raporu](EPIC-REMOTE-MERGE-REHEARSAL.md).
+Bu test üretim merge/push/deploy yetkisi veya gerçek PR oluşturmaz.
