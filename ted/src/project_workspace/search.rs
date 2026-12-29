@@ -1571,3 +1571,6 @@ pub(in crate::project_workspace) mod tests {
         assert!(format!("{err:#}").contains("zarf"), "{err:#}");
     }
 }
+
+#[cfg(test)]
+mod parent_pilot;
