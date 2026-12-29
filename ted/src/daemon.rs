@@ -1283,6 +1283,8 @@ async fn log_inspect(
         "trace-search" => "ted_trace_search",
         "analyzer-config" => "ted_analyzer_config",
         "analyzer-run" => "ted_analyzer_run",
+        "analyzer-report-inventory" => "ted_analyzer_report_inventory",
+        "analyzer-report-summary" => "ted_analyzer_report_summary",
         _ => return error(StatusCode::NOT_FOUND, "Unknown log inspection operation"),
     };
     match crate::mcp_log_inspection::call(name, args, &app.config, &app.radar_cwd, &app.state_dir)
@@ -1439,7 +1441,7 @@ async fn analyzer_save_report(
         _ => return error(StatusCode::CONFLICT, "Analiz tamamlanmadı"),
     };
     match app.analyzer_reports.add(&result, &body.name) {
-        Ok(report) => Json(report).into_response(),
+        Ok(report) => Json(report.human_view()).into_response(),
         Err(err) => failure(err),
     }
 }
@@ -1450,7 +1452,7 @@ async fn analyzer_reports(State(app): State<Arc<App>>) -> Response {
 
 async fn analyzer_report(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
     match app.analyzer_reports.get(&id) {
-        Some(report) => Json(report).into_response(),
+        Some(report) => Json(report.human_view()).into_response(),
         None => error(StatusCode::NOT_FOUND, "Rapor bulunamadı"),
     }
 }
@@ -1461,7 +1463,7 @@ async fn analyzer_patch_report(
     Json(patch): Json<analyzer::ReportPatch>,
 ) -> Response {
     match app.analyzer_reports.patch(&id, &patch) {
-        Ok(report) => Json(report).into_response(),
+        Ok(report) => Json(report.human_view()).into_response(),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     }
 }

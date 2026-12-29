@@ -539,6 +539,18 @@ enum LogInspectCommand {
     },
     /// Query IDs and opted-in environments (no query text).
     AnalyzerConfig,
+    /// Provenance-verified saved report counts (local metadata only).
+    AnalyzerReportInventory {
+        #[arg(long)]
+        env: String,
+    },
+    /// One exact provenance-verified saved report summary (no raw content).
+    AnalyzerReportSummary {
+        #[arg(long)]
+        env: String,
+        #[arg(long)]
+        id: String,
+    },
     /// Count groups for an exact configured query in one opted-in environment.
     AnalyzerRun {
         #[arg(long)]
@@ -3327,6 +3339,14 @@ async fn run(command: Command) -> Result<()> {
                     }),
                 ),
                 LogInspectCommand::AnalyzerConfig => ("ted_analyzer_config", serde_json::json!({})),
+                LogInspectCommand::AnalyzerReportInventory { env } => (
+                    "ted_analyzer_report_inventory",
+                    serde_json::json!({"environment":env}),
+                ),
+                LogInspectCommand::AnalyzerReportSummary { env, id } => (
+                    "ted_analyzer_report_summary",
+                    serde_json::json!({"environment":env,"id":id}),
+                ),
                 LogInspectCommand::AnalyzerRun {
                     query,
                     env,

@@ -40,6 +40,8 @@ const READ: &[&str] = &[
     "confluence local-page",
     "confluence sync-preview",
     "confluence local-context",
+    "confluence local-graph-neighbors",
+    "confluence local-wiki-provenance",
     "confluence diff",
     "confluence graph build",
     "confluence graph neighbors",
@@ -123,6 +125,7 @@ const LOCAL: &[&str] = &[
     "setup",
     "doctor",
     "jenkins endpoint",
+    "graylog source-id",
     "update",
     "cache status",
     "cache clear",
@@ -216,6 +219,36 @@ pub fn document() -> Value {
             })
         })
         .collect();
+    // Optional registration is described without enabling any tools or
+    // resolving configuration/credentials. The remote preview is separately
+    // gated in run_mcp_server; never advertise it as a local-only operation.
+    let mut optional_tools: Vec<Value> = crate::mirror_agent::specs()
+        .into_iter()
+        .map(|spec| {
+            json!({
+                "name": spec.name,
+                "access": "read",
+                "requires": "explicit profile opt-in and mcp --allow-local-mirror ABSOLUTE_ROOT",
+                "scope": "local_mirror",
+                "requires_local_mirror": true,
+                "requires_remote_endpoint": false,
+                "remote_read": false,
+                "local_write": false,
+                "remote_write": false
+            })
+        })
+        .collect();
+    optional_tools.push(json!({
+        "name": crate::mirror_sync_preview::spec().name,
+        "access": "read",
+        "requires": "explicit profile opt-in, mcp --allow-local-mirror ABSOLUTE_ROOT and separate --allow-mirror-remote-preview CONFIRMED_ENDPOINT",
+        "scope": "local_mirror_remote_preview",
+        "requires_local_mirror": true,
+        "requires_remote_endpoint": true,
+        "remote_read": true,
+        "local_write": false,
+        "remote_write": false
+    }));
     json!({
         "schema": SCHEMA,
         "schema_version": SCHEMA_VERSION,
@@ -229,9 +262,7 @@ pub fn document() -> Value {
         },
         "commands": commands,
         "mcp_tools": tools,
-        "mcp_optional_tools": crate::mirror_agent::specs().into_iter().map(|spec| json!({
-            "name": spec.name, "access":"read", "requires": "explicit profile opt-in and mcp --allow-local-mirror ABSOLUTE_ROOT"
-        })).collect::<Vec<_>>(),
+        "mcp_optional_tools": optional_tools,
     })
 }
 

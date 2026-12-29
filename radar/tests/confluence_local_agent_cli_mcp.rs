@@ -846,3 +846,570 @@ fn context_output_limit_and_clipped_lines_are_explicit_partial() {
         true
     );
 }
+
+fn graph_fixture(f: &Fixture, nodes: &[Value], edges: &[Value]) {
+    let graph = f.root.join("_graph");
+    fs::create_dir_all(&graph).unwrap();
+    let lines = |vs: &[Value]| {
+        vs.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+    fs::write(graph.join("nodes.jsonl"), lines(nodes)).unwrap();
+    fs::write(graph.join("edges.jsonl"), lines(edges)).unwrap();
+}
+
+#[test]
+fn derived_graph_is_opt_in_redacted_bounded_and_cli_mcp_identical() {
+    let f = Fixture::new();
+    let nodes = vec![
+        json!({"id":"page:1","type":"page","title":"SECRET_TITLE","path":"SECRET_PATH","version":3}),
+        json!({"id":"page:2","type":"page","token":"SECRET_TOKEN"}),
+        json!({"id":"page:3","type":"page"}),
+        json!({"id":"page:4","type":"page"}),
+        json!({"id":"site:SECRET_HOST","type":"site","host":"SECRET_HOST"}),
+        json!({"id":"jira:SECRET-123","type":"jira","key":"SECRET-123"}),
+    ];
+    let edges = vec![
+        json!({"from":"page:1","to":"page:2","type":"links_to","raw":"SECRET_RAW"}),
+        json!({"from":"page:3","to":"page:1","type":"parent_of"}),
+        json!({"from":"page:2","to":"page:4","type":"links_to"}),
+        json!({"from":"page:1","to":"site:SECRET_HOST","type":"links_site"}),
+        json!({"from":"page:1","to":"jira:SECRET-123","type":"mentions_jira"}),
+    ];
+    graph_fixture(&f, &nodes, &edges);
+    let graph = f.root.join("_graph");
+    let before = ["nodes.jsonl", "edges.jsonl"].map(|n| fs::read(graph.join(n)).unwrap());
+    let mut off = f.mcp(None);
+    assert!(!listed(&off.list(), "confluence_local_graph_neighbors"));
+    assert_eq!(
+        off.call("confluence_local_graph_neighbors", json!({"page_id":"1"}))["isError"],
+        true
+    );
+    let mut client = f.mcp(Some(&f.root));
+    assert!(listed(&client.list(), "confluence_local_graph_neighbors"));
+    let cli = cli_value(
+        f.cli(&["local-graph-neighbors", "1", "--depth", "2"], &f.root),
+        0,
+    );
+    let mcp = mcp_value(
+        &client.call(
+            "confluence_local_graph_neighbors",
+            json!({"page_id":"1","depth":2}),
+        ),
+        false,
+    );
+    assert_eq!(cli, mcp);
+    assert_eq!(
+        cli["nodes"],
+        json!([{"page_id":"1","distance":0},{"page_id":"2","distance":1},{"page_id":"3","distance":1},{"page_id":"4","distance":2}])
+    );
+    assert_eq!(cli["edges"].as_array().unwrap().len(), 3);
+    assert_eq!(cli["cached_traversal_complete"], true);
+    assert_eq!(cli["authoritative"], false);
+    assert_eq!(cli["source_revision_verified"], false);
+    assert!(!cli.to_string().contains("SECRET"));
+    let partial = cli_value(
+        f.cli(
+            &["local-graph-neighbors", "1", "--depth", "2", "--limit", "2"],
+            &f.root,
+        ),
+        3,
+    );
+    assert_eq!(
+        partial,
+        mcp_value(
+            &client.call(
+                "confluence_local_graph_neighbors",
+                json!({"page_id":"1","depth":2,"limit":2})
+            ),
+            true
+        )
+    );
+    assert_eq!(partial["truncated"], true);
+    assert_eq!(partial["cached_traversal_complete"], false);
+    for args in [
+        json!({"page_id":"1","path":f.outside}),
+        json!({"page_id":"../1"}),
+        json!({"page_id":"1","depth":4}),
+        json!({"page_id":"1","limit":101}),
+    ] {
+        assert_eq!(
+            client.call("confluence_local_graph_neighbors", args)["isError"],
+            true
+        );
+    }
+    assert!(!f
+        .cli(&["local-graph-neighbors", "1"], &f.outside)
+        .status
+        .success());
+    assert_eq!(
+        before,
+        ["nodes.jsonl", "edges.jsonl"].map(|n| fs::read(graph.join(n)).unwrap())
+    );
+    assert!(!f.root.join("_wiki").exists());
+    // Same version edits to a source cannot turn legacy topology into a
+    // verified graph: even before and after the edit it is advisory only.
+    fs::write(f.root.join("page/page.md"), "same version changed content").unwrap();
+    let next = mcp_value(
+        &client.call(
+            "confluence_local_graph_neighbors",
+            json!({"page_id":"1","depth":2}),
+        ),
+        false,
+    );
+    assert_eq!(cli, next);
+    assert_eq!(next["source_revision_verified"], false);
+}
+
+#[test]
+fn derived_graph_refuses_corruption_links_and_oversize_without_secret_echo() {
+    let f = Fixture::new();
+    let graph = f.root.join("_graph");
+    let nodes = vec![
+        json!({"id":"page:1","type":"page"}),
+        json!({"id":"page:2","type":"page"}),
+    ];
+    let edges = vec![json!({"from":"page:1","to":"page:2","type":"links_to"})];
+    graph_fixture(&f, &nodes, &edges);
+    let mut client = f.mcp(Some(&f.root));
+    let mut reject = |name: &str, bytes: &[u8]| {
+        let path = graph.join(name);
+        let previous = fs::read(&path).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let result = client.call("confluence_local_graph_neighbors", json!({"page_id":"1"}));
+        assert_eq!(result["isError"], true);
+        assert!(!result.to_string().contains("SECRET"));
+        let cli = f.cli(&["local-graph-neighbors", "1"], &f.root);
+        assert!(!cli.status.success());
+        assert!(!String::from_utf8_lossy(&cli.stderr).contains("SECRET"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::write(path, previous).unwrap();
+    };
+    reject(
+        "nodes.jsonl",
+        b"{\"id\":\"page:1\",\"type\":\"page\"}\n{\"id\":\"page:1\",\"type\":\"page\"}\n",
+    );
+    reject(
+        "edges.jsonl",
+        b"{\"from\":\"page:1\",\"to\":\"page:99\",\"type\":\"links_to\"}\n",
+    );
+    // The last required field would have produced an otherwise valid graph;
+    // ambiguous prior fields must not be silently overwritten or echoed.
+    reject("nodes.jsonl", b"{\"id\":\"SECRET_FIRST\",\"id\":\"page:1\",\"type\":\"page\"}\n{\"id\":\"page:2\",\"type\":\"page\"}\n");
+    reject("nodes.jsonl", b"{\"id\":\"page:1\",\"type\":\"SECRET_TYPE\",\"type\":\"page\"}\n{\"id\":\"page:2\",\"type\":\"page\"}\n");
+    reject(
+        "edges.jsonl",
+        b"{\"from\":\"SECRET_FROM\",\"from\":\"page:1\",\"to\":\"page:2\",\"type\":\"links_to\"}\n",
+    );
+    reject(
+        "edges.jsonl",
+        b"{\"from\":\"page:1\",\"to\":\"SECRET_TO\",\"to\":\"page:2\",\"type\":\"links_to\"}\n",
+    );
+    reject(
+        "edges.jsonl",
+        b"{\"from\":\"page:1\",\"to\":\"page:2\",\"type\":\"SECRET_TYPE\",\"type\":\"links_to\"}\n",
+    );
+    reject("edges.jsonl", b"SECRET_MALFORMED");
+    reject("edges.jsonl", &vec![b'x'; 8 * 1024 * 1024 + 1]);
+    let edge_path = graph.join("edges.jsonl");
+    let outside = f.outside.join("secret.jsonl");
+    fs::write(&outside, b"SECRET_OUTSIDE").unwrap();
+    fs::remove_file(&edge_path).unwrap();
+    fs::hard_link(&outside, &edge_path).unwrap();
+    assert_eq!(
+        client.call("confluence_local_graph_neighbors", json!({"page_id":"1"}))["isError"],
+        true
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"SECRET_OUTSIDE");
+    #[cfg(unix)]
+    {
+        fs::remove_file(&edge_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &edge_path).unwrap();
+        assert_eq!(
+            client.call("confluence_local_graph_neighbors", json!({"page_id":"1"}))["isError"],
+            true
+        );
+    }
+}
+
+fn wiki_note(f: &Fixture, name: &str, refs: &str) -> PathBuf {
+    let root = f.root.join("_wiki/concepts");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join(name);
+    fs::write(
+        &path,
+        format!(
+            "---\ntitle: SECRET_TITLE\n{refs}\nstatus: reviewed\n---\nSECRET_BODY private data\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+fn wiki_row<'a>(value: &'a Value, name: &str) -> &'a Value {
+    let note_ref = sha(&format!("concepts/{name}"));
+    value["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["note_ref"] == note_ref)
+        .unwrap()
+}
+
+#[test]
+fn derived_wiki_provenance_requires_hash_and_never_claims_authority() {
+    let f = Fixture::new();
+    let mut off = f.mcp(None);
+    assert!(!listed(&off.list(), "confluence_local_wiki_provenance"));
+    assert_eq!(
+        off.call("confluence_local_wiki_provenance", json!({}))["isError"],
+        true
+    );
+    let mut client = f.mcp(Some(&f.root));
+    assert!(listed(&client.list(), "confluence_local_wiki_provenance"));
+    let missing = cli_value(f.cli(&["local-wiki-provenance"], &f.root), 3);
+    assert_eq!(
+        missing,
+        mcp_value(
+            &client.call("confluence_local_wiki_provenance", json!({})),
+            true
+        )
+    );
+    assert_eq!(missing["status"], "wiki_missing");
+    assert!(!f.root.join("_wiki").exists());
+    let hash = sha(MARKDOWN);
+    let note = wiki_note(
+        &f,
+        "SECRET_NOTE.md",
+        &format!("sources:\n  - page:1@3#{hash}"),
+    );
+    let before = fs::read(&note).unwrap();
+    let exact = cli_value(f.cli(&["local-wiki-provenance"], &f.root), 0);
+    assert_eq!(
+        exact,
+        mcp_value(
+            &client.call("confluence_local_wiki_provenance", json!({})),
+            false
+        )
+    );
+    assert_eq!(exact["authoritative"], false);
+    assert_eq!(exact["remote_checked"], false);
+    assert_eq!(exact["source_generation_verified"], false);
+    assert_eq!(exact["all_recorded_sources_match_local_observation"], true);
+    assert_eq!(
+        wiki_row(&exact, "SECRET_NOTE.md")["status"],
+        "matches_local_observation"
+    );
+    assert_eq!(
+        wiki_row(&exact, "SECRET_NOTE.md")["sources"][0]["local_dirty"],
+        false
+    );
+    assert!(!exact.to_string().contains("SECRET"));
+    assert!(!exact.to_string().contains(&hash));
+    assert_eq!(fs::read(&note).unwrap(), before);
+    let legacy = wiki_note(&f, "legacy.md", "sources:\n  - page:1@3");
+    let old = cli_value(f.cli(&["local-wiki-provenance"], &f.root), 3);
+    assert_eq!(
+        old,
+        mcp_value(
+            &client.call("confluence_local_wiki_provenance", json!({})),
+            true
+        )
+    );
+    assert_eq!(wiki_row(&old, "legacy.md")["status"], "unknown");
+    assert_eq!(
+        wiki_row(&old, "legacy.md")["sources"][0]["status"],
+        "source_hash_missing"
+    );
+    // Same-version source edits must not be misreported as fresh.
+    let changed = "same mirrored version, modified source";
+    let changed_hash = sha(changed);
+    fs::write(f.root.join("page/page.md"), changed).unwrap();
+    wiki_note(
+        &f,
+        "current-local.md",
+        &format!("sources: [page:1@3#{changed_hash}]"),
+    );
+    let stale = cli_value(f.cli(&["local-wiki-provenance"], &f.root), 3);
+    assert_eq!(
+        stale,
+        mcp_value(
+            &client.call("confluence_local_wiki_provenance", json!({})),
+            true
+        )
+    );
+    assert_eq!(wiki_row(&stale, "SECRET_NOTE.md")["status"], "stale");
+    assert_eq!(
+        wiki_row(&stale, "SECRET_NOTE.md")["sources"][0]["status"],
+        "stale_content"
+    );
+    assert_eq!(
+        wiki_row(&stale, "current-local.md")["status"],
+        "matches_local_observation"
+    );
+    assert_eq!(
+        wiki_row(&stale, "current-local.md")["sources"][0]["local_dirty"],
+        true
+    );
+    assert!(!stale.to_string().contains(&changed_hash));
+    let meta = f.root.join("page/meta.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+    data["version"] = json!(4);
+    fs::write(&meta, data.to_string()).unwrap();
+    wiki_note(&f, "ahead.md", &format!("sources: [page:1@5#{hash}]"));
+    wiki_note(
+        &f,
+        "missing.md",
+        "sources: [page:999999999999999999999999@3]",
+    );
+    let version = cli_value(f.cli(&["local-wiki-provenance"], &f.root), 3);
+    assert_eq!(
+        wiki_row(&version, "SECRET_NOTE.md")["sources"][0]["status"],
+        "stale_version"
+    );
+    assert_eq!(
+        wiki_row(&version, "ahead.md")["sources"][0]["status"],
+        "source_version_ahead"
+    );
+    assert_eq!(
+        wiki_row(&version, "missing.md")["sources"][0]["status"],
+        "source_missing"
+    );
+    assert!(wiki_row(&version, "missing.md")["sources"][0]["page_id"].is_null());
+    assert!(!version.to_string().contains("999999999999999999999999"));
+    assert_eq!(fs::read(&note).unwrap(), before);
+    assert!(fs::read_to_string(&legacy).unwrap().contains("page:1@3"));
+    assert!(!f.root.join("_graph").exists());
+    assert!(!f
+        .cli(&["local-wiki-provenance"], &f.outside)
+        .status
+        .success());
+    assert_eq!(
+        client.call(
+            "confluence_local_wiki_provenance",
+            json!({"path":f.outside})
+        )["isError"],
+        true
+    );
+}
+
+#[test]
+fn derived_wiki_ambiguous_catalog_and_malformed_refs_fail_closed() {
+    let f = Fixture::new();
+    let hash = sha(MARKDOWN);
+    wiki_note(
+        &f,
+        "duplicate.md",
+        &format!("sources: [page:1@3#{hash}, page:1@3]"),
+    );
+    wiki_note(&f, "malformed.md", "sources: [page:1@3#SECRET_BAD_HASH]");
+    wiki_note(&f, "unknown.md", "sources: [page:1@3]\n  - page:1@3");
+    wiki_note(
+        &f,
+        "quoted-key.md",
+        &format!("sources: [page:1@3#{hash}]\n\"sources\": [page:1@3]"),
+    );
+    wiki_note(
+        &f,
+        "merge-key.md",
+        &format!("sources: [page:1@3#{hash}]\n<<: *SECRET_ALIAS"),
+    );
+    wiki_note(
+        &f,
+        "duplicate-key.md",
+        &format!("sources: [page:1@3#{hash}]\nsources: [page:1@3]"),
+    );
+    let good = wiki_note(&f, "good.md", &format!("sources:\n  - page:1@3#{hash}"));
+    let before = fs::read(&good).unwrap();
+    let mut client = f.mcp(Some(&f.root));
+    let partial = cli_value(f.cli(&["local-wiki-provenance"], &f.root), 3);
+    assert_eq!(
+        partial,
+        mcp_value(
+            &client.call("confluence_local_wiki_provenance", json!({})),
+            true
+        )
+    );
+    assert_eq!(
+        wiki_row(&partial, "duplicate.md")["reason"],
+        "duplicate_source"
+    );
+    assert_eq!(
+        wiki_row(&partial, "malformed.md")["reason"],
+        "invalid_source_reference"
+    );
+    assert_eq!(
+        wiki_row(&partial, "unknown.md")["reason"],
+        "invalid_source_list"
+    );
+    for name in ["quoted-key.md", "merge-key.md"] {
+        assert_eq!(
+            wiki_row(&partial, name)["reason"],
+            "unsupported_frontmatter"
+        );
+    }
+    assert_eq!(
+        wiki_row(&partial, "duplicate-key.md")["reason"],
+        "ambiguous_sources_field"
+    );
+    assert_eq!(
+        wiki_row(&partial, "good.md")["status"],
+        "matches_local_observation"
+    );
+    assert!(!partial.to_string().contains("SECRET"));
+    doc(&f.root.join("duplicate-page"), "1", MARKDOWN);
+    let ambiguous = cli_value(f.cli(&["local-wiki-provenance"], &f.root), 3);
+    assert_eq!(
+        ambiguous,
+        mcp_value(
+            &client.call("confluence_local_wiki_provenance", json!({})),
+            true
+        )
+    );
+    assert_eq!(ambiguous["catalog_complete"], false);
+    assert_eq!(ambiguous["status"], "catalog_incomplete");
+    assert_eq!(ambiguous["notes"], json!([]));
+    assert_eq!(fs::read(&good).unwrap(), before);
+}
+
+#[test]
+fn derived_wiki_links_and_note_limits_never_expose_outside_data() {
+    let f = Fixture::new();
+    let hash = sha(MARKDOWN);
+    let note = wiki_note(&f, "valid.md", &format!("sources: [page:1@3#{hash}]"));
+    let before = fs::read(&note).unwrap();
+    let outside = f.outside.join("secret.md");
+    fs::write(&outside, b"SECRET_OUTSIDE").unwrap();
+    let linked = note.with_file_name("hardlink.md");
+    fs::hard_link(&outside, &linked).unwrap();
+    let mut client = f.mcp(Some(&f.root));
+    let rejected = cli_value(f.cli(&["local-wiki-provenance"], &f.root), 3);
+    assert_eq!(
+        rejected,
+        mcp_value(
+            &client.call("confluence_local_wiki_provenance", json!({})),
+            true
+        )
+    );
+    assert_eq!(
+        wiki_row(&rejected, "hardlink.md")["reason"],
+        "note_unreadable"
+    );
+    assert!(!rejected.to_string().contains("SECRET"));
+    assert_eq!(fs::read(&outside).unwrap(), b"SECRET_OUTSIDE");
+    fs::remove_file(&linked).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&f.outside, &linked).unwrap();
+        let rejected = cli_value(f.cli(&["local-wiki-provenance"], &f.root), 3);
+        assert_eq!(rejected["wiki_scan_complete"], false);
+        assert_eq!(rejected["notes"], json!([]));
+        fs::remove_file(&linked).unwrap();
+    }
+    let markdown = f.root.join("page/page.md");
+    fs::remove_file(&markdown).unwrap();
+    fs::hard_link(&outside, &markdown).unwrap();
+    let unavailable = cli_value(f.cli(&["local-wiki-provenance"], &f.root), 3);
+    assert_eq!(
+        wiki_row(&unavailable, "valid.md")["sources"][0]["status"],
+        "source_unreadable"
+    );
+    assert!(!unavailable.to_string().contains("SECRET"));
+    fs::remove_file(&markdown).unwrap();
+    fs::write(&markdown, MARKDOWN).unwrap();
+    for i in 0..128 {
+        wiki_note(&f, &format!("note-{i}.md"), "sources: [page:1@3]");
+    }
+    let limited = cli_value(f.cli(&["local-wiki-provenance"], &f.root), 3);
+    assert_eq!(
+        limited,
+        mcp_value(
+            &client.call("confluence_local_wiki_provenance", json!({})),
+            true
+        )
+    );
+    assert_eq!(limited["status"], "wiki_note_limit");
+    assert_eq!(limited["notes"], json!([]));
+    assert_eq!(fs::read(&note).unwrap(), before);
+    assert_eq!(fs::read(&outside).unwrap(), b"SECRET_OUTSIDE");
+}
+
+#[test]
+fn combined_opt_in_inventory_lists_exactly_five_unique_local_read_tools() {
+    use std::collections::BTreeSet;
+    let f = Fixture::new();
+    let expected = BTreeSet::from([
+        "confluence_local_search",
+        "confluence_local_page",
+        "confluence_local_context",
+        "confluence_local_graph_neighbors",
+        "confluence_local_wiki_provenance",
+    ]);
+    let mut off = f.mcp(None);
+    let off_list = off.list();
+    assert!(!off_list.as_array().unwrap().iter().any(|row| row["name"]
+        .as_str()
+        .is_some_and(|name| name.starts_with("confluence_local_"))));
+    let mut on = f.mcp(Some(&f.root));
+    let on_list = on.list();
+    let names: Vec<_> = on_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names.iter().copied().collect::<BTreeSet<_>>().len(),
+        names.len()
+    );
+    let local: BTreeSet<_> = names
+        .iter()
+        .copied()
+        .filter(|name| name.starts_with("confluence_local_"))
+        .collect();
+    assert_eq!(local, expected);
+    let caps = cli_value(
+        f.cmd()
+            .args(["--json", "--no-daemon", "capabilities"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let optional = caps["mcp_optional_tools"].as_array().unwrap();
+    assert_eq!(optional.len(), expected.len() + 1);
+    assert!(optional.iter().all(|row| row["access"] == "read"
+        && row["requires_local_mirror"] == true
+        && row["local_write"] == false
+        && row["remote_write"] == false));
+    let local_capabilities: Vec<_> = optional
+        .iter()
+        .filter(|row| row["scope"] == "local_mirror")
+        .collect();
+    assert_eq!(local_capabilities.len(), expected.len());
+    assert!(local_capabilities
+        .iter()
+        .all(|row| row["requires_remote_endpoint"] == false && row["remote_read"] == false));
+    assert_eq!(
+        local_capabilities
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect::<BTreeSet<_>>(),
+        expected
+    );
+    let preview: Vec<_> = optional
+        .iter()
+        .filter(|row| row["scope"] == "local_mirror_remote_preview")
+        .collect();
+    assert_eq!(preview.len(), 1);
+    assert_eq!(preview[0]["name"], "confluence_mirror_sync_preview");
+    assert_eq!(preview[0]["requires_remote_endpoint"], true);
+    assert_eq!(preview[0]["remote_read"], true);
+    assert!(!names.contains(&"confluence_mirror_sync_preview"));
+    assert!(!off_list
+        .to_string()
+        .contains("confluence_mirror_sync_preview"));
+    assert!(!f.root.join("_graph").exists());
+    assert!(!f.root.join("_wiki").exists());
+}

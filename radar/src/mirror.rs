@@ -978,6 +978,21 @@ pub(crate) fn local_agent_context(
     local::agent_context(root, sections)
 }
 
+pub(crate) fn local_agent_wiki_provenance(root: &AgentRoot) -> Result<Value> {
+    local::agent_wiki_provenance(root)
+}
+
+pub(crate) fn derived_graph_files(
+    dir: &Path,
+    pinned: Option<&AgentRoot>,
+) -> Result<(String, String)> {
+    local::derived_graph_files(dir, pinned)
+}
+
+pub(crate) fn derived_broken_links(dir: &Path) -> Result<String> {
+    local::derived_broken_links(dir)
+}
+
 // ───────────────────────── show / diff ─────────────────────────
 
 /// Tek bir ayna sayfasının yerel görünümü: meta + page.md + değişiklik durumu.

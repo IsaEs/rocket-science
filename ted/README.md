@@ -543,7 +543,7 @@ uçlarından çağrılır (MCP ile aynı JSON argümanları, mevcut Host, Origin
 
 Özetlerde yalnız izinli ortam/stream ve alan/sorgu kimlikleri, sayılar,
 kırpılma/kısmi sonuç bayrakları bulunur. Mesaj, ham Graylog sorgusu, hata
-metni, frame, grup anahtarı, URL veya saklanan rapor/not aktarılmaz.
+metni, frame, grup anahtarı, URL veya saklanan ham rapor/not aktarılmaz.
 Mevcut yerel `ted trace`, `ted analyze` ve masaüstü ayrıntılı ekranları
 değişmez; özet işlemleri aynı çekirdeği daha düşük bütçe ve iptal
 sınırlarıyla çağırır. Sonuçlar eksik olabileceğinden `partial` dikkate
@@ -551,10 +551,16 @@ alınmalıdır. En çok 16 stream, 32 Analyzer isteği, 1.000 Analyzer mesajı,
 1 MiB Radar yanıtı ve 30 saniye uzak işlem süresi; arama/analiz bir
 masaüstü job veya rapor oluşturmaz. Query store 512 KiB sınırlı,
 düzenli ve tek bağlantılı dosya olmalı; hatalı/kırık kayıtlar reddedilir.
-Saklanan geçmiş Analyzer raporlarının ortam adı tek başına sorgu anındaki
-stream/endpoint kapsamını kanıtlamadığı için bu dilimde rapor okuma
-dahi yoktur. Düzenleme, silme, çalışma dizini/session ve diğer P0
-mutasyonları kapsam dışındadır.
+Geçmiş Analyzer raporları yalnız ortam adına dayanarak ajan okumasına açılmaz.
+Yeni ayrıntılı tarama kaydında kesin kaynak, stream, sorgu ve pencere
+kanıtı doğrulanırsa yalnız yerel toplu rapor metadatası listelenebilir/okunabilir:
+`ted log-inspect analyzer-report-inventory --env NAME`,
+`ted log-inspect analyzer-report-summary --env NAME --id ID` veya eşleşen
+MCP/HTTP işlemleri. Açık `mcp_summary=true` ortam ayarı, güncel kaynak/sorgu
+eşleşmesi ve kayıt bütünlüğü zorunludur. Eski/kapsamı değişmiş kayıtlar yok
+sayılır; ham rapor/grup/not, endpoint/credential veya yeni Graylog sorgusu yoktur.
+[Saklanan rapor kanıtının sınırları](docs/SAVED-REPORT-EVIDENCE.md). Düzenleme,
+silme, çalışma dizini/session ve diğer P0 mutasyonları kapsam dışındadır.
 
 Yerel Worklog makbuz tanısı: `ted worklog inventory --date YYYY-MM-DD`, MCP `ted_worklog_inventory` ve auth HTTP `GET /api/worklog/{date}/inventory`. Uzak doğrulama/gönderim/onay yok; [sınırlar](docs/WORKLOG-INVENTORY.md).
 

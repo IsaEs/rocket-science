@@ -454,7 +454,7 @@ fn actual_mcp_requires_separate_endpoint_and_same_evidence() {
     assert_eq!(base_names.len(), 59);
     let local = f.mcp(None, &[list.clone(), call.clone()]);
     let local_names = names(&local[0]);
-    assert_eq!(local_names.len(), 62);
+    assert_eq!(local_names.len(), 64);
     assert!(base_names.is_subset(&local_names));
     assert_eq!(
         local_names
@@ -463,8 +463,10 @@ fn actual_mcp_requires_separate_endpoint_and_same_evidence() {
             .collect::<Vec<_>>(),
         [
             "confluence_local_context",
+            "confluence_local_graph_neighbors",
             "confluence_local_page",
-            "confluence_local_search"
+            "confluence_local_search",
+            "confluence_local_wiki_provenance"
         ]
     );
     assert!(!local[0].to_string().contains(TOOL));
@@ -478,7 +480,7 @@ fn actual_mcp_requires_separate_endpoint_and_same_evidence() {
     let results = f.mcp(Some(&s.endpoint), &[list, call, bad]);
     assert!(results[0].to_string().contains(TOOL));
     let remote_names = names(&results[0]);
-    assert_eq!(remote_names.len(), 63);
+    assert_eq!(remote_names.len(), 65);
     assert!(local_names.is_subset(&remote_names));
     assert_eq!(
         remote_names
@@ -568,4 +570,150 @@ fn fixture_waits_for_delayed_request_bytes() {
     client.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200"));
     assert_eq!(server.count(), 1);
+}
+
+#[test]
+fn capabilities_matches_optional_mcp_inventory_without_contacting_endpoint() {
+    use std::collections::BTreeSet;
+
+    let f = Fixture::new();
+    // Capabilities itself needs neither profile nor remote configuration.
+    let cap = f
+        .cmd()
+        .args(["--json", "--no-daemon", "capabilities"])
+        .output()
+        .unwrap();
+    assert!(cap.status.success());
+    redact(&cap);
+    let cap: Value = serde_json::from_slice(&cap.stdout).unwrap();
+    let optional = cap["mcp_optional_tools"].as_array().unwrap();
+    let local: BTreeSet<_> = optional
+        .iter()
+        .filter(|row| row["scope"] == "local_mirror")
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    let remote: Vec<_> = optional
+        .iter()
+        .filter(|row| row["scope"] == "local_mirror_remote_preview")
+        .collect();
+    assert!(local.contains("confluence_local_search"));
+    assert!(local.contains("confluence_local_page"));
+    assert!(local.contains("confluence_local_context"));
+    assert_eq!(optional.len(), local.len() + 1);
+    assert_eq!(remote.len(), 1);
+    assert_eq!(remote[0]["name"], TOOL);
+    assert!(remote[0]["requires"]
+        .as_str()
+        .unwrap()
+        .contains("--allow-mirror-remote-preview CONFIRMED_ENDPOINT"));
+    for row in optional {
+        assert_eq!(row["access"], "read");
+        assert_eq!(row["requires_local_mirror"], true);
+        assert_eq!(row["local_write"], false);
+        assert_eq!(row["remote_write"], false);
+        let is_remote = row["name"] == TOOL;
+        assert_eq!(row["requires_remote_endpoint"], is_remote);
+        assert_eq!(row["remote_read"], is_remote);
+        assert!(row["requires"]
+            .as_str()
+            .unwrap()
+            .contains("--allow-local-mirror ABSOLUTE_ROOT"));
+        if !is_remote {
+            assert!(!row["requires"]
+                .as_str()
+                .unwrap()
+                .contains("--allow-mirror-remote-preview"));
+        }
+    }
+    let command = cap["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["path"] == "confluence sync-preview")
+        .unwrap();
+    assert_eq!(command["access"], "read");
+    assert!(command["options"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("confirm-root")));
+    assert!(command["options"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("confirm-endpoint")));
+    assert!(!f.root.join("_graph").exists());
+    assert!(!f.root.join("_wiki").exists());
+    assert!(!f.cwd.join("settings.json").exists());
+    let paths = [
+        ".radar-mirror",
+        "page/page.md",
+        "page/raw.xhtml",
+        "page/meta.json",
+    ];
+    let before = paths.map(|p| fs::read(f.root.join(p)).unwrap());
+
+    // The listener only proves inventory reads never make even a connection.
+    // No tools/call and no GET are performed.
+    let server = Server::new(vec![], None);
+    f.settings(&server.endpoint);
+    let request = json!({"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}});
+    let mut child = f
+        .cmd()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{request}").unwrap();
+    }
+    let default = child.wait_with_output().unwrap();
+    assert!(default.status.success());
+    redact(&default);
+    let default: Value = serde_json::from_slice(&default.stdout).unwrap();
+    let local_only = f.mcp(None, std::slice::from_ref(&request));
+    let both = f.mcp(Some(&server.endpoint), std::slice::from_ref(&request));
+    fn names(response: &Value) -> BTreeSet<String> {
+        let list = response["result"]["tools"].as_array().unwrap();
+        let names: BTreeSet<_> = list
+            .iter()
+            .map(|row| row["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names.len(), list.len(), "duplicate MCP tool");
+        names
+    }
+    let default_names = names(&default);
+    let advertised_default: BTreeSet<_> = cap["mcp_tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(default_names, advertised_default);
+    let local_names = names(&local_only[0]);
+    let both_names = names(&both[0]);
+    assert!(default_names.is_subset(&local_names));
+    assert!(local_names.is_subset(&both_names));
+    assert!(!default_names.contains(TOOL));
+    assert!(local.iter().all(|name| !default_names.contains(*name)));
+    assert_eq!(
+        local_names
+            .difference(&default_names)
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        local
+    );
+    assert_eq!(
+        both_names
+            .difference(&local_names)
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([TOOL])
+    );
+    assert_eq!(server.count(), 0);
+    assert_eq!(server.accepted.load(Ordering::Acquire), 0);
+    assert_eq!(paths.map(|p| fs::read(f.root.join(p)).unwrap()), before);
+    assert!(!f.root.join("_graph").exists());
+    assert!(!f.root.join("_wiki").exists());
 }
