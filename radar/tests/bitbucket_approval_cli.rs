@@ -144,17 +144,70 @@ async fn check(mode: &str, scenario: &str, dry: bool) -> (Option<Value>, usize) 
                     w.shutdown().await.unwrap();
                     continue;
                 }
-                json!({"status":"APPROVED","user":{"slug":if scenario=="response_actor"{"other"}else{"me"}},"lastReviewedCommit":if scenario=="response_head"{TARGET}else{HEAD}}).to_string()
+                let mut receipt = json!({"status":"APPROVED","user":{"slug":if scenario=="response_actor"{"other"}else{"me"}},"lastReviewedCommit":if scenario=="response_head"{TARGET}else{HEAD}});
+                if scenario == "response_malformed_approved" {
+                    receipt["approved"] = json!("true");
+                }
+                if scenario == "response_conflicting_approved" {
+                    receipt["approved"] = json!(false);
+                }
+                if scenario == "response_malformed_commit" {
+                    receipt["lastReviewedCommit"] = json!(42);
+                }
+                receipt.to_string()
             } else {
                 assert!(path.ends_with("/pull-requests/42"), "{path}");
                 reads += 1;
                 if scenario == "final_get_5xx" && reads > 1 || scenario == "initial_get_5xx" {
                     status = "503 Service Unavailable";
                 }
-                json!({"id":42,"state":if scenario=="closed"{"MERGED"}else{"OPEN"},"draft":scenario=="draft","author":{"user":{"slug":if scenario=="own"{"me"}else{"dev"}}},
+                let mut pr = json!({"id":42,"state":if scenario=="closed"{"MERGED"}else{"OPEN"},"draft":scenario=="draft","author":{"user":{"slug":if scenario=="own"{"me"}else{"dev"}}},
                  "fromRef":{"displayId":"feature/x","latestCommit":if scenario=="head"||scenario=="late_head"&&reads>1{TARGET}else{HEAD}},
                  "toRef":{"displayId":"main","latestCommit":if scenario=="target"||scenario=="late_target"&&reads>1{HEAD}else{TARGET},"repository":{"project":{"key":"CORE"},"slug":"svc"}},
-                 "reviewers":[{"user":{"slug":if scenario=="not_reviewer"{"other"}else{"me"}},"status":if scenario=="already"{"APPROVED"}else{"UNAPPROVED"}}]}).to_string()
+                 "reviewers":[{"user":{"slug":if scenario=="not_reviewer"{"other"}else{"me"}},"status":if scenario=="already"{"APPROVED"}else{"UNAPPROVED"}}]});
+                let reviewer = &mut pr["reviewers"][0];
+                match scenario.as_str() {
+                    "legacy_waiting"
+                    | "legacy_already"
+                    | "legacy_late_approved"
+                    | "legacy_missing" => {
+                        reviewer.as_object_mut().unwrap().remove("status");
+                        if scenario != "legacy_missing" {
+                            reviewer["approved"] = json!(
+                                scenario == "legacy_already"
+                                    || scenario == "legacy_late_approved" && reads > 1
+                            );
+                        }
+                    }
+                    "unknown_review" => {
+                        reviewer["status"] = json!("SOMETHING_ELSE");
+                        reviewer["approved"] = json!(false);
+                    }
+                    "conflicting_review" => reviewer["approved"] = json!(true),
+                    "late_duplicate" if reads > 1 => {
+                        let duplicate = reviewer.clone();
+                        pr["reviewers"].as_array_mut().unwrap().push(duplicate);
+                    }
+                    "initial_alias_after_canonical" | "late_alias_after_canonical"
+                        if scenario == "initial_alias_after_canonical" || reads > 1 =>
+                    {
+                        pr["reviewers"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"user":{"slug":"other","name":"me"},"status":"APPROVED"}))
+                    }
+                    "initial_alias_before_canonical" | "late_alias_before_canonical"
+                        if scenario == "initial_alias_before_canonical" || reads > 1 =>
+                    {
+                        pr["reviewers"].as_array_mut().unwrap().insert(
+                            0,
+                            json!({"user":{"slug":"other","name":"me"},"status":"APPROVED"}),
+                        )
+                    }
+                    "stale_identity" => pr["_radar_cache"] = json!({"status":"stale"}),
+                    _ => {}
+                }
+                pr.to_string()
             };
             w.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",payload.len()).as_bytes()).await.unwrap();
             w.shutdown().await.unwrap();
@@ -376,4 +429,94 @@ async fn exact_automatic_rechecks_nonempty_green_builds_and_merge_and_preserves_
     let (r, n) = check("automatic", "page2_pass", false).await;
     assert_eq!(n, 1);
     assert_eq!(r.unwrap()["dispatched"], true);
+}
+
+#[tokio::test]
+async fn manual_accepts_explicit_legacy_reviewer_flag_and_explains_blockers() {
+    // A verified reviewer with a genuine legacy boolean response is not an
+    // unknown reviewer, but the automatic gate still requires explicit status.
+    let (preview, n) = check("manual", "legacy_waiting", true).await;
+    assert_eq!(n, 0);
+    assert_eq!(preview.unwrap()["eligible"], true);
+    let (sent, n) = check("manual", "legacy_waiting", false).await;
+    assert_eq!(n, 1);
+    assert_eq!(sent.unwrap()["dispatched"], true);
+    assert_eq!(check("automatic", "legacy_waiting", false).await.1, 0);
+    for scenario in ["legacy_already", "legacy_late_approved"] {
+        let (seen, n) = check("manual", scenario, false).await;
+        assert_eq!(n, 0);
+        let r = seen.unwrap();
+        assert_eq!(r["approved"], true);
+        assert_eq!(r["dispatched"], false);
+    }
+    for (scenario, reason) in [
+        ("actor", "reviewer"),
+        ("not_reviewer", "reviewer"),
+        ("head", "source"),
+        ("late_head", "source"),
+        ("target", "target"),
+        ("late_target", "target"),
+        ("draft", "draft"),
+        ("closed", "state"),
+        ("own", "author"),
+        ("legacy_missing", "reviewer_status"),
+        ("unknown_review", "reviewer_status"),
+        ("conflicting_review", "reviewer_status"),
+        ("late_duplicate", "reviewer"),
+        ("stale_identity", "identity"),
+    ] {
+        let (denied, writes) = check("manual", scenario, false).await;
+        assert_eq!(writes, 0, "{scenario}");
+        let r = denied.unwrap_or_else(|| panic!("missing report: {scenario}"));
+        assert_eq!(r["eligible"], false, "{scenario}: {r}");
+        assert_eq!(r["dispatched"], false, "{scenario}");
+        assert!(
+            r["validation"]["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == reason
+                    && c["status"] == "fail"
+                    && c["detail"].as_str().is_some_and(|v| !v.is_empty())),
+            "{scenario}: {r}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn exact_alias_duplicates_must_not_dispatch() {
+    for mode in ["manual", "automatic"] {
+        for scenario in [
+            "initial_alias_after_canonical",
+            "initial_alias_before_canonical",
+            "late_alias_after_canonical",
+            "late_alias_before_canonical",
+        ] {
+            let (r, writes) = check(mode, scenario, false).await;
+            assert_eq!(writes, 0, "{mode}/{scenario}");
+            let r = r.unwrap();
+            assert_eq!(r["eligible"], false, "{mode}/{scenario}");
+            assert_eq!(r["dispatched"], false, "{mode}/{scenario}");
+            if scenario.starts_with("initial") {
+                let (r, writes) = check(mode, scenario, true).await;
+                assert_eq!(writes, 0);
+                assert_eq!(r.unwrap()["eligible"], false);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn exact_bad_write_receipts_must_remain_uncertain() {
+    for mode in ["manual", "automatic"] {
+        for scenario in [
+            "response_conflicting_approved",
+            "response_malformed_commit",
+            "response_malformed_approved",
+        ] {
+            let (r, writes) = check(mode, scenario, false).await;
+            assert_eq!(writes, 1, "{mode}/{scenario}");
+            assert!(r.is_none(), "{mode}/{scenario}: ambiguous receipt accepted");
+        }
+    }
 }

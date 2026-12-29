@@ -15,6 +15,7 @@ mod mirror;
 mod mirror_agent;
 mod mirror_graph;
 mod mirror_md;
+mod mirror_sync_preview;
 mod mirror_wiki;
 mod output;
 mod payload;
@@ -292,6 +293,13 @@ worklog-add yazma işlemidir. --dry-run ve --idempotency-key seçeneklerini ince
         /// Yalnız seçili profilin birebir mutlak kökü ile yerel ayna ajan okumalarını etkinleştir.
         #[arg(long, value_name = "ABSOLUTE_ROOT")]
         allow_local_mirror: Option<PathBuf>,
+        /// Ek olarak bir Confluence endpoint doğrula. Yalnız salt-okuma uzak ayna önizlemesi.
+        #[arg(
+            long,
+            value_name = "CONFIRMED_ENDPOINT",
+            requires = "allow_local_mirror"
+        )]
+        allow_mirror_remote_preview: Option<String>,
     },
     /// Örnek settings.json yapılandırma dosyasını oluşturur
     Init {
@@ -546,6 +554,13 @@ enum JiraAction {
     },
     /// Exact authenticated Jira worklog destination (for TED preview).
     WorklogContext,
+    /// Read exact positive worklog evidence. Immutable payload JSON via bounded stdin.
+    WorklogProof {
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        id: String,
+    },
     /// Issue'ya worklog ekler (kalan tahmin değişmez)
     WorklogAdd {
         key: String,
@@ -596,6 +611,11 @@ enum DbAction {
 
 #[derive(Subcommand)]
 enum TempoAction {
+    /// Read exact unique existing worklog marker evidence. Immutable payload JSON via bounded stdin.
+    WorklogProof {
+        #[arg(long)]
+        token: String,
+    },
     /// Tarih aralığındaki Tempo worklog kayıtlarını listeler (varsayılan: token sahibi)
     Worklogs {
         /// Başlangıç günü (YYYY-MM-DD)
@@ -806,6 +826,22 @@ enum ConfluenceAction {
         #[arg(long, default_value_t = mirror_agent::DEFAULT_LINES)]
         line_count: usize,
         /// Profildeki mutlak kökün aynısı; alternatif kök seçmez.
+        #[arg(long, value_name = "ABSOLUTE_ROOT")]
+        confirm_root: PathBuf,
+    },
+    /// Compare one exact page ID with a separately confirmed endpoint; no sync/write.
+    SyncPreview {
+        page_id: String,
+        #[arg(long, value_name = "ABSOLUTE_ROOT")]
+        confirm_root: PathBuf,
+        #[arg(long, value_name = "CONFIRMED_ENDPOINT")]
+        confirm_endpoint: String,
+    },
+    /// Opt-in yerel bağlam: kesin sayfa/sürüm/hash ve sınırlı satır aralıkları.
+    LocalContext {
+        /// ID:VERSION:SHA256:START:COUNT (en çok 8 bölüm, toplam 100 satır)
+        #[arg(long, required = true, value_name = "ID:VERSION:SHA256:START:COUNT")]
+        section: Vec<mirror_agent::ContextSection>,
         #[arg(long, value_name = "ABSOLUTE_ROOT")]
         confirm_root: PathBuf,
     },
@@ -1666,6 +1702,7 @@ async fn run() -> Result<std::process::ExitCode> {
     if let Commands::Mcp {
         cwd,
         allow_local_mirror,
+        allow_mirror_remote_preview,
     } = &cli.command
     {
         if let Some(dir) = cwd {
@@ -1682,6 +1719,7 @@ async fn run() -> Result<std::process::ExitCode> {
             cli.cluster.clone(),
             cli.fresh,
             allow_local_mirror.as_deref(),
+            allow_mirror_remote_preview.as_deref(),
         )
         .await?;
         return Ok(std::process::ExitCode::SUCCESS);
@@ -1813,7 +1851,11 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
             | Commands::Payload { .. }
     ) && !matches!(
         &cli.command,
-        Commands::Bb {
+        Commands::Jira {
+            action: JiraAction::WorklogProof { .. }
+        } | Commands::Tempo {
+            action: TempoAction::WorklogProof { .. }
+        } | Commands::Bb {
             action: BitbucketAction::CreatePr { .. }
         } | Commands::Jenkins {
             action: JenkinsAction::Endpoint
@@ -1825,6 +1867,8 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
                 | ConfluenceAction::Show { .. }
                 | ConfluenceAction::LocalSearch { .. }
                 | ConfluenceAction::LocalPage { .. }
+                | ConfluenceAction::SyncPreview { .. }
+                | ConfluenceAction::LocalContext { .. }
                 | ConfluenceAction::Diff { .. }
                 | ConfluenceAction::Push { .. }
                 | ConfluenceAction::Migrate { .. }
@@ -1845,6 +1889,27 @@ fn resolve_reviewer_defaults(
         .map(tools::bitbucket::parse_reviewer_list)
         .transpose()
         .map(Option::unwrap_or_default)
+}
+
+/// Keep attempted comment, attributes and identity off the command line and
+/// reject oversized/malformed stdin before using the configured service.
+fn read_worklog_proof_input() -> Result<String> {
+    use std::io::Read;
+    anyhow::ensure!(
+        !std::io::stdin().is_terminal(),
+        "Worklog proof needs piped payload JSON"
+    );
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(32 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("Worklog proof input unavailable"))?;
+    anyhow::ensure!(
+        !bytes.is_empty() && bytes.len() <= 32 * 1024,
+        "Invalid worklog proof input length"
+    );
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("Invalid worklog proof input encoding"))
 }
 
 fn prompt_for_reviewers() -> Result<Vec<String>> {
@@ -1968,6 +2033,17 @@ async fn execute_cli(
     settings_path: Option<PathBuf>,
     env_overrides: HashMap<String, Zeroizing<String>>,
 ) -> Result<()> {
+    let proof_only = matches!(
+        &cli.command,
+        Commands::Jira {
+            action: JiraAction::WorklogProof { .. }
+        } | Commands::Tempo {
+            action: TempoAction::WorklogProof { .. }
+        }
+    );
+    if settings_path.is_some() && proof_only {
+        anyhow::bail!("Worklog proof requires a direct CLI process with stdin");
+    }
     match cli.command {
         Commands::Manual { topic } => {
             let text = manual::render(topic);
@@ -2160,6 +2236,52 @@ async fn execute_cli(
             return local_mirror_result(&data);
         }
         Commands::Confluence {
+            action:
+                ConfluenceAction::SyncPreview {
+                    page_id,
+                    confirm_root,
+                    confirm_endpoint,
+                },
+        } => {
+            if settings_path.is_some() {
+                anyhow::bail!("Mirror preview requires direct CLI");
+            }
+            let settings = mirror_agent::load_settings(Some(&cwd))?;
+            let local = mirror_agent::Scope::from_settings(
+                &settings,
+                cli.profile.as_deref(),
+                &confirm_root,
+            )?;
+            let remote = mirror_sync_preview::RemoteScope::from_settings(
+                &settings,
+                cli.profile.as_deref(),
+                &confirm_endpoint,
+            )?;
+            let evidence = remote.preview(&local, &page_id).await?;
+            print_json(&evidence)?;
+            return local_mirror_result(&evidence);
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::LocalContext {
+                    section,
+                    confirm_root,
+                },
+        } => {
+            if settings_path.is_some() {
+                anyhow::bail!("Ayna ajan okuması doğrudan CLI süreci gerektirir");
+            }
+            let settings = mirror_agent::load_settings(Some(&cwd))?;
+            let scope = mirror_agent::Scope::from_settings(
+                &settings,
+                cli.profile.as_deref(),
+                &confirm_root,
+            )?;
+            let data = scope.context(&section)?;
+            print_json(&data)?;
+            return local_mirror_result(&data);
+        }
+        Commands::Confluence {
             action: ConfluenceAction::Show { target, mirror },
         } => {
             let dir = mirror::resolve_dir(&cwd, mirror)?;
@@ -2239,6 +2361,11 @@ async fn execute_cli(
         Some(path) => Settings::load_path(&path)?,
         None => Settings::load_from(&cwd)?,
     };
+    // Do not even open/create the persistent cache (which performs a write
+    // transaction) before taking the fresh no-cache proof transport copy.
+    if proof_only {
+        settings.cache.enabled = false;
+    }
     let profile_name = cli
         .profile
         .clone()
@@ -2551,6 +2678,20 @@ async fn execute_cli(
                 JiraAction::WorklogContext => {
                     print_json(&serde_json::to_value(jira.worklog_context().await?)?)?;
                 }
+                JiraAction::WorklogProof { token, id } => {
+                    let payload = read_worklog_proof_input()?;
+                    print_json(
+                        &tools::worklog_contract::recover_positive(
+                            &http,
+                            cfg,
+                            "jira",
+                            &payload,
+                            &token,
+                            Some(&id),
+                        )
+                        .await?,
+                    )?;
+                }
                 JiraAction::WorklogAdd {
                     key,
                     date,
@@ -2656,6 +2797,8 @@ async fn execute_cli(
                 | ConfluenceAction::Show { .. }
                 | ConfluenceAction::LocalSearch { .. }
                 | ConfluenceAction::LocalPage { .. }
+                | ConfluenceAction::SyncPreview { .. }
+                | ConfluenceAction::LocalContext { .. }
                 | ConfluenceAction::Diff { .. }
                 | ConfluenceAction::Migrate { .. }
                 | ConfluenceAction::Graph { .. }
@@ -3512,6 +3655,15 @@ async fn execute_cli(
                             data["count"]
                         );
                     }
+                }
+                TempoAction::WorklogProof { token } => {
+                    let payload = read_worklog_proof_input()?;
+                    print_json(
+                        &tools::worklog_contract::recover_positive(
+                            &http, cfg, "tempo", &payload, &token, None,
+                        )
+                        .await?,
+                    )?;
                 }
                 TempoAction::WorklogAdd {
                     issue,

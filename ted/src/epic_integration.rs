@@ -13,10 +13,11 @@
 //!   commit conflict? Answered by `git merge-tree --write-tree` with its object
 //!   writes redirected to a throw-away directory: no branch, worktree, index or
 //!   repository object is touched, and nothing is fetched.
-//! - `integration_proposal`: text only, and only when every observation is exact
-//!   (pushed source, resolved epic, verified PR, known conflict state). Creating a
-//!   worktree or branch, pushing and opening PRs are separate steps that need a
-//!   person's explicit approval.
+//! - `workflow_advisory`: ordered read-only progress and the next review/check;
+//!   exact ancestry helps avoid importing the epic into the feature. It does not
+//!   establish the live baseline, a person's assignment or deployment eligibility.
+//!   Creating worktrees, pushing, opening PRs and deploying are separate operations
+//!   and remain unimplemented here.
 //!
 //! Safety: the request must name an exact `[[epic_integration.allow]]` entry
 //! (non-production environment, project, repository, epic ref); the checkout must be
@@ -30,7 +31,9 @@
 //! *evidence error* (`unknown`/`unresolved`), never a conflict and never
 //! permission to merge. `merge_permitted` is always false.
 
-use crate::radar_bridge::{RadarBridge, ReadRequest, read_limited, valid_identifier};
+use crate::radar_bridge::{
+    RadarBridge, ReadRequest, read_limited, valid_identifier, valid_issue_key,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -70,7 +73,16 @@ pub struct EpicIntegrationAllow {
 
 impl EpicIntegrationConfig {
     pub fn validate(&self) -> Result<()> {
-        for a in &self.allow {
+        for (index, a) in self.allow.iter().enumerate() {
+            ensure!(
+                !self.allow[..index].iter().any(|prev| {
+                    prev.environment.eq_ignore_ascii_case(&a.environment)
+                        && prev.project.eq_ignore_ascii_case(&a.project)
+                        && prev.repo.eq_ignore_ascii_case(&a.repo)
+                        && prev.epic_ref == a.epic_ref
+                }),
+                "epic_integration.allow contains an ambiguous duplicate identity"
+            );
             ensure!(
                 !a.environment.is_empty()
                     && a.environment
@@ -84,8 +96,8 @@ impl EpicIntegrationConfig {
                 "epic_integration.allow project and repo must be plain identifiers"
             );
             ensure!(
-                valid_head_ref(&a.epic_ref),
-                "epic_integration.allow epic_ref must be a full refs/heads/ name"
+                valid_head_ref(&a.epic_ref) && !protected_ref(&a.epic_ref),
+                "epic_integration.allow epic_ref must be a full non-default, non-release refs/heads/ name"
             );
             ensure!(
                 valid_origin_url(&a.origin_url),
@@ -201,6 +213,154 @@ pub struct Report {
     /// Always "none": nothing local or remote was written.
     pub writes: &'static str,
     pub checked_at: String,
+    /// A deterministic advisory for the observed commits, not an executable plan.
+    pub workflow_advisory: WorkflowAdvisory,
+}
+
+/// The exact relationship of the two *current* local commit objects. Divergence
+/// is not proof that the historical feature was created from the live baseline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ancestry {
+    Unknown,
+    Diverged,
+    AlreadyInEpic,
+    FeatureContainsEpicTip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrReadiness {
+    Unknown,
+    Draft,
+    OpenNonDraft,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NextCheck {
+    RefreshChangedEvidence,
+    VerifyOpenFeaturePr,
+    VerifySourcePush,
+    VerifyEpicRef,
+    VerifyJiraTaskLink,
+    VerifyPrReadiness,
+    VerifyLocalCommitEvidence,
+    ReviewAlreadyIntegrated,
+    ReviewFeatureHistory,
+    ReviewIsolatedEpicConflict,
+    ReviewIsolatedEpicIntegration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MilestoneState {
+    Observed,
+    NeedsVerification,
+    NeedsReview,
+    NotObserved,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkflowAdvisory {
+    pub next_check: NextCheck,
+    pub current_ancestry: Ancestry,
+    pub pr_readiness: PrReadiness,
+    /// Ordered milestones: opening the feature PR and associating its epic/task
+    /// precede integration review. Deploy/test and a release PR are later stages
+    /// and never inferred from the open integration PR or Jira panel.
+    pub feature_pr: MilestoneState,
+    pub epic_task_association: MilestoneState,
+    pub isolated_epic_integration_review: MilestoneState,
+    pub deploy_and_test: MilestoneState,
+    pub release_pr: MilestoneState,
+    pub live_baseline_verified: bool,
+    pub human_assignment_verified: bool,
+    pub deployment_mapping_verified: bool,
+    pub technical_pr_checks_verified: bool,
+    pub execution_authorized: bool,
+}
+
+fn workflow_advisory(
+    first: &Obs,
+    recheck: &State,
+    conflict: &State,
+    ancestry: Ancestry,
+) -> WorkflowAdvisory {
+    use MilestoneState::*;
+    use NextCheck::*;
+    let unchanged = recheck.state == "unchanged";
+    let open_pr_found = unchanged && first.pr_lookup.state == "found";
+    let pr_observed =
+        open_pr_found && first.source_push.state == "pushed" && first.epic.state == "resolved";
+    let task_observed = pr_observed && first.task_link.state == "verified";
+    let next_check = if !unchanged {
+        RefreshChangedEvidence
+    } else if !open_pr_found {
+        VerifyOpenFeaturePr
+    } else if first.source_push.state != "pushed" {
+        VerifySourcePush
+    } else if first.epic.state != "resolved" {
+        VerifyEpicRef
+    } else if !task_observed {
+        VerifyJiraTaskLink
+    } else if first.pr_readiness != PrReadiness::OpenNonDraft {
+        VerifyPrReadiness
+    } else if !matches!(conflict.state, "clean" | "conflict") || ancestry == Ancestry::Unknown {
+        VerifyLocalCommitEvidence
+    } else {
+        match ancestry {
+            Ancestry::AlreadyInEpic => ReviewAlreadyIntegrated,
+            Ancestry::FeatureContainsEpicTip => ReviewFeatureHistory,
+            Ancestry::Diverged if conflict.state == "conflict" => ReviewIsolatedEpicConflict,
+            Ancestry::Diverged => ReviewIsolatedEpicIntegration,
+            Ancestry::Unknown => VerifyLocalCommitEvidence,
+        }
+    };
+    WorkflowAdvisory {
+        next_check,
+        current_ancestry: if unchanged
+            && first.source_push.state == "pushed"
+            && first.epic.state == "resolved"
+        {
+            ancestry
+        } else {
+            Ancestry::Unknown
+        },
+        pr_readiness: if unchanged {
+            first.pr_readiness
+        } else {
+            PrReadiness::Unknown
+        },
+        feature_pr: if pr_observed {
+            Observed
+        } else {
+            NeedsVerification
+        },
+        epic_task_association: if task_observed {
+            Observed
+        } else {
+            NeedsVerification
+        },
+        isolated_epic_integration_review: if matches!(
+            next_check,
+            ReviewIsolatedEpicConflict
+                | ReviewIsolatedEpicIntegration
+                | ReviewAlreadyIntegrated
+                | ReviewFeatureHistory
+        ) {
+            NeedsReview
+        } else {
+            NeedsVerification
+        },
+        deploy_and_test: NotObserved,
+        release_pr: NotObserved,
+        live_baseline_verified: false,
+        human_assignment_verified: false,
+        deployment_mapping_verified: false,
+        technical_pr_checks_verified: false,
+        execution_authorized: false,
+    }
 }
 
 fn is_production(environment: &str) -> bool {
@@ -223,6 +383,17 @@ fn valid_head_ref(r: &str) -> bool {
     })
 }
 
+/// Refuse known default/release refs. Other branch conventions remain an
+/// explicit config decision, never inferred from an issue key or name.
+fn protected_ref(r: &str) -> bool {
+    let name = short(r).to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "main" | "master" | "develop" | "development" | "trunk"
+    ) || name == "release"
+        || name.starts_with("release/")
+}
+
 struct Out {
     code: Option<i32>,
     stdout: String,
@@ -235,6 +406,16 @@ struct Out {
 async fn run(dir: &Path, args: &[&str], isolated: Option<&Path>) -> Result<Out> {
     let mut command = crate::background_process::async_tool_command("git");
     command.arg("--no-pager");
+    // Ignore inherited Git execution/config/object overrides in every read.
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            command.env_remove(name);
+        }
+    }
     command
         .args(args)
         .current_dir(dir)
@@ -246,16 +427,6 @@ async fn run(dir: &Path, args: &[&str], isolated: Option<&Path>) -> Result<Out> 
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     if let Some(home) = isolated {
-        for (name, _) in std::env::vars_os() {
-            if name
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("GIT_")
-                && name != "GIT_EXEC_PATH"
-            {
-                command.env_remove(name);
-            }
-        }
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         command
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -266,17 +437,6 @@ async fn run(dir: &Path, args: &[&str], isolated: Option<&Path>) -> Result<Out> 
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home)
             .env("USERPROFILE", home);
-    } else {
-        for v in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_COMMON_DIR",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            "GIT_INDEX_FILE",
-        ] {
-            command.env_remove(v);
-        }
     }
     let mut child = command.spawn().context("Cannot start git")?;
     let stdout = child.stdout.take().context("Git stdout is unavailable")?;
@@ -305,6 +465,42 @@ async fn run(dir: &Path, args: &[&str], isolated: Option<&Path>) -> Result<Out> 
     }
 }
 
+/// A newly allocated scratch directory, never a predictable pre-existing path.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Result<Self> {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce)
+            .map_err(|_| anyhow::anyhow!("scratch randomness unavailable"))?;
+        let path = std::env::temp_dir().join(format!(
+            "ted-{label}-{}-{:032x}",
+            std::process::id(),
+            u128::from_le_bytes(nonce)
+        ));
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        // Atomically create only this new directory. If the name already exists
+        // (including a link or junction), do not enter, reuse or remove it.
+        builder
+            .create(&path)
+            .context("cannot allocate a new scratch directory")?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Exact remote value of one ref: `Ok(Some(sha))`, `Ok(None)` when the remote
 /// answered and has no such ref, `Err` when the remote could not be read.
 ///
@@ -313,22 +509,13 @@ async fn run(dir: &Path, args: &[&str], isolated: Option<&Path>) -> Result<Out> 
 /// or proxy commands, URL rewrites, credential helpers) are never read, so none can run.
 /// An authenticated remote that needs a user config or helper therefore reads as an error.
 async fn remote_ref(origin_url: &str, full_ref: &str) -> Result<Option<String>> {
-    let scratch = std::env::temp_dir().join(format!(
-        "ted-ls-remote-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
-    std::fs::create_dir_all(&scratch)?;
+    let scratch = Scratch::new("ls-remote")?;
     let out = run(
-        &scratch,
+        &scratch.0,
         &["ls-remote", "--refs", "--", origin_url, full_ref],
-        Some(&scratch),
+        Some(&scratch.0),
     )
-    .await;
-    let _ = std::fs::remove_dir_all(&scratch);
-    let out = out?;
+    .await?;
     ensure!(out.code == Some(0), "the remote could not be read");
     let mut found = None;
     for line in out.stdout.lines() {
@@ -358,8 +545,23 @@ async fn verify_checkout(r: &Request, origin_url: &str) -> Result<()> {
     ensure!(r.repo.is_dir(), "repo is not a directory");
     let top = run(&r.repo, &["rev-parse", "--show-toplevel"], None).await?;
     ensure!(top.code == Some(0), "repo is not a Git checkout");
-    let same = std::fs::canonicalize(top.stdout.trim()).ok() == std::fs::canonicalize(&r.repo).ok();
-    ensure!(same, "repo must be the Git top-level of the checkout");
+    let canonical_top =
+        std::fs::canonicalize(top.stdout.trim()).context("repo top-level cannot be resolved")?;
+    let canonical_repo = std::fs::canonicalize(&r.repo).context("repo cannot be resolved")?;
+    ensure!(
+        canonical_top == canonical_repo,
+        "repo must be the Git top-level of the checkout"
+    );
+    let raw = run(
+        &r.repo,
+        &["config", "--local", "--get-all", "remote.origin.url"],
+        None,
+    )
+    .await?;
+    ensure!(
+        raw.code == Some(0) && raw.stdout.lines().eq([origin_url]),
+        "origin must have exactly one configured trusted URL"
+    );
     let url = run(&r.repo, &["remote", "get-url", REMOTE], None).await?;
     ensure!(
         url.code == Some(0) && url.stdout.trim_end_matches(['\n', '\r']) == origin_url,
@@ -368,10 +570,10 @@ async fn verify_checkout(r: &Request, origin_url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Radar marks an answer served from its stale cache (or a failed refresh); such an
-/// answer is not current evidence.
+/// Radar only emits a cache marker for stale answers. A malformed or unknown
+/// cache marker, or a failed refresh, is likewise not current evidence.
 fn is_stale(v: &Value) -> bool {
-    v["_radar_cache"]["status"] == "stale" || v.get("_error").is_some()
+    v.get("_radar_cache").is_some() || v.get("_error").is_some()
 }
 
 /// Exact PR evidence. Differences are named by field, never by raw output.
@@ -421,8 +623,8 @@ fn verify_pr(pr: &Value, r: &Request, feature: &str, epic: Option<&str>) -> Stat
 
 /// Merge the exact feature commit onto the exact epic commit in a scratch bare
 /// repository that only borrows the objects. Returns the state and conflicted files.
-async fn conflict_check(repo: &Path, feature: &str, epic: &str) -> (State, Vec<String>) {
-    let unknown = |why: &str| (st("unknown", why.to_string()), vec![]);
+async fn conflict_check(repo: &Path, feature: &str, epic: &str) -> (State, Vec<String>, Ancestry) {
+    let unknown = |why: &str| (st("unknown", why.to_string()), vec![], Ancestry::Unknown);
     let objects = match run(
         repo,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -433,20 +635,20 @@ async fn conflict_check(repo: &Path, feature: &str, epic: &str) -> (State, Vec<S
         Ok(o) if o.code == Some(0) => PathBuf::from(o.stdout.trim()).join("objects"),
         _ => return unknown("the repository object store could not be located"),
     };
-    let scratch = std::env::temp_dir().join(format!(
-        "ted-merge-tree-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
+    let Some(objects) = objects.to_str().filter(|s| !s.contains(['\n', '\r'])) else {
+        return unknown("the object store cannot be represented safely in Git alternates");
+    };
+    let scratch_guard = match Scratch::new("merge-tree") {
+        Ok(s) => s,
+        Err(_) => return unknown("scratch repository could not be created"),
+    };
+    let scratch = &scratch_guard.0;
     let bare = scratch.join("repo.git");
     let result = async {
-        std::fs::create_dir_all(&scratch)?;
         let init = run(
-            &scratch,
+            scratch,
             &["init", "--bare", "-q", "--template=", "repo.git"],
-            Some(&scratch),
+            Some(scratch),
         )
         .await?;
         ensure!(
@@ -455,15 +657,35 @@ async fn conflict_check(repo: &Path, feature: &str, epic: &str) -> (State, Vec<S
         );
         let info = bare.join("objects").join("info");
         std::fs::create_dir_all(&info)?;
-        std::fs::write(info.join("alternates"), format!("{}\n", objects.display()))?;
+        std::fs::write(info.join("alternates"), format!("{objects}\n"))?;
         for sha in [feature, epic] {
             // Exact object type, no peeling: an annotated tag object is not a commit.
-            let kind = run(&bare, &["cat-file", "-t", sha], Some(&scratch)).await?;
+            let kind = run(&bare, &["cat-file", "-t", sha], Some(scratch)).await?;
             if kind.code != Some(0) {
                 return Ok::<_, anyhow::Error>(None);
             }
             ensure!(kind.stdout.trim() == "commit", "the object is not a commit");
         }
+        // Git's exit codes are the only ancestry evidence (0=true, 1=false).
+        // Unknown/non-commit evidence never yields an integration recommendation.
+        let feature_ancestor = run(
+            &bare,
+            &["merge-base", "--is-ancestor", feature, epic],
+            Some(scratch),
+        )
+        .await?;
+        let epic_ancestor = run(
+            &bare,
+            &["merge-base", "--is-ancestor", epic, feature],
+            Some(scratch),
+        )
+        .await?;
+        let ancestry = match (feature_ancestor.code, epic_ancestor.code) {
+            (Some(0), Some(0 | 1)) => Ancestry::AlreadyInEpic,
+            (Some(1), Some(0)) => Ancestry::FeatureContainsEpicTip,
+            (Some(1), Some(1)) => Ancestry::Diverged,
+            _ => Ancestry::Unknown,
+        };
         let out = run(
             &bare,
             &[
@@ -474,22 +696,22 @@ async fn conflict_check(repo: &Path, feature: &str, epic: &str) -> (State, Vec<S
                 epic,
                 feature,
             ],
-            Some(&scratch),
+            Some(scratch),
         )
         .await?;
-        Ok(Some(out))
+        Ok(Some((out, ancestry)))
     }
     .await;
-    let _ = std::fs::remove_dir_all(&scratch);
     match result {
         Ok(None) => unknown(
             "a commit is not in the local repository; nothing was fetched (read-only), fetch it first",
         ),
-        Ok(Some(o)) if o.code == Some(0) => (
+        Ok(Some((o, ancestry))) if o.code == Some(0) => (
             st("clean", "feature merges onto the epic without conflicts"),
             vec![],
+            ancestry,
         ),
-        Ok(Some(o)) if o.code == Some(1) => {
+        Ok(Some((o, ancestry))) if o.code == Some(1) => {
             let files: Vec<String> = o
                 .stdout
                 .lines()
@@ -500,6 +722,7 @@ async fn conflict_check(repo: &Path, feature: &str, epic: &str) -> (State, Vec<S
             (
                 st("conflict", format!("{} conflicted file(s)", files.len())),
                 files,
+                ancestry,
             )
         }
         Ok(Some(_)) => unknown("the merge could not be decided"),
@@ -512,6 +735,7 @@ pub async fn check(
     cfg: &EpicIntegrationConfig,
     req: Request,
 ) -> Result<Report> {
+    cfg.validate()?;
     ensure!(
         !is_production(&req.environment) && !req.environment.is_empty(),
         "Production or unnamed environments are refused"
@@ -521,12 +745,24 @@ pub async fn check(
         "feature_ref and epic_ref must be full refs/heads/ names"
     );
     ensure!(
-        req.feature_ref != req.epic_ref,
-        "feature and epic ref must differ"
+        req.feature_ref != req.epic_ref
+            && !protected_ref(&req.feature_ref)
+            && !cfg.allow.iter().any(|a| {
+                a.project.eq_ignore_ascii_case(&req.project)
+                    && a.repo.eq_ignore_ascii_case(&req.repo_slug)
+                    && a.epic_ref == req.feature_ref
+            }),
+        "feature must be independent of configured epic, default and release refs"
     );
     ensure!(
         valid_identifier(&req.project) && valid_identifier(&req.repo_slug) && req.pr > 0,
         "project, repo_slug and pr must be valid"
+    );
+    ensure!(
+        req.jira_subtask.as_deref().is_none_or(valid_issue_key)
+            && req.jira_story.as_deref().is_none_or(valid_issue_key)
+            && !matches!((&req.jira_subtask, &req.jira_story), (Some(a), Some(b)) if a == b),
+        "Jira task and parent keys must be valid and distinct"
     );
     crate::git_diff::validate_object_id(&req.feature_sha)?;
     if let Some(e) = &req.expected_epic_sha {
@@ -543,7 +779,7 @@ pub async fn check(
         .epic_sha
         .clone()
         .filter(|_| first.epic.state == "resolved");
-    let (mut conflict, mut conflicted_files) = match resolved_epic.as_deref() {
+    let (mut conflict, mut conflicted_files, mut ancestry) = match resolved_epic.as_deref() {
         Some(e) => conflict_check(&req.repo, &feature, e).await,
         None => (
             st(
@@ -551,6 +787,7 @@ pub async fn check(
                 "no resolved epic commit, so no conflict statement is made",
             ),
             vec![],
+            Ancestry::Unknown,
         ),
     };
     let conflict_at = chrono::Local::now().to_rfc3339();
@@ -558,14 +795,21 @@ pub async fn check(
     // The scan can take a while: read refs and PR again and require the same answers.
     let second = observe(bridge, &req, allow, &feature).await;
     let recheck = if first.key() == second.key() {
-        st("unchanged", "refs and PR agree after the conflict check")
+        st(
+            "unchanged",
+            "refs, PR and Jira evidence agree after the conflict check",
+        )
     } else {
         conflict = st(
             "unknown",
-            "a ref or the PR changed during the check; no conflict statement is made",
+            "a ref, PR or Jira evidence changed during the check; no conflict statement is made",
         );
         conflicted_files.clear();
-        st("changed", "refs or PR differ on the second read")
+        ancestry = Ancestry::Unknown;
+        st(
+            "changed",
+            "refs, PR or Jira evidence differs on the second read",
+        )
     };
 
     let observation_complete = first.source_push.state == "pushed"
@@ -584,6 +828,7 @@ pub async fn check(
     if recheck.state == "changed" {
         blocked_by.push("refs_or_pr_changed_during_check");
     }
+    let workflow_advisory = workflow_advisory(&first, &recheck, &conflict, ancestry);
     let integration_proposal = st(
         "blocked",
         "no proposal in this step: proposals and eligibility are not implemented, and a failed, stale or mismatched observation is not a conflict and not permission",
@@ -617,6 +862,7 @@ pub async fn check(
         merge_permitted: false,
         writes: "none",
         checked_at: chrono::Local::now().to_rfc3339(),
+        workflow_advisory,
     })
 }
 
@@ -628,6 +874,7 @@ struct Obs {
     pr_lookup: State,
     task_link: State,
     task_link_hint: &'static str,
+    pr_readiness: PrReadiness,
     at: String,
 }
 
@@ -638,6 +885,8 @@ type ObsKey<'a> = (
     &'a Option<String>,
     &'a str,
     &'a str,
+    &'a str,
+    PrReadiness,
 );
 
 impl Obs {
@@ -649,6 +898,8 @@ impl Obs {
             &self.epic_sha,
             self.pr_lookup.state,
             self.task_link.state,
+            &self.task_link.detail,
+            self.pr_readiness,
         )
     }
 }
@@ -706,16 +957,19 @@ async fn task_link(bridge: &RadarBridge<'_>, req: &Request, bitbucket_url: Optio
     if issue["fields"]["parent"]["key"].as_str() != Some(parent) {
         wrong.push("parent_key");
     }
-    match issue["fields"]["status"]["statusCategory"]["key"].as_str() {
-        Some("new" | "indeterminate") => {}
-        Some("done") => wrong.push("status_done"),
+    let category = match issue["fields"]["status"]["statusCategory"]["key"].as_str() {
+        Some(cat @ ("new" | "indeterminate")) => cat,
+        Some("done") => {
+            wrong.push("status_done");
+            "done"
+        }
         _ => {
             return st(
                 "unknown",
                 "the sub-task status category is missing or not a known open category",
             );
         }
-    }
+    };
     if !wrong.is_empty() {
         return st(
             "mismatch",
@@ -766,19 +1020,19 @@ async fn task_link(bridge: &RadarBridge<'_>, req: &Request, bitbucket_url: Optio
         );
     }
     // Trusted authority and path: <base>/projects/<PROJECT>/repos/<repo>/pull-requests/<id>.
-    let expected = format!(
-        "{base}/projects/{}/repos/{}/pull-requests/{}",
-        req.project, req.repo_slug, req.pr
-    )
-    .to_ascii_lowercase();
-    // Exactly the canonical PR path, optionally followed by one known tab; no traversal,
-    // escapes, query or fragment (the panel URL is only ever compared as a whole).
+    // Require the configured base *literally*, including any case-sensitive
+    // context path. Only Bitbucket project/repo identifiers use the same
+    // documented case-insensitive identity matching as the PR response.
+    let id = req.pr.to_string();
     let url_ok = entry["url"].as_str().is_some_and(|u| {
-        let u = u.to_ascii_lowercase();
-        u == expected
-            || u.strip_prefix(&expected).is_some_and(|rest| {
-                matches!(rest, "/overview" | "/diff" | "/commits" | "/activity")
-            })
+        let Some(rest) = u.strip_prefix(base).and_then(|r| r.strip_prefix("/projects/")) else {
+            return false;
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        matches!(parts.as_slice(), [project, "repos", repo, "pull-requests", pr]
+            | [project, "repos", repo, "pull-requests", pr, "overview" | "diff" | "commits" | "activity"]
+            if project.eq_ignore_ascii_case(&req.project)
+                && repo.eq_ignore_ascii_case(&req.repo_slug) && *pr == id)
     });
     if !url_ok {
         return st(
@@ -799,7 +1053,9 @@ async fn task_link(bridge: &RadarBridge<'_>, req: &Request, bitbucket_url: Optio
     if wrong.is_empty() {
         st(
             "verified",
-            "Jira lists this exact PR under the open sub-task with the given parent key",
+            format!(
+                "Jira lists this exact PR under the open sub-task with the given parent key (status category: {category})"
+            ),
         )
     } else {
         st(
@@ -852,6 +1108,7 @@ async fn observe(
     };
     let resolved_epic = epic_sha.as_deref().filter(|_| epic.state == "resolved");
     let mut task_link_hint = "none";
+    let mut pr_readiness = PrReadiness::Unknown;
     let pr_lookup = match bridge
         .read(ReadRequest::BitbucketPr {
             project: &req.project,
@@ -877,7 +1134,15 @@ async fn observe(
                     "none"
                 };
             }
-            verify_pr(&v["pull_request"], req, feature, resolved_epic)
+            let verified = verify_pr(&v["pull_request"], req, feature, resolved_epic);
+            if verified.state == "found" {
+                pr_readiness = match v["pull_request"]["draft"].as_bool() {
+                    Some(false) => PrReadiness::OpenNonDraft,
+                    Some(true) => PrReadiness::Draft,
+                    None => PrReadiness::Unknown,
+                };
+            }
+            verified
         }
         Err(_) => st(
             "unknown",
@@ -893,11 +1158,33 @@ async fn observe(
         pr_lookup,
         task_link,
         task_link_hint,
+        pr_readiness,
         at: chrono::Local::now().to_rfc3339(),
     }
 }
 
-/// Shared entry of CLI and MCP.
+/// Shared root guard for MCP and the daemon's HTTP entry point. Local CLI
+/// continues to accept an explicit checkout path (local user's authority).
+pub async fn check_value_scoped(
+    bridge: &RadarBridge<'_>,
+    cfg: &EpicIntegrationConfig,
+    session_root: &Path,
+    args: Value,
+) -> Result<Value> {
+    let mut req: Request =
+        serde_json::from_value(args).context("Invalid epic integration request")?;
+    req.repo = std::fs::canonicalize(&req.repo).context("repo cannot be resolved")?;
+    ensure!(
+        crate::project_workspace::configured_roots(session_root)
+            .iter()
+            .filter_map(|r| std::fs::canonicalize(r).ok())
+            .any(|r| req.repo.starts_with(r)),
+        "repo is not inside the configured worktree roots"
+    );
+    Ok(json!(check(bridge, cfg, req).await?))
+}
+
+/// Shared entry of the local CLI.
 pub async fn check_value(
     bridge: &RadarBridge<'_>,
     cfg: &EpicIntegrationConfig,

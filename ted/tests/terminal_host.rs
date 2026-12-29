@@ -402,3 +402,122 @@ fn a_host_started_inside_the_callers_job_says_it_does_not_survive_the_app() {
     client.shutdown(true).unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn an_idle_real_host_cannot_admit_a_session_during_the_update_lease() {
+    use ted::terminal_host::{SpawnError, UpdateGuard};
+    let state = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let exe = Path::new(env!("CARGO_BIN_EXE_ted"));
+    // Actual independent executable host. Starting this fixture directly
+    // avoids a second expensive debug-binary copy under shared runner load;
+    // the other process tests still exercise real verified private copies.
+    // On panic we only shut down this isolated fixture, never another host.
+    struct ProcessFixture {
+        process: std::process::Child,
+        state: std::path::PathBuf,
+    }
+    impl Drop for ProcessFixture {
+        fn drop(&mut self) {
+            if let Ok(Some(_)) = self.process.try_wait() {
+                return;
+            }
+            if let Ok(client) = Client::connect(&self.state) {
+                let _ = client.shutdown(true);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = self.process.try_wait() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+    let process = ted::background_process::command(exe)
+        .args(["terminal-host", "run", "--in-caller-job", "--state-dir"])
+        .arg(state.path())
+        .env("TED_TOOLS_LOG_DIR", state.path().join("fixture-logs"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let fixture = ProcessFixture {
+        process,
+        state: state.path().to_path_buf(),
+    };
+    let client = wait_for_host(state.path());
+    let pid = client.info().pid;
+    assert_eq!(pid, fixture.process.id());
+    assert_ne!(pid, std::process::id());
+    let before = ted::terminal_host::status(state.path());
+    assert!(before.live_known && before.spawn_admission_fenced);
+    assert_eq!(before.live_sessions, 0);
+    let guard = UpdateGuard::acquire(state.path()).unwrap();
+    // Unlike desktop.lock, the admission lease governs requests sent to the
+    // *already running private host executable* via authenticated IPC.
+    let denied = client.spawn(child("during-update", cwd.path()));
+    assert!(matches!(denied, Err(SpawnError::Refused(ref e)) if e.contains("update")));
+    assert!(client.list().unwrap().is_empty());
+    guard.check().unwrap();
+    let output = ted::background_process::command(exe)
+        .args(["terminal-host", "status", "--state-dir"])
+        .arg(state.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["spawn_admission_fenced"], true);
+    assert_eq!(report["live_sessions"], 0);
+    // The host and the installation lease are still independent of one
+    // another's PID, and the guard has not ended a single process.
+    assert_eq!(client.info().pid, pid);
+    drop(guard);
+
+    let (session, _) = client.spawn(child("after-update", cwd.path())).unwrap();
+    assert!(session.alive);
+    assert!(UpdateGuard::acquire(state.path()).is_err());
+    assert!(
+        client
+            .list()
+            .unwrap()
+            .iter()
+            .any(|s| s.pid == session.pid && s.alive)
+    );
+    client.close("after-update", "launch-after-update").unwrap();
+    assert!(UpdateGuard::acquire(state.path()).is_ok());
+    client.shutdown(false).unwrap();
+}
+
+#[test]
+fn a_new_host_cannot_start_or_publish_while_the_update_lease_is_held() {
+    use ted::terminal_host::{UpdateGuard, start_host};
+    let state = tempfile::tempdir().unwrap();
+    let exe = Path::new(env!("CARGO_BIN_EXE_ted"));
+    let guard = UpdateGuard::acquire(state.path()).unwrap();
+    assert!(start_host(state.path(), exe).is_err());
+    assert!(!state.path().join("terminal-host").exists());
+    // The hidden command entry point also refuses before publishing identity.
+    let output = ted::background_process::command(exe)
+        .args(["terminal-host", "run", "--state-dir"])
+        .arg(state.path())
+        .env("TED_TOOLS_LOG_DIR", state.path().join("fixture-logs"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("terminal host launch deferred"));
+    assert!(!state.path().join("terminal-host").exists());
+    guard.check().unwrap();
+    drop(guard);
+    // Reuse the same state after refusal. Existing private-executable
+    // regressions cover successful copy/start; this fixture exercises actual
+    // listener publication without another debug-binary copy.
+    let server = host(state.path(), Duration::from_secs(600));
+    let client = wait_for_host(state.path());
+    assert!(ted::terminal_host::status(state.path()).spawn_admission_fenced);
+    client.shutdown(false).unwrap();
+    server.join().unwrap();
+}

@@ -12,9 +12,11 @@ pub mod compare;
 pub mod config;
 pub mod config_edit;
 pub mod confluence;
+mod confluence_agent;
 pub mod daemon;
 pub mod deploy;
 pub mod deployment;
+pub mod development_preflight;
 mod doctor;
 pub mod epic_integration;
 pub mod epic_pr;
@@ -67,5 +69,6 @@ pub mod workflow_runner;
 pub mod worklog;
 pub mod workspace;
 
+mod package_live_proof;
 pub mod project_memory;
 pub mod project_workspace;

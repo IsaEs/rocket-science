@@ -610,6 +610,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/work/{key}/notes", post(add_work_note))
         .route("/worklog/{date}", get(get_draft).put(save_draft))
         .route("/worklog/{date}/inventory", get(worklog_inventory))
+        .route(
+            "/worklog/{date}/reconcile/preview",
+            post(worklog_reconcile_preview).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route("/worklog/{date}/logged", get(logged_worklogs))
         .route("/worklog/{date}/prepare", post(prepare_draft))
         .route("/worklog/{date}/preview", get(preview_worklog))
@@ -724,6 +728,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/workflow/trigger", post(workflow_trigger))
         .route("/workflow/triggers", get(workflow_triggers))
         .route("/epic-pr/check", post(epic_pr_check))
+        .route("/epic-integration/check", post(epic_integration_check))
         .route("/pr-gate", get(gate_state))
         .route("/pr-gate/run", post(gate_run))
         .route("/compare/config", get(compare_config))
@@ -1692,7 +1697,7 @@ async fn confluence_config(State(app): State<Arc<App>>) -> Response {
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
     });
-    Json(json!({"mirror_configured":mirror.is_some(), "mirror_dir":mirror, "allow_push":cfg.allow_push})).into_response()
+    Json(json!({"mirror_configured":mirror.is_some(), "mirror_dir":mirror, "allow_push":cfg.allow_push,"allow_local_agent_reads":cfg.allow_local_agent_reads})).into_response()
 }
 
 async fn confluence_action(
@@ -2266,6 +2271,26 @@ async fn worklog_inventory(
     }
 }
 
+async fn worklog_reconcile_preview(
+    State(app): State<Arc<App>>,
+    UrlPath(date): UrlPath<String>,
+    body: Result<Json<worklog::RecoveryRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(request)) = body else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Invalid worklog recovery arguments",
+        );
+    };
+    if date != request.date {
+        return error(StatusCode::BAD_REQUEST, "Worklog recovery date mismatch");
+    }
+    match worklog::recovery_preview(&app.bridge(), &app.store, &request).await {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
 async fn logged_worklogs(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) -> Response {
     if !crate::radar_bridge::valid_date(&date) {
         return error(StatusCode::BAD_REQUEST, "Date must use YYYY-MM-DD");
@@ -2726,6 +2751,21 @@ async fn workflow_abandon(
 /// Read-only epic PR verdict; same JSON as the CLI and MCP tool.
 async fn epic_pr_check(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
     match crate::epic_pr::check_value(&app.bridge(), &app.config.epic_pr, body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+/// Read-only scoped epic workflow advisory; same contract as the MCP tool.
+async fn epic_integration_check(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
+    match crate::epic_integration::check_value_scoped(
+        &app.bridge(),
+        &app.config.epic_integration,
+        &app.config.agent.session_root,
+        body,
+    )
+    .await
+    {
         Ok(v) => Json(v).into_response(),
         Err(err) => failure(err),
     }

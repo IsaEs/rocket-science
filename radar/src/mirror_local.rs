@@ -8,7 +8,7 @@ use super::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -969,9 +969,486 @@ pub(super) fn agent_page(
     Ok(response)
 }
 
+/// Internal one-page sync comparison evidence. Never directly serialized:
+/// title, relative path, space and ancestry are used only for comparison.
+#[derive(Debug)]
+pub(crate) struct SyncLocalSnapshot {
+    pub meta: PageMeta,
+    pub content_sha256: String,
+    pub revision: String,
+}
+
+pub(crate) enum SyncLocalEvidence {
+    Active(Box<SyncLocalSnapshot>),
+    Missing,
+    Stale,
+    Ambiguous,
+    Incomplete,
+}
+
+fn sync_page_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.as_bytes()[0] != b'0'
+        && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_sync_meta(meta: &PageMeta) -> bool {
+    let mut ancestors = BTreeSet::new();
+    let hash = |s: &str| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let text = |s: &str, max: usize| {
+        !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
+    };
+    sync_page_id(&meta.id)
+        && meta.version > 0
+        && meta.render_version == super::RENDER_VERSION
+        && hash(&meta.content_hash)
+        && hash(&meta.baseline_hash)
+        && text(&meta.title, 2048)
+        && text(&meta.space, 256)
+        && meta.ancestors.len() <= DEPTH_LIMIT
+        && meta.ancestors.iter().all(|a| {
+            sync_page_id(&a.id)
+                && a.id != meta.id
+                && text(&a.title, 2048)
+                && ancestors.insert(&a.id)
+        })
+        && meta.parent_id.as_deref() == meta.ancestors.last().map(|a| a.id.as_str())
+}
+
+/// Use the same bounded and link-checked Reader as local agent browsing. A
+/// complete active AND retired catalog is required before comparing a page;
+/// a retired copy is never treated as an eligible active source. The existing
+/// reader boundary is a trusted root, not a hostile concurrent-FS sandbox.
+pub(super) fn sync_local_snapshot(root: &AgentRoot, page_id: &str) -> Result<SyncLocalEvidence> {
+    ensure_sync_page_id(page_id)?;
+    let mut reader = Reader::new_pinned(root)?;
+    let mut active = reader.pages();
+    // The root and reserved _stale container are not themselves page dirs.
+    for rel in ["meta.json", "page.md", "_stale/meta.json", "_stale/page.md"] {
+        if reader.checked(Path::new(rel))?.is_some() {
+            return Ok(SyncLocalEvidence::Incomplete);
+        }
+    }
+    let mut stale_matches = 0usize;
+    let mut scanned = active.len();
+    for path in reader.dirs(Path::new(STALE_DIR), true) {
+        match reader.checked(&path.join("meta.json")) {
+            Ok(Some(_)) => {
+                if scanned >= PAGE_COUNT_LIMIT {
+                    return Ok(SyncLocalEvidence::Incomplete);
+                }
+                scanned += 1;
+                let meta = reader.meta(&path)?;
+                if !sync_page_id(&meta.id) {
+                    return Ok(SyncLocalEvidence::Incomplete);
+                }
+                if meta.id == page_id {
+                    stale_matches += 1;
+                }
+            }
+            Ok(None) => {
+                if reader.checked(&path.join("page.md"))?.is_some()
+                    || reader.checked(&path.join(STALE_NOTE))?.is_some()
+                {
+                    return Ok(SyncLocalEvidence::Incomplete);
+                }
+            }
+            Err(_) => return Ok(SyncLocalEvidence::Incomplete),
+        }
+    }
+    if active.iter().any(|(_, meta)| !sync_page_id(&meta.id)) {
+        return Ok(SyncLocalEvidence::Incomplete);
+    }
+    let active_matches = active.iter().filter(|(_, meta)| meta.id == page_id).count();
+    if active_matches + stale_matches > 1 {
+        return Ok(SyncLocalEvidence::Ambiguous);
+    }
+    if !reader.complete() {
+        return Ok(SyncLocalEvidence::Incomplete);
+    }
+    if stale_matches == 1 {
+        return Ok(SyncLocalEvidence::Stale);
+    }
+    let Some((path, meta)) = active.drain(..).find(|(_, m)| m.id == page_id) else {
+        return Ok(SyncLocalEvidence::Missing);
+    };
+    if !valid_sync_meta(&meta) {
+        return Ok(SyncLocalEvidence::Incomplete);
+    }
+
+    let marker = reader.read_text(Path::new(MARKER), MARKER_LIMIT)?;
+    let marker_view: Marker = serde_json::from_str(&marker)?;
+    if marker_view.schema != MARKER_SCHEMA {
+        return Ok(SyncLocalEvidence::Incomplete);
+    }
+    let meta_text = reader.read_text(&path.join("meta.json"), META_LIMIT)?;
+    let current_meta: PageMeta = serde_json::from_str(&meta_text)?;
+    if serde_json::to_vec(&meta)? != serde_json::to_vec(&current_meta)? {
+        return Ok(SyncLocalEvidence::Incomplete);
+    }
+    let raw = reader.read_text(&path.join("raw.xhtml"), PAGE_LIMIT)?;
+    let markdown = reader.read_text(&path.join("page.md"), PAGE_LIMIT)?;
+    // Reconstruct the known baseline rather than trusting a changed stored
+    // markdown digest or a corrupted raw.xhtml. No writes, even on divergence.
+    if sha_hex(&raw) != meta.baseline_hash || !crate::mirror_md::bounded_local_render_input(&raw) {
+        return Ok(SyncLocalEvidence::Incomplete);
+    }
+    let (rendered, _) = render_page(&json!({
+      "id":meta.id,"title":meta.title,"space":{"key":meta.space},"version":{"number":meta.version},
+      "body":{"storage":{"value":raw}}
+    }))?;
+    if rendered.len() > PAGE_LIMIT || sha_hex(&rendered) != meta.content_hash {
+        return Ok(SyncLocalEvidence::Incomplete);
+    }
+    reader
+        .checked(Path::new(""))?
+        .context("Pinned mirror root unavailable")?;
+    let content_sha256 = sha_hex(&markdown);
+    let revision = sha_hex(&serde_json::to_string(&(
+        "mirror-sync-preview-local-v1",
+        sha_hex(&marker),
+        relative_name(&path),
+        sha_hex(&meta_text),
+        &content_sha256,
+        &meta.baseline_hash,
+    ))?);
+    Ok(SyncLocalEvidence::Active(Box::new(SyncLocalSnapshot {
+        meta,
+        content_sha256,
+        revision,
+    })))
+}
+
+fn ensure_sync_page_id(page_id: &str) -> Result<()> {
+    if !sync_page_id(page_id) {
+        bail!("Canonical positive numeric page ID required");
+    }
+    Ok(())
+}
+
+// Context differs from individual agent reads: every range is explicitly bound
+// to the selected local version/hash, and a stale or restricted section never
+// returns body bytes. No paths, titles, parse errors, raw graph or wiki data are
+// included in the response. It is a per-page observation, not a global atomic
+// snapshot or signed remote evidence.
+struct ContextObservation {
+    meta: PageMeta,
+    content: String,
+    hash: String,
+    restricted: bool,
+}
+
+/// Preview conservatively withholds the entire document if credential-shaped
+/// content is present. This avoids emitting continuations of a multiline secret
+/// even if the requested range skips its label. It is intentionally heuristic:
+/// a selected mirror can contain arbitrary unlabeled sensitive business data.
+fn restricted_context(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    const INDICATORS: &[&str] = &[
+        "password",
+        "passwd",
+        "pwd",
+        "passphrase",
+        "secret",
+        "token",
+        "private key",
+        "private_key",
+        "private-key",
+        "authorization",
+        "cookie",
+        "bearer ",
+        "basic ",
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_key",
+        "accesskey",
+        "credential",
+        "-----begin",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "client_secret",
+        "client-secret",
+    ];
+    INDICATORS.iter().any(|i| lower.contains(i))
+        || crate::errlog::mask(content) != content
+        || content
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        || content
+            .split(|c: char| {
+                !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '+' | '/' | '=')
+            })
+            .any(|part| {
+                // Match known opaque credential prefixes at token boundaries,
+                // not inside ordinary words such as "task-123".
+                ["sk-", "akia", "eyj"].iter().any(|prefix| {
+                    part.len() > prefix.len() + 4
+                        && part.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                })
+                // Long opaque mixed-case/numeric strings and long digit sequences
+                // are withheld rather than guessing whether they are credentials.
+                || (part.len() >= 40
+                    && part.bytes().any(|b| b.is_ascii_digit())
+                    && part.bytes().any(|b| b.is_ascii_uppercase())
+                    && part.bytes().any(|b| b.is_ascii_lowercase()))
+                    || (part.len() >= 13 && part.bytes().all(|b| b.is_ascii_digit()))
+            })
+}
+
+fn observe_context(
+    reader: &mut Reader,
+    path: &Path,
+    meta: &PageMeta,
+    section: &crate::mirror_agent::ContextSection,
+) -> std::result::Result<ContextObservation, &'static str> {
+    if meta.version == 0 || !crate::mirror_agent::valid_hash(&meta.content_hash) {
+        return Err("invalid_metadata");
+    }
+    if meta.version != section.expected_version {
+        return Err("stale_version");
+    }
+    let content = reader
+        .read_text(&path.join("page.md"), PAGE_LIMIT)
+        .map_err(|_| "unreadable_content")?;
+    let hash = sha_hex(&content);
+    if hash != section.expected_content_sha256 {
+        return Err("stale_content");
+    }
+    // Metadata and content are separately bounded reads: compare the metadata
+    // again after the content read (including its local relation claims).
+    let current = reader.meta(path).map_err(|_| "metadata_unreadable")?;
+    let previous = serde_json::to_vec(meta).map_err(|_| "invalid_metadata")?;
+    let now = serde_json::to_vec(&current).map_err(|_| "invalid_metadata")?;
+    if previous != now {
+        return Err("metadata_changed");
+    }
+    let restricted = restricted_context(&content);
+    Ok(ContextObservation {
+        meta: current,
+        content,
+        hash,
+        restricted,
+    })
+}
+
+fn context_status(section: &crate::mirror_agent::ContextSection, status: &str) -> Value {
+    json!({
+        "page_id":section.page_id,"expected_version":section.expected_version,
+        "expected_content_sha256":section.expected_content_sha256,
+        "start_line":section.start_line,"line_count":section.line_count,
+        "status":status,"citation":null,"lines":[]
+    })
+}
+
+fn jira_mention(word: &str) -> bool {
+    word.split_once('-').is_some_and(|(prefix, num)| {
+        !prefix.is_empty()
+            && prefix.len() <= 20
+            && prefix.as_bytes()[0].is_ascii_uppercase()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && !num.is_empty()
+            && num.len() <= 12
+            && num.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn context_section(
+    section: &crate::mirror_agent::ContextSection,
+    obs: &ContextObservation,
+) -> Value {
+    let last = section.start_line.saturating_add(section.line_count - 1);
+    let total = obs.content.lines().count();
+    // An exact requested range is never silently clipped at EOF.
+    if last > total {
+        return context_status(section, "range_outside_page");
+    }
+    // A local citation identifies the observed Markdown bytes, not the current
+    // remote page version. It remains useful even when body text is withheld.
+    let citation = format!(
+        "confluence-local:{}@v{}:sha256:{}#L{}-L{}",
+        section.page_id, obs.meta.version, obs.hash, section.start_line, last
+    );
+    let mut result = context_status(
+        section,
+        if obs.restricted {
+            "restricted_content"
+        } else {
+            "ok"
+        },
+    );
+    result["citation"] = json!(citation);
+    result["provenance"] = json!({
+        "source_kind":"local_mirror_markdown","page_id":obs.meta.id,
+        "mirrored_version":obs.meta.version,"content_sha256":obs.hash,
+        "dirty":obs.hash != obs.meta.content_hash,"remote_checked":false,
+        "authoritative_remote":false,"derived_wiki":false
+    });
+    if obs.restricted {
+        return result;
+    }
+    let parent = obs
+        .meta
+        .parent_id
+        .as_deref()
+        .filter(|id| crate::mirror_agent::valid_page_id(id));
+    let ancestors: Vec<_> = obs
+        .meta
+        .ancestors
+        .iter()
+        .filter_map(|a| crate::mirror_agent::valid_page_id(&a.id).then_some(a.id.as_str()))
+        .take(16)
+        .collect();
+    let relation_complete = ancestors.len() == obs.meta.ancestors.len()
+        && (obs.meta.parent_id.is_none() || parent.is_some());
+    let mut jira = BTreeSet::new();
+    let mut jira_limited = false;
+    let mut truncated = false;
+    let mut lines = Vec::new();
+    for (i, line) in obs
+        .content
+        .lines()
+        .enumerate()
+        .skip(section.start_line - 1)
+        .take(section.line_count)
+    {
+        let (excerpt, clipped) = clipped(line, AGENT_EXCERPT_BYTES);
+        truncated |= clipped;
+        // A truncated line may end inside a Jira ID. Never report a
+        // potentially shortened identifier as a genuine mention.
+        if clipped {
+            jira_limited = true;
+        } else {
+            for word in excerpt.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+                if !jira_mention(word) {
+                    continue;
+                }
+                if jira.len() == 20 && !jira.contains(word) {
+                    jira_limited = true;
+                    continue;
+                }
+                jira.insert(word);
+            }
+        }
+        lines.push(json!({"line":i+1,"excerpt":excerpt,"excerpt_truncated":clipped}));
+    }
+    result["lines"] = json!(lines);
+    result["relation_claims"] = json!({
+        "provenance":"local_meta_and_excerpt_mentions","verified_graph":false,
+        "parent_page_id":parent,"ancestor_page_ids":ancestors,
+        "metadata_relations_complete":relation_complete,
+        "jira_mentions":jira,"jira_mentions_limited":jira_limited
+    });
+    if truncated {
+        result["status"] = json!("excerpt_truncated");
+    }
+    result
+}
+
+pub(super) fn agent_context(
+    root: &AgentRoot,
+    sections: &[crate::mirror_agent::ContextSection],
+) -> Result<Value> {
+    let mut reader =
+        Reader::new_pinned(root).map_err(|_| anyhow!("Yerel bağlam kökü doğrulanamadı"))?;
+    let pages = reader.pages();
+    let catalog_complete = reader.complete();
+    // Do not publish even a matching ID if the active catalog cannot prove
+    // uniqueness. Reserved _wiki/_stale trees are excluded by pages().
+    let mut observations = BTreeMap::new();
+    let mut results = Vec::with_capacity(sections.len());
+    let mut bytes = 0usize;
+    for section in sections {
+        let mut row = if !catalog_complete {
+            context_status(section, "catalog_incomplete")
+        } else {
+            let observed = observations
+                .entry(section.page_id.as_str())
+                .or_insert_with(|| {
+                    let (path, meta) = pages
+                        .iter()
+                        .find(|(_, m)| m.id == section.page_id)
+                        .ok_or("not_found_active_catalog")?;
+                    observe_context(&mut reader, path, meta, section)
+                });
+            match observed {
+                Ok(obs) => context_section(section, obs),
+                Err(status) => context_status(section, status),
+            }
+        };
+        // Reserve room for the bounded envelope and metadata-only outcomes.
+        let size = serde_json::to_string_pretty(&row)?.len();
+        if bytes.saturating_add(size) > AGENT_OUTPUT_BYTES - 8 * 1024 {
+            row = context_status(section, "output_limit");
+        }
+        bytes = bytes.saturating_add(serde_json::to_string_pretty(&row)?.len());
+        results.push(row);
+    }
+    reader
+        .checked(Path::new(""))
+        .map_err(|_| anyhow!("Yerel bağlam kökü değişti"))?
+        .ok_or_else(|| anyhow!("Yerel bağlam kökü kayboldu"))?;
+    let mut response = json!({
+        "source":"local_mirror","remote_checked":false,"consistency":"per_page_local_observation",
+        "catalog_complete":catalog_complete,"catalog_issue_count":reader.issue_count,
+        "untrusted_text":true,"credential_filter":"conservative_page_withholding_heuristic",
+        "sections":results,"entries_scanned":reader.entries,"bytes_read":reader.bytes
+    });
+    let set_status = |result: &mut Value| {
+        let failures = result["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["status"] != "ok")
+            .count();
+        let count = reader.issue_count.saturating_add(failures);
+        result["issue_count"] = json!(count);
+        result["complete"] = json!(count == 0);
+    };
+    set_status(&mut response);
+    // Bound the actual pretty-encoded payload consumed by both CLI and MCP.
+    if serde_json::to_string_pretty(&response)?.len() > AGENT_OUTPUT_BYTES - 1024 {
+        response["sections"] = json!(sections
+            .iter()
+            .map(|s| context_status(s, "output_limit"))
+            .collect::<Vec<_>>());
+        set_status(&mut response);
+    }
+    Ok(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_withholds_credential_shaped_documents_before_line_selection() {
+        for body in [
+            "password:\ncontinuation",
+            "https://user:fixture-value@example.invalid",
+            "-----BEGIN PRIVATE KEY-----\nfixture-value",
+            "Authorization: Bearer fixture-value",
+            "4111111111111111",
+            "xoxb-example",
+            "sk-fixture-value",
+            "AKIA0000000000000000",
+        ] {
+            assert!(restricted_context(body));
+        }
+        assert!(!restricted_context(
+            "# Runbook\nSee DEMO-42 for the process."
+        ));
+    }
 
     #[test]
     fn read_and_walk_budgets_stop_without_touching_files_after_limit() {

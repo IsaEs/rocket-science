@@ -244,7 +244,8 @@ fn main() {
         let final_read_failed=!dry && std::path::Path::new("pr-approve-final-read-5xx").exists();
         let eligible=!final_read_failed && source==current_source && target==current_target && actor=="me" && !std::path::Path::new("pr-approve-blocked").exists() && (mode=="manual" || !std::path::Path::new("pr-approve-build-failed").exists());
         let dispatched=!dry && eligible && !already && !std::path::Path::new("pr-approve-final-moved").exists();
-        let verified=dispatched && !std::path::Path::new("pr-approve-no-evidence").exists();
+        let malformed_commit=std::path::Path::new("pr-approve-malformed-commit").exists();
+        let verified=dispatched && !malformed_commit && !std::path::Path::new("pr-approve-no-evidence").exists();
         if dispatched {
             let mut log=fs::OpenOptions::new().create(true).append(true).open("pr-approve-writes").unwrap();
             writeln!(log,"{mode} {source} {target} {actor}").unwrap();
@@ -252,10 +253,11 @@ fn main() {
             if std::path::Path::new("pr-approve-slow").exists(){thread::sleep(Duration::from_millis(750));}
             if std::path::Path::new("pr-approve-lost").exists(){process::exit(1);}
         }
-        let reviewed=if verified {format!(r#","lastReviewedCommit":"{source}""#)}else{String::new()};
-        let result=if dispatched {format!(r#","result":{{"user":{{"slug":"{actor}"}},"status":"APPROVED"{reviewed}}}"#)} else { String::new() };
+        let reviewed=if malformed_commit {r#","lastReviewedCommit":42"#.to_owned()}else if verified {format!(r#","lastReviewedCommit":"{source}""#)}else{String::new()};
+        let approval_flag=if std::path::Path::new("pr-approve-conflicting-flag").exists(){r#","approved":false"#}else if std::path::Path::new("pr-approve-malformed-flag").exists(){r#","approved":"true""#}else{""};
+        let result=if dispatched {format!(r#","result":{{"user":{{"slug":"{actor}"}},"status":"APPROVED"{reviewed}{approval_flag}}}"#)} else { String::new() };
         let build=if std::path::Path::new("pr-approve-build-failed").exists(){"fail"}else{"pass"};
-        let message=if final_read_failed {"Final PR read failed: HTTP 503; no approval sent"}else{"fixture"};
+        let message=if final_read_failed {"Final PR read failed: HTTP 503; no approval sent"}else if std::path::Path::new("pr-approve-blocked").exists() {"Configured reviewer is not authenticated Bitbucket token owner; no approval sent"}else{"fixture"};
         println!(r#"{{"exact_contract":1,"project":"{project}","repo":"{repo}","pr":{pr},"user_slug":"{actor}","source_commit":"{source}","target_commit":"{target}","from":"{from}","to":"{to}","mode":"{mode}","validation":{{"already_approved":{already},"checks":[{{"name":"builds","status":"{build}","detail":"fixture"}}]}},"eligible":{eligible},"approved":{},"dispatched":{dispatched},"dry_run":{dry},"revision_verified":{verified},"message":"{message}"{result}}}"#,already||dispatched);
         return;
     }
@@ -354,6 +356,40 @@ fn main() {
         println!(
             r#"{{"issues":[{{"key":"DEMO-1","fields":{{"summary":"Parent","status":{{"name":"In Progress"}},"issuetype":{{"name":"Story","subtask":false}}}}}},{{"key":"DEMO-3","fields":{{"summary":"Child","updated":"2026-12-14T09:00:00.000+0300","status":{{"name":"Open"}},"issuetype":{{"name":"Dev Task","subtask":true}},"parent":{parent}}}}},{{"key":"DEMO-5","fields":{{"summary":"Child 2","updated":"2026-12-10T09:00:00.000+0300","status":{{"name":"Open"}},"issuetype":{{"name":"Dev Task","subtask":true}},"parent":{parent}}}}},{{"key":"DEMO-9","fields":{{"summary":"Meetings","updated":"2026-12-01T09:00:00.000+0300","status":{{"name":"Open"}},"issuetype":{{"name":"Ops Task","subtask":true}},"parent":{{"key":"DEMO-8","fields":{{"summary":"Operations","status":{{"name":"Open"}}}}}}}}}}]}}"#
         );
+        return;
+    }
+    if args.iter().any(|arg| arg == "worklog-proof") {
+        let get=|name:&str|args.iter().find_map(|a|a.strip_prefix(&format!("{name}="))).unwrap();
+        use std::io::Read;
+        assert!(!args.iter().any(|a|a.contains("SECRET") || a.starts_with("--payload")));
+        let mut payload=String::new();
+        std::io::stdin().read_to_string(&mut payload).unwrap();
+        assert!(payload.contains("SECRET_COMMENT") && payload.contains("\"issue\""));
+        assert!(args.iter().any(|a|a=="--no-daemon"));
+        let token=get("--token");
+        let backend=if args.iter().any(|a|a=="tempo"){"tempo"}else{"jira"};
+        let issue=if payload.contains("\"issue\":\"DEMO-2\""){"DEMO-2"}else{"DEMO-1"};
+        let mut audit=fs::OpenOptions::new().create(true).append(true).open("worklog-proof-reads").unwrap();
+        writeln!(audit,"{backend} {issue}").unwrap();
+        if std::path::Path::new("worklog-proof-delay").exists() {thread::sleep(Duration::from_secs(2));}
+        // Exact fixture identity digest (Radar hashes identity and never echoes it).
+        let context_digest = "65ad0d050236dae7f24a3fa98bc2a1e2547bb2e325f340472701954a949b98a6";
+        let mode=fs::read_to_string("worklog-proof-mode").unwrap_or_default();
+        if mode=="exit-secret" { eprintln!("SECRET_REMOTE_ERROR"); process::exit(2); }
+        if mode == "oversized" { println!("{}", "x".repeat(65537)); return; }
+        if mode == "duplicate-proof" || mode == "duplicate-identity" {
+            let prefix = if mode == "duplicate-proof" { "\"outcome\":\"unknown\"," } else { "\"context_digest\":\"bad\"," };
+            println!(r#"{{{prefix}"worklog_proof":2,"context_digest":"{context_digest}","token":"{token}","backend":"{backend}","issue":"{issue}","outcome":"positive","receipt_id":"42"}}"#);
+            return;
+        }
+        let possible=matches!(mode.as_str(),"positive"|"wrong-id"|"wrong-token"|"wrong-identity"|"old-version");
+        let token=if mode=="wrong-token" {"bad"} else {token};
+        let id=if mode=="wrong-id" {"99"} else {"42"};
+        let outcome=if possible {"positive"} else {"unknown"};
+        let id=if possible {format!("{id:?}")} else {"null".into()};
+        let version=if mode=="old-version" {1} else {2};
+        let context_digest=if mode=="wrong-identity" {"bad"} else {context_digest};
+        println!(r#"{{"worklog_proof":{version},"context_digest":"{context_digest}","token":"{token}","backend":"{backend}","issue":"{issue}","outcome":"{outcome}","receipt_id":{id}}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "worklog-context") {

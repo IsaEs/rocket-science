@@ -40,7 +40,49 @@ Config dosyasının tamamı: ted manual ayarlar.
 - ted update --check yeni release'i kontrol eder. Kurulum için açık terminal
   oturumlarını kapatın ve TED'i tepsiden tamamen kapatın; aynı yapılandırmayla
   ted update çalıştırın. Açık veya durumu bilinmeyen masaüstü/hostta kurulum
-  ertelenir; hiçbir süreç otomatik kapatılmaz.
+  ertelenir; hiçbir süreç otomatik kapatılmaz. Aynı yapılandırma için
+  masaüstü kilidi ve terminal başlatma kilidi kurulum boyunca tutulur.
+  Eski (başlatma kilidini desteklemeyen) hostta açık terminal görünmese
+  dahi hostun kendiliğinden sonlanmasını bekleyin. `ted update --status`
+  ve `ted_update_status` için `terminal_host.spawn_admission_fenced`
+  yalnızca kimliği doğrulanmış mevcut host yanıtındaki kilit desteğidir;
+  aktif terminallerle güncelleme yetkisi veya başarılı yükseltme kanıtı
+  değildir. Farklı state dizinleri ve eski gizli terminal-host komutları
+  bu süreçler arası yerel kilidin kapsamında değildir.
+
+
+## Yeni geliştirme için canlı taban kanıtı
+
+`ted_workspace_package_live_proof` veya aynı JSON ile
+`ted workspace --config ted.toml --request proof.json` (HTTP: `POST /api/workspace`, TED oturum tokenı gerekir)
+yalnızca güncel onaylı analiz revizyonu ve paket bağ digest'ine bağlı **tek yeni** paket için
+salt okunur Git kanıtı verir. Önce `ted_workspace_analysis_get` ve `ted_workspace_work_get` ile
+değerleri doğrulayın; aşağıdaki örnekte digest yer tutucudur:
+
+```json
+{"action":"package_live_proof","key":"DEMO-1","package":"p1","expected_revision":1,"expected_binding":"<güncel-digest>","live_key":"svc"}
+```
+
+MCP aracında `action` alanı kullanılmaz. Paket adı/depo tahmini yok:
+`[agent.repos.<tam-servis>]` altında açık mutlak ana klon yolu ve kimlik bilgisi
+içermeyen HTTPS origin (veya mutlak yerel Git deposu yolu) olmalı; bu yol
+Pist'in tam `[services]` veya `[libs]` girdisinin ana klonuyla eşleşmeli.
+Farklı canlı ortam kayıt anahtarı için açık ve origin repo kimliğiyle eşleşen
+`[releases.repos]` kaydı zorunludur. Varsayılan proje/ref kullanılmaz.
+Canlı seçim `origin/release/...`, `refs/heads/...` veya `refs/tags/...` olabilir;
+kısa isim yalnız tek bir uzak branch/tag varsa kabul edilir.
+
+İki güncel uzak ref gözleminin her biri görev branch'inin uzak sunucu tarafından
+ilan edilmediğini de doğrular (gizli veya erişilemeyen ref'lerin yokluğunu kanıtlamaz).
+Yerel origin-tracking ref/tag nesnesi, commit türü/annotated
+tag hedefi ile eşleşmelidir. Yerel ref eski veya nesne eksikse, yetkili fetch'i
+kullanıcıya sorun ve yeniden doğrulayın; bu araç fetch yapmaz. HEAD, ham SHA,
+belirsiz ad, yanlış origin, eski revizyon, mevcut görev branch/worktree veya legacy
+tanımında durur. HTTPS uzak okumada Git kullanıcı ayarı/credential helper/askpass/etkileşimli
+giriş çalıştırılmaz; bağlantı politikası gerektiriyorsa kanıt üretilmez. SSH ve URL
+helper transport bu ilk dar kapsamda yoktur. Dönen SHA yalnız anlık kanıttır;
+worktree açma, başlatma veya deploy yetkisi değildir. Strict Pist hazırlığı ayrıca
+açık kullanıcı onayı ve kendi güncel denetimini gerektirir. Mevcut çalışmalar korunur.
 
 ## ayarlar
 
@@ -188,9 +230,11 @@ TED'in ilave kestiğini belirtir. Radar'ın mevcut console indirme yöntemi
 değişmez; çıktı/satır sınırları tüm ağ transferini sınırlama garantisi değildir.
 
 ### Confluence
-TED → Confluence: anahtar/kelime veya CQL ile arama, alanlar, Markdown sayfa içeriği ve ham storage (metin); yerel ayna durum/arama/çekme, graf ve wiki denetimi. Hiçbir otomatik sorgu yoktur. Radar settings.json'daki Confluence profili ve token kullanılır. Ayna yolu için `[confluence] mirror_dir = "C:/work/confluence-mirror"` veya RADAR_MIRROR_DIR; varsayılan yol yok. Alt ağaç çekme isteğe bağlı ve derinlik 1–3; kirli sayfalar korunur. Uzak sürüm kontrolü her ayna sayfası için ayrı çağrı yapar. Push önizlemesi yazmaz; gerçek gönderim için allow_push = true ve açık onay gerekir; önizlenen içerik değişirse veya uzak sürüm ilerlemişse durur. Force/ham blok silme yok. Eski biçim taşıması önizleme ve onayla yerelde yapılır.
+TED → Dokümanlar: ayna yapılandırıldıysa **Sayfa ağacı** yerel olarak açılır; metin arama, ayna durum satırları ve yerel arama sonuçları ağdan sayfa okumaz. Sayfa / Markdown / Fark görünümleri yerel dosya içeriği ve son çekilen baseline'a dayanır. Kısmi sonuç veya okunamayan içerik temiz/güncel gösterilmez; sürüm son çekilen sürümdür, canlı doğrulama değildir. Markdown metni ve HTML/makro işaretleri çalıştırılmaz. **Uzak arama** ayrı bir açık işlem (CQL/Space/Sayfa ID) olarak kalır. Ayna yolu için `[confluence] mirror_dir = "C:/work/confluence-mirror"` veya RADAR_MIRROR_DIR; varsayılan yol yok. Radar'ın Confluence profili/token'ı yalnız uzak işlemlerde gerekir. Alt ağaç çekme isteğe bağlı ve derinlik 1–3; kirli sayfalar korunur. Uzak sürüm kontrolü her ayna sayfası için ayrı çağrı yapar. Push önizlemesi yazmaz; gerçek gönderim için allow_push = true ve açık onay gerekir; önizlenen içerik değişirse veya uzak sürüm ilerlemişse durur. Force/ham blok silme yok. Eski biçim taşıması önizleme ve onayla yerelde yapılır.
 
-MCP (STDIO): `ted mcp --config ted.toml --cwd .` aynı TED config ve typed Confluence işlemlerini sunar. MCP istemcisinde command: ted.exe, args: ["mcp","--config","C:/work/ted.toml","--cwd","C:/work"]. tools/list ile `ted_confluence_*` araçları keşfedilir. UI ve MCP aynı Radar köprüsünü, ayna yolu ve push güvenlik kurallarını kullanır. Diğer Radar araçları `radar mcp` ile erişilebilir. TED MCP ek olarak 28 `ted_workspace_*` aracıyla Günüm, Jira iş bağlamı, yerel oturum ve paket işlemlerini sunar.
+MCP (STDIO): `ted mcp --config ted.toml --cwd .` aynı TED config ve typed Confluence işlemlerini sunar; örneğin uzak CQL/read. **Yerel ajan alıntısı varsayılan kapalıdır.** Açmak için TED'de `[confluence] allow_local_agent_reads = true` ve kesin mutlak `mirror_dir` tanımlayın. Radar settings.json seçili profilinde `confluence_local: {"enabled":true,"root":"C:/work/confluence-mirror"}` aynı mutlak kökü göstermeli. Sonra açıkça `ted mcp --config ted.toml --cwd C:/work --allow-local-mirror C:/work/confluence-mirror` ile başlatın. Bu süreç bir Radar MCP çocuğunu başlangıçta sabitler; kök/child hatasında yeni köke otomatik bağlanmaz. `ted_confluence_local_search(term,limit)` (1–50) ve `ted_confluence_local_page(page_id,start_line,line_count)` (1–100 satır) yalnızca bu onaylı başlangıçta listelenir; eski `ted_confluence_find` adı artık aynı sınırlı aramayı kullanır ve onaysız çalışmaz. Bu yerel ajan araçlarında tam Markdown/storage veya arbitrary path açılmaz. Mevcut graph/wiki, status ve diğer uzak/yazma işlemleri ayrı kurallarını korur; bu ekleme onların kapsamını genişletmez.
+
+CLI / HTTP: `ted confluence --config ted.toml --cwd C:/work status|find|show|diff` yalnız yerel okuma (tam içerik, masaüstü kullanıcı kapsamı). Aynı TED/Radar opt-in ile `ted confluence --config ted.toml --cwd C:/work local-search "ödeme" --limit 20` ve `... local-page 42 --start-line 1 --line-count 40` onaylı kökten sınırlı alıntı verir. UI'da **AI alıntısı (yerel)** yalnız izin açıkken görünür; alıntıyı açıkça kopyalayabilirsiniz, otomatik ajan/gönderim yok. Her CLI/HTTP işleminde Radar kökü yeniden doğrular, STDIO MCP süreç boyunca sabitler; alıntıların güncelliği sayfa ID/son çekilen sürüm/güncel içerik SHA/line ile değerlendirilir. Kısmi çıktılar etiketlidir. Okuma sorunu (issue_count > 0) veya hesaplanamayan büyük fark varsa CLI JSON kanıtını yazıp nonzero döner; MCP okuma sorununda isError=true ile kanıt döndürür. Normal sayfalama/alıntı sınırı ayrıca complete=false ile gösterilir. Uzak bağlantı gerekmez. TED MCP ayrıca diğer yerel çalışma araçlarını sunar.
 
 ### Claude CLI MCP otomatik kurulumu
 Ayarlar → Claude CLI · MCP kurulumu → MCP kayıtlarını denetle. TED yalnız ted, radar, pist adlarını ve beklenen sabit yerel native komutu gösterir; diğer kayıtların içeriğini göstermez. Eksik MCP’leri yapılandır ile kullanıcı kapsamına eklemeyi onayla. Proje/yerel çakışmalar ve farklı aynı adlı kayıtlar korunur; özel CLAUDE_CONFIG_DIR veya exclusive yönetilen MCP dosyası varsa otomatik ekleme yapılmaz. TED --config ve --cwd mutlak yollarını, Radar --cwd ile aynı ayar kapsamını kullanır; Pist'e yalnız mevcut PIST_HOME ayar yolu sabitlenir. Kullanıcı ortamı değişmez, token/parola taşınmaz. Kayıt eklemesi Claude CLI’nin yerel mcp add komutuyla (native veya resmi npm kurulumu; güncel paket executable'ı, eski paket Node.js cli.js) yapılır ve kayıt okunarak doğrulanır; sunucu bağlantısı/model çağrısı yoktur. Yeni Claude oturumu aç. CLI: ted claude-mcp --config ted.toml --cwd . preview; ardından ted claude-mcp --config ted.toml --cwd . configure --preview-id <id> --approve. MCP: ted_claude_mcp_preview, ted_claude_mcp_configure(preview_id,confirmed). Onaydan sonra önizleme değişirse yeniden denetle.
@@ -273,6 +317,7 @@ Okuma ve görev hazırlığı (Radar'a bağlanabilir):
   ted compare --config ted.toml overview
   ted releases --config ted.toml check --json
   ted worklog --config ted.toml inventory --date 2026-01-01
+  ted worklog --config ted.toml reconcile-preview --date 2026-01-01 --issue PROJ-123 --revision INVENTORY_REVISION --jira-id 42
   ted radar --config ted.toml jira-issue PROJ-123
   ted triage --config ted.toml prepare
   ted release-notes --config ted.toml prepare PROJ/app:v1..v2

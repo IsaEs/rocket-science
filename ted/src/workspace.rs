@@ -324,6 +324,13 @@ fn overview(config: &TedConfig, state_dir: &Path) -> Result<Value> {
 pub enum Request {
     Overview,
     LiveVersions,
+    PackageLiveProof {
+        key: String,
+        package: String,
+        expected_revision: u64,
+        expected_binding: String,
+        live_key: String,
+    },
     Issues,
     Morning,
     FocusAdd {
@@ -334,6 +341,13 @@ pub enum Request {
     },
     WorkGet {
         key: String,
+    },
+    DevelopmentPreflight {
+        key: String,
+        services: Vec<String>,
+        expected_revision: u64,
+        expected_draft_digest: String,
+        expected_binding: String,
     },
     ProjectMemory {
         key: String,
@@ -502,15 +516,38 @@ pub async fn execute(
     state_dir: &Path,
 ) -> Result<Value> {
     use Request::*;
-    let store = Store::new(state_dir)
-        .with_session_root(&config.agent.session_root)
-        .with_origin_hints(crate::agent_run::origin_hints(&config.agent.repos));
+    // Exact proof uses only its one configured repository. Do not run origin
+    // hint discovery in unrelated repositories before this read-only request.
+    let store = Store::new(state_dir).with_session_root(&config.agent.session_root);
+    let store = if matches!(&req, PackageLiveProof { .. }) {
+        store
+    } else {
+        store.with_origin_hints(crate::agent_run::origin_hints(&config.agent.repos))
+    };
     match req {
         Overview => overview(config, state_dir),
         LiveVersions => {
             RadarBridge::new(&config.radar, cwd)
                 .read(crate::radar_bridge::ReadRequest::LiveVersions)
                 .await
+        }
+        PackageLiveProof {
+            key,
+            package,
+            expected_revision,
+            expected_binding,
+            live_key,
+        } => {
+            crate::package_live_proof::prove(
+                config,
+                state_dir,
+                &key,
+                &package,
+                expected_revision,
+                &expected_binding,
+                &live_key,
+            )
+            .await
         }
         Issues => Ok(
             json!({"tasks":issues::list(&RadarBridge::new(&config.radar,cwd),&config.jira).await?}),
@@ -524,6 +561,27 @@ pub async fn execute(
         FocusAdd { key } => focus_edit(state_dir, &key, true),
         FocusRemove { key } => focus_edit(state_dir, &key, false),
         WorkGet { key } => store.context(&key),
+        DevelopmentPreflight {
+            key,
+            services,
+            expected_revision,
+            expected_draft_digest,
+            expected_binding,
+        } => {
+            crate::development_preflight::preflight(
+                config,
+                cwd,
+                state_dir,
+                crate::development_preflight::PlanRequest {
+                    key,
+                    services,
+                    expected_revision,
+                    expected_draft_digest,
+                    expected_binding,
+                },
+            )
+            .await
+        }
         ProjectMemory { key, limit } => {
             let state_dir = state_dir.to_owned();
             let memory = tokio::task::spawn_blocking(move || {

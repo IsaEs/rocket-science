@@ -35,6 +35,7 @@ pub fn request(path: &Path, yes: bool) -> Result<Request> {
     let write = match &req {
         Request::Overview
         | Request::LiveVersions
+        | Request::PackageLiveProof { .. }
         | Request::Issues
         | Request::Morning
         | Request::WorkGet { .. }

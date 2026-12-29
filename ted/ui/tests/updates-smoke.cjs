@@ -23,7 +23,7 @@ const fs=require("node:fs"),path=require("node:path");
     case "/api/update":calls.push("GET /update");return send(status);
     case "/api/update/check":
      calls.push(route.request().method()+" /update/check");
-     status={...status,latest:"v2026.12.28",manifest_sha256:"a".repeat(64),source_id:"b".repeat(64),state:"available",checked_at:"2026-12-28T08:00:00Z",notes_url:"https://github.com/o/r/releases/tag/v2026.12.28"};return send(status);
+     status={...status,terminal_host:{...status.terminal_host,live_sessions:0,spawn_admission_fenced:false},latest:"v2026.12.28",manifest_sha256:"a".repeat(64),source_id:"b".repeat(64),state:"available",checked_at:"2026-12-28T08:00:00Z",notes_url:"https://github.com/o/r/releases/tag/v2026.12.28"};return send(status);
     case "/api/update/install":
      calls.push(route.request().method()+" /update/install");
      installBody=route.request().postDataJSON();
@@ -44,6 +44,7 @@ const fs=require("node:fs"),path=require("node:path");
   assert.equal(await card.getByRole("button",{name:"İndir ve kur"}).isHidden(),true,"nothing to install yet");
   await card.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
   await card.getByText("Yeni sürüm hazır",{exact:true}).waitFor();
+  await card.getByText("başlatma kilidini desteklemiyor",{exact:false}).waitFor();
   const notes=card.getByRole("link",{name:"Sürüm notları"});
   assert.equal(await notes.getAttribute("rel"),"noopener noreferrer");
   const install=card.getByRole("button",{name:"İndir ve kur"});

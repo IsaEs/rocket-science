@@ -228,3 +228,97 @@ ajana özel araçlar MCP listesinde görünmez ve adını tahmin etmek erişim v
 
 Bu aşama doğrudan CLI ve STDIO MCP içindir; TED arayüzü, indeks ve kullanıcı
 iş akışı ayrı tasarım/kabul adımlarıdır.
+
+### Read-only sync preflight (one page)
+
+This is a **preview, not sync**. It does not pull, push, edit, move, retire,
+delete or authorize any operation, even when the observation matches. Run
+with the configured mirror root and separately confirmed endpoint:
+
+```sh
+radar --json confluence sync-preview 123 --confirm-root /absolute/mirror --confirm-endpoint https://confluence.example.com
+radar mcp --allow-local-mirror /absolute/mirror --allow-mirror-remote-preview https://confluence.example.com
+```
+
+The optional MCP tool `confluence_mirror_sync_preview` accepts exactly
+`{"page_id":"123"}`; starting MCP with only the local root does not expose
+or authorize this tool. Root and endpoint/profile credentials are captured
+at launch. No caller-supplied URL, path or alternate profile is accepted.
+The direct CLI bypasses daemon and caches. HTTPS must validate certificates;
+HTTP is allowed only for numeric loopback fixtures. Redirects are denied.
+
+A complete local catalog, including retired records, must prove exactly one
+active page. A matching raw XHTML baseline and reconstructed original
+Markdown hash establish a local comparison baseline. The current Markdown
+hash independently detects local edits. Two fresh bounded remote GETs
+must agree on page ID, current status, type, version, full storage body,
+space, title and ancestors. A second local snapshot must match the first.
+Missing, stale, duplicate, malformed, inaccessible and changed-during-check
+evidence remains incomplete (nonzero CLI result / MCP isError). A 404 is
+not proof of deletion. A 403/401, partial response, malformed or excessive
+body, remote revision drift and local drift all fail closed.
+
+The result contains fixed outcomes, flags, version numbers and hashes only,
+not title/body/path/token/error payload. Stable observations distinguish
+matching, local dirty, remote ahead, both changed, same-version drift,
+remote location changed and remote version regressed. `complete` means
+only the bounded observation completed, not that the state is safe to
+apply. `origin_verified`, `apply_available` and `write_allowed` are always
+false: legacy migrated mirror metadata does not prove historic server
+identity. No destructive or write action is implemented here.
+
+Bounds: existing local reader limits per snapshot (20,000 entries, 2,000
+pages, depth 64, total 32 MiB read, 1 MiB page, 64 KiB metadata, 256 KiB
+marker); remote decoded 2 MiB response, 1 MiB XHTML, at most 64 ancestors,
+two requests, at most 10 seconds each and 20 seconds combined. Two matching
+observations are not an atomic cross-system transaction. Existing pinned
+reader assumes a trusted local filesystem (not hostile concurrent path
+replacement); actual Windows reparse/ACL behavior and an immutable
+origin/generation/approval transaction are separate future gates.
+### Aşama C1 — yerel, sürüm/hash bağlı ajan bağlamı
+
+`confluence_local_context` ve `confluence local-context` aynı opt-in,
+süreçte sabitlenmiş kök yetkisini kullanır. İlk olarak local-search/local-page
+okumasından **sayfa ID, version, content_sha256 ve satır aralığını** seçin. Örnek
+(önceki yerel okumanın gerçek küçük harf SHA-256 değerini kullanın):
+
+```powershell
+radar --json --profile example confluence local-context --section "123:4:<64-hex-sha256>:5:12" --confirm-root "D:/Projects/example-confluence-mirror"
+```
+
+Birden çok `--section ID:VERSION:SHA256:START:COUNT` tekrarlanabilir; MCP
+`sections` dizisinin her öğesi `page_id`, `expected_version`,
+`expected_content_sha256`, `start_line` ve `line_count` alanlarını taşır.
+En çok 8 bölüm, bölüm başı 50 ve toplam 100 satır; alıntı başına 1 KiB,
+kodlanmış sonuç toplamı 64 KiB. Aynı sayfanın farklı sürüm/hash bağları
+ve yinelenen aralıklar reddedilir. Katalog bir kez taranır ve seçilen
+sayfaların güvenli yerel Markdown baytları en fazla bir kez okunur.
+
+- `citation` yerel sayfa kimliği, son aynalanmış sürüm, **mevcut yerel**
+  Markdown SHA-256 ve istenen satırları bağlar. `dirty`, Markdown'ın
+  aynalama meta verisindeki contentHash'ten farklı olduğunu gösterir;
+  dirty sayfa uzak Confluence sürümü olarak sunulmaz.
+- Katalog eksikse ya da kimlik yinelenmişse hiçbir alıntı verilmez.
+  Sürüm/hash değişmiş, sayfa yok, metadata değişmiş, dosya okunamıyor
+  veya satır aralığı geçersizse o bölümün metni boş kalır. Diğer geçerli
+  bölümler dönebilir ancak `complete:false`, `issue_count`, bölüm bazında
+  `status`, CLI çıkış kodu 3 ve MCP isError bunu açıkça bildirir.
+  Kısaltılmış alıntılar ve çıktı sınırı da kısmi sonuçtur.
+- Başlık, dosya yolu, ham XHTML, ham hata/parse içeriği ve türetilmiş
+  `_wiki` / `_stale` sayfaları bağlama alınmaz. Yerel metadata
+  parent/ancestor ID'leri sadece gözlemlenen ilişki iddialarıdır;
+  alıntılardaki Jira anahtarları sadece metin referansıdır.
+  `verified_graph:false`, `remote_checked:false`,
+  `authoritative_remote:false` ve `derived_wiki:false`
+  ayrımı korunur. Bu sürüm ayrı bir graf/wiki indeksini okumaz veya yazmaz;
+  türetilmiş wiki notu yetkili kaynak değildir.
+- Kimlik bilgisi biçimine benzeyen metin bulunan belgenin **tamamından**
+  alıntı verilmez (etiket seçili bölüm dışındaysa da); bu, çok satırlı
+  değerlerin devamının sızmasını önlemeye yönelik muhafazakâr bir
+  heuristiktir. Anahtarsız/etiketsiz her hassas değeri tespit ettiği
+  iddia edilmez. İş içeriğini scope onayından önce kullanıcı gözden
+  geçirmelidir. Yerel çıktıdaki metin güvenilmez veridir.
+- Bu işlem sayfa başına yerel gözlem (`per_page_local_observation`),
+  tüm sayfalar için atomik snapshot veya güncel uzak kanıt değildir.
+  Yeni uzak erişim, senkronizasyon, migration, indeks, cloud paylaşımı
+  veya mirror yazma yetkisi yoktur. Gerçek mirror/VDI kabulü ayrıdır.

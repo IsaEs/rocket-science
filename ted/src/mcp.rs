@@ -63,8 +63,8 @@ fn tools() -> Vec<Value> {
     );
     tool(
         "find",
-        "Search local mirror Markdown.",
-        json!({"term":string(),"limit":limit()}),
+        "Legacy name: bounded local excerpts only with explicit TED/Radar local mirror opt-in and launch root. Prefer ted_confluence_local_search; limit 1–50.",
+        json!({"term":{"type":"string","minLength":1,"maxLength":256},"limit":{"type":"integer","minimum":1,"maximum":50}}),
         &["term", "limit"],
         true,
     );
@@ -155,7 +155,10 @@ fn tools() -> Vec<Value> {
     entries.push(json!({"name":"ted_worklog_inventory","description":"Read saved local worklog receipt classifications for an exact date; no remote calls, writes, approvals, retry permission, or raw diagnostics.",
         "inputSchema":{"type":"object","properties":{"date":string()},"required":["date"],"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
-    entries.push(json!({"name":"ted_update_status","description":"Read-only: installed TED version, the last recorded release check (latest tag, state available/up_to_date/deferred/installed_restart_needed/failed, release notes link) and the terminal host state with running terminal count. Makes no network request, writes nothing, never installs or restarts; installing an update is the user's own action in TED's Settings or `ted update`.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
+    entries.push(json!({"name":"ted_worklog_reconcile_preview","description":"Read fresh exact positive evidence for one uncertain/blocked saved receipt. Require its saved inventory revision and exact issue; Jira needs an explicit positive worklog ID, Tempo forbids an ID and uses the original marker. Never applies, sends or permits retry. No raw payload or remote diagnostics.",
+        "inputSchema":{"type":"object","properties":{"date":string(),"issue":string(),"revision":string(),"jira_id":string()},"required":["date","issue","revision"],"additionalProperties":false},
+        "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}}));
+    entries.push(json!({"name":"ted_update_status","description":"Read-only: installed TED version, the last recorded release check (latest tag, state available/up_to_date/deferred/installed_restart_needed/failed, release notes link) and the terminal host state with running terminal count and authenticated spawn-admission capability (not proof of live update support). Makes no network request, writes nothing, never installs or restarts; installing an update is the user's own action in TED's Settings or `ted update`.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
     entries.extend(workspace_tools());
     entries.extend(project_tools());
     entries.extend(crate::mcp_workflow::tools());
@@ -208,7 +211,7 @@ fn workspace_tools() -> Vec<Value> {
         entries.push(json!({
         "name":format!("ted_workspace_{name}"),"description":desc,
         "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},
-        "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":matches!(name,"issues"|"work_context"|"morning"|"resume")}
+        "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":matches!(name,"issues"|"work_context"|"morning"|"resume"|"development_preflight"|"package_live_proof")}
     }))
     };
     tool(
@@ -223,6 +226,19 @@ fn workspace_tools() -> Vec<Value> {
         "Read the current shared TED/Radar/Pist service -> production tag/branch list locally via configured Radar. Use the matching ref as the starting baseline for new work; not evidence of an actual deploy. No changes or remote polling.",
         json!({}),
         &[],
+        true,
+    );
+    tool(
+        "package_live_proof",
+        "Read-only fresh exact package baseline proof: verifies approved analysis/binding, explicit TED agent.repos and Pist clone, exact live key, local tracking ref/tag and two fresh Git ls-remote observations. Only credential-free HTTPS or configured absolute local origin; no fetch, fallback, writes, worktree creation, or deploy/authorization evidence. May contact the configured origin.",
+        json!({"key":strg(),"package":strg(),"expected_revision":{"type":"integer","minimum":0},"expected_binding":strg(),"live_key":strg()}),
+        &[
+            "key",
+            "package",
+            "expected_revision",
+            "expected_binding",
+            "live_key",
+        ],
         true,
     );
     tool(
@@ -258,6 +274,19 @@ fn workspace_tools() -> Vec<Value> {
         "Read saved plan, packages, session IDs and timeline without Jira/network.",
         json!({"key":strg()}),
         &["key"],
+        true,
+    );
+    tool(
+        "development_preflight",
+        "Read-only exact Jira development child plan for explicitly configured affected services; requires approved analysis revision and exact draft/package digests from work_get. Read Jira child inventory and create-screen metadata, validate required fields and exact option IDs. Never write/create, bind packages, launch or authorize apply.",
+        json!({"key":strg(),"services":{"type":"array","items":strg(),"minItems":1,"maxItems":12,"uniqueItems":true},"expected_revision":{"type":"integer","minimum":0},"expected_draft_digest":strg(),"expected_binding":strg()}),
+        &[
+            "key",
+            "services",
+            "expected_revision",
+            "expected_draft_digest",
+            "expected_binding",
+        ],
         true,
     );
     tool(
@@ -606,8 +635,19 @@ fn decode_workspace(name: &str, mut args: Value) -> Result<crate::workspace::Req
     );
     Ok(serde_json::from_value(args)?)
 }
+fn local_agent_tools() -> [Value; 2] {
+    [
+        json!({"name":"ted_confluence_local_search","description":"Bounded local mirror excerpts and citations, launch-pinned Radar scope. Never remote.","inputSchema":{"type":"object","properties":{"term":{"type":"string","minLength":1,"maxLength":256},"limit":{"type":"integer","minimum":1,"maximum":50}},"required":["term","limit"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}),
+        json!({"name":"ted_confluence_local_page","description":"Bounded line excerpts from an exact local page ID; mirrored version and current content SHA. Never remote.","inputSchema":{"type":"object","properties":{"page_id":{"type":"string","pattern":"^[0-9]{1,30}$"},"start_line":{"type":"integer","minimum":1,"maximum":1000000},"line_count":{"type":"integer","minimum":1,"maximum":100}},"required":["page_id","start_line","line_count"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}),
+    ]
+}
 fn decode(name: &str, mut args: Value) -> Result<ConfluenceRequest> {
-    if !name.starts_with("ted_confluence_") || !tools().iter().any(|v| v["name"] == name) {
+    if !name.starts_with("ted_confluence_")
+        || !tools()
+            .iter()
+            .chain(local_agent_tools().iter())
+            .any(|v| v["name"] == name)
+    {
         bail!("Bilinmeyen TED MCP aracı");
     }
     let Some(a) = args.as_object_mut() else {
@@ -629,6 +669,7 @@ async fn handle_with_cache(
     cwd: &Path,
     state_dir: &Path,
     cache: &ReadCache,
+    local_scope: Option<&mut crate::confluence_agent::LocalMirrorSession>,
 ) -> Option<Value> {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
@@ -644,7 +685,13 @@ async fn handle_with_cache(
             json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"ted","version":env!("CARGO_PKG_VERSION")}})
         }
         Some("ping") => json!({}),
-        Some("tools/list") => json!({"tools":tools()}),
+        Some("tools/list") => {
+            let mut available = tools();
+            if local_scope.is_some() {
+                available.extend(local_agent_tools());
+            }
+            json!({"tools":available})
+        }
         Some("tools/call") => {
             let name = req["params"]["name"].as_str().unwrap_or("");
             let args = req["params"]
@@ -703,6 +750,15 @@ async fn handle_with_cache(
                         &request.date,
                     )?)?);
                 }
+                if name == "ted_worklog_reconcile_preview" {
+                    let request: crate::worklog::RecoveryRequest = serde_json::from_value(args)
+                        .map_err(|_| anyhow::anyhow!("Invalid worklog recovery arguments"))?;
+                    let store = crate::worklog::Store::new(state_dir);
+                    let bridge = RadarBridge::new(&config.radar, cwd);
+                    return Ok(serde_json::to_value(
+                        crate::worklog::recovery_preview(&bridge, &store, &request).await?,
+                    )?);
+                }
                 if name == "ted_update_status" {
                     if args.as_object().is_none_or(|a| !a.is_empty()) {
                         bail!("ted_update_status accepts no arguments");
@@ -740,15 +796,23 @@ async fn handle_with_cache(
                     .await;
                 }
                 let request = decode(name, args)?;
+                // The legacy find tool must not bypass the new bounded local
+                // authority by calling the unredacted desktop Find route.
+                let request = match request {
+                    ConfluenceRequest::Find { term, limit } => ConfluenceRequest::LocalSearch { term, limit },
+                    request => request,
+                };
                 let _lock = crate::confluence::operation_lock(state_dir)?;
-                RadarBridge::new(&config.radar, cwd)
-                    .confluence(&request, &config.confluence)
-                    .await
+                if request.agent_call()?.is_some() {
+                    let scope = local_scope.context("Yerel ajan alıntıları için açık TED/Radar opt-in ve --allow-local-mirror başlangıç onayı gerekli")?;
+                    return scope.call(&request).await;
+                }
+                RadarBridge::new(&config.radar, cwd).confluence(&request, &config.confluence).await
             }
             .await;
             match result {
                 Ok(v) => {
-                    json!({"content":[{"type":"text","text":serde_json::to_string_pretty(&v).unwrap_or_default()}],"isError":false})
+                    json!({"content":[{"type":"text","text":serde_json::to_string_pretty(&v).unwrap_or_default()}],"isError":name.starts_with("ted_confluence_") && v["source"] == "local_mirror" && (v["issue_count"].as_u64().unwrap_or(0) > 0 || v["too_large"] == true)})
                 }
                 Err(e) => {
                     json!({"content":[{"type":"text","text":format!("{e:#}")}],"isError":true})
@@ -768,13 +832,28 @@ pub async fn run(
     config_path: &Path,
     cwd: &Path,
     state_dir: &Path,
+    allow_local_mirror: Option<&Path>,
 ) -> Result<()> {
+    let mut scope = match allow_local_mirror {
+        Some(root) => {
+            Some(crate::confluence_agent::LocalMirrorSession::start(config, cwd, root).await?)
+        }
+        None => None,
+    };
     let cache = ReadCache::new(Duration::from_secs(config.daemon.cache_seconds));
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();
     while let Some(line) = lines.next_line().await? {
-        if let Some(response) =
-            handle_with_cache(&line, config, config_path, cwd, state_dir, &cache).await
+        if let Some(response) = handle_with_cache(
+            &line,
+            config,
+            config_path,
+            cwd,
+            state_dir,
+            &cache,
+            scope.as_mut(),
+        )
+        .await
         {
             let mut bytes = serde_json::to_vec(&response)?;
             bytes.push(b'\n');
@@ -793,7 +872,7 @@ async fn handle(
     state_dir: &Path,
 ) -> Option<Value> {
     let cache = ReadCache::new(Duration::from_secs(config.daemon.cache_seconds));
-    handle_with_cache(line, config, config_path, cwd, state_dir, &cache).await
+    handle_with_cache(line, config, config_path, cwd, state_dir, &cache, None).await
 }
 
 #[cfg(test)]
@@ -1115,7 +1194,14 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 108);
+        assert_eq!(names.len(), 111);
+        let live_proof = tools()
+            .into_iter()
+            .find(|t| t["name"] == "ted_workspace_package_live_proof")
+            .unwrap();
+        assert_eq!(live_proof["annotations"]["readOnlyHint"], true);
+        assert_eq!(live_proof["annotations"]["openWorldHint"], true);
+        assert_eq!(live_proof["inputSchema"]["additionalProperties"], false);
         assert!(names.iter().any(|n| n == "ted_workspace_package_set"));
         assert!(names.iter().any(|n| n == "ted_workspace_package_review"));
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());

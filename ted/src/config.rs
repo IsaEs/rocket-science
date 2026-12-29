@@ -84,6 +84,7 @@ pub struct JiraListConfig {
     pub limit: u32,
     /// Jira field that holds the sprint (usually customfield_10020 or similar); empty hides sprint info.
     pub sprint_field: String,
+    pub development: crate::development_preflight::DevelopmentPreflightConfig,
 }
 
 impl Default for JiraListConfig {
@@ -93,6 +94,7 @@ impl Default for JiraListConfig {
                 .into(),
             limit: 50,
             sprint_field: "customfield_10020".into(),
+            development: Default::default(),
         }
     }
 }
@@ -486,6 +488,7 @@ impl TedConfig {
         self.epic_integration.validate()?;
         self.deploy.validate()?;
         self.releases.validate()?;
+        self.jira.development.validate(&self.releases.repos)?;
         self.triage.validate()?;
         if self.daemon.port == 0 {
             bail!("daemon.port must not be 0");

@@ -148,6 +148,40 @@ impl RadarHttp {
         Ok(copy)
     }
 
+    /// Positive recovery evidence has a stricter transport boundary than
+    /// legacy worklog context/add paths. Only verified HTTPS or literal
+    /// loopback HTTP (local fixtures) can produce positive evidence.
+    pub(crate) fn exact_worklog_proof_copy(&self, api: &str) -> Result<Self> {
+        let url =
+            reqwest::Url::parse(api).map_err(|_| anyhow!("Invalid worklog proof endpoint"))?;
+        let loopback = url
+            .host_str()
+            .and_then(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+            })
+            .is_some_and(|ip| ip.is_loopback());
+        anyhow::ensure!(
+            url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && ((url.scheme() == "https" && !self.network.accept_invalid_certs)
+                    || (url.scheme() == "http" && loopback))
+                && self.network.timeout_seconds > 0,
+            "Worklog proof requires verified HTTPS or literal loopback HTTP"
+        );
+        let mut copy = self.fresh_copy();
+        if loopback {
+            copy.network.bypass_proxy = true;
+        }
+        copy.client = build_reqwest_client_policy(&copy.network, false)?;
+        copy.cache = None;
+        Ok(copy)
+    }
+
     pub(crate) fn network_config(&self) -> &NetworkConfig {
         &self.network
     }
@@ -218,6 +252,69 @@ impl RadarHttp {
             "Sınırlı metin isteği yalnız okumayı destekler"
         );
         self.send_upstream(request, service, Some(max_bytes)).await
+    }
+
+    /// Worklog reconciliation's read-only POST search is a narrowly scoped
+    /// exception to the GET/HEAD bounded reader. Never use it for a write URL.
+    /// No cache, redirects (caller uses exact_worklog_copy), or error bodies.
+    pub(crate) async fn send_worklog_proof_json(
+        &self,
+        req: RequestBuilder,
+        max_bytes: usize,
+    ) -> Result<Value> {
+        let request = req
+            .header(reqwest::header::CACHE_CONTROL, "no-cache, no-store")
+            .build()
+            .map_err(|_| anyhow!("Invalid worklog proof request"))?;
+        anyhow::ensure!(
+            request.method() == reqwest::Method::GET
+                || (request.method() == reqwest::Method::POST
+                    && request
+                        .url()
+                        .path()
+                        .ends_with("/rest/tempo-timesheets/4/worklogs/search")),
+            "Worklog proof may only read",
+        );
+        // Unlike the generic text reader, positive evidence requires a
+        // complete 200 response, never 206 or a pagination/range header.
+        // A throttled or failed read remains unknown (no retries here).
+        let _permit = self
+            .request_limit
+            .acquire()
+            .await
+            .context("Worklog proof connection unavailable")?;
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(|_| anyhow!("Worklog proof request unavailable"))?;
+        anyhow::ensure!(
+            response.status() == reqwest::StatusCode::OK
+                && !response
+                    .headers()
+                    .contains_key(reqwest::header::CONTENT_RANGE)
+                && !response.headers().contains_key(reqwest::header::LINK),
+            "Worklog proof requires a complete HTTP 200 observation"
+        );
+        let ages = response.headers().get_all(reqwest::header::AGE);
+        let mut ages = ages.iter();
+        let fresh_age = ages.next().is_none_or(|age| {
+            let value = age.as_bytes();
+            !value.is_empty() && value.iter().all(|b| *b == b'0')
+        });
+        anyhow::ensure!(
+            !response.headers().contains_key(reqwest::header::WARNING)
+                && fresh_age
+                && ages.next().is_none(),
+            "Worklog proof refuses aged, ambiguous or warning-bearing responses"
+        );
+        let text = read_bounded_text(response, "Worklog proof", max_bytes).await?;
+        // The log reader preserves lossy UTF-8 for display; evidence must
+        // instead fail closed even if a replacement character could match.
+        anyhow::ensure!(!text.contains('�'), "Invalid UTF-8 worklog evidence");
+        serde_json::from_str::<UniqueJson>(&text)
+            .map(|v| v.0)
+            .context("Invalid or ambiguous worklog evidence JSON")
     }
 
     async fn send_text_with_cache_state(
@@ -513,6 +610,69 @@ impl RadarHttp {
         }
 
         Ok((body, None))
+    }
+}
+
+/// Evidence JSON must not use a duplicate key to hide contradictory facts
+/// (Value normally accepts the last occurrence). Strict only for proof reads,
+/// not the legacy Radar display/parser contract.
+struct UniqueJson(Value);
+impl<'de> serde::Deserialize<'de> for UniqueJson {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{self, MapAccess, SeqAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = UniqueJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON with unique object keys")
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Bool(v)))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(v)))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(v)))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| UniqueJson(Value::Number(n)))
+                    .ok_or_else(|| E::custom("Invalid evidence number"))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(Value::String(v.into())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(Value::String(v)))
+            }
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Null))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(UniqueJson(v)) = a.next_element::<UniqueJson>()? {
+                    out.push(v)
+                }
+                Ok(UniqueJson(Value::Array(out)))
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some((k, UniqueJson(v))) = a.next_entry::<String, UniqueJson>()? {
+                    if out.insert(k, v).is_some() {
+                        return Err(de::Error::custom("Duplicate worklog evidence field"));
+                    }
+                }
+                Ok(UniqueJson(Value::Object(out)))
+            }
+        }
+        d.deserialize_any(V)
     }
 }
 
@@ -850,6 +1010,56 @@ mod cache_tests {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn worklog_proof_requires_secure_endpoint_but_keeps_legacy_policy() {
+        let net = crate::config::NetworkConfig {
+            accept_invalid_certs: false,
+            timeout_seconds: 3,
+            bypass_proxy: false,
+        };
+        let http = super::RadarHttp::new(&net).unwrap();
+        for endpoint in [
+            "http://192.0.2.1/rest/api/2",
+            "http://localhost/rest/api/2",
+            "https://user@example.invalid/rest/api/2",
+            "https://example.invalid/rest/api/2?secret=fixture",
+            "https://example.invalid/rest/api/2#fragment",
+            "ftp://example.invalid/rest/api/2",
+        ] {
+            assert!(
+                http.exact_worklog_proof_copy(endpoint).is_err(),
+                "{endpoint}"
+            );
+        }
+        for endpoint in ["http://127.0.0.1/rest/api/2", "http://[::1]/rest/api/2"] {
+            let proof = http.exact_worklog_proof_copy(endpoint).unwrap();
+            assert!(proof.network.bypass_proxy);
+            assert!(proof.cache.is_none());
+        }
+        let secure = "https://example.invalid/rest/api/2";
+        assert!(
+            !http
+                .exact_worklog_proof_copy(secure)
+                .unwrap()
+                .network
+                .bypass_proxy
+        );
+        let insecure = super::RadarHttp::new(&crate::config::NetworkConfig {
+            accept_invalid_certs: true,
+            ..net
+        })
+        .unwrap();
+        assert!(insecure.exact_worklog_proof_copy(secure).is_err());
+        // Context and add still have their previous transport behavior.
+        assert!(
+            insecure
+                .exact_worklog_copy()
+                .unwrap()
+                .network
+                .accept_invalid_certs
+        );
+    }
+
     use super::normalize_api_base;
 
     #[test]

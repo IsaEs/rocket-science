@@ -56,6 +56,7 @@ type Entry = {
   status: EntryStatus;
   error?: string;
   note?: string;
+  receipt?: {payload?: {backend?: string}; outcome?: string; id?: string | null};
 };
 type Draft = {
   revision: string;
@@ -1680,6 +1681,47 @@ function confirmWorklogPreview(detail: string, observeOnly=false): Promise<boole
   });
 }
 
+// A fresh observation is deliberately separate from save/send, including
+// the old observe-only blocked-send action. It never changes row or draft.
+function worklogProofControl(draft: Draft, entry: Entry): HTMLElement | null {
+  const backend = entry.receipt?.payload?.backend;
+  if (!(backend === "jira" || backend === "tempo") ||
+      !((entry.status === "uncertain" && entry.receipt?.outcome === "attempted") ||
+        (entry.status === "blocked" && entry.receipt?.outcome === "blocked"))) return null;
+  const box = h("div", {class: "worklog-proof"});
+  const result = h("div", {class: "muted", role: "status"});
+  const id = h("input", {type:"text", size:10, maxLength:20, inputMode:"numeric",
+    ariaLabel:"Jira worklog ID", placeholder:"Worklog ID", value:entry.receipt?.id ?? ""});
+  const check = h("button", {type:"button", textContent:"Kaydı doğrula (salt okuma)"});
+  check.addEventListener("click", async () => {
+    const jiraId=id.value.trim();
+    if (backend==="jira" && !/^[1-9][0-9]{0,19}$/.test(jiraId)) {
+      result.textContent="Jira'daki pozitif worklog ID girin.";
+      return;
+    }
+    check.disabled=true; result.textContent="Kanıt okunuyor…";
+    try {
+      const request = {date:draft.date,issue:entry.key,revision:draft.revision,
+        ...(backend==="jira" ? {jira_id:jiraId} : {})};
+      const view=await api<{date:string;issue:string;backend:string;revision:string;outcome:string;
+        receipt_id?:string | null;apply_available:boolean;retry_allowed:boolean}>(`/worklog/${draft.date}/reconcile/preview`,
+          {method:"POST",body:JSON.stringify(request)});
+      if (view.date!==draft.date || view.issue!==entry.key || view.revision!==draft.revision ||
+          view.backend!==backend || view.apply_available!==false || view.retry_allowed!==false)
+        throw new Error("Kanıt sonucu eşleşmedi");
+      result.textContent=view.outcome==="positive" && typeof view.receipt_id==="string" && /^[1-9][0-9]{0,19}$/.test(view.receipt_id) &&
+        (backend==="tempo" || view.receipt_id===jiraId)
+        ? `Uzak kayıt doğrulandı (ID ${view.receipt_id}). Yerel durum değişmedi; yeniden gönderme izni yok.`
+        : "Kesin pozitif kanıt yok. Durum değişmedi; yeniden göndermeyin.";
+    } catch {
+      result.textContent="Kanıt doğrulanamadı; gerekirse kaydı yenileyin. Yerel durum değişmedi.";
+    } finally { check.disabled=false; }
+  });
+  if (backend==="jira") box.append(id);
+  box.append(check,result);
+  return box;
+}
+
 function drawDraft(body: HTMLElement, draft: Draft): void {
   const rows: { entry: Entry; minutes: HTMLInputElement; comment: HTMLInputElement; removed: boolean }[] = [];
   const total = h("span", { class: "total" });
@@ -1719,7 +1761,7 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
       h("td", {}, minutes),
       h("td", {}, comment, entry.error ? h("div", { class: "error", textContent: entry.error }) : null, entry.note ? h("div", { class: "muted", textContent: entry.note }) : null),
       h("td", {}, pill(entry.status === "sent" ? "gönderildi" : entry.status === "failed" ? "hata" : entry.status === "uncertain" ? "belirsiz; tekrar gönderme" : entry.status === "blocked" ? "ön kontrol engeli; POST yok" : "taslak", entry.status)),
-      h("td", {}, remove),
+      h("td", {}, remove, worklogProofControl(draft, entry)),
     );
     remove.addEventListener("click", () => {
       record.removed = true;
@@ -3547,7 +3589,7 @@ async function showPr(panel: HTMLElement, p: PrItem, refreshList: () => Promise<
   if (panel.dataset.prRequest !== request) return;
   const diffBox = h("div", { class: "prdiff" }, h("p", { class: "muted", textContent: "Diff yükleniyor…" }));
   const draftBox = h("div");
-  const note = h("div");
+  const note = h("div", { ariaLive: "polite" });
   const story = h("a", { href: "#", textContent: "Story kontrolünde aç" });
   story.addEventListener("click", (e) => {
     e.preventDefault();
@@ -3560,23 +3602,43 @@ async function showPr(panel: HTMLElement, p: PrItem, refreshList: () => Promise<
   approve.hidden = !d.can_approve;
   approve.addEventListener("click", async () => {
     approve.disabled = true;
+    note.textContent = "Onay önkontrolü yapılıyor…";
+    const current = () => activeScreen === "prs" && panel.isConnected && panel.dataset.prRequest === request;
     try {
       const preview = await api<{
         identity:{project:string;repo:string;pr:number;actor:string;from:string;to:string;source:string;target:string};
         validation:{checks?:{name:string;status:string;detail:string}[]};
-        eligible:boolean;already_approved:boolean;revision_verified:boolean;expected:string
+        eligible:boolean;already_approved:boolean;revision_verified:boolean;expected:string;message?:string
       }>(`${base}/approve-preview`);
-      if (panel.dataset.prRequest !== request) return;
-      if (!preview.eligible) throw new Error("PR kimliği veya manuel onay koşulları doğrulanamadı");
+      if (!current()) return;
+      if (!preview.eligible) {
+        // Build/merge warnings are advisory for manual review; the exact
+        // backend identity/reviewer rejection—not a generic message—is useful.
+        const failed=(preview.validation.checks??[]).filter(c=>c.status==="fail"&&c.name!=="builds"&&c.name!=="merge").map(c=>c.detail);
+        const reason=failed.filter(v=>typeof v==="string"&&v.trim().length>0);
+        showError(note, new Error("Onay gönderilmedi. "+(reason.length?[...new Set(reason)].join(" · "):
+          (preview.message?preview.message+" · ":"")+"Radar bağlantısını ve Ayarlar’daki Bitbucket kullanıcı adını kontrol edip PR'ı yenileyin.")));
+        return;
+      }
       if (preview.already_approved) { note.textContent="Bitbucket onayı gözlemlendi; yeni onay gönderilmedi."; return; }
       const i = preview.identity;
       const checks=(preview.validation.checks??[]).map(c=>`${c.name}: ${c.status} · ${c.detail}`).join("\n");
-      if (!confirm(`Bitbucket manuel onay (merge yok)\n${i.project}/${i.repo} #${i.pr} · ${i.actor}\n${i.from}: ${i.source}\n${i.to}: ${i.target}\n${checks}\nBu kesin revizyonu onaylıyor musun?`)) return;
+      if (!confirm(`Bitbucket manuel onay (merge yok)\n${i.project}/${i.repo} #${i.pr} · ${i.actor}\n${i.from}: ${i.source}\n${i.to}: ${i.target}\n${checks}\nBu kesin revizyonu onaylıyor musun?`)) {
+        note.textContent = "Onay iptal edildi; Bitbucket'a gönderilmedi.";
+        return;
+      }
+      if (!current()) return;
       const result=await api<{approved:boolean;dispatched?:boolean;revision_verified?:boolean;message?:string}>(`${base}/approve`, { method: "POST", headers:{"content-type":"application/json"},body:JSON.stringify({expected:preview.expected,confirmed:true}) });
-      note.textContent=result.dispatched===true ? (result.revision_verified?"Onay gönderildi":"Onay gönderimi doğrulandı; revizyon kanıtı eksik") : result.message??"Yeni onay gönderilmedi";
-      await refreshList();
+      if (!current()) return;
+      if (result.dispatched===true) {
+        note.textContent=result.revision_verified?"Onay gönderildi":"Onay gönderimi doğrulandı; revizyon kanıtı eksik";
+        await refreshList();
+      } else {
+        // Keep the rejection/observation visible; a refresh previously erased it.
+        note.textContent=result.message??"Yeni onay gönderilmedi";
+      }
     } catch (error) {
-      showError(note, error);
+      if (current()) showError(note, error);
     } finally { approve.disabled = false; }
   });
   panel.replaceChildren(
@@ -3585,14 +3647,16 @@ async function showPr(panel: HTMLElement, p: PrItem, refreshList: () => Promise<
       h("div", { class: "meta" }, h("span", { textContent: `${p.repo} #${p.id}` }), h("span", { class: "mono", textContent: `${p.from} → ${p.to}` }), (d.item.issue ?? p.issue) ? h("span", { textContent: `Story ${d.item.issue ?? p.issue}` }) : null, p.url ? h("a", { href: p.url, target: "_blank", rel: "noreferrer", textContent: "Bitbucket'ta aç" }) : null),
       h("div", { class: "bar checks-row" }, buildPill(d.builds), sonarPill(d.sonar), d.config_files.length ? pill("Kural: config değişikliği", "indeterminate") : pill("Kurallar: tamam", "done"), approvalPill(d.item)),
       reviewSummary({ ...d.item, group: p.group }),
+      d.can_approve && h("section", { class: "pr-reviewers", ariaLabel: "Manuel PR onayı" },
+        h("div", { class: "pr-reviewers-header" }, h("h3", { textContent: "Manuel onay" }), approve),
+        h("p", { class: "muted small", textContent: "Yorum veya review taslağı gerekmez. Yalnız Bitbucket onayı verir; merge yapmaz." }),
+        note),
       d.config_files.length > 0 && h("p", { class: "warn" }, `Config dosyası değişti (${d.config_files.join(", ")}); ortam config'lerini kontrol edin. `, (d.item.issue ?? p.issue) ? story : null),
       d.description && h("details", {}, h("summary", { textContent: "Açıklama" }), h("div", { class: "desc", textContent: d.description })),
       h("h3", { textContent: `Değişen dosyalar (${d.files.length})` }),
       diffBox,
       h("h3", { textContent: "Review taslağı" }),
       draftBox,
-      h("div", { class: "bar" }, h("span", { class: "grow" }), approve),
-      note,
     ]),
   );
   void loadDiff(base, diffBox);
@@ -4144,7 +4208,20 @@ async function drawIssueDeploy(box:HTMLElement, getDev:()=>Promise<DevReport|nul
 }
 
 const deployOpen = new Set<string>();
+const deployDetailsOpen = new Set<string>();
 let deployOnlyAction = false;
+const DEPLOY_COMPACT_PREF = "ted.deploy.compact";
+let deployCompact = false;
+try { deployCompact = localStorage.getItem(DEPLOY_COMPACT_PREF) === "1"; } catch { /* optional display preference */ }
+
+// This opens TED's existing read-only Jira issue view; that view supplies the
+// validated external Jira URL. Never invent a browse URL from a Git ref.
+function deployIssueLink(key: string): HTMLElement {
+  if (!/^[A-Z][A-Z0-9]*-\d+$/.test(key)) return h("span", { textContent: key });
+  const link = h("button", { type: "button", class: "linkish deploy-issue-link", textContent: key, title: key + " Jira işini aç" });
+  link.addEventListener("click", () => openWorkspaceIssue(key));
+  return link;
+}
 
 async function renderDeploy(): Promise<void> {
   if(activeScreen!=='deploy')return;
@@ -4154,8 +4231,9 @@ async function renderDeploy(): Promise<void> {
   const refresh = h("button", { type: "button", textContent: "Şimdi kontrol et" });
   const auto = h("input", { type: "checkbox" });
   const only = h("input", { type: "checkbox", checked: deployOnlyAction });
+  const compactCards = h("input", { type: "checkbox", checked: deployCompact });
   target.replaceChildren(
-    h("div", { class: "bar" }, h("label", { class: "toggle" }, auto, " Otomatik deploy"), h("label", { class: "toggle" }, only, " Yalnız aksiyon gerekenler"), h("span", { class: "grow" }), info, refresh),
+    h("div", { class: "bar" }, h("label", { class: "toggle" }, auto, " Otomatik deploy"), h("label", { class: "toggle" }, only, " Yalnız aksiyon gerekenler"), h("label", { class: "toggle" }, compactCards, " Küçük kartlar"), h("span", { class: "grow" }), info, refresh),
     body,
   );
   let data: DeployView | null = null;
@@ -4183,7 +4261,7 @@ async function renderDeploy(): Promise<void> {
         .filter((i) => i.env === env.name && (!deployOnlyAction || i.phase !== "up_to_date"))
         .sort((a, b) => PHASES[a.phase][2] - PHASES[b.phase][2] || b.pending_count - a.pending_count || a.service.localeCompare(b.service));
       out.push(h("div", { class: "grp", textContent: `${env.label} · ${items.length}${env.auto ? "" : " · otomatik deploy kapalı"}` }));
-      out.push(h("div", { class: "list" }, ...(items.length ? items.map(card) : [h("p", { class: "muted pad", textContent: "Görev yok." })])));
+      out.push(h("div", { class: deployCompact && items.length ? "deploy-compact-grid" : "list" }, ...(items.length ? items.map(card) : [h("p", { class: "muted pad", textContent: "Görev yok." })])));
     }
     body.replaceChildren(...out);
   };
@@ -4193,7 +4271,15 @@ async function renderDeploy(): Promise<void> {
     const [label, kind] = deployDisplayPhase(i);
     const open = deployOpen.has(id);
     const lines: (Node | string)[] = [];
-    lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}${i.checked_at ? ` · görev kontrolü ${secAgo(i.checked_at)} önce` : ""}`));
+    const epicKey = /^(?:refs\/heads\/)?epic\/([A-Z][A-Z0-9]*-\d+)(?:[_-][^/]+)?$/.exec(i.branch ?? "")?.[1];
+    // The backend's task key remains authoritative for task check/deploy.
+    // If a custom branch mapping differs, label the branch's Jira task separately.
+    const otherEpic = epicKey && epicKey !== i.key ? epicKey : null;
+    lines.push(h("div", { class: "sub deploy-identity" },
+      deployCompact ? null : deployIssueLink(i.key),
+      `${deployCompact ? "" : " · "}${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}`,
+      !deployCompact && otherEpic ? h("span", {}, " · Epic işi: ", deployIssueLink(otherEpic)) : null,
+      i.checked_at ? ` · görev kontrolü ${secAgo(i.checked_at)} önce` : ""));
     if (i.head) lines.push(h("div", { class: "sub" }, `${i.verification_required ? "Doğrulanan commit" : "deploy"}: ${short(i.deployed)} → branch: ${short(i.head)}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`));
     if (i.deploy_tag) lines.push(h("div", { class: "sub" }, "Jenkins → Git tag: ", h("code", { textContent: i.deploy_tag })));
     if (i.verification_required && i.verification_error) lines.push(h("div", { class: "sub warn", textContent: `Doğrulanamadı: ${i.verification_error}. Otomatik deploy kapalı.` }));
@@ -4257,6 +4343,28 @@ async function renderDeploy(): Promise<void> {
       b.addEventListener("click", () => void deployNow(i));
       actions.push(b);
     }
+    if (deployCompact) {
+      // Keep the summary short. All evidence and deploy controls remain in the
+      // expanded card, so compact mode never encourages hidden-warning actions.
+      const details = h("details", { class: "deploy-compact-details", open: deployDetailsOpen.has(id) },
+        h("summary", { textContent: "Ayrıntılar" }),
+        h("div", { class: "deploy-detail-body" }, ...lines,
+          h("div", { class: "actions" }, ...actions.slice(1))));
+      details.addEventListener("toggle", () => {
+        if (!details.isConnected) return;
+        if (details.open) deployDetailsOpen.add(id);
+        else deployDetailsOpen.delete(id);
+      });
+      return h("div", { class: "row deploy deploy-compact-card" },
+        h("div", { class: "deploy-card-head" }, h("span", { class: "key", textContent: i.service }), pill(label, kind)),
+        h("div", { class: "sub deploy-identity" }, deployIssueLink(i.key),
+          otherEpic ? h("span", {}, " · Epic işi: ", deployIssueLink(otherEpic)) : null,
+          ` · ${i.status}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`),
+        i.error || i.verification_error || i.attempt || (i.last && !i.last.ok && i.phase !== "up_to_date") ?
+          h("div", { class: "sub warn", textContent: "Ayrıntılarda doğrulama veya deploy uyarısı var." }) : null,
+        h("div", { class: "actions" }, check),
+        details);
+    }
     return h(
       "div",
       { class: "row deploy" },
@@ -4302,6 +4410,11 @@ async function renderDeploy(): Promise<void> {
   });
   only.addEventListener("change", () => {
     deployOnlyAction = only.checked;
+    draw();
+  });
+  compactCards.addEventListener("change", () => {
+    deployCompact = compactCards.checked;
+    try { localStorage.setItem(DEPLOY_COMPACT_PREF, deployCompact ? "1" : "0"); } catch { /* optional display preference */ }
     draw();
   });
   refresh.addEventListener("click", async () => {
@@ -5683,7 +5796,7 @@ const DOCTOR_SERVICES: Record<string, string> = {
 };
 
 type UpdateToolStatus = { tool: string; result: string; installed_version?:string|null; installed_tag?:string|null; running_tag?:string|null };
-type UpdateHostStatus = { state: "none" | "compatible" | "incompatible" | "unknown"; live_sessions: number; live_known: boolean; host_version: string | null; host_protocol: number | null; survives_app_exit: boolean | null };
+type UpdateHostStatus = { state: "none" | "compatible" | "incompatible" | "unknown"; live_sessions: number; live_known: boolean; host_version: string | null; host_protocol: number | null; survives_app_exit: boolean | null; spawn_admission_fenced?: boolean };
 type UpdateStatus = {
   installed_version: string; installed_tag: string | null; latest: string | null;
   running_version?: string; running_tag?: string | null;
@@ -5730,6 +5843,8 @@ function updatesPanel(): HTMLElement {
         ? `Terminal hostu (${host.host_version ?? "?"}) bu sürümle uyumsuz; açık terminal olabilir.`
         : !host.live_known
           ? "Terminal hostu çalışıyor; açık terminal sayısı okunamadı."
+          : host.live_sessions === 0 && host.spawn_admission_fenced !== true
+            ? "Eski terminal hostu başlatma kilidini desteklemiyor; kendiliğinden kapanmasını bekleyin. Güncelleme ertelenir."
           : host.survives_app_exit !== true && host.live_sessions > 0
             ? `Terminal hostu çalışıyor (${host.live_sessions} açık terminal) ama TED'den bağımsız kalacağı doğrulanmadı: terminaller TED ile birlikte kapanabilir. Açık terminal varken güncelleme ertelenir.`
             : `Terminal hostu çalışıyor: ${host.live_sessions} açık terminal. Windows üzerinde terminal koruması henüz doğrulanmadı.`;
@@ -6887,22 +7002,31 @@ type CfRecord = Record<string, unknown>;
 function cfObj(v: unknown): CfRecord { return v !== null && typeof v === "object" && !Array.isArray(v) ? v as CfRecord : {}; }
 function cfRows(v: unknown): CfRecord[] { return Array.isArray(v) ? v.map(cfObj) : []; }
 function cfText(v: unknown): string { return typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : ""; }
-let cfTab = "search";
+let cfTab = "";
 const cfTreeOpen = new Set<string>();
 const cfTreeClosedRoots = new Set<string>();
-interface CfTreeNode { id: string; title: string; space: string; version: string; dirty: boolean; remoteAhead: boolean; missing: boolean; children: CfTreeNode[]; }
+interface CfTreeNode { id: string; title: string; space: string; version: string; dirty: boolean | null; remoteAhead: boolean; missing: boolean; children: CfTreeNode[]; }
 // Build the page tree from status rows (parent chain = ancestors). Ancestors that
 // are not in the mirror but sit between mirrored pages become "missing" nodes.
 function cfBuildTree(rows: CfRecord[]): CfTreeNode[] {
   const byId = new Map<string, CfTreeNode>();
   for (const r of rows) {
     const id = cfText(r.id);
-    byId.set(id, { id, title: cfText(r.title) || id, space: cfText(r.space), version: cfText(r.version), dirty: r.dirty === true, remoteAhead: r.remote_ahead === true, missing: false, children: [] });
+    byId.set(id, { id, title: cfText(r.title) || id, space: cfText(r.space), version: cfText(r.version), dirty: typeof r.dirty === "boolean" ? r.dirty : null, remoteAhead: r.remote_ahead === true, missing: false, children: [] });
   }
   const roots: CfTreeNode[] = [];
   const attached = new Set<string>();
   const attach = (child: CfTreeNode, parent: CfTreeNode | null): void => {
     if (attached.has(child.id)) return;
+    // Inconsistent ancestry must not create a cyclic DOM tree.
+    if (parent) {
+      const stack = [child];
+      while (stack.length) {
+        const candidate = stack.pop()!;
+        if (candidate === parent) { parent = null; break; }
+        stack.push(...candidate.children);
+      }
+    }
     attached.add(child.id);
     (parent ? parent.children : roots).push(child);
   };
@@ -6965,15 +7089,49 @@ function cfRenderStorage(storage: string): HTMLElement {
   return out;
 }
 
+// Local Markdown is untrusted. A deliberately small text-only reader keeps
+// headings and fenced blocks legible without evaluating HTML/links/macros.
+// Bound the number of DOM nodes; the actual Markdown tab remains available.
+function cfRenderLocalMarkdown(markdown: string): HTMLElement {
+  const out = h("div", { class: "cf-local-document" });
+  const prefix = markdown.slice(0, 128 * 1024);
+  const lines = prefix.split(/\r?\n/);
+  let fenced = false, code: string[] = [], paragraph: string[] = [];
+  const flush = (): void => {
+    if (paragraph.length) out.append(h("p", { textContent: paragraph.join("\n") }));
+    paragraph = [];
+  };
+  const codeFlush = (): void => { out.append(h("pre", { textContent: code.join("\n") })); code = []; };
+  for (const line of lines.slice(0, 1000)) {
+    if (/^\s*```/.test(line)) {
+      flush();
+      if (fenced) codeFlush();
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced) { code.push(line); continue; }
+    const heading = /^(#{1,6})\s+(.+)$/.exec(line);
+    if (heading) {
+      flush();
+      const title = document.createElement("h" + heading[1]!.length);
+      title.textContent = heading[2]!;
+      out.append(title);
+    } else if (!line.trim()) flush();
+    else paragraph.push(line);
+  }
+  flush(); if (fenced) codeFlush();
+  if (prefix.length < markdown.length || lines.length > 1000) out.append(h("p", { class: "muted small", textContent: "Okuma görünümü sınırlı; kalan metin Markdown sekmesinde." }));
+  return out;
+}
 async function renderConfluence(): Promise<void> {
   if(activeScreen!=='confluence')return;
   const target=view;
   const area = h("div", { class: "cf-desk" });
-  const tabs = subTabs([["search", "Dokümanlar"], ["tree", "Sayfa ağacı"], ["mirror", "Yerel ayna"], ["graph", "Graf & Wiki"]], cfTab, id => { cfTab = id; void renderConfluence(); });
+  const tabs = subTabs([["tree", "Sayfa ağacı"], ["search", "Uzak arama"], ["mirror", "Yerel ayna"], ["graph", "Graf & Wiki"]], cfTab || "tree", id => { cfTab = id; void renderConfluence(); });
   target.replaceChildren(h("section", { class: "cf-head" }, h("div", {}, h("h2", { textContent: "Confluence" }), h("p", { class: "muted", textContent: "Dokümanları bul, Markdown aynanı yönet, Jira ve sayfa bağlantılarını keşfet." })), pill("Radar · Manuel", "indeterminate")), tabs, area);
   let busy = false;
   let latest = 0;
-  let config = { mirror_configured: false, mirror_dir: "", allow_push: false };
+  let config = { mirror_configured: false, mirror_dir: "", allow_push: false, allow_local_agent_reads: false };
   const info = h("p", { class: "muted", textContent: "Ayna ayarları denetleniyor…" });
   const controls = h("div", { class: "cf-controls" });
   const results = h("section", { class: "cf-results", ariaLabel: "Sonuçlar", ariaLive: "polite" }, h("p", { class: "muted", textContent: "Bir işlem seçin. Arka planda Confluence sorgusu yapılmaz." }));
@@ -7022,8 +7180,73 @@ async function renderConfluence(): Promise<void> {
     });
   }
   function pageButton(id: string): HTMLButtonElement | null { return /^\d+$/.test(id) ? button("Oku", () => openPage(id)) : null; }
+  function dirtyBadge(v: unknown): HTMLElement {
+    return v === true ? pill("Yerel değişiklik", "indeterminate") : v === false ? pill("Temiz", "done") : pill("Durum belirsiz", "failed");
+  }
+  function evidence(data: CfRecord): HTMLElement {
+    const partial = data.complete === false;
+    const what = cfText(data.issue_count);
+    return h("p", { class: partial ? "warn small" : "muted small", textContent:
+      partial ? "Kısmi yerel sonuç" + (what && what !== "0" ? " · " + what + " okuma sorunu" : " · çıktı/sınır") + ". Eksik kayıtlar temiz veya güncel sayılmaz."
+              : "Yerel ayna · Uzak sürüm doğrulanmadı" });
+  }
+  function localPageButton(id: string, navigate: (id: string) => void = openLocalPage): HTMLButtonElement | null {
+    return /^\d{1,30}$/.test(id) ? button("Yerelde oku", () => navigate(id)) : null;
+  }
+  function localSearch(term: string, navigate: (id: string) => void = openLocalPage, restore?: () => void): void {
+    if (!term) { showError(results, "Arama terimi girin."); return; }
+    void run({ action: "find", term, limit: 100 }, results, data => {
+      const hits = cfRows(data.hits);
+      results.replaceChildren(heading("Yerel eşleşmeler", hits.length + " kayıt"), evidence(data), ...(restore ? [button("Ağaca dön", restore)] : []),
+        items(hits, r => card(cfText(r.title), "ID " + cfText(r.id) + " · Satır " + cfText(r.line),
+          h("pre", { class: "cf-snippet", textContent: cfText(r.text) + (r.text_truncated === true ? " … [kesildi]" : "") }), localPageButton(cfText(r.id), navigate))));
+    });
+  }
+  function openLocalPage(id: string, navigate?: (id: string) => void, onRefresh?: () => void): void {
+    const select = navigate ?? ((next: string) => openLocalPage(next));
+    void run({ action: "show", id }, detail, data => {
+      const crumbs = cfRows(data.ancestors).map(a => cfText(a.title)).filter(Boolean);
+      const kids = cfRows(data.children);
+      const dirty = data.dirty !== false;
+      const markdown = cfText(data.markdown) || "(Boş sayfa)";
+      const head = h("div", { class: "cf-treehead" }, heading(cfText(data.title) || "Yerel sayfa", "ID " + id + " · " + cfText(data.space) + " · v" + cfText(data.version)),
+        h("p", { class: "muted small", textContent: crumbs.length ? crumbs.join(" › ") : "Kök sayfa" }),
+        row(dirtyBadge(data.dirty), cfText(data.pulled_at) ? h("span", { class: "muted small", textContent: "Çekildi: " + new Date(Number(data.pulled_at) * 1000).toLocaleString("tr-TR") }) : h("span")), evidence(data));
+      const view = h("div", { class: "cf-view" });
+      const showDocument = (): void => { view.replaceChildren(cfRenderLocalMarkdown(markdown)); };
+      const showMarkdown = (): void => { view.replaceChildren(h("pre", { class: "cf-document", textContent: markdown })); };
+      const showDiff = (): void => void run({ action: "diff", id }, view, d => {
+        const lines = cfRows(d.lines);
+        view.replaceChildren(heading(d.too_large === true || d.complete === false ? "Yerel fark (kısmi / doğrulanamadı)" : d.changed === true ? "Yerel fark" : "Fark yok", "+" + cfText(d.added) + " −" + cfText(d.removed)), evidence(d),
+          d.too_large === true ? h("p", { class: "muted", textContent: "Sayfa fark göstermek için çok büyük; fark hesaplanmadı." }) : h("pre", { class: "cf-diff" }, ...lines.map(l => h("div", { class: "cf-d" + (l.op === "+" ? " add" : l.op === "-" ? " del" : ""), textContent: (l.op === "=" ? "  " : cfText(l.op) + " ") + cfText(l.text) }))));
+      });
+      const excerpt = (start: number): void => void run({ action: "local_page", page_id: id, start_line: start, line_count: 40 }, view, d => {
+        const lines = cfRows(d.lines);
+        const citation = "Yerel ayna · sayfa " + cfText(d.page_id) + " · v" + cfText(d.version) + " · SHA256 " + cfText(d.content_sha256);
+        const text = citation + "\n" + lines.map(l => cfText(l.line) + ": " + cfText(l.excerpt) + (l.excerpt_truncated === true ? " … [kesildi]" : "")).join("\n");
+        const next = Number(d.next_line);
+        const area = h("textarea", { class: "cf-excerpt", readOnly: true, value: text, ariaLabel: "Sınırlı ajan alıntısı" });
+        const message = h("span", { class: "muted small" });
+        const copy = button("Alıntıyı kopyala", () => { void (async () => { try { await navigator.clipboard.writeText(text); message.textContent = "Kopyalandı. Ajanınıza kendiniz yapıştırın."; } catch { area.focus(); area.select(); message.textContent = "Metin seçildi. Ctrl+C ile kopyalayın."; } })(); });
+        view.replaceChildren(heading("Sınırlı yerel ajan alıntısı", "Satır " + start + " · " + cfText(d.total_lines) + " toplam"), evidence(d), dirtyBadge(d.dirty), area, row(copy, message, ...(next > start ? [button("Sonraki 40 satır", () => excerpt(next))] : [])));
+      });
+      const refreshLocal = (children: boolean): void => {
+        if (!confirm(children ? "Alt sayfalar dahil (en çok 3 derinlik) ağdan çekilecek; yerel değişiklikler korunur. Devam?" : (dirty ? "Yerel değişiklik korunur; sayfa atlanabilir. Devam?" : "Bu sayfa ağdan güncellenecek. Devam?"))) return;
+        void run({ action: "pull", id, depth: children ? 3 : 0, children }, view, d => {
+          view.replaceChildren(heading("Güncelleme raporu"), kpis([["Çekildi", cfRows(d.pulled).length], ["Korundu", cfRows(d.skipped).length], ["Hata", cfRows(d.failed).length]]), raw(d));
+          if (onRefresh) setTimeout(onRefresh, 0);
+        });
+      };
+      const actions = row(button("Sayfa", showDocument), button("Markdown", showMarkdown), button("Fark", showDiff),
+        ...(config.allow_local_agent_reads ? [button("AI alıntısı (yerel)", () => excerpt(1))] : []),
+        button("Push önizleme", () => pushPreview(id, view)), button("Bu sayfayı güncelle", () => refreshLocal(false)), button("Alt sayfalarla güncelle", () => refreshLocal(true)));
+      const childBar = kids.length ? h("div", { class: "cf-children" }, h("div", { class: "muted small", textContent: "Alt sayfalar (" + kids.length + ")" }), row(...kids.map(k => button(cfText(k.title), () => select(cfText(k.id)))))) : null;
+      showDocument();
+      detail.replaceChildren(head, actions, ...(childBar ? [childBar] : []), view);
+    });
+  }
   async function run(body: CfRecord, target: HTMLElement, draw: (data: CfRecord) => void): Promise<void> {
-    if (busy) return;
+    if (busy || !document.contains(area)) return;
     busy = true; const request = ++latest;
     const active = () => document.contains(area) && latest === request;
     const buttons = Array.from(area.querySelectorAll<HTMLButtonElement>("button"));
@@ -7056,6 +7279,7 @@ async function renderConfluence(): Promise<void> {
   }
   config = await api<typeof config>("/confluence/config").catch(() => config);
   if (!document.contains(area)) return;
+  if (!cfTab) { cfTab = config.mirror_configured ? "tree" : "search"; if (cfTab === "search") { void renderConfluence(); return; } }
   info.textContent = config.mirror_configured ? "Ayna: " + config.mirror_dir + " · " + (config.allow_push ? "Onaylı gönderim açık" : "Uzak yazma kapalı") : "Ayna yolu yok. Ayarlar → Kılavuz → Confluence: mirror_dir veya RADAR_MIRROR_DIR. Doküman arama bağımsız çalışır.";
   if (cfTab === "search") {
     const term = input("Doküman adı / kelime");
@@ -7072,6 +7296,7 @@ async function renderConfluence(): Promise<void> {
   } else if (cfTab === "tree") {
     const filter = input("Ağaçta başlık filtrele");
     let rows: CfRecord[] = [];
+    let localStatus: CfRecord = {};
     let selected = "";
     let remoteChecked = false;
     const treeBox = h("div", { class: "cf-tree", role: "tree", ariaLabel: "Confluence sayfa ağacı" });
@@ -7094,7 +7319,8 @@ async function renderConfluence(): Promise<void> {
         else label.addEventListener("click", () => { selected = n.id; draw(); showPage(n.id); });
         const marks: Node[] = [];
         if (n.missing) marks.push(pill("çekilmemiş", "failed"));
-        if (n.dirty) marks.push(pill("Yerel değişiklik", "indeterminate"));
+        if (n.dirty === true) marks.push(pill("Yerel değişiklik", "indeterminate"));
+        if (!n.missing && n.dirty === null) marks.push(pill("Durum belirsiz", "failed"));
         if (n.remoteAhead) marks.push(pill("Uzakta yeni sürüm", "indeterminate"));
         if (depth === 0 && n.space) marks.push(h("span", { class: "muted small", textContent: n.space }));
         const li = h("div", { class: "cf-treeitem", role: "treeitem", ariaExpanded: kids.length ? String(open) : "", ariaLevel: String(depth + 1) }, (() => { const rowEl = h("div", { class: "cf-treerow" }, toggle, label, ...marks); rowEl.style.paddingLeft = depth * 16 + "px"; return rowEl; })());
@@ -7105,41 +7331,23 @@ async function renderConfluence(): Promise<void> {
       treeBox.replaceChildren(...(visible.length ? visible.map(r => nodeEl(r, 0)) : [h("p", { class: "muted", textContent: rows.length ? "Filtreye uyan sayfa yok." : "Aynada sayfa yok. Yerel ayna sekmesinden bir kök sayfa çekin." })]));
     };
     function showPage(id: string): void {
-      void run({ action: "show", id }, detail, data => {
-        const crumbs = cfRows(data.ancestors).map(a => cfText(a.title)).filter(Boolean);
-        const kids = cfRows(data.children);
-        const dirty = data.dirty === true;
-        const head = h("div", { class: "cf-treehead" }, heading(cfText(data.title), "ID " + id + " · " + cfText(data.space) + " · v" + cfText(data.version)),
-          h("p", { class: "muted small", textContent: crumbs.length ? crumbs.join(" › ") : "Kök sayfa" }),
-          row(dirty ? pill("Yerel değişiklik", "indeterminate") : pill("Temiz", "done"), cfText(data.pulled_at) ? h("span", { class: "muted small", textContent: "Çekildi: " + new Date(Number(data.pulled_at) * 1000).toLocaleString("tr-TR") }) : h("span")));
-        const actions = row(
-          button("Fark", () => showDiff(id)),
-          button("Push önizleme", () => pushPreview(id, view)),
-          button("Bu sayfayı güncelle", () => { if (!dirty || confirm("Yerel değişiklik korunur; sayfa atlanabilir. Devam?")) void run({ action: "pull", id, depth: 0, children: false }, view, d => { view.replaceChildren(heading("Güncelleme raporu"), kpis([["Çekildi", cfRows(d.pulled).length], ["Korundu", cfRows(d.skipped).length], ["Hata", cfRows(d.failed).length]]), raw(d)); void reload(); }); }),
-          button("Alt sayfalarla güncelle", () => { if (confirm("Alt sayfalar dahil (en çok 3 derinlik) ağdan çekilecek; yerel değişiklikler korunur. Devam?")) void run({ action: "pull", id, depth: 3, children: true }, view, d => { view.replaceChildren(heading("Güncelleme raporu"), kpis([["Çekildi", cfRows(d.pulled).length], ["Korundu", cfRows(d.skipped).length], ["Hata", cfRows(d.failed).length]]), raw(d)); void reload(); }); }));
-        const view = h("div", { class: "cf-view" }, h("pre", { class: "cf-document", textContent: cfText(data.markdown) || "(Boş sayfa)" }));
-        const childBar = kids.length ? h("div", { class: "cf-children" }, h("div", { class: "muted small", textContent: "Alt sayfalar (" + kids.length + ")" }), row(...kids.map(k => button(cfText(k.title), () => { selected = cfText(k.id); cfTreeOpen.add(id); draw(); showPage(selected); })))) : null;
-        detail.replaceChildren(head, actions, ...(childBar ? [childBar] : []), view);
-      });
+      openLocalPage(id, next => { selected = next; cfTreeOpen.add(id); draw(); showPage(next); }, () => void reload());
     }
-    function showDiff(id: string): void {
-      const view = detail.querySelector<HTMLElement>(".cf-view");
-      if (!view) return;
-      void run({ action: "diff", id }, view, d => {
-        const lines = cfRows(d.lines);
-        view.replaceChildren(heading(d.changed === true ? "Yerel fark" : "Fark yok", "+" + cfText(d.added) + " −" + cfText(d.removed)),
-          d.too_large === true ? h("p", { class: "muted", textContent: "Sayfa fark göstermek için çok büyük; Push önizleme kullanın." }) : h("pre", { class: "cf-diff" }, ...lines.map(l => h("div", { class: "cf-d" + (l.op === "+" ? " add" : l.op === "-" ? " del" : ""), textContent: (l.op === "=" ? "  " : cfText(l.op) + " ") + cfText(l.text) }))));
-      });
-    }
+    const restoreTree = (): void => { results.replaceChildren(remoteChecked ? h("p", { class: "muted small", textContent: "Uzak sürüm kontrolü istendi; sayfa durumlarını inceleyin." }) : evidence(localStatus), treeBox); draw(); };
     async function reload(): Promise<void> {
-      await run({ action: "status", remote: remoteChecked }, treeBox, data => { rows = cfRows(data.pages); draw(); });
+      if (!document.contains(treeBox)) results.replaceChildren(treeBox);
+      await run({ action: "status", remote: remoteChecked }, treeBox, data => { rows = cfRows(data.pages); localStatus = data; restoreTree(); });
     }
     results.replaceChildren(treeBox);
     filter.addEventListener("input", draw);
+    const term = input("Yerel ayna metninde ara");
+    const searchLocal = (): void => localSearch(term.value.trim(), id => { selected = id; showPage(id); }, restoreTree);
+    term.addEventListener("keydown", e => { if (e.key === "Enter") searchLocal(); });
     controls.append(row(filter, button("Yenile", () => { remoteChecked = false; void reload(); }, true),
       button("Uzak sürümleri kontrol et", () => { if (confirm("Aynadaki her sayfa için Confluence sürümü okunacak. Devam?")) { remoteChecked = true; void reload(); } }),
       button("Tümünü aç", () => { rows.forEach(r => cfTreeOpen.add(cfText(r.id))); cfTreeClosedRoots.clear(); draw(); }),
-      button("Tümünü kapat", () => { cfTreeOpen.clear(); cfBuildTree(rows).forEach(r => cfTreeClosedRoots.add(r.id)); draw(); })));
+      button("Tümünü kapat", () => { cfTreeOpen.clear(); cfBuildTree(rows).forEach(r => cfTreeClosedRoots.add(r.id)); draw(); })),
+      row(term, button("Yerelde ara", searchLocal), button("Ağaca dön", restoreTree)));
     await reload();
   } else if (cfTab === "mirror") {
     const pid = input("Sayfa ID");
@@ -7148,18 +7356,18 @@ async function renderConfluence(): Promise<void> {
     const children = h("input", { type: "checkbox" });
     const state = (remote: boolean) => void run({ action: "status", remote }, results, data => {
       const pages = cfRows(data.pages);
-      results.replaceChildren(heading(remote ? "Ayna ve uzak sürümler" : "Yerel ayna"), kpis([["Sayfa", data.total], ["Yerel değişiklik", data.dirty], ["Uzakta ileride", remote ? data.remote_ahead : "Kontrol edilmedi"]]), items(pages, r => {
+      results.replaceChildren(heading(remote ? "Ayna ve uzak sürümler" : "Yerel ayna"), ...(remote ? [] : [evidence(data)]), kpis([["Sayfa", data.total], ["Yerel değişiklik", data.dirty], ["Belirsiz", data.dirty_unknown ?? "—"], ["Uzakta ileride", remote ? data.remote_ahead : "Kontrol edilmedi"]]), items(pages, r => {
         const id = cfText(r.id);
-        const marks = [r.dirty === true ? pill("Yerel değişiklik", "indeterminate") : pill("Temiz", "done"), r.remote_error ? pill("Uzak sürüm okunamadı", "failed") : r.remote_ahead === true ? pill("Uzakta yeni sürüm", "indeterminate") : null];
-        return card(cfText(r.title), "ID " + id + " · v" + cfText(r.version) + " · " + cfText(r.path), ...marks, pageButton(id), button("ID seç", () => { pid.value = id; }));
+        const marks = [dirtyBadge(r.dirty), r.remote_error ? pill("Uzak sürüm okunamadı", "failed") : r.remote_ahead === true ? pill("Uzakta yeni sürüm", "indeterminate") : null];
+        return card(cfText(r.title), "ID " + id + " · v" + cfText(r.version) + " · " + cfText(r.path), ...marks, localPageButton(id), button("ID seç", () => { pid.value = id; }));
       }), raw(data));
     });
     controls.append(row(button("Yerel durum", () => state(false), true), button("Uzak sürümleri kontrol et", () => { if (confirm("Aynadaki her sayfa için Confluence sürümü okunacak. Devam?")) state(true); })),
-      row(term, button("Yerelde ara", () => void run({ action: "find", term: term.value.trim(), limit: 100 }, results, data => listResult("Yerel eşleşmeler", cfRows(data.hits), r => card(cfText(r.title), cfText(r.file) + ":" + cfText(r.line), h("pre", { class: "cf-snippet", textContent: cfText(r.text) }), pageButton(cfText(r.id))), data)))),
+      row(term, button("Yerelde ara", () => localSearch(term.value.trim()))),
       row(pid, h("label", { class: "toggle" }, children, "Alt sayfaları da çek"), depth,
         button("Aynaya çek", () => { if (children.checked && !confirm("Alt sayfalar dahil ağdan çekilecek; yerel değişiklikler korunur. Devam?")) return; void run({ action: "pull", id: pid.value.trim(), children: children.checked, depth: children.checked ? Number(depth.value) : 0 }, results, data => {
           const pulled = cfRows(data.pulled), skipped = cfRows(data.skipped), failed = cfRows(data.failed);
-          results.replaceChildren(heading("Aynaya çekme raporu"), kpis([["Çekildi", pulled.length], ["Yerel değişiklik korundu", skipped.length], ["Hata", failed.length]]), ...[["Çekildi", pulled], ["Atlandı", skipped], ["Hata", failed]].map(([label, rows]) => h("section", {}, h("h4", { textContent: String(label) }), items(rows as CfRecord[], r => card(cfText(r.title) || cfText(r.id), cfText(r.reason) || cfText(r.path), pageButton(cfText(r.id)))))), raw(data));
+          results.replaceChildren(heading("Aynaya çekme raporu"), kpis([["Çekildi", pulled.length], ["Yerel değişiklik korundu", skipped.length], ["Hata", failed.length]]), ...[["Çekildi", pulled], ["Atlandı", skipped], ["Hata", failed]].map(([label, rows]) => h("section", {}, h("h4", { textContent: String(label) }), items(rows as CfRecord[], r => card(cfText(r.title) || cfText(r.id), cfText(r.reason) || cfText(r.path), localPageButton(cfText(r.id)))))), raw(data));
         }); }, true),
         button("Push önizleme", () => pushPreview(pid.value.trim(), results))),
       row(button("Eski ayna taşıma önizlemesi", () => void run({ action: "migrate_preview" }, results, data => {

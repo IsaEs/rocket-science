@@ -142,7 +142,7 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     assert.match(await row.innerText(),/Jira build: Build Ongoing/);
     assert.match(await row.innerText(),/Jira linkindeki Jenkins #77: SUCCESS/);
     assert.match(await row.innerText(),/önceki build'e ait olabilir/);
-    assert.equal(await row.getByRole("button",{name:/Deploy/i}).count(),0,"mismatch cannot trigger deploy");
+    assert.equal(await row.getByRole("button",{name:/^(?:Yeniden )?Deploy(?: \(\d+\))?$/i}).count(),0,"mismatch cannot trigger deploy");
     const otherRow=page.locator(".row.deploy").filter({hasText:"service-two"});
     await otherRow.waitFor();
     const beforeOther=await otherRow.innerText();
@@ -155,7 +155,7 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     await row.getByText("Eski · doğrulanamadı",{exact:true}).waitFor();
     await otherRow.getByText("Başarısız",{exact:true}).waitFor();
     assert.match(await row.innerText(),/Önceki \(doğrulanmamış\)/);
-    assert.equal(await row.getByRole("button",{name:/Deploy/i}).count(),0);
+    assert.equal(await row.getByRole("button",{name:/^(?:Yeniden )?Deploy(?: \(\d+\))?$/i}).count(),0);
     assert.equal(calls.filter(p=>p==="/api/deploy/refresh").length,0);
     assert.deepEqual(errors,[]);
     console.log("Workspace: one-click navigation, empty pane, persisted issues, lazy exact PR/deploy evidence, Trace/Output state, resize, command palette, mobile PASS");

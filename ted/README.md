@@ -247,7 +247,7 @@ hedefi kullanır. Önceki onaylı özet yeni onaya kadar saklanır. İş planı,
 mevcut oturumlar ve eski timeline girdileri korunur; yalnız yeni yerel analiz
 olayları eklenir. Jira veri/akışları değiştirilmez. TED otomatik
 doğrudan model API çağırmaz; yalnız onaylı ilk analiz CLI açılışında sabit yönerge ile başlar. Jira geçişi veya alt görev oluşturmaz.
-Development prompt'u sabit başlangıç kuralları içerir: microservis başına bir development alt görevi (eksikler yalnız onayınla `ted work subtasks --approve` ile açılır), servisin canlı sürümü `radar live list`'ten okunur (kayıt yoksa sorar), her alt görev kendi worktree'sinde (`pist worktree`) çalışır; yeni branch seçilen ortamın canlı ref’inden çözülen sabit commit SHA’sıyla, katı modla (`pist worktree <ÜST-KEY> <servis> --from <SHA> --origin-url <url> --branch <paketteki branch>`; paket branch'i aşağıdaki exact digest/child/repo + açık onay korumalı `ted work package set` ile bağlanır ve ayrı paket incelemesi gerekir; fallback yok; beklenen origin URL’si `[agent.repos.<servis>] origin_url` ayarından, yoksa `path` klonundan okunup “ayarla doğrulanmadı” notuyla prompt’a yazılır (`path` yedeği yanlış klona karşı koruma sağlamaz; yalnız ayarlı `origin_url` sağlar), kimlik bilgisi asla yazılmaz) açılır ve HEAD doğrulanır. Mevcut worktree ve yerel değişiklikler korunur. Yalnız planlama paketleri development hedefi değildir. TED yalnız onaylı work kaydından komut örneği üretir, Pist sürecini doğrudan başlatmaz: ajan her prepare/start öncesinde güncel digest ve ready durumunu yeniden doğrular, yalnız Pist ayarında [services] altında çalıştırılabilir olarak tanımlanan tek servis için `pist start <ÜST-KEY> <servis> --expect <servis>=<tam-paket-branch>` (MCP start: profile, services ve expect eşlemesi) kullanır; yalnız [libs] girdisi için katı worktree hazırlığı yapılabilir, doğrudan start yapılmaz; eski digest veya belirsizlikte durur. Pist yerel worktree/legacy bağını doğrular; GUI tek başına TED onayı değildir. Mevcut worktree katı benimsemesi veya eski yerin taşınması açık kullanıcı kararı ve kaydedilmiş/devam ettirilebilir cwd incelemesi gerektirir; taşıma yalnız CLI kullanıcı eylemidir. Bu, ayrı iki yerel araç arasında prompt/ajan sözleşmesidir, atomik canlı Jira/Git/insan onayı ispatı veya typed TED→Pist execution bridge değildir.
+Development prompt'u sabit başlangıç kuralları içerir: microservis başına bir development alt görevi (eksikler için salt okunur `ted work development-preflight` planı; bu sürüm development child oluşturmaz), servisin tam canlı sürüm kaydı ve açık origin seçimi. Gerçekten yeni iş için `ted_workspace_package_live_proof` (veya aynı typed `ted workspace` isteği) güncel onaylı revizyon/digest, TED/Pist ana klon eşleşmesi, iki uzak ref gözlemi ve yerel ref/commit kanıtı ister. Klondan tahmin edilen origin, eski ref veya ham SHA fallback değildir. Yerel ref eskise yetkili fetch için kullanıcıya sor, kanıtı tekrar al; ilan edilmeyen/gizli uzak branch'lerin yokluğu kanıtlanmaz. Kanıt tek başına worktree hazırlama/deploy yetkisi değildir. Ayrı açık kullanıcı onayı ve hemen önce güncel kanıt doğrulandıktan sonra yalnız sabit commit SHA'sı ve tam origin ile katı Pist komutu (`pist worktree <ÜST-KEY> <servis> --from <SHA> --origin-url <url> --branch <paketteki branch>`); paket branch'i exact digest/child/repo + açık onay korumalı `ted work package set` ve ayrı paket incelemesi gerektirir. Mevcut worktree/yerel değişiklikler korunur. Yalnız planlama paketleri development hedefi değildir; yalnız [services] altındaki tek servis `pist start <ÜST-KEY> <servis> --expect <servis>=<tam-paket-branch>` ile çalıştırılabilir (yalnız [libs] girdisi doğrudan çalıştırılmaz). TED komut örneği üretir, Pist süreci başlatmaz; eski digest, belirsizlik ve yetki eksikliğinde dur. Bu ayrı yerel araçlar arasındaki prompt/ajan sözleşmesidir, atomik onay kanıtı veya typed TED→Pist execution bridge değildir.
 MCP işlemleri: `ted_workspace_analysis_get(key)`, `ted_workspace_analysis_start(key,cwd?,provider?)`,
 `ted_workspace_analysis_save(key,expected_revision,draft)`,
 `ted_workspace_analysis_approve(key,expected_revision,confirmed,accept_questions?,question_reason?,provider?,mode?,expected_same_session?)`,
@@ -511,9 +511,9 @@ aynı digest ve `confirm_binding:true` ile engeli kaldırır. UI'daki İş plan�
 bölümünde aynı işlemler vardır. Digest eş zamanlı/stale düzenlemeyi önler; onay bayrağı
 tek başına insan kimliğinin veya Jira child bağının kriptografik kanıtı değildir.
 
-**Eksik eski kayıtların durumu:** kayıtlı repo var ve henüz alt görev oluşturulmamışsa
-`ted work subtasks KEY --package ID` ile mevcut önizleme/onay akışını kullanın;
-makbuz yerel pakete bağlandığında yukarıdaki branch incelemesi uygulanabilir. Daha
+**Eksik eski kayıtların durumu:** development işi için kayıtlı repo var ve henüz alt görev
+oluşturulmamışsa aşağıdaki salt okunur preflight ile doğrulayın. Legacy `subtasks --approve`
+yeni development child oluşturmak için kullanılmaz. Bu sürüm local child bağını değiştirmez. Daha
 önce Jira'da oluşturulmuş ama TED'de kayıtlı olmayan alt görevi tahmin etmeyin veya
 yeniden oluşturmayın. Development kimliği kısmen dolu ancak repo eksik, mevcut child bağlantısı kayıtlı değil ya da
 aynı serviste birden çok paket varsa bu sürümün güvenli bir eşleme/düzeltme işlemi yoktur.
@@ -557,3 +557,56 @@ dahi yoktur. Düzenleme, silme, çalışma dizini/session ve diğer P0
 mutasyonları kapsam dışındadır.
 
 Yerel Worklog makbuz tanısı: `ted worklog inventory --date YYYY-MM-DD`, MCP `ted_worklog_inventory` ve auth HTTP `GET /api/worklog/{date}/inventory`. Uzak doğrulama/gönderim/onay yok; [sınırlar](docs/WORKLOG-INVENTORY.md).
+
+### Development alt görevleri için salt okunur preflight
+
+Yalnız kullanıcı tarafından doğrulanmış kurumsal eşlemelerle yapılandırın. Aşağıdaki
+değerler **sentetik örneklerdir**, varsayılanı kapalıdır:
+
+```toml
+[releases.repos]
+alpha-app = "BT/alpha"
+
+[jira.development]
+enabled = true
+site = "https://jira.example.invalid/rest/api/2"
+project = "DEMO"
+issue_type = "Development Task"
+issue_type_id = "101"
+parent_types = ["Story", "Bug"]
+service_field = "customfield_12345"
+content_type_field = "customfield_12346"
+
+[jira.development.services.alpha-app]
+repo = "BT/alpha"
+service_value = { id = "10" }
+content_type_id = "20"
+# Diğer zorunlu alanlar yalnız doğrulanmış tür/option değerleriyle:
+additional_fields = { customfield_12347 = false }
+```
+
+Önce TED'deki onaylı analiz ve tam Pist servis/kütüphane anahtarını taşıyan yerel paketi inceleyin. Work paketindeki `repo` alanı **Pist anahtarıdır** (örneğin `alpha-app`); `[jira.development.services.alpha-app].repo` ile `[releases.repos].alpha-app` ise açıkça eşleşen uzak `BT/alpha` kimliğidir. Slug, büyük/küçük harf veya depo adından tahmin yapılmaz. Plan ayrı `service` (Pist anahtarı) ve `repo` (uzak depo) verir.
+`ted work show KEY` veya `ted_workspace_work_get` güncel analiz revizyonunu,
+`draft_digest` ve `package_binding_digest` değerlerini sağlar. Açıkça seçilen
+servisler için:
+
+```sh
+ted work --config ted.toml development-preflight DEMO-1 --service alpha-app \
+  --expected-revision 2 --expected-draft-digest <digest> --expected-binding <digest>
+```
+
+MCP `ted_workspace_development_preflight`, auth HTTP `POST /api/workspace`
+(`action: "development_preflight"`) aynı `key, services, expected_revision,
+expected_draft_digest, expected_binding` girişini ve aynı salt okunur planı
+kullanır. Jira site/actor, parent/child ID ilişkisi, özgün servis/Content Type
+ve eksik child için güncel create metadata doğrulanır. Radar'ın varlık kontrolüne
+ek olarak seçilen option ID'nin izinli/etkin olduğuna dair sınırlı tür kanıtı
+gerekir; desteklenmeyen veya eksik şema/option bilgisi engeldir. Tam Jira create
+geçerliliği, atomik envanter veya dağıtık benzersizlik ispatı değildir.
+`reuse_existing_child` var olan kesin child bilgisini, `missing_child_preview_only`
+ise gönderilmeyen create body ve metadata kararını döndürür. Her zaman
+`apply_supported:false` ve `write_authorized:false`; lokal bağlama, Git, deploy,
+Jira POST ve otomatik apply yok. Çakışmada veya belirsiz eşlemede durur.
+Geçerli bir plan digest'i yazma izni/insan onayı değildir. Legacy CLI ile
+Development Task oluşturma, yapılandırılmış proje için de toplu generic subtask
+oluşturma kapalıdır; güvenli insan onayı ve makbuzla reconcile/apply ayrı iş.

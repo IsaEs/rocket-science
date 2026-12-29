@@ -833,7 +833,7 @@ impl<'a> BitbucketClient<'a> {
                         exact,
                         &user_slug,
                         "reviewer",
-                        "Configured reviewer is not authenticated Bitbucket token owner".into(),
+                        "Ayarlar'daki Bitbucket kullanıcı adı token sahibiyle eşleşmiyor; Radar profilini ve kullanıcı adını kontrol edin.".into(),
                     ))
                 }
                 Err(err) => {
@@ -842,7 +842,7 @@ impl<'a> BitbucketClient<'a> {
                         exact,
                         &user_slug,
                         "reviewer",
-                        format!("Token owner read failed: {err:#}"),
+                        format!("Bitbucket token sahibi doğrulanamadı; Radar bağlantısını kontrol edin: {err:#}"),
                     ))
                 }
             }
@@ -901,15 +901,30 @@ impl<'a> BitbucketClient<'a> {
         let validation = evaluate_approval(&pr, &merge, &builds, &user_slug);
         if let Some(exact) = &input.exact {
             let identity = |v: &Value| exact_approval_identity(v, input, exact, &user_slug);
-            let identity_ok = identity(&pr);
-            let validation = if exact.manual {
+            let identity_error = identity(&pr).err();
+            let identity_ok = identity_error.is_none();
+            let mut validation = if exact.manual {
                 validation
             } else {
                 exact_auto_validation(&pr, &merge, &builds, &user_slug)
             };
             let eligible = identity_ok
                 && (exact.manual || automatic_approval_checks(&validation, &merge, &builds));
-            let already = identity_ok && validation["already_approved"] == true;
+            let already = identity_ok && review_is_approved(&pr, &user_slug, exact.manual);
+            // A login/slug alias conflict between the broad UI status and
+            // canonical reviewer record is ambiguous; never turn an existing
+            // approval observation into a second participant write.
+            if identity_ok && validation["already_approved"] != json!(already) {
+                return Ok(exact_read_denied(
+                    input,
+                    exact,
+                    &user_slug,
+                    "reviewer_status",
+                    "Reviewer kimliği veya onay durumu çelişkili; Bitbucket'ta kontrol edin."
+                        .into(),
+                ));
+            }
+            validation["already_approved"] = json!(already);
             let mut report = exact_report(input, exact, &user_slug, validation);
             report["eligible"] = json!(eligible);
             report["approved"] = json!(already);
@@ -922,6 +937,9 @@ impl<'a> BitbucketClient<'a> {
             } else {
                 "Exact PR identity/reviewer or approval checks failed; no approval sent"
             });
+            if let Some((check, detail)) = identity_error {
+                return Ok(reject_before_dispatch(report, check, detail.into()));
+            }
             if !eligible || already || input.dry_run {
                 return Ok(report);
             }
@@ -991,12 +1009,14 @@ impl<'a> BitbucketClient<'a> {
                     ))
                 }
             };
-            if !identity(&current) {
-                report["eligible"] = json!(false);
-                report["message"] = json!("PR identity changed before dispatch; no approval sent");
-                return Ok(report);
+            if let Err((check, detail)) = identity(&current) {
+                return Ok(reject_before_dispatch(
+                    report,
+                    check,
+                    format!("Son kontrolde: {detail}"),
+                ));
             }
-            if review_is_approved(&current, &user_slug) {
+            if review_is_approved(&current, &user_slug, exact.manual) {
                 report["approved"] = json!(true);
                 report["revision_verified"] =
                     json!(reviewed_commit(&current, &user_slug) == Some(exact.source));
@@ -1016,14 +1036,17 @@ impl<'a> BitbucketClient<'a> {
                 .await?;
             // Do not infer a definite send from a malformed/ambiguous success body.
             anyhow::ensure!(
-                reviewer_matches(&result["user"], &user_slug) && result["status"] == "APPROVED",
+                reviewer_matches(&result["user"], &user_slug)
+                    && exact_reviewer_approved(&result, false) == Some(true),
                 "Approval response does not prove the expected participant/status; reconcile remotely"
             );
             anyhow::ensure!(
-                result["lastReviewedCommit"]
-                    .as_str()
-                    .is_none_or(|s| s == exact.source),
-                "Approval response refers to a different source commit; reconcile remotely"
+                match result.get("lastReviewedCommit") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(s)) => s == exact.source,
+                    _ => false,
+                },
+                "Approval response has invalid or different source commit evidence; reconcile remotely"
             );
             report["approved"] = json!(true);
             report["dispatched"] = json!(true);
@@ -1883,12 +1906,34 @@ fn exact_auto_validation(pr: &Value, merge: &Value, builds: &Value, actor: &str)
     validation
 }
 
-fn review_is_approved(pr: &Value, slug: &str) -> bool {
-    pr["reviewers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|r| reviewer_matches(&r["user"], slug) && r["status"] == "APPROVED")
+/// Current API reports the explicit status; older Data Center responses
+/// sometimes report only the boolean approved flag. For an explicitly
+/// requested manual review (never automatic), an absent status + a boolean
+/// is sufficient to decide whether a *verified assigned reviewer* is already
+/// approved. Do not reinterpret malformed, unknown or contradictory status.
+fn exact_reviewer_approved(reviewer: &Value, manual: bool) -> Option<bool> {
+    let status = reviewer.get("status");
+    let approved = reviewer.get("approved");
+    match status {
+        Some(Value::String(s))
+            if matches!(s.as_str(), "APPROVED" | "UNAPPROVED" | "NEEDS_WORK") =>
+        {
+            let value = s == "APPROVED";
+            if approved.is_some_and(|a| a.as_bool() != Some(value)) {
+                None
+            } else {
+                Some(value)
+            }
+        }
+        None if manual => approved.and_then(Value::as_bool),
+        _ => None,
+    }
+}
+
+fn review_is_approved(pr: &Value, slug: &str, manual: bool) -> bool {
+    pr["reviewers"].as_array().into_iter().flatten().any(|r| {
+        reviewer_matches(&r["user"], slug) && exact_reviewer_approved(r, manual) == Some(true)
+    })
 }
 
 fn exact_approval_identity(
@@ -1896,7 +1941,7 @@ fn exact_approval_identity(
     input: &ApprovePullRequest<'_>,
     exact: &ExactApproval<'_>,
     slug: &str,
-) -> bool {
+) -> std::result::Result<(), (&'static str, &'static str)> {
     let full = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
     let author = &pr["author"]["user"];
     let matches =
@@ -1905,35 +1950,81 @@ fn exact_approval_identity(
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|r| reviewer_matches(&r["user"], slug))
+        .filter(|r| {
+            // Both fields are aliases used by the broad approval view. Count
+            // every matching row before requiring a unique canonical identity.
+            matches(&r["user"]["slug"], slug) || matches(&r["user"]["name"], slug)
+        })
         .collect::<Vec<_>>();
-    full(exact.source)
-        && full(exact.target)
-        && !exact.from.is_empty()
-        && !exact.to.is_empty()
-        && pr["_radar_cache"]["status"] != "stale"
-        && pr["id"].as_u64() == Some(input.pr_id)
-        && pr["state"] == "OPEN"
-        && pr["draft"] != true
-        && matches(&pr["toRef"]["repository"]["project"]["key"], input.project)
-        && matches(&pr["toRef"]["repository"]["slug"], input.repo)
-        && pr["fromRef"]["latestCommit"] == exact.source
-        && pr["toRef"]["latestCommit"] == exact.target
-        && pr["fromRef"]["displayId"] == exact.from
-        && pr["toRef"]["displayId"] == exact.to
-        && author["slug"]
-            .as_str()
-            .or_else(|| author["name"].as_str())
-            .is_some_and(|s| !s.is_empty())
-        && !reviewer_matches(author, slug)
-        && !author["name"]
+    if !full(exact.source) || !full(exact.target) || exact.from.is_empty() || exact.to.is_empty() {
+        return Err((
+            "identity",
+            "Tam kaynak/hedef commit ve branch kimliği gerekli.",
+        ));
+    }
+    if pr["_radar_cache"]["status"] == "stale" {
+        return Err((
+            "identity",
+            "Güncel PR bilgisi alınamadı; önbellek eski. PR'ı yenileyin.",
+        ));
+    }
+    if pr["id"].as_u64() != Some(input.pr_id)
+        || !matches(&pr["toRef"]["repository"]["project"]["key"], input.project)
+        || !matches(&pr["toRef"]["repository"]["slug"], input.repo)
+    {
+        return Err((
+            "identity",
+            "PR numarası, proje veya repo eşleşmiyor; PR'ı yenileyin.",
+        ));
+    }
+    if pr["state"] != "OPEN" {
+        return Err(("state", "PR açık değil; yalnız açık PR onaylanabilir."));
+    }
+    if pr["draft"] == true {
+        return Err((
+            "draft",
+            "PR henüz Bitbucket taslağı; review yorumu taslağıyla ilgisi yok.",
+        ));
+    }
+    if pr["fromRef"]["latestCommit"] != exact.source || pr["fromRef"]["displayId"] != exact.from {
+        return Err((
+            "source",
+            "Kaynak commit veya branch değişti; PR'ı yenileyin.",
+        ));
+    }
+    if pr["toRef"]["latestCommit"] != exact.target || pr["toRef"]["displayId"] != exact.to {
+        return Err((
+            "target",
+            "Hedef commit veya branch değişti; PR'ı yenileyin.",
+        ));
+    }
+    if author["slug"]
+        .as_str()
+        .or_else(|| author["name"].as_str())
+        .is_none_or(|s| s.is_empty())
+    {
+        return Err((
+            "author",
+            "PR yazarı doğrulanamadı; PR'ı Bitbucket'ta kontrol edin.",
+        ));
+    }
+    if reviewer_matches(author, slug)
+        || author["name"]
             .as_str()
             .is_some_and(|s| s.eq_ignore_ascii_case(slug))
-        && reviewers.len() == 1
-        && matches!(
-            reviewers[0]["status"].as_str(),
-            Some("APPROVED" | "UNAPPROVED" | "NEEDS_WORK")
-        )
+    {
+        return Err(("author", "Kendi PR'ınızı onaylayamazsınız."));
+    }
+    if reviewers.len() != 1 || !reviewer_matches(&reviewers[0]["user"], slug) {
+        return Err(("reviewer", "Doğrulanmış hesap PR'da tekil atanmış reviewer olarak bulunamadı; reviewer listesini ve Ayarlar'daki Bitbucket kullanıcı adını kontrol edin."));
+    }
+    if exact_reviewer_approved(reviewers[0], exact.manual).is_none() {
+        return Err((
+            "reviewer_status",
+            "Reviewer durumu eksik, bilinmiyor veya çelişkili; PR'ı Bitbucket'ta kontrol edin.",
+        ));
+    }
+    Ok(())
 }
 
 pub fn evaluate_approval(pr: &Value, merge: &Value, builds: &Value, user_slug: &str) -> Value {

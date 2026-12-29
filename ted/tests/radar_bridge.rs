@@ -635,6 +635,9 @@ async fn real_radar_contract_against_local_http() {
                 }
                 Err(error) => panic!("Local mock server failed: {error}"),
             };
+            // BSD/Windows accepted sockets can inherit nonblocking mode.
+            // The timeout alone does not reset it; wait for actual request bytes.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
@@ -1391,7 +1394,7 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
     assert_eq!(unique.len(), names.len(), "tool names are unique");
     assert!(names.contains(&"ted_epic_pr_check"));
     assert!(names.contains(&"ted_epic_integration_check"));
-    assert_eq!(names.len(), 108);
+    assert_eq!(names.len(), 111);
     let inventory = tools
         .iter()
         .find(|tool| tool["name"] == "ted_worklog_inventory")

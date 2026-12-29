@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     time::timeout,
 };
 
@@ -16,6 +16,13 @@ pub enum ReadRequest<'a> {
     JiraIssueFields {
         key: &'a str,
         extra_fields: &'a [String],
+    },
+    JiraDevelopmentPreview {
+        parent: &'a str,
+        summary: &'a str,
+        description: &'a str,
+        issue_type: &'a str,
+        fields: &'a serde_json::Map<String, Value>,
     },
     ConfluencePage {
         id: &'a str,
@@ -358,6 +365,109 @@ impl<'a> RadarBridge<'a> {
             .await
     }
 
+    /// Dedicated fresh proof subprocess, no raw command adapter or write
+    /// fallback. The immutable business payload is bounded stdin, not argv;
+    /// neither response errors, arguments nor receipt details enter logs.
+    pub(crate) async fn worklog_proof(
+        &self,
+        backend: &str,
+        payload: &str,
+        token: &str,
+        id: Option<&str>,
+    ) -> Result<crate::worklog::PositiveProof> {
+        self.config.validate()?;
+        anyhow::ensure!(
+            payload.len() <= 32 * 1024
+                && token.len() == 64
+                && token.bytes().all(|b| b.is_ascii_hexdigit())
+                && ((backend == "tempo" && id.is_none())
+                    || (backend == "jira"
+                        && id.is_some_and(|v| v
+                            .parse::<u64>()
+                            .is_ok_and(|n| n > 0 && n.to_string() == v)))),
+            "Invalid exact worklog proof request"
+        );
+        let operation = self.progress(crate::output::Channel::Radar, "Worklog kanıtı okunuyor");
+        let result = async {
+            let mut command =
+                crate::background_process::async_command(self.config.resolved_executable());
+            command
+                .args(["--json", "--fresh", "--no-daemon", backend, "worklog-proof"])
+                .arg(format!("--token={token}"));
+            if let Some(id) = id {
+                command.arg(format!("--id={id}"));
+            }
+            let mut child = command
+                .current_dir(self.cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|_| anyhow::anyhow!("Worklog proof unavailable"))?;
+            let mut stdin = child
+                .stdin
+                .take()
+                .context("Worklog proof stdin unavailable")?;
+            let stdout = child
+                .stdout
+                .take()
+                .context("Worklog proof stdout unavailable")?;
+            let stderr = child
+                .stderr
+                .take()
+                .context("Worklog proof stderr unavailable")?;
+            let transfer = async {
+                stdin.write_all(payload.as_bytes()).await?;
+                stdin.shutdown().await?;
+                drop(stdin);
+                Ok::<_, std::io::Error>(())
+            };
+            let wait = async {
+                tokio::try_join!(
+                    transfer,
+                    child.wait(),
+                    read_limited(stdout, self.config.max_output_bytes.min(64 * 1024)),
+                    read_limited(stderr, STDERR_LIMIT)
+                )
+            };
+            let (_, status, stdout, _) = match timeout(
+                Duration::from_secs(self.config.timeout_seconds.min(30)),
+                wait,
+            )
+            .await
+            {
+                Ok(Ok(value)) => value,
+                _ => {
+                    let _ = child.kill().await;
+                    bail!("Worklog proof timed out or exceeded I/O limits");
+                }
+            };
+            anyhow::ensure!(
+                status.success(),
+                "Worklog proof unavailable or incompatible"
+            );
+            anyhow::ensure!(
+                stdout.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{'),
+                "Invalid worklog proof envelope"
+            );
+            serde_json::from_slice::<crate::worklog::PositiveProof>(&stdout)
+                .map_err(|_| anyhow::anyhow!("Invalid worklog proof envelope"))
+        }
+        .await;
+        if let Some(op) = operation {
+            op.finish(
+                if result.is_ok() {
+                    crate::output::Status::Success
+                } else {
+                    crate::output::Status::Error
+                },
+                None,
+            );
+        }
+        result
+    }
+
     pub async fn read(&self, request: ReadRequest<'_>) -> Result<Value> {
         let args = request.args()?;
         self.exec_checked(args, &[], |data| request.validate_response(data))
@@ -563,6 +673,38 @@ impl ReadRequest<'_> {
                     "--extra-fields".into(),
                     extra_fields.join(","),
                     (*key).into(),
+                ])
+            }
+            Self::JiraDevelopmentPreview {
+                parent,
+                summary,
+                description,
+                issue_type,
+                fields,
+            } => {
+                if !valid_issue_key(parent)
+                    || ![summary, description, issue_type].iter().all(|s| {
+                        !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)
+                    })
+                    || fields.len() > 30
+                {
+                    bail!("Invalid development preview request");
+                }
+                let encoded = serde_json::to_string(fields)?;
+                if encoded.len() > 64 * 1024 {
+                    bail!("Development preview fields too large");
+                }
+                let project = parent.split_once('-').expect("validated key").0;
+                Ok(vec![
+                    "jira".into(),
+                    "create".into(),
+                    "--dry-run".into(),
+                    format!("--project={project}"),
+                    format!("--parent={parent}"),
+                    format!("--summary={summary}"),
+                    format!("--description={description}"),
+                    format!("--issue-type={issue_type}"),
+                    format!("--fields={encoded}"),
                 ])
             }
             Self::BitbucketBuilds { commit } => {
@@ -942,6 +1084,14 @@ impl ReadRequest<'_> {
             Self::JiraIssue { key } | Self::JiraIssueFields { key, .. } => {
                 if data["key"].as_str() != Some(*key) || !data["fields"].is_object() {
                     bail!("Radar returned an invalid or mismatched Jira issue");
+                }
+            }
+            Self::JiraDevelopmentPreview { .. } => {
+                if data["dry_run"] != true
+                    || !data["body"].is_object()
+                    || !data["check"].is_object()
+                {
+                    bail!("Radar returned an invalid development preview");
                 }
             }
             Self::ConfluencePage { id } => {

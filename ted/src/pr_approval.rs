@@ -138,9 +138,14 @@ impl Identity {
                         .or_else(|| user["name"].as_str())
                         .is_some_and(|s| s.eq_ignore_ascii_case(&self.actor))
                     && r["result"]["status"] == "APPROVED"
-                    && r["result"]["lastReviewedCommit"]
-                        .as_str()
-                        .is_none_or(|s| s == self.source)
+                    && r["result"]
+                        .get("approved")
+                        .is_none_or(|a| a.as_bool() == Some(true))
+                    && match r["result"].get("lastReviewedCommit") {
+                        None | Some(Value::Null) => true,
+                        Some(Value::String(s)) => s == &self.source,
+                        _ => false,
+                    }
                     && r["revision_verified"]
                         == (r["result"]["lastReviewedCommit"].as_str() == Some(&self.source)),
                 "Radar write receipt is ambiguous; reconcile in Bitbucket"
@@ -161,6 +166,8 @@ pub struct Preview {
     pub already_approved: bool,
     pub revision_verified: bool,
     pub expected: String,
+    /// Explanation of the checked outcome, not used as an authorization token.
+    pub message: Option<String>,
 }
 pub async fn preview(
     bridge: &RadarBridge<'_>,
@@ -185,6 +192,7 @@ pub async fn preview(
         already_approved,
         revision_verified,
         expected,
+        message: report["message"].as_str().map(str::to_owned),
     })
 }
 
