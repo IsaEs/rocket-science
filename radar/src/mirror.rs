@@ -948,6 +948,25 @@ pub fn find(dir: &Path, term: &str, limit: usize) -> Result<Value> {
     local::find(dir, term, limit)
 }
 
+pub(crate) use local::AgentRoot;
+
+pub(crate) fn pin_local_agent_root(dir: &Path) -> Result<AgentRoot> {
+    local::pin_agent_root(dir)
+}
+
+pub(crate) fn local_agent_search(root: &AgentRoot, term: &str, limit: usize) -> Result<Value> {
+    local::agent_search(root, term, limit)
+}
+
+pub(crate) fn local_agent_page(
+    root: &AgentRoot,
+    page_id: &str,
+    start_line: usize,
+    count: usize,
+) -> Result<Value> {
+    local::agent_page(root, page_id, start_line, count)
+}
+
 // ───────────────────────── show / diff ─────────────────────────
 
 /// Tek bir ayna sayfasının yerel görünümü: meta + page.md + değişiklik durumu.

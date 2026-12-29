@@ -536,6 +536,7 @@ mod tests {
         ProfileConfig {
             jira: endpoint(),
             confluence: None,
+            confluence_local: None,
             bitbucket: endpoint(),
             bitbucket_default_reviewers: Vec::new(),
             sonarqube: endpoint(),

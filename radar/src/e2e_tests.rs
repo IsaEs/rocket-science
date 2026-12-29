@@ -1221,6 +1221,7 @@ fn mock_profile(base_url: &str) -> ProfileConfig {
     ProfileConfig {
         jira: Some(ep("jira-pat")),
         confluence: Some(ep("confl-pat")),
+        confluence_local: None,
         bitbucket: Some(ep("bb-pat")),
         bitbucket_default_reviewers: Vec::new(),
         sonarqube: Some(ep("sonar-pat")),

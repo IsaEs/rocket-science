@@ -12,6 +12,7 @@ mod live;
 mod manual;
 mod mcp;
 mod mirror;
+mod mirror_agent;
 mod mirror_graph;
 mod mirror_md;
 mod mirror_wiki;
@@ -288,6 +289,9 @@ worklog-add yazma işlemidir. --dry-run ve --idempotency-key seçeneklerini ince
         /// settings.json çözümlemesi için mevcut mutlak çalışma dizini (varsayılan: süreç dizini).
         #[arg(long)]
         cwd: Option<std::path::PathBuf>,
+        /// Yalnız seçili profilin birebir mutlak kökü ile yerel ayna ajan okumalarını etkinleştir.
+        #[arg(long, value_name = "ABSOLUTE_ROOT")]
+        allow_local_mirror: Option<PathBuf>,
     },
     /// Örnek settings.json yapılandırma dosyasını oluşturur
     Init {
@@ -784,6 +788,26 @@ enum ConfluenceAction {
         target: String,
         #[arg(long, alias = "out", short = 'm')]
         mirror: Option<PathBuf>,
+    },
+    /// Opt-in yerel ayna ajan araması: sayfa/versiyon/hash ve sınırlı satır alıntıları.
+    LocalSearch {
+        term: String,
+        #[arg(long, default_value_t = mirror_agent::DEFAULT_HITS)]
+        limit: usize,
+        /// Profildeki mutlak kökün aynısı; alternatif kök seçmez.
+        #[arg(long, value_name = "ABSOLUTE_ROOT")]
+        confirm_root: PathBuf,
+    },
+    /// Opt-in yerel ayna ajan okuması: kesin sayısal ID ve sınırlı satır aralığı.
+    LocalPage {
+        page_id: String,
+        #[arg(long, default_value_t = 1)]
+        start_line: usize,
+        #[arg(long, default_value_t = mirror_agent::DEFAULT_LINES)]
+        line_count: usize,
+        /// Profildeki mutlak kökün aynısı; alternatif kök seçmez.
+        #[arg(long, value_name = "ABSOLUTE_ROOT")]
+        confirm_root: PathBuf,
     },
     /// page.md ile son çekilen sürüm arasındaki farkı gösterir (ağ gerekmez)
     Diff {
@@ -1639,7 +1663,11 @@ async fn run() -> Result<std::process::ExitCode> {
     let raw_args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let cli =
         Cli::parse_from(std::iter::once(std::ffi::OsString::from("radar")).chain(raw_args.clone()));
-    if let Commands::Mcp { cwd } = &cli.command {
+    if let Commands::Mcp {
+        cwd,
+        allow_local_mirror,
+    } = &cli.command
+    {
         if let Some(dir) = cwd {
             if !dir.is_absolute() || !dir.is_dir() {
                 anyhow::bail!("MCP çalışma dizini mevcut mutlak bir dizin olmalıdır");
@@ -1653,6 +1681,7 @@ async fn run() -> Result<std::process::ExitCode> {
             cli.graylog_environment.clone(),
             cli.cluster.clone(),
             cli.fresh,
+            allow_local_mirror.as_deref(),
         )
         .await?;
         return Ok(std::process::ExitCode::SUCCESS);
@@ -1794,6 +1823,8 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
                 | ConfluenceAction::Status { .. }
                 | ConfluenceAction::Find { .. }
                 | ConfluenceAction::Show { .. }
+                | ConfluenceAction::LocalSearch { .. }
+                | ConfluenceAction::LocalPage { .. }
                 | ConfluenceAction::Diff { .. }
                 | ConfluenceAction::Push { .. }
                 | ConfluenceAction::Migrate { .. }
@@ -2084,6 +2115,49 @@ async fn execute_cli(
                 }
             }
             return Ok(());
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::LocalSearch {
+                    term,
+                    limit,
+                    confirm_root,
+                },
+        } => {
+            if settings_path.is_some() {
+                anyhow::bail!("Ayna ajan okuması doğrudan CLI süreci gerektirir");
+            }
+            let settings = Settings::load_from(&cwd)?;
+            let scope = mirror_agent::Scope::from_settings(
+                &settings,
+                cli.profile.as_deref(),
+                &confirm_root,
+            )?;
+            let data = scope.search(&term, limit)?;
+            print_json(&data)?;
+            return local_mirror_result(&data);
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::LocalPage {
+                    page_id,
+                    start_line,
+                    line_count,
+                    confirm_root,
+                },
+        } => {
+            if settings_path.is_some() {
+                anyhow::bail!("Ayna ajan okuması doğrudan CLI süreci gerektirir");
+            }
+            let settings = Settings::load_from(&cwd)?;
+            let scope = mirror_agent::Scope::from_settings(
+                &settings,
+                cli.profile.as_deref(),
+                &confirm_root,
+            )?;
+            let data = scope.page(&page_id, start_line, line_count)?;
+            print_json(&data)?;
+            return local_mirror_result(&data);
         }
         Commands::Confluence {
             action: ConfluenceAction::Show { target, mirror },
@@ -2580,6 +2654,8 @@ async fn execute_cli(
             match action {
                 ConfluenceAction::Find { .. }
                 | ConfluenceAction::Show { .. }
+                | ConfluenceAction::LocalSearch { .. }
+                | ConfluenceAction::LocalPage { .. }
                 | ConfluenceAction::Diff { .. }
                 | ConfluenceAction::Migrate { .. }
                 | ConfluenceAction::Graph { .. }
