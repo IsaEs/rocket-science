@@ -108,7 +108,7 @@ enum Cmd {
     },
     /// Jira task'ı (profil) için servislerin worktree'lerini aç: pist worktree PROJ-123 shopping
     #[command(
-        after_long_help = "Örnek: pist worktree PROJ-123 shopping --json\nAna klonda git fetch yapabilir; yeni yerel branch/worktree açar. Var olan worktree korunur."
+        after_long_help = "Örnek: pist worktree PROJ-123 shopping --json\nAna klonda git fetch yapabilir; yeni yerel branch/worktree açar. Var olan worktree korunur.\nKatı mod: pist worktree PROJ-123 shopping --from refs/heads/release/1.4 --origin-url <url> [--branch ad]. Fallback yok: fetch/ref hatasında durur, tam o commit'te açar, push yapmaz."
     )]
     Worktree {
         #[arg(value_parser = name)]
@@ -116,6 +116,58 @@ enum Cmd {
         /// Verilmezse profilde Feature işaretli servisler
         #[arg(value_parser = name)]
         services: Vec<String>,
+        /// Katı mod: başlangıç noktası, tam SHA, refs/heads/<ad> veya refs/tags/<ad>. Tek servisle
+        /// kullanılır; fallback yok, fetch/ref hatasında durur, push yapmaz
+        #[arg(long)]
+        from: Option<String>,
+        /// Katı mod: beklenen `remote.origin.url` (birebir eşleşmeli)
+        #[arg(long, requires = "from")]
+        origin_url: Option<String>,
+        /// Katı modda yeni branch adı ([worktree] branch şablonu varsayılan)
+        #[arg(long, requires = "from")]
+        branch: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Eski düzendeki worktree'yi (alt görev profili) ebeveyn profiline Git ile taşı; yalnız açıkça istenince
+    #[command(
+        after_long_help = "Örnek: pist worktree-move PROJ-12 PROJ-1 shopping --branch feature/PROJ-12 --confirm-no-resumable-session\nKaynak worktree kayıtlı ve tam bu branch'te olmalı, hedef boş olmalı; HEAD/index/izlenmeyen dosyalar korunur, hiçbir şey silinmez veya sıfırlanmaz. Aksi halde hata verir ve dokunmaz."
+    )]
+    WorktreeMove {
+        /// Eski profil (alt görev anahtarı)
+        #[arg(value_parser = name)]
+        from_profile: String,
+        /// Yeni profil (ebeveyn hikâye anahtarı)
+        #[arg(value_parser = name)]
+        to_profile: String,
+        #[arg(value_parser = name)]
+        service: String,
+        /// Worktree'nin tam beklenen branch'i
+        #[arg(long)]
+        branch: String,
+        /// Bu klasörü cwd olarak kullanan devam ettirilebilir ajan oturumu olmadığını onaylarım
+        #[arg(long)]
+        confirm_no_resumable_session: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Branch kaydı olmayan worktree'leri listele; yalnız --confirm ile ve seçilenleri kaydet (taşımaz, değiştirmez)
+    #[command(
+        after_long_help = "Örnek: pist worktree-adopt   (yalnız listeler)\n        pist worktree-adopt --only PROJ-1/shopping=feature/PROJ-12 --confirm\n        pist worktree-adopt --all --code <liste-kodu> --confirm\nListe: profil, servis, yol, gerçekte checkout edilmiş branch, repo (origin, kimlik bilgisiz), kirli mi. Kaydetmeden önce her satır yeniden denetlenir (kayıtlı worktree, aynı git dizini, symlink yok, branch listedekiyle aynı); anlaşılmayanlar nedeniyle atlanır. Yalnız CLI'dadır (MCP'de bilerek yok)."
+    )]
+    WorktreeAdopt {
+        /// Kaydedilecek satır: `profil/servis=branch` (tekrarlanabilir; branch listedekiyle birebir aynı olmalı)
+        #[arg(long = "only", value_name = "PROFİL/SERVİS=BRANCH")]
+        only: Vec<String>,
+        /// Listelenen ve atlanmayan tüm satırları kaydet; `--code` ile gösterilen listenin kodu gerekir
+        #[arg(long, conflicts_with = "only")]
+        all: bool,
+        /// `--all --confirm` için: listede yazan kod (liste değiştiyse reddedilir)
+        #[arg(long, requires = "all")]
+        code: Option<String>,
+        /// Seçilenleri gerçekten kaydet (bu bayrak olmadan hiçbir şey yazılmaz)
+        #[arg(long)]
+        confirm: bool,
         #[arg(long)]
         json: bool,
     },
@@ -125,6 +177,9 @@ enum Cmd {
         feature: String,
         #[arg(value_parser = name)]
         services: Vec<String>,
+        /// Zorunlu branch: `servis=branch` (tekrarlanabilir). O worktree'de o branch yoksa çalışmaz
+        #[arg(long = "expect", value_parser = parse_expect)]
+        expect: Vec<(String, String)>,
     },
     /// Açık penceredeki servisleri durdur (servis verilmezse hepsi)
     Stop {
@@ -372,8 +427,14 @@ pub(crate) fn tail(
 pub(crate) fn prepare(
     feature: &str,
     services: Vec<String>,
+    strict: Option<git::Strict>,
 ) -> io::Result<Vec<(String, Result<git::Prepared, String>)>> {
     let config = config::Config::load()?;
+    if strict.is_some() && services.is_empty() {
+        return Err(io::Error::other(
+            "katı mod servis adını açıkça ister; profil varsayılanı kullanılmaz",
+        ));
+    }
     let mut services = services;
     if services.is_empty() {
         let state = config::State::load()?;
@@ -396,13 +457,55 @@ pub(crate) fn prepare(
             return Err(io::Error::other(format!("'{id}' pist.toml içinde yok")));
         }
     }
+    if strict.is_some() && services.len() != 1 {
+        return Err(io::Error::other(
+            "katı mod (from) tam olarak bir servisle kullanılır: başlangıç SHA'sı repoya özeldir",
+        ));
+    }
     Ok(services
         .into_iter()
         .map(|id| {
-            let result = git::prepare(&config, feature, &id).map_err(|e| e.to_string());
+            let result = match &strict {
+                Some(spec) => git::prepare_strict(&config, feature, &id, spec),
+                None => git::prepare(&config, feature, &id),
+            }
+            .map_err(|e| e.to_string());
             (id, result)
         })
         .collect())
+}
+
+/// `worktree-move` işi (CLI ve MCP ortak): servis ayarda olmalı.
+pub(crate) fn move_worktree(
+    from_profile: &str,
+    to_profile: &str,
+    service: &str,
+    branch: &str,
+    confirmed_no_resumable_session: bool,
+) -> io::Result<git::Prepared> {
+    if !confirmed_no_resumable_session {
+        return Err(io::Error::other(
+            "taşıma, eski klasörü cwd olarak kullanan devam ettirilebilir bir ajan oturumu olmadığı açıkça onaylanmadan yapılmaz (--confirm-no-resumable-session)",
+        ));
+    }
+    let config = config::Config::load()?;
+    if !config.services.contains_key(service) && !config.libs.contains_key(service) {
+        return Err(io::Error::other(format!(
+            "'{service}' pist.toml içinde yok"
+        )));
+    }
+    git::move_worktree(&config, from_profile, to_profile, service, branch)
+}
+
+/// `--expect servis=branch`
+fn parse_expect(value: &str) -> Result<(String, String), String> {
+    let (service, branch) = value
+        .split_once('=')
+        .ok_or("servis=branch biçiminde olmalı")?;
+    if !git::is_ref(branch) {
+        return Err("geçersiz branch adı".into());
+    }
+    Ok((name(service)?, branch.to_string()))
 }
 
 /// Açık pencereye istek; pencere yoksa anlaşılır hata.
@@ -515,9 +618,23 @@ fn execute(command: Cmd) -> io::Result<u8> {
         Cmd::Worktree {
             feature,
             services,
+            from,
+            branch,
+            origin_url,
             json,
         } => {
-            let results = prepare(&feature, services)?;
+            let strict = match (&from, &origin_url) {
+                (Some(from), Some(origin_url)) => Some(git::Strict {
+                    from,
+                    origin_url,
+                    branch: branch.as_deref(),
+                }),
+                (Some(_), None) => {
+                    return Err(io::Error::other("--from ile --origin-url zorunlu birlikte"))
+                }
+                _ => None,
+            };
+            let results = prepare(&feature, services, strict)?;
             let failed = results.iter().filter(|(_, r)| r.is_err()).count();
             if json {
                 let value: serde_json::Map<String, serde_json::Value> = results
@@ -541,6 +658,9 @@ fn execute(command: Cmd) -> io::Result<u8> {
                                 _ => "yeni branch",
                             };
                             writeln!(out, "{id}: {} ⎇ {} ({how})", p.dir.display(), p.branch)?;
+                            if let Some(w) = &p.warning {
+                                writeln!(out, "{id}: UYARI {w}")?;
+                            }
                         }
                         Err(e) => writeln!(out, "{id}: HATA {e}")?,
                     }
@@ -550,10 +670,193 @@ fn execute(command: Cmd) -> io::Result<u8> {
                 return Ok(1);
             }
         }
-        Cmd::Start { feature, services } => {
-            let result = window(serde_json::json!({
+        Cmd::WorktreeMove {
+            from_profile,
+            to_profile,
+            service,
+            branch,
+            confirm_no_resumable_session,
+            json,
+        } => {
+            let moved = move_worktree(
+                &from_profile,
+                &to_profile,
+                &service,
+                &branch,
+                confirm_no_resumable_session,
+            )?;
+            if json {
+                writeln!(out, "{}", serde_json::json!(moved))?;
+            } else {
+                writeln!(
+                    out,
+                    "{service}: {} ⎇ {} (taşındı{})",
+                    moved.dir.display(),
+                    moved.branch,
+                    if moved.dirty { ", kirli" } else { "" }
+                )?;
+            }
+        }
+        Cmd::WorktreeAdopt {
+            only,
+            all,
+            code,
+            confirm,
+            json,
+        } => {
+            let config = config::Config::load()?;
+            let rows = git::list_unbound(&config)?;
+            let mut picks: Vec<(String, String, String)> = Vec::new();
+            for item in &only {
+                let parsed = item.split_once('=').and_then(|(left, branch)| {
+                    let (p, svc) = left.split_once('/')?;
+                    Some((p.to_string(), svc.to_string(), branch.to_string()))
+                });
+                let Some(pick) = parsed.filter(|(p, s, b)| {
+                    config::name(p).is_ok() && config::name(s).is_ok() && git::is_ref(b)
+                }) else {
+                    return Err(io::Error::other(format!(
+                        "--only '{item}': profil/servis=branch biçiminde olmalı"
+                    )));
+                };
+                if picks.contains(&pick) {
+                    return Err(io::Error::other(format!("--only '{item}' birden fazla")));
+                }
+                picks.push(pick);
+            }
+            if all {
+                picks = rows
+                    .iter()
+                    .filter(|r| r.skip.is_none())
+                    .filter_map(|r| Some((r.profile.clone(), r.service.clone(), r.branch.clone()?)))
+                    .collect();
+            }
+            let list_code = git::list_code(&rows);
+            let stale = all && confirm && code.as_deref() != Some(list_code.as_str());
+            if stale {
+                picks.clear();
+            }
+            if confirm && picks.is_empty() && !stale {
+                return Err(io::Error::other(
+                    "--confirm için --only profil/servis=branch veya --all verin; hiçbir şey kaydedilmedi",
+                ));
+            }
+            let mut results = Vec::new();
+            let mut failed = 0;
+            if confirm {
+                for (profile, service, branch) in &picks {
+                    let done = git::adopt_unbound(&config, profile, service, branch)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    failed += usize::from(done.is_err());
+                    results.push((format!("{profile}/{service}"), branch.clone(), done));
+                }
+            }
+            if json {
+                writeln!(out, "{}", {
+                    let recorded: Vec<String> = results
+                        .iter()
+                        .filter(|r| r.2.is_ok())
+                        .map(|r| format!("{}={}", r.0, r.1))
+                        .collect();
+                    let failed: Vec<_> = results
+                        .iter()
+                        .filter_map(|r| {
+                            r.2.as_ref().err().map(|e| {
+                                serde_json::json!({
+                                    "target": r.0,
+                                    "error": e,
+                                    "rollback_incomplete": e.contains(git::ROLLBACK_INCOMPLETE),
+                                })
+                            })
+                        })
+                        .collect();
+                    let unknown = failed.iter().any(|f| f["rollback_incomplete"] == true);
+                    serde_json::json!({
+                        "listed": rows,
+                        "code": list_code,
+                        "recorded": recorded,
+                        "failed": failed,
+                        // Yalnız gerçekten kaydedilen varsa true; kalıntı bilinmiyorsa ayrıca işaretlenir.
+                        "changed": !recorded.is_empty(),
+                        "residue_unknown": unknown,
+                    })
+                })?;
+            } else {
+                if rows.is_empty() {
+                    writeln!(out, "Kayıtsız worktree yok.")?;
+                }
+                for r in &rows {
+                    match (&r.skip, &r.branch) {
+                        (None, Some(b)) => writeln!(
+                            out,
+                            "{}/{} {} ⎇ {b} repo={}{}",
+                            r.profile,
+                            r.service,
+                            r.path.display(),
+                            r.repository.as_deref().unwrap_or("?"),
+                            if r.dirty { " (kirli)" } else { "" }
+                        )?,
+                        (why, _) => writeln!(
+                            out,
+                            "{}/{} {} ATLANDI: {}",
+                            r.profile,
+                            r.service,
+                            r.path.display(),
+                            why.as_deref().unwrap_or("?")
+                        )?,
+                    }
+                }
+                for (target, branch, done) in &results {
+                    match done {
+                        Ok(()) => writeln!(out, "{target}: kaydedildi ⎇ {branch}")?,
+                        Err(e) => writeln!(out, "{target}: HATA {e}")?,
+                    }
+                }
+                if !rows.is_empty() {
+                    writeln!(
+                        out,
+                        "Liste kodu: {list_code}\nNot: kayıt branch adını bağlar; worktree'nin doğru tabandan başladığını kanıtlamaz."
+                    )?;
+                }
+                if !confirm && rows.iter().any(|r| r.skip.is_none()) {
+                    writeln!(
+                        out,
+                        "Hiçbir şey değiştirilmedi. Kaydetmek için: --only profil/servis=branch --confirm veya --all --code <liste kodu> --confirm"
+                    )?;
+                }
+            }
+            if stale {
+                return Err(io::Error::other(format!(
+                    "--all için güncel liste kodu gerekir (--code {list_code}); gösterilen liste bununla aynı olmalı, hiçbir şey kaydedilmedi"
+                )));
+            }
+            if failed > 0 {
+                return Ok(1);
+            }
+        }
+        Cmd::Start {
+            feature,
+            services,
+            expect,
+        } => {
+            let mut seen = std::collections::BTreeSet::new();
+            if let Some((service, _)) = expect.iter().find(|(s, _)| !seen.insert(s.clone())) {
+                return Err(io::Error::other(format!(
+                    "--expect: '{service}' birden fazla kez verildi"
+                )));
+            }
+            let expect: serde_json::Map<String, serde_json::Value> = expect
+                .into_iter()
+                .map(|(service, branch)| (service, serde_json::json!(branch)))
+                .collect();
+            let mut request = serde_json::json!({
                 "op": "start", "profile": feature, "services": services
-            }))?;
+            });
+            if !expect.is_empty() {
+                request["expect"] = serde_json::Value::Object(expect);
+            }
+            let result = window(request)?;
             writeln!(out, "başlatılıyor: {}", list_of(&result["started"]))?;
         }
         Cmd::Stop { services } => {

@@ -913,6 +913,7 @@ async fn trace_search_merges_streams_dedupes_and_reports_failed_stream() {
         environments: vec![TraceEnvironment {
             name: "Test".into(),
             graylog_environment: "test".into(),
+            mcp_summary: false,
             streams: vec![TraceStream {
                 id: "s1".into(),
                 label: "App".into(),
@@ -1385,7 +1386,29 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
         .collect();
     assert_eq!(replies.len(), 7);
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 99);
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let unique: std::collections::BTreeSet<_> = names.iter().collect();
+    assert_eq!(unique.len(), names.len(), "tool names are unique");
+    assert!(names.contains(&"ted_epic_pr_check"));
+    assert!(names.contains(&"ted_epic_integration_check"));
+    assert_eq!(names.len(), 107);
+    let inventory = tools
+        .iter()
+        .find(|tool| tool["name"] == "ted_worklog_inventory")
+        .expect("read-only worklog inventory is advertised");
+    assert_eq!(
+        inventory["annotations"],
+        serde_json::json!({"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false})
+    );
+    assert_eq!(
+        inventory["inputSchema"]["required"],
+        serde_json::json!(["date"])
+    );
+    assert_eq!(inventory["inputSchema"]["additionalProperties"], false);
+    assert!(
+        names.contains(&"ted_workspace_package_set")
+            && names.contains(&"ted_workspace_package_review")
+    );
     for name in [
         "list",
         "inspect",

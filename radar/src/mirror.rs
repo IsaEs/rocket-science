@@ -14,6 +14,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "mirror_local.rs"]
+mod local;
+
 pub const MARKER: &str = ".radar-mirror";
 pub const MIRROR_ENV: &str = "RADAR_MIRROR_DIR";
 const MARKER_SCHEMA: u32 = 2;
@@ -909,6 +912,9 @@ fn slug_or_id(title: &str, id: &str) -> String {
 // ───────────────────────── status / find ─────────────────────────
 
 pub async fn status(client: Option<&ConfluenceClient<'_>>, dir: &Path) -> Result<Value> {
+    if client.is_none() {
+        return local::status(dir);
+    }
     ensure_dir(dir, false)?;
     let mut rows = Vec::new();
     for (rel, meta) in scan_pages(dir) {
@@ -939,47 +945,33 @@ pub async fn status(client: Option<&ConfluenceClient<'_>>, dir: &Path) -> Result
 }
 
 pub fn find(dir: &Path, term: &str, limit: usize) -> Result<Value> {
-    ensure_dir(dir, false)?;
-    let needle = term.to_lowercase();
-    let mut hits = Vec::new();
-    'outer: for (rel, meta) in scan_pages(dir) {
-        let Ok(md) = fs::read_to_string(dir.join(&rel).join("page.md")) else {
-            continue;
-        };
-        for (n, line) in md.lines().enumerate() {
-            if line.to_lowercase().contains(&needle) {
-                hits.push(json!({
-                    "id": meta.id, "title": meta.title,
-                    "file": format!("{rel}/page.md"), "line": n + 1, "text": line.trim()
-                }));
-                if hits.len() >= limit {
-                    break 'outer;
-                }
-            }
-        }
-    }
-    Ok(json!({ "term": term, "count": hits.len(), "hits": hits }))
+    local::find(dir, term, limit)
+}
+
+pub(crate) use local::AgentRoot;
+
+pub(crate) fn pin_local_agent_root(dir: &Path) -> Result<AgentRoot> {
+    local::pin_agent_root(dir)
+}
+
+pub(crate) fn local_agent_search(root: &AgentRoot, term: &str, limit: usize) -> Result<Value> {
+    local::agent_search(root, term, limit)
+}
+
+pub(crate) fn local_agent_page(
+    root: &AgentRoot,
+    page_id: &str,
+    start_line: usize,
+    count: usize,
+) -> Result<Value> {
+    local::agent_page(root, page_id, start_line, count)
 }
 
 // ───────────────────────── show / diff ─────────────────────────
 
 /// Tek bir ayna sayfasının yerel görünümü: meta + page.md + değişiklik durumu.
 pub fn show(dir: &Path, cwd: &Path, target: &str) -> Result<Value> {
-    ensure_dir(dir, false)?;
-    let page_dir = locate_page(dir, cwd, target)?;
-    let meta = read_meta(&page_dir).ok_or_else(|| anyhow!("meta.json okunamadı"))?;
-    let markdown = fs::read_to_string(page_dir.join("page.md"))?;
-    let children: Vec<Value> = scan_pages(dir)
-        .into_iter()
-        .filter(|(_, m)| m.parent_id.as_deref() == Some(meta.id.as_str()))
-        .map(|(_, m)| json!({"id": m.id, "title": m.title}))
-        .collect();
-    Ok(json!({
-        "id": meta.id, "title": meta.title, "space": meta.space, "version": meta.version,
-        "parent_id": meta.parent_id, "ancestors": meta.ancestors,
-        "pulled_at": meta.pulled_at, "dirty": is_dirty(&page_dir, &meta),
-        "raw_blocks": meta.raw_blocks, "children": children, "markdown": markdown
-    }))
+    local::show(dir, cwd, target)
 }
 
 /// Satır tabanlı fark: ("=" | "-" | "+", satır). Ortak baş/son atılır, ortası LCS ile hesaplanır.
@@ -1028,43 +1020,7 @@ fn line_diff(old: &[&str], new: &[&str]) -> Option<Vec<(char, String)>> {
 /// page.md ile son çekilen sürümün (raw.xhtml) Markdown hali arasındaki fark.
 /// Ağ gerekmez; yalnız değişen satırlar ve 2 satır bağlam döner.
 pub fn diff(dir: &Path, cwd: &Path, target: &str) -> Result<Value> {
-    ensure_dir(dir, false)?;
-    let page_dir = locate_page(dir, cwd, target)?;
-    let meta = read_meta(&page_dir).ok_or_else(|| anyhow!("meta.json okunamadı"))?;
-    let raw = fs::read_to_string(page_dir.join("raw.xhtml"))?;
-    let current = fs::read_to_string(page_dir.join("page.md"))?;
-    let (baseline, _) = render_page(&json!({
-        "id": meta.id, "title": meta.title, "space": {"key": meta.space},
-        "version": {"number": meta.version}, "body": {"storage": {"value": raw}}
-    }))?;
-    let (old, new): (Vec<&str>, Vec<&str>) =
-        (baseline.lines().collect(), current.lines().collect());
-    let Some(full) = line_diff(&old, &new) else {
-        return Ok(json!({
-            "id": meta.id, "title": meta.title, "changed": baseline != current,
-            "too_large": true, "added": 0, "removed": 0, "lines": []
-        }));
-    };
-    let added = full.iter().filter(|(k, _)| *k == '+').count();
-    let removed = full.iter().filter(|(k, _)| *k == '-').count();
-    let keep: Vec<bool> = (0..full.len())
-        .map(|i| {
-            let lo = i.saturating_sub(2);
-            let hi = (i + 3).min(full.len());
-            full[lo..hi].iter().any(|(k, _)| *k != '=')
-        })
-        .collect();
-    let lines: Vec<Value> = full
-        .iter()
-        .zip(&keep)
-        .filter(|(_, k)| **k)
-        .take(2000)
-        .map(|((k, l), _)| json!({"op": k.to_string(), "text": l}))
-        .collect();
-    Ok(json!({
-        "id": meta.id, "title": meta.title, "version": meta.version,
-        "changed": added + removed > 0, "added": added, "removed": removed, "lines": lines
-    }))
+    local::diff(dir, cwd, target)
 }
 
 // ───────────────────────── push ─────────────────────────

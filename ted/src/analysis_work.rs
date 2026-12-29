@@ -1,6 +1,9 @@
 //! Jira-centered analysis and development preparation. TED stores structured local
 //! drafts and explicit approvals; it does not call a model or transition Jira.
-use crate::work::{AgentSession, Store, Work, next_id, now};
+use crate::{
+    work::{AgentSession, Store, Work, next_id, now},
+    workspace::CliProvider,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -73,6 +76,135 @@ fn safe_text(text: &str) -> bool {
         .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
+/// Preparing a development instruction is not a process launch or handoff.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DevelopmentMode {
+    SameSession,
+    NewSession,
+}
+
+/// Same-session approval binds the unchanged analysis record. The evidence is
+/// local metadata, not proof of a live CLI, saved transcript or exclusive owner.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SameSessionBinding {
+    pub record_id: String,
+    pub provider: CliProvider,
+    pub external_id: String,
+    pub cwd: PathBuf,
+    canonical_cwd: PathBuf,
+    repo: String,
+    branch: String,
+}
+
+impl SameSessionBinding {
+    fn capture(w: &Work, source: &AgentSession, provider: CliProvider) -> Result<Self> {
+        if source.agent != provider.name()
+            || source.id.strip_prefix('s').is_none_or(|suffix| {
+                suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit())
+            })
+            || !crate::workspace::valid_claude_id(&source.external_id)
+            || source.ended_at.is_some()
+            || !source.package.is_empty()
+            || source.handoff.is_some()
+            || source.run_id.is_some()
+            || source.cli_prepared.is_some()
+            || source
+                .analysis_session
+                .as_ref()
+                .is_none_or(|m| m.stage != AnalysisStage::Analysis || m.source_record_id.is_some())
+            || w.sessions.iter().filter(|s| s.id == source.id).count() != 1
+            || w.sessions
+                .iter()
+                .filter(|s| s.external_id.eq_ignore_ascii_case(&source.external_id))
+                .count()
+                != 1
+            || w.sessions
+                .iter()
+                .filter(|s| {
+                    s.analysis_session
+                        .as_ref()
+                        .is_some_and(|m| m.stage == AnalysisStage::Analysis)
+                })
+                .count()
+                != 1
+        {
+            bail!(
+                "Analiz oturumunun özgün sağlayıcı/UUID kaydı tekil ve doğrulanabilir değil; aynı oturum kullanılamaz"
+            );
+        }
+        let cwd = source
+            .cwd
+            .clone()
+            .context("Analiz oturumunun özgün dizini kayıtlı değil")?;
+        exact_dir(&cwd)?;
+        let canonical_cwd = cwd.canonicalize().context("Analiz dizini doğrulanamadı")?;
+        Ok(Self {
+            record_id: source.id.clone(),
+            provider,
+            external_id: source.external_id.clone(),
+            cwd,
+            canonical_cwd,
+            repo: source.repo.clone(),
+            branch: source.branch.clone(),
+        })
+    }
+
+    fn verify<'a>(&self, w: &'a Work) -> Result<&'a AgentSession> {
+        let source = session_for(w, AnalysisStage::Analysis).context("Özgün analiz kaydı yok")?;
+        let current = Self::capture(w, source, self.provider)?;
+        if &current != self || session_for(w, AnalysisStage::Development).is_some() {
+            bail!("Onaylı aynı oturum kimliği/dizini artık eşleşmiyor; kaydı doğrulayın");
+        }
+        Ok(source)
+    }
+}
+
+/// An optimistic fingerprint of the precise displayed local source, NOT
+/// authorization or process/transcript evidence. The approval revision is
+/// checked independently by the existing analysis contract.
+#[derive(Debug, Serialize)]
+pub(crate) struct SameSessionCandidate {
+    pub binding: SameSessionBinding,
+    pub fingerprint: String,
+}
+
+impl SameSessionBinding {
+    fn fingerprint(&self, key: &str) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(&("ted-same-session-v1", key, self))
+            .context("Analiz oturum hedefi gösterilemiyor")?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+}
+
+pub(crate) fn same_session_candidate(w: &Work) -> Option<SameSessionCandidate> {
+    if session_for(w, AnalysisStage::Development).is_some()
+        || w.analysis
+            .as_ref()
+            .is_some_and(|s| s.approval_conflict() || s.approval.is_some())
+    {
+        return None;
+    }
+    let source = session_for(w, AnalysisStage::Analysis)?;
+    let provider = CliProvider::for_session(source)?;
+    let binding = SameSessionBinding::capture(w, source, provider).ok()?;
+    if w.analysis
+        .as_ref()
+        .and_then(AnalysisState::recorded_approval)
+        .and_then(|a| a.same_session.as_ref())
+        .is_some_and(|old| old != &binding)
+    {
+        return None;
+    }
+    let fingerprint = binding.fingerprint(&w.key).ok()?;
+    Some(SameSessionCandidate {
+        binding,
+        fingerprint,
+    })
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct AnalysisApproval {
     pub revision: u64,
@@ -81,6 +213,9 @@ pub struct AnalysisApproval {
     pub draft: AnalysisDraft,
     pub accepted_questions: bool,
     pub question_reason: String,
+    /// Missing on historical approvals: those use their separate development record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_session: Option<SameSessionBinding>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
@@ -88,14 +223,42 @@ pub struct AnalysisState {
     pub revision: u64,
     pub draft: AnalysisDraft,
     pub updated_at: Option<String>,
+    /// Legacy separate-session approval. Must be empty in same-session mode:
+    /// older binaries ignore the new slot, so they must see no approval.
     pub approval: Option<AnalysisApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_session_approval: Option<AnalysisApproval>,
 }
 
 impl AnalysisState {
+    pub(crate) fn approval_conflict(&self) -> bool {
+        match (&self.approval, &self.same_session_approval) {
+            (None, None) => false,
+            (Some(old), None) => old.same_session.is_some(),
+            (None, Some(same)) => same.same_session.is_none(),
+            (Some(_), Some(_)) => true,
+        }
+    }
+
+    /// A coherent recorded approval (which may still be stale). Do not use the
+    /// legacy slot alone for new reads, and never silently pick either of two.
+    pub fn recorded_approval(&self) -> Option<&AnalysisApproval> {
+        if self.approval_conflict() {
+            return None;
+        }
+        self.approval
+            .as_ref()
+            .or(self.same_session_approval.as_ref())
+    }
+
+    pub(crate) fn has_approval_record(&self) -> bool {
+        self.approval.is_some() || self.same_session_approval.is_some()
+    }
+
     /// Approval is valid only for the exact current draft, including its revision.
     pub fn ready(&self) -> bool {
         self.draft.required_complete()
-            && self.approval.as_ref().is_some_and(|a| {
+            && self.recorded_approval().is_some_and(|a| {
                 a.revision == self.revision
                     && a.draft == self.draft
                     && (self.draft.open_questions.trim().is_empty()
@@ -110,6 +273,31 @@ fn session_for(w: &Work, stage: AnalysisStage) -> Option<&AgentSession> {
             .as_ref()
             .is_some_and(|m| m.stage == stage)
     })
+}
+
+/// Development instructions are only available for the current approved draft
+/// and, for same-session mode, the exact bound original record.
+pub(crate) fn development_status(w: &Work) -> (bool, Option<String>) {
+    let Some(state) = &w.analysis else {
+        return (false, None);
+    };
+    if state.approval_conflict() {
+        return (
+            false,
+            Some("Çelişkili analiz onay kayıtları; işlem yapılmadı".into()),
+        );
+    }
+    if !state.ready() || w.package_bindings_need_review() {
+        return (false, None);
+    }
+    if let Some(binding) = state
+        .recorded_approval()
+        .and_then(|a| a.same_session.as_ref())
+        && let Err(err) = binding.verify(w)
+    {
+        return (false, Some(err.to_string()));
+    }
+    (true, None)
 }
 
 fn new_session(
@@ -183,21 +371,133 @@ pub(crate) fn analysis_prompt(key: &str, revision: u64) -> String {
 /// Fixed rules for starting development: one development sub-task, one worktree and one
 /// branch per microservice, based on that service's live version. Generic on purpose:
 /// service names, issue types and hosts come from the user's config and Jira.
-const DEVELOPMENT_RULES: &str = "Development başlangıç kuralları (sırayla uygula):\n\
-1. Etkilenen microservisleri analizden/Jira bağlamından çıkar ve listeyi bana göster; emin değilsen sor.\n\
-2. Her microservis için ayrı bir development alt görevi (sub-task) olmalı. Story altındaki mevcut alt görevleri `radar jira subtasks <KEY>` ile oku; hangi alt görevin hangi servise ait olduğu başlıktan/açıklamadan belli değilse bana sor, tahmin etme. Eksik servisler için önce `ted work package add <KEY> \"<başlık>\" --repo <servis-repo>` ile yerel paket ekle, sonra `ted work subtasks <KEY> --package <paket-id>` ile sadece neyin açılacağını göster. Alt görevleri ben açıkça onaylamadan `--approve` ile OLUŞTURMA; onayım gelince aynı paketleri ve güncel Jira alt görevlerini tekrar doğrula. Değişiklik/çakışma varsa yeni önizleme göster ve tekrar onay al.\n\
+const DEVELOPMENT_RULES_TEMPLATE: &str = "Development başlangıç kuralları (sırayla uygula):\n\
+1. Etkilenen microservisleri analizden/Jira bağlamından çıkar ve listeyi bana göster; emin değilsen sor. TED paket listesindeki repo, Pist'teki tam servis/kütüphane adı olmalı; benzer isim veya depo slug'ından eşleme tahmin etme. Yalnız planlama kayıtları (repo, alt görev ve branch üçü de boş; planning_only_packages) development hedefi değildir; onlar için Jira alt görevi, worktree, branch, build veya oturum açma.\n\
+2. Her development microservisi için ayrı ve benzersiz alt görev (sub-task) ve tam kayıtlı branch olmalı. Story altındaki mevcut alt görevleri `radar jira subtasks {KEY}` ile oku; hangi alt görevin hangi servise ait olduğu belirsizse bana sor. Var olan ama TED'de kayıtlı olmayan alt görevi yeniden oluşturma veya work.json düzenleme; güvenli eşleme yoksa dur. Eksik servis için yerel paket hazırlama ve `ted work subtasks {KEY} --package <paket-id>` önizlemesi mümkündür; alt görevi ben açıkça onaylamadan --approve ile OLUŞTURMA; onayım gelince aynı paketleri ve güncel Jira alt görevlerini tekrar doğrula. Değişiklik/çakışma varsa yeni önizleme göster ve tekrar onay al.\n\
 3. Her servisin ve hedef ortamın canlı sürüm kaydını yukarıdaki salt okunur MCP ile veya izinli `radar live list` ile oku (ortak LIVE_VERSIONS_FILE, varsayılan ~/.live-versions.toml). Kesin kayıt anahtarı eksik/belirsizse bana sor; varsayılan branch'e düşme.\n\
-4. Her alt görev kendi worktree'sinde çalışır. Önce mevcut branch/worktree durumunu kontrol et. Bu alt göreve ait mevcut çalışma varsa repo, branch ve dizini doğrula; mevcut HEAD ve yerel değişiklikleri koruyarak devam et, yeniden oluşturma veya canlı SHA’ya eşitleme. Eşleşme belirsizse bana sor. Gerçekten yeni çalışma için servisin doğru klonunda izinli `git fetch` başarılı olduktan sonra seçilen tam ref’i tekil commit SHA’sına çöz ve bildir. Adında alt görev anahtarı geçen branch’i yalnız bu sabit SHA’dan aç (ör. `git branch feature/<ALT-GÖREV-KEY> <tam-commit-SHA>`), ardından `pist worktree <ALT-GÖREV-KEY> <servis>` ile hazırla. Dönen repo, dizin, branch ve yeni worktree HEAD’ini doğrula; yeni HEAD bildirilen SHA ile aynı değilse dur ve bana sor, otomatik reset/rebase yapma. Başka alt görevin worktree'sine dokunma, bir servisin değişikliğini diğerinin worktree'sinde yapma.\n\
-5. Her alt görevde yalnızca o servisin kapsamını geliştir, test et ve sonucu `ted work package set` ile yerel pakete not düş. PR/merge, deploy ve Jira geçişini ayrıca istemedikçe yapma.\n\
-Bu komutlar (radar, ted, pist) çalışmıyorsa veya yetkin yoksa bunu aşmaya çalışma; hangi adımın yapılamadığını söyle.\n";
+4. Her worktree/çalıştırma/build öncesinde `ted_workspace_work_get` ve `ted_workspace_analysis_get` yeniden oku. MCP yoksa `ted work show {KEY}` ile paket/digest oku ve TED arayüzünde benim güncel development onayını doğrulamamı iste. Gördüğün package_binding_digest aşağıdaki onaylı digest ile birebir aynı, analysis_get ready=true (veya kullanıcı tarafından güncel TED onayı doğrulanmış) ve package_bindings_need_review=false olmalı. Güncel paketten benzersiz id, kayıtlı child, tam servis ve branch seç; aynı servis/alt görev için birden çok belirsiz paket, boş/yanlış alan, digest veya branch değişikliği varsa hiçbir Git/Pist eylemi yapma, bana sor ve yeni onaylı yönergeyi al. Branch değişecekse önce güncel digest, paket id, eski/yeni branch, child ve servisi bana göster. Yalnız açık onayımı aldıktan sonra ayrı işlem olarak `ted work package set {KEY} <paket-id> --branch <yeni-ad> --expected-binding <güncel-digest> --expected-subtask <kayıtlı-child> --expected-repo <tam-servis> --confirm-binding` (MCP package_set aynı alanlar, confirm_binding:true) kullan; child anahtarı branch'te tam token olmalı. Eski analiz onayı korunur, development bloke olur. Yeni digest ve tüm paket bağlarını bana tekrar göster; benim ayrı açık onayımı almadan `ted work package review {KEY} --expected-binding <yeni-digest> --confirm-binding` veya MCP package_review çağırma. Onayı kendin varsayma; onaylandıktan sonra analysis_get'teki yeni yönergeyi oku. Sadece bayrak kullanmak insan onayı kanıtı değildir.\n\
+5. Her alt görev kendi worktree'sinde çalışır. Önce mevcut branch/worktree durumunu kontrol et. Bu alt göreve ait mevcut çalışma varsa repo, branch ve dizini doğrula; mevcut HEAD ve yerel değişiklikleri koruyarak devam et, yeniden oluşturma veya canlı SHA’ya eşitleme. Gerçekten yeni çalışma için servisin doğru klonunda izinli `git fetch` başarılı olduktan sonra seçilen tam ref’i tekil commit SHA’sına çöz ve bildir. Worktree’yi yalnız bu sabit SHA’dan, katı modla aç; Pist profili ÜST hikâyenin anahtarıdır, alt görevin branch’i açıkça verilir: `pist worktree {KEY} <servis> --from <tam-commit-SHA> --origin-url <aşağıdaki listedeki servisin beklenen origin URL’si> --branch <paketteki branch>` (URL birebir eşleşmeli; fallback yok, fetch/ref hatasında hata verir; kendin git branch veya git worktree ile açma). Geleneksel ebeveyn klasöründeki mevcut iş ancak doğru canlı SHA'dan türemiş, doğru repo ve tam branch doğrulanmışsa aynı katı komutla benim açık onayımdan sonra bağlanabilir; otomatik benimseme/adopt yok. Farklı yerdeki geçerli eski worktree için kullanıcıya tam path/branch ile [worktree.legacy.<profil>.<servis>] ayarını incelet; kendin ayarı değiştirme, legacy ile bağlı kayıt çelişiyorsa dur. Eski düzende alt görev anahtarıyla açılmış bir worktree (.worktrees/<ALT-GÖREV-KEY>/<servis>) varsa taşıma, silme, reset veya yeniden oluşturma yapma; durumu bildir, taşımayı yalnız ben kendim `pist worktree-move <ALT-GÖREV-KEY> {KEY} <servis> --branch <ad> --confirm-no-resumable-session` ile yaparım, sen çalıştırma (MCP’de bu araç yoktur). Bağlama/taşıma öncesinde work_get/oturum kayıtlarında saklanmış cwd (özgün ve kanonik) üzerinden eski klasörü kullanan devam ettirilebilir oturumları kontrol et; varsa veya belirsizse işlemi ertele, oturum kayıtlarını yeniden yazma. Yeni oluşturulan worktree için dönen repo, dizin ve branch ile HEAD'i doğrula; yeni HEAD bildirilen SHA ile aynı değilse dur ve bana sor, otomatik reset/rebase yapma. Mevcut işin ileri HEAD'ini geri alma.\n\
+6. Pist ayarında gerçekten [services] altında kayıtlı çalıştırılabilir servisi seç; yalnız [libs] altında tanımlı kütüphanenin katı worktree hazırlığı mümkündür, ama kütüphane doğrudan start hedefi değildir. Seçtiğin tek development paketinin servisini Pist ile çalıştırırken/derlerken her defasında güncel tam branch'i açıkça beklenen olarak ver: `pist start {KEY} <servis> --expect <servis>=<paketteki branch>` veya Pist MCP start profile={KEY}, services=[tam-servis], expect={tam-servis:tam-branch}. Beklenen branch'in bağlı/legacy kayıtla uyuşması gerekir; kayıt eksik/okunamaz/farklıysa dur, fallback veya boş expect kullanma; birden fazla servisi otomatik başlatma. TED bu komutu çalıştırmaz, Pist yerel kayıtları denetler; GUI'deki yerel branch kaydı TED'in güncel paket onayının kanıtı değildir. Kapsamındaki servisi geliştir/test et ve sonucu branch'e dokunmadan `ted work package set` ile yerel not/durum olarak kaydet. PR/merge, deploy ve Jira geçişini ayrıca istemedikçe yapma.\n\
+Bu komutlar (radar, ted, pist) veya MCP erişilemezse yetkiyi aşmaya çalışma; hangi adımın yapılamadığını söyle.\n";
 
-fn development_prompt(key: &str, approval: &AnalysisApproval) -> String {
+fn valid_pist_service(service: &str) -> bool {
+    !service.is_empty()
+        && !service.starts_with(['.', '-'])
+        && service
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// One line per package with its sub-task, service and task branch, plus explicit flags where a
+/// choice would otherwise need a guess (no heuristic: the user decides).
+fn package_lines(packages: &[crate::work::Package]) -> String {
+    let mut out = String::from("Paket listesi (alt görev → servis → branch):\n");
+    let mut per_service = std::collections::BTreeMap::<&str, usize>::new();
+    for p in packages.iter().filter(|p| !p.repo.is_empty()) {
+        *per_service.entry(p.repo.as_str()).or_default() += 1;
+    }
+    for p in packages {
+        if p.is_planning_only() {
+            out.push_str(&format!("- {} | yalnız planlama (çalıştırılmaz)\n", p.id));
+            continue;
+        }
+        let task = if p.subtask.is_empty() {
+            "alt görev yok"
+        } else {
+            p.subtask.as_str()
+        };
+        let repo = if p.repo.is_empty() {
+            "servis belirsiz"
+        } else if valid_pist_service(&p.repo) {
+            p.repo.as_str()
+        } else {
+            "servis kimliği Pist biçiminde değil; kullanıcıya sor"
+        };
+        let branch = if p.branch.is_empty() {
+            "branch bağlanmamış"
+        } else {
+            p.branch.as_str()
+        };
+        let flag = match per_service.get(p.repo.as_str()) {
+            Some(n) if *n > 1 && !p.repo.is_empty() => {
+                " — UYARI: aynı serviste birden fazla paket var; hangisi olduğunu seçme, bana sor"
+            }
+            _ => "",
+        };
+        out.push_str(&format!("- {} | {task} | {repo} | {branch}{flag}\n", p.id));
+    }
+    out.push('\n');
+    out
+}
+
+/// Generated command *hints*, not an execution adapter or permission proof.
+/// Only current ready work with complete unique locally recorded bindings
+/// yields the explicit profile/service/branch pair. SHA and origin still need
+/// independent read-only validation by the caller before any prepare.
+fn managed_pist_hints(work: &Work) -> String {
+    let mut out = String::new();
+    if !work.development_ready() || !crate::radar_bridge::valid_issue_key(&work.key) {
+        return out;
+    }
+    for package in &work.packages {
+        if !work.package_target_ready(&package.id) {
+            continue;
+        }
+        let service = &package.repo;
+        // Same lexical constraints as Pist's name parser; a repo slug or URL
+        // is never converted into an assumed local service name.
+        if !valid_pist_service(service) {
+            out.push_str(&format!(
+                "{}: Pist servis adı doğrulanamıyor; bana sor, komut yok.\n",
+                package.id
+            ));
+            continue;
+        }
+        let branch = &package.branch;
+        out.push_str(&format!(
+            "{} / {} için yalnız güncel onay tekrar doğrulanınca komut örneği (SHA/origin yer tutucu, otomatik çalışmaz):\n  pist worktree {} {} --from <tam-commit-SHA> --origin-url <onaylı-origin-URL> --branch {}\n  Yalnız ayarlı çalıştırılabilir [services] girdisi için start (library-only [libs] için doğrudan start yok):\n  pist start {} {} --expect {}={}\n",
+            package.id, package.subtask, work.key, service, branch, work.key, service, service, branch
+        ));
+        let prepare = json!({"profile":work.key,"services":[service],"from":"<tam-commit-SHA>","origin_url":"<onaylı-origin-URL>","branch":branch});
+        let start = json!({"profile":work.key,"services":[service],"expect":{(service):branch}});
+        out.push_str(&format!("  Pist MCP worktree argümanları (yer tutucuları doğrula): {prepare}\n  Aşağıdaki MCP start da yalnız ayarlı [services] girdisi için; [libs] için çağırma.\n  Pist MCP start argümanları: {start}\n"));
+    }
+    out.push('\n');
+    out
+}
+
+fn development_prompt(
+    key: &str,
+    approval: &AnalysisApproval,
+    origins: &str,
+    work: &Work,
+) -> String {
+    let rules = DEVELOPMENT_RULES_TEMPLATE.replace("{KEY}", key);
     let mut prompt = format!(
-        "Jira işi {key} için TED'de onayladığım analiz r{} sürümüne göre development'a geç. Aynı yerel çalışma dizinindeyiz. Bu TED iş klasörü ise önce ilgili kod deposunu iş bağlamından/config’ten doğrula; belirsizse sor, yanlış depoda işlem yapma. Önce mevcut Git durumunu doğrula. {baseline} TED MCP varsa ted_workspace_analysis_get ile güncel onaylı sürümü kontrol et. Revizyon onayı geçersizleştiyse dur ve bana sor. Aşağıdaki kapsam/kriterleri baz al, varsayımları ve açık soruların kabul gerekçesini göz önünde tut. Kapsam dışı değişiklik, PR/merge, deploy veya Jira geçişini ayrıca açıkça istemedikçe yapma. Test ve ilerleme sonuçlarını rapor et.\n\n{DEVELOPMENT_RULES}\nOnaylanan analiz (r{}):\n",
+        "Jira işi {key} için TED'de onayladığım analiz r{} sürümüne göre development'a geç. Aynı yerel çalışma dizinindeyiz. Bu TED iş klasörü ise önce ilgili kod deposunu iş bağlamından/config’ten doğrula; belirsizse sor, yanlış depoda işlem yapma. Önce mevcut Git durumunu doğrula. {baseline} TED MCP varsa ted_workspace_analysis_get ile güncel onaylı sürümü kontrol et. Revizyon onayı geçersizleştiyse dur ve bana sor. Aşağıdaki kapsam/kriterleri baz al, varsayımları ve açık soruların kabul gerekçesini göz önünde tut. Kapsam dışı değişiklik, PR/merge, deploy veya Jira geçişini ayrıca açıkça istemedikçe yapma. Test ve ilerleme sonuçlarını rapor et.\n\n{rules}\nOnaylanan analiz (r{}):\n",
         approval.revision,
         approval.revision,
         baseline = crate::workspace::LIVE_BASELINE_RULE
     );
+    prompt.push_str(&format!(
+        "Onaylı paket bağ digest'i: {}\n\n",
+        work.package_binding_digest()
+    ));
+    if !work.packages.is_empty() {
+        prompt.push_str(&package_lines(&work.packages));
+        prompt.push_str(&managed_pist_hints(work));
+    }
+    if origins.is_empty() {
+        prompt.push_str("Beklenen origin URL’leri TED ayarında yok (agent.repos); `--origin-url` değerini bana sor, tahmin etme.\n\n");
+    } else {
+        prompt.push_str("`--origin-url` için TED’in bildirdiği beklenen origin URL’leri (kimlik bilgisi içermez; bu servis listede yoksa bana sor):\n");
+        prompt.push_str(origins);
+        prompt.push('\n');
+    }
+    if let Some(binding) = &approval.same_session {
+        prompt.push_str(&format!("Devam hedefi: mevcut {} analiz oturumu {} (UUID {}). Başka oturuma aktarma veya yeni terminal başlatma; bu yönergeyi yalnız özgün oturumda kullanıcı gönderir.\n\n",
+            binding.provider.name(), binding.record_id, binding.external_id));
+    }
     for (label, text) in approval.draft.fields() {
         prompt.push_str(label);
         prompt.push_str(":\n");
@@ -215,14 +515,36 @@ impl Store {
     /// Local read-only; no Jira request, provider transcript or model call.
     pub fn analysis_get(&self, key: &str) -> Result<Value> {
         let w = self.load(key)?;
+        if w.key != key {
+            bail!("İş kaydı beklenen hikâye anahtarıyla uyuşmuyor");
+        }
         let state = w.analysis.clone().unwrap_or_default();
+        let (ready, development_error) = development_status(&w);
+        let binding = state
+            .recorded_approval()
+            .and_then(|a| a.same_session.as_ref());
+        let development = if state.approval_conflict() {
+            None
+        } else {
+            match binding {
+                Some(_) if ready => session_for(&w, AnalysisStage::Analysis),
+                Some(_) => None,
+                None => session_for(&w, AnalysisStage::Development),
+            }
+        };
         Ok(json!({
             "analysis": state,
-            "ready": state.ready(),
+            "ready": ready,
+            "package_binding_digest":w.package_binding_digest(),
+            "package_bindings_need_review":w.package_bindings_need_review(),
+            "planning_only_packages":w.planning_only_package_ids(),
+            "development_error": development_error,
             "analysis_session":session_for(&w,AnalysisStage::Analysis),
-            "development_session":session_for(&w,AnalysisStage::Development),
+            "same_session_candidate":same_session_candidate(&w),
+            "development_session":development,
+            "development_mode":if binding.is_some() { Some(DevelopmentMode::SameSession) } else if development.is_some() { Some(DevelopmentMode::NewSession) } else { None },
             "analysis_prompt":analysis_prompt(key,state.revision),
-            "development_prompt":state.approval.as_ref().filter(|_|state.ready()).map(|a|development_prompt(key,a)),
+            "development_prompt":state.recorded_approval().filter(|_|ready).map(|a|development_prompt(key,a,&self.origin_hints,&w)),
         }))
     }
 
@@ -370,8 +692,9 @@ impl Store {
         Ok(w)
     }
 
-    /// Review the exact revision and prepare a linked development session in the
-    /// original analysis working directory. Never launch processes or change Jira.
+    /// Review the exact revision and prepare development instructions for the
+    /// original analysis session or a distinct linked session. Never launch
+    /// processes or change Jira.
     pub fn analysis_approve(
         &self,
         key: &str,
@@ -398,6 +721,30 @@ impl Store {
         reason: &str,
         provider: Option<crate::workspace::CliProvider>,
     ) -> Result<(Work, String)> {
+        self.analysis_approve_mode(
+            key,
+            expected_revision,
+            confirmed,
+            accept_questions,
+            reason,
+            provider,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn analysis_approve_mode(
+        &self,
+        key: &str,
+        expected_revision: u64,
+        confirmed: bool,
+        accept_questions: bool,
+        reason: &str,
+        provider: Option<CliProvider>,
+        mode: Option<DevelopmentMode>,
+        expected_same_session: Option<&str>,
+    ) -> Result<(Work, String)> {
         if !confirmed {
             bail!("Development'a geçmek için açık kullanıcı onayı gerekli");
         }
@@ -406,10 +753,16 @@ impl Store {
         }
         let _lock = self.lock(key)?;
         let mut w = self.load(key)?;
+        if w.key != key {
+            bail!("İş kaydı beklenen hikâye anahtarıyla uyuşmuyor");
+        }
         let state = w
             .analysis
             .as_ref()
             .context("Önce analiz taslağını hazırlayın")?;
+        if state.approval_conflict() {
+            bail!("Çelişkili analiz onay kayıtları; işlem yapılmadı");
+        }
         if state.revision != expected_revision {
             bail!(
                 "Analiz revizyonu değişti; son r{} kaydını inceleyin",
@@ -434,11 +787,30 @@ impl Store {
         let source_id = source.id.clone();
         let source_provider = crate::workspace::CliProvider::for_session(source)
             .context("Analiz sağlayıcısı bilinmiyor")?;
-        if let Some(existing) = session_for(&w, AnalysisStage::Development) {
-            if provider
-                .is_some_and(|p| crate::workspace::CliProvider::for_session(existing) != Some(p))
+        let existing_same = state
+            .recorded_approval()
+            .and_then(|a| a.same_session.as_ref());
+        let existing_new = session_for(&w, AnalysisStage::Development);
+        if existing_same.is_some() && existing_new.is_some() {
+            bail!("Çelişkili development kayıtları; işlem yapılmadı");
+        }
+        let selected_mode = if let Some(binding) = existing_same {
+            if mode.is_some_and(|m| m != DevelopmentMode::SameSession)
+                || provider.is_some_and(|p| p != binding.provider)
             {
-                bail!("Mevcut development sağlayıcısı değiştirilemez; eski kayıt korunuyor");
+                bail!(
+                    "Mevcut aynı oturum seçimi/sağlayıcısı değiştirilemez; özgün kayıt korunuyor"
+                );
+            }
+            binding.verify(&w)?;
+            DevelopmentMode::SameSession
+        } else if let Some(existing) = existing_new {
+            if mode.is_some_and(|m| m != DevelopmentMode::NewSession)
+                || provider.is_some_and(|p| CliProvider::for_session(existing) != Some(p))
+            {
+                bail!(
+                    "Mevcut ayrı development oturumu/sağlayıcısı değiştirilemez; eski kayıt korunuyor"
+                );
             }
             if existing.cwd.as_deref() != Some(&cwd)
                 || existing
@@ -449,17 +821,51 @@ impl Store {
             {
                 bail!("Development kaydı özgün analiz diziniyle uyuşmuyor");
             }
-            if state.ready() {
-                if has_questions
-                    && state
-                        .approval
-                        .as_ref()
-                        .is_some_and(|a| a.question_reason != reason.trim())
-                {
-                    bail!("Bu revizyon zaten onaylandı; yeni gerekçe için analizi güncelleyin");
-                }
-                return Ok((w.clone(), existing.id.clone()));
+            DevelopmentMode::NewSession
+        } else {
+            if mode == Some(DevelopmentMode::SameSession) && state.approval.is_some() {
+                bail!("Önceki ayrı development onayı aynı oturuma çevrilemez");
             }
+            mode.unwrap_or(DevelopmentMode::NewSession)
+        };
+
+        let binding = match selected_mode {
+            DevelopmentMode::SameSession => {
+                if provider.unwrap_or(source_provider) != source_provider {
+                    bail!("Farklı sağlayıcı için yeni development oturumu gerekli");
+                }
+                let binding = match existing_same {
+                    Some(binding) => binding.clone(),
+                    None => SameSessionBinding::capture(&w, source, source_provider)?,
+                };
+                if expected_same_session != Some(binding.fingerprint(key)?.as_str()) {
+                    bail!(
+                        "Aynı analiz oturumu hedefi değişti veya doğrulama eksik; güncel UUID ve dizini yeniden inceleyin"
+                    );
+                }
+                Some(binding)
+            }
+            DevelopmentMode::NewSession => {
+                if expected_same_session.is_some() {
+                    bail!("Ayrı development oturumu için aynı oturum hedefi gönderilemez");
+                }
+                None
+            }
+        };
+        if state.ready() && (existing_new.is_some() || existing_same.is_some()) {
+            if has_questions
+                && state
+                    .recorded_approval()
+                    .is_some_and(|a| a.question_reason != reason.trim())
+            {
+                bail!("Bu revizyon zaten onaylandı; yeni gerekçe için analizi güncelleyin");
+            }
+            let id = binding
+                .as_ref()
+                .map(|b| b.record_id.clone())
+                .or_else(|| existing_new.map(|s| s.id.clone()))
+                .context("Development kaydı yok")?;
+            return Ok((w, id));
         }
         let approval = AnalysisApproval {
             revision: state.revision,
@@ -471,9 +877,12 @@ impl Store {
             } else {
                 String::new()
             },
+            same_session: binding,
         };
         let revision = approval.revision;
-        let id = if let Some(existing) = session_for(&w, AnalysisStage::Development) {
+        let id = if let Some(binding) = &approval.same_session {
+            binding.record_id.clone()
+        } else if let Some(existing) = existing_new {
             existing.id.clone()
         } else {
             new_session(
@@ -484,9 +893,21 @@ impl Store {
                 provider.unwrap_or(source_provider),
             )
         };
-        w.analysis.as_mut().unwrap().approval = Some(approval);
+        let state = w.analysis.as_mut().unwrap();
+        // Keep older .28.3 binaries fail-closed: the new slot is ignored by
+        // them, and the legacy approval slot must remain empty.
+        if selected_mode == DevelopmentMode::SameSession {
+            state.same_session_approval = Some(approval);
+        } else {
+            state.approval = Some(approval);
+        }
         self.save(&w)?;
-        self.log(key,"analysis",&format!("Analiz r{revision} kullanıcı tarafından onaylandı; development oturumu {id} hazır{}",if has_questions{" (açık sorular gerekçeli kabul edildi)"}else{""}));
+        let mode_label = if selected_mode == DevelopmentMode::SameSession {
+            "aynı analiz oturumu"
+        } else {
+            "ayrı development oturumu"
+        };
+        self.log(key,"analysis",&format!("Analiz r{revision} kullanıcı tarafından onaylandı; {mode_label} {id} için development yönergesi hazır{}",if has_questions{" (açık sorular gerekçeli kabul edildi)"}else{""}));
         Ok((w, id))
     }
 
@@ -611,6 +1032,493 @@ mod tests {
     }
 
     #[test]
+    fn explicit_same_provider_reuses_exact_analysis_record_and_stale_draft_only_blocks_development()
+    {
+        for provider in [CliProvider::Claude, CliProvider::Copilot] {
+            let t = tempfile::tempdir().unwrap();
+            let key = "DEMO-51";
+            let store = Store::new(t.path());
+            let (w, id) = store
+                .analysis_start_provider(key, None, Some(provider))
+                .unwrap();
+            let uuid = w.sessions[0].external_id.clone();
+            let original = w.sessions[0].clone();
+            store.analysis_save(key, 0, draft()).unwrap();
+            // Explicit cross-provider same mode and stale approval are denied before writes.
+            let other = if provider == CliProvider::Claude {
+                CliProvider::Copilot
+            } else {
+                CliProvider::Claude
+            };
+            let before = store.load(key).unwrap();
+            assert!(
+                store
+                    .analysis_approve_mode(
+                        key,
+                        1,
+                        true,
+                        true,
+                        "reviewed",
+                        Some(other),
+                        Some(DevelopmentMode::SameSession),
+                        Some(&same_session_candidate(&before).unwrap().fingerprint),
+                    )
+                    .is_err()
+            );
+            assert!(
+                store
+                    .analysis_approve_mode(
+                        key,
+                        0,
+                        true,
+                        true,
+                        "reviewed",
+                        Some(provider),
+                        None,
+                        None
+                    )
+                    .is_err()
+            );
+            assert!(
+                store
+                    .analysis_approve_mode(
+                        key,
+                        1,
+                        false,
+                        true,
+                        "reviewed",
+                        Some(provider),
+                        None,
+                        None
+                    )
+                    .is_err()
+            );
+            assert_eq!(store.load(key).unwrap().sessions, before.sessions);
+            let (approved, target) = store
+                .analysis_approve_mode(
+                    key,
+                    1,
+                    true,
+                    true,
+                    "reviewed",
+                    Some(provider),
+                    Some(DevelopmentMode::SameSession),
+                    Some(&same_session_candidate(&before).unwrap().fingerprint),
+                )
+                .unwrap();
+            assert_eq!(target, id);
+            assert_eq!(approved.sessions, vec![original]);
+            let info = store.analysis_get(key).unwrap();
+            assert_eq!(info["development_mode"], "same_session");
+            assert_eq!(info["development_session"]["external_id"], uuid);
+            assert_eq!(info["ready"], true);
+            assert!(info["development_prompt"].as_str().unwrap().contains(&uuid));
+            assert!(store.context(key).unwrap()["development_ready"] == true);
+            // Approval never launches or changes the ordinary analysis launch spec.
+            assert_eq!(
+                resume_spec(t.path(), key, &id).unwrap().args,
+                vec!["--session-id", &uuid]
+            );
+            assert!(
+                resume_spec(t.path(), key, &id)
+                    .unwrap()
+                    .initial_prompt
+                    .unwrap()
+                    .contains("Analiz aşamasında kod değişikliği")
+            );
+            mark_handoff_launched(t.path(), key, &id, &uuid).unwrap();
+            let spec = resume_spec(t.path(), key, &id).unwrap();
+            assert!(!spec.new_session);
+            assert!(spec.initial_prompt.is_none());
+            let fingerprint = same_session_candidate(&store.load(key).unwrap())
+                .unwrap()
+                .fingerprint;
+            let old = store
+                .analysis_approve_mode(
+                    key,
+                    1,
+                    true,
+                    true,
+                    "reviewed",
+                    None,
+                    Some(DevelopmentMode::SameSession),
+                    Some(&fingerprint),
+                )
+                .unwrap();
+            assert_eq!(old.1, id);
+            assert_eq!(old.0.sessions.len(), 1);
+            assert!(
+                store
+                    .analysis_approve_mode(
+                        key,
+                        1,
+                        true,
+                        true,
+                        "reviewed",
+                        Some(provider),
+                        Some(DevelopmentMode::NewSession),
+                        None,
+                    )
+                    .is_err()
+            );
+            let mut revised = draft();
+            revised.requirements.push_str("; changed");
+            store.analysis_save(key, 1, revised).unwrap();
+            let info = store.analysis_get(key).unwrap();
+            assert_eq!(info["ready"], false);
+            assert_eq!(info["development_prompt"], Value::Null);
+            assert_eq!(info["development_session"], Value::Null);
+            assert_eq!(info["analysis_session"]["external_id"], uuid);
+            assert!(
+                resume_spec(t.path(), key, &id).is_ok(),
+                "analysis remains available with stale dev approval"
+            );
+            let (again, target) = store
+                .analysis_approve_mode(
+                    key,
+                    2,
+                    true,
+                    true,
+                    "new reason",
+                    None,
+                    Some(DevelopmentMode::SameSession),
+                    Some(&fingerprint),
+                )
+                .unwrap();
+            assert_eq!(target, id);
+            assert_eq!(again.sessions.len(), 1);
+            assert_eq!(store.analysis_get(key).unwrap()["ready"], true);
+            // Stale local metadata must not produce an actionable development prompt.
+            let mut tampered = store.load(key).unwrap();
+            tampered.sessions[0].external_id = crate::agent_run::new_uuid();
+            store.save(&tampered).unwrap();
+            let info = store.analysis_get(key).unwrap();
+            assert_eq!(info["ready"], false);
+            assert!(info["development_error"].is_string());
+            assert_eq!(info["development_prompt"], Value::Null);
+            assert!(
+                store
+                    .analysis_approve(key, 2, true, true, "new reason")
+                    .is_err()
+            );
+            assert_eq!(store.load(key).unwrap().sessions.len(), 1);
+        }
+    }
+
+    #[test]
+    fn same_session_rejects_duplicate_or_invalid_native_identity() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::new(t.path());
+        let key = "DEMO-52";
+        store.analysis_start_resolved(key, None).unwrap();
+        store.analysis_save(key, 0, draft()).unwrap();
+        let mut w = store.load(key).unwrap();
+        let original = w.sessions[0].clone();
+        let fingerprint = same_session_candidate(&w).unwrap().fingerprint;
+        let mut duplicate = original.clone();
+        duplicate.id = "s2".into();
+        duplicate.analysis_session = None;
+        w.sessions.push(duplicate);
+        store.save(&w).unwrap();
+        assert!(
+            store
+                .analysis_approve_mode(
+                    key,
+                    1,
+                    true,
+                    true,
+                    "reviewed",
+                    None,
+                    Some(DevelopmentMode::SameSession),
+                    Some(&fingerprint)
+                )
+                .is_err()
+        );
+        w.sessions.pop();
+        w.sessions[0].external_id = "opaque".into();
+        store.save(&w).unwrap();
+        assert!(
+            store
+                .analysis_approve_mode(
+                    key,
+                    1,
+                    true,
+                    true,
+                    "reviewed",
+                    None,
+                    Some(DevelopmentMode::SameSession),
+                    Some(&fingerprint)
+                )
+                .is_err()
+        );
+        assert!(
+            !store
+                .load(key)
+                .unwrap()
+                .analysis
+                .unwrap()
+                .has_approval_record()
+        );
+        w.sessions[0] = original;
+        store.save(&w).unwrap();
+        let (_, id) = store
+            .analysis_approve_mode(
+                key,
+                1,
+                true,
+                true,
+                "reviewed",
+                None,
+                Some(DevelopmentMode::SameSession),
+                Some(&fingerprint),
+            )
+            .unwrap();
+        let mut w = store.load(key).unwrap();
+        let redirected = t.path().join("different-root");
+        std::fs::create_dir(&redirected).unwrap();
+        w.sessions[0].cwd = Some(redirected);
+        store.save(&w).unwrap();
+        assert_eq!(
+            store.analysis_get(key).unwrap()["development_prompt"],
+            Value::Null
+        );
+        assert!(
+            store
+                .analysis_approve_mode(
+                    key,
+                    1,
+                    true,
+                    true,
+                    "reviewed",
+                    None,
+                    Some(DevelopmentMode::SameSession),
+                    Some(&fingerprint)
+                )
+                .is_err()
+        );
+        assert!(
+            resume_spec(t.path(), key, &id).is_ok(),
+            "read/analysis route remains intact"
+        );
+    }
+
+    #[test]
+    fn same_session_approval_is_legacy_fail_closed_and_conflicting_slots_do_not_authorize() {
+        // Exact .28.3 (99624af) serialized fields and readiness rule. Older
+        // serde ignores unknown state fields, so its legacy approval must be
+        // None for a same-session approval, rather than silently ready.
+        #[derive(Deserialize)]
+        struct LegacyApproval {
+            revision: u64,
+            #[serde(rename = "reviewed_at")]
+            _reviewed_at: String,
+            draft: AnalysisDraft,
+            accepted_questions: bool,
+            question_reason: String,
+        }
+        #[derive(Deserialize)]
+        struct LegacyState {
+            revision: u64,
+            draft: AnalysisDraft,
+            #[serde(rename = "updated_at")]
+            _updated_at: Option<String>,
+            approval: Option<LegacyApproval>,
+        }
+        impl LegacyState {
+            fn ready(&self) -> bool {
+                self.draft.required_complete()
+                    && self.approval.as_ref().is_some_and(|a| {
+                        a.revision == self.revision
+                            && a.draft == self.draft
+                            && (self.draft.open_questions.trim().is_empty()
+                                || a.accepted_questions && !a.question_reason.trim().is_empty())
+                    })
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path());
+        let key = "DEMO-73";
+        let (original, _) = store.analysis_start_resolved(key, None).unwrap();
+        store.analysis_save(key, 0, draft()).unwrap();
+        let candidate = same_session_candidate(&store.load(key).unwrap()).unwrap();
+        let approve = || {
+            store.analysis_approve_mode(
+                key,
+                1,
+                true,
+                true,
+                "Reviewed",
+                None,
+                Some(DevelopmentMode::SameSession),
+                Some(&candidate.fingerprint),
+            )
+        };
+        let (approved, _) = approve().unwrap();
+        let snapshot = serde_json::to_value(approved.analysis.as_ref().unwrap()).unwrap();
+        assert!(snapshot["approval"].is_null());
+        assert_eq!(snapshot["same_session_approval"]["revision"], 1);
+        let old: LegacyState = serde_json::from_value(snapshot).unwrap();
+        assert!(!old.ready());
+        assert!(old.approval.is_none());
+        assert_eq!(old.draft, draft());
+        assert_eq!(approved.sessions, original.sessions);
+
+        // Metadata-only Project Memory still observes the recorded approval;
+        // it never learns provider paths/UUIDs from that approval.
+        let memory =
+            serde_json::to_value(crate::project_memory::snapshot(temp.path(), key, 10).unwrap())
+                .unwrap();
+        assert_eq!(memory["work"]["data"]["analysis"]["current_approval"], true);
+        assert_eq!(memory["work"]["data"]["analysis"]["approval_revision"], 1);
+        assert!(
+            !memory
+                .to_string()
+                .contains(&original.sessions[0].external_id)
+        );
+
+        // A wrong slot or two slots is invalid, including local corrupt or
+        // incompatible records. Never reapprove either automatically.
+        let mut legacy = approved
+            .analysis
+            .as_ref()
+            .unwrap()
+            .same_session_approval
+            .clone()
+            .unwrap();
+        legacy.same_session = None;
+        for conflict in [0, 1, 2] {
+            let mut bad = approved.clone();
+            let state = bad.analysis.as_mut().unwrap();
+            match conflict {
+                0 => state.approval = Some(legacy.clone()),
+                1 => state.same_session_approval = Some(legacy.clone()),
+                _ => state.approval = state.same_session_approval.take(),
+            }
+            store.save(&bad).unwrap();
+            let info = store.analysis_get(key).unwrap();
+            assert_eq!(info["ready"], false);
+            assert!(info["development_prompt"].is_null());
+            assert!(info["development_session"].is_null());
+            assert!(info["same_session_candidate"].is_null());
+            assert!(info["development_error"].is_string());
+            assert!(approve().is_err());
+            assert_eq!(store.load(key).unwrap().analysis, bad.analysis);
+            assert_eq!(store.load(key).unwrap().sessions, original.sessions);
+        }
+
+        // Unchanged legacy route still writes a valid legacy approval, and no
+        // new slot: old binaries retain the prior separate-session contract.
+        let other = "DEMO-74";
+        store.analysis_start_resolved(other, None).unwrap();
+        store.analysis_save(other, 0, draft()).unwrap();
+        let (legacy_work, _) = store
+            .analysis_approve(other, 1, true, true, "Reviewed")
+            .unwrap();
+        let serialized = serde_json::to_value(legacy_work.analysis.as_ref().unwrap()).unwrap();
+        assert!(serialized.get("same_session_approval").is_none());
+        let old: LegacyState = serde_json::from_value(serialized).unwrap();
+        assert!(old.ready());
+    }
+
+    #[test]
+    fn same_session_exact_preview_and_package_approval_remain_independent() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path());
+        let key = "DEMO-71";
+        let (started, id) = store.analysis_start(key, temp.path()).unwrap();
+        store.analysis_save(key, 0, draft()).unwrap();
+        store
+            .add_package(key, "Concrete", "svc-a", "feature/DEMO-72")
+            .unwrap();
+        let mut work = store.load(key).unwrap();
+        work.packages[0].subtask = "DEMO-72".into();
+        store.save(&work).unwrap();
+        let preview = same_session_candidate(&work).unwrap();
+        let other = temp.path().join("different");
+        std::fs::create_dir(&other).unwrap();
+        let mut changed = work.clone();
+        changed.sessions[0].cwd = Some(other);
+        store.save(&changed).unwrap();
+        let expected = Some(preview.fingerprint.as_str());
+        let approve = || {
+            store.analysis_approve_mode(
+                key,
+                1,
+                true,
+                true,
+                "Reviewed",
+                None,
+                Some(DevelopmentMode::SameSession),
+                expected,
+            )
+        };
+        assert!(approve().is_err());
+        assert_eq!(store.load(key).unwrap().analysis, changed.analysis);
+        assert_eq!(store.load(key).unwrap().sessions, changed.sessions);
+        store.save(&work).unwrap();
+        let (approved, target) = approve().unwrap();
+        assert_eq!(id, target);
+        assert_eq!(approved.sessions, started.sessions);
+        let info = store.analysis_get(key).unwrap();
+        assert_eq!(info["ready"], true);
+        let old = info["package_binding_digest"].as_str().unwrap();
+        let prompt = info["development_prompt"].as_str().unwrap();
+        assert!(prompt.contains(old));
+        assert!(prompt.contains("pist start DEMO-71 svc-a --expect svc-a=feature/DEMO-72"));
+        store
+            .set_package_guarded(
+                key,
+                "p1",
+                None,
+                None,
+                None,
+                Some("feature/DEMO-72-new"),
+                crate::work::BindingConsent {
+                    expected_binding: Some(old),
+                    expected_subtask: Some("DEMO-72"),
+                    expected_repo: Some("svc-a"),
+                    confirm_binding: true,
+                },
+            )
+            .unwrap();
+        let pending = store.analysis_get(key).unwrap();
+        assert_eq!(pending["ready"], false);
+        assert_eq!(pending["package_bindings_need_review"], true);
+        assert!(pending["development_prompt"].is_null());
+        assert!(pending["development_session"].is_null());
+        assert_eq!(store.context(key).unwrap()["development_ready"], false);
+        assert!(store.review_package_bindings(key, old, true).is_err());
+        // Re-using the analysis approval does NOT clear the package review guard.
+        approve().unwrap();
+        assert!(!store.load(key).unwrap().development_ready());
+        store
+            .review_package_bindings(
+                key,
+                pending["package_binding_digest"].as_str().unwrap(),
+                true,
+            )
+            .unwrap();
+        let reviewed = store.analysis_get(key).unwrap();
+        assert_eq!(reviewed["ready"], true);
+        assert!(
+            reviewed["development_prompt"]
+                .as_str()
+                .unwrap()
+                .contains("pist start DEMO-71 svc-a --expect svc-a=feature/DEMO-72-new")
+        );
+        // An explicit ended source must no longer be used for development.
+        let mut work = store.load(key).unwrap();
+        work.sessions[0].ended_at = Some(now());
+        store.save(&work).unwrap();
+        let invalid = store.analysis_get(key).unwrap();
+        assert_eq!(invalid["ready"], false);
+        assert!(invalid["development_prompt"].is_null());
+        assert!(invalid["same_session_candidate"].is_null());
+        assert!(approve().is_err());
+    }
+
+    #[test]
     fn automatic_cwd_uses_standard_request_or_unique_session_and_preserves_analysis() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("configured state");
@@ -714,6 +1622,146 @@ mod tests {
     }
 
     #[test]
+    fn package_lines_flag_missing_branches_and_ambiguous_services() {
+        let pkg = |id: &str, subtask: &str, repo: &str, branch: &str| crate::work::Package {
+            id: id.into(),
+            title: id.into(),
+            repo: repo.into(),
+            branch: branch.into(),
+            status: "todo".into(),
+            pr_url: String::new(),
+            note: String::new(),
+            subtask: subtask.into(),
+        };
+        let text = package_lines(&[
+            pkg("p1", "DEMO-11", "svc-a", "feature/DEMO-11"),
+            pkg("p2", "DEMO-12", "svc-b", ""),
+            pkg("p3", "DEMO-13", "svc-c", "feature/DEMO-13"),
+            pkg("p4", "DEMO-14", "svc-c", "feature/DEMO-14"),
+        ]);
+        assert!(text.contains("- p1 | DEMO-11 | svc-a | feature/DEMO-11\n"));
+        assert!(text.contains("- p2 | DEMO-12 | svc-b | branch bağlanmamış\n"));
+        assert_eq!(
+            text.matches("UYARI: aynı serviste birden fazla paket")
+                .count(),
+            2
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|l| l.contains("svc-a") && l.contains("UYARI"))
+        );
+    }
+
+    #[test]
+    fn managed_command_hints_require_exact_ready_package_and_current_digest() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path());
+        let key = "DEMO-71";
+        store.analysis_start(key, temp.path()).unwrap();
+        store.analysis_save(key, 0, draft()).unwrap();
+        store
+            .add_package(key, "Concrete", "svc-a", "feature/DEMO-72")
+            .unwrap();
+        store.add_package(key, "Plan", "", "").unwrap();
+        let mut work = store.load(key).unwrap();
+        work.packages[0].subtask = "DEMO-72".into();
+        store.save(&work).unwrap();
+        store
+            .analysis_approve(key, 1, true, true, "Reviewed")
+            .unwrap();
+        let info = store.analysis_get(key).unwrap();
+        assert_eq!(info["ready"], true);
+        let prompt = info["development_prompt"].as_str().unwrap();
+        assert!(prompt.contains("pist worktree DEMO-71 svc-a --from <tam-commit-SHA> --origin-url <onaylı-origin-URL> --branch feature/DEMO-72"));
+        assert!(prompt.contains("pist start DEMO-71 svc-a --expect svc-a=feature/DEMO-72"));
+        assert!(prompt.contains("- p2 | yalnız planlama (çalıştırılmaz)"));
+        assert_eq!(prompt.matches("pist start DEMO-71 svc-a").count(), 1);
+        let mcp_start = prompt
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("Pist MCP start argümanları: "))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(mcp_start).unwrap(),
+            json!({"profile":"DEMO-71","services":["svc-a"],"expect":{"svc-a":"feature/DEMO-72"}})
+        );
+        let mcp_prepare = prompt
+            .lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("Pist MCP worktree argümanları (yer tutucuları doğrula): ")
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(mcp_prepare).unwrap(),
+            json!({"profile":"DEMO-71","services":["svc-a"],"from":"<tam-commit-SHA>","origin_url":"<onaylı-origin-URL>","branch":"feature/DEMO-72"})
+        );
+        let old = info["package_binding_digest"].as_str().unwrap();
+        store
+            .set_package_guarded(
+                key,
+                "p1",
+                None,
+                None,
+                None,
+                Some("feature/DEMO-72-new"),
+                crate::work::BindingConsent {
+                    expected_binding: Some(old),
+                    expected_subtask: Some("DEMO-72"),
+                    expected_repo: Some("svc-a"),
+                    confirm_binding: true,
+                },
+            )
+            .unwrap();
+        let changed = store.analysis_get(key).unwrap();
+        assert_ne!(changed["package_binding_digest"], old);
+        assert_eq!(changed["ready"], false);
+        assert!(changed["development_prompt"].is_null());
+        assert!(store.review_package_bindings(key, old, true).is_err());
+        store
+            .review_package_bindings(
+                key,
+                changed["package_binding_digest"].as_str().unwrap(),
+                true,
+            )
+            .unwrap();
+        let new = store.analysis_get(key).unwrap();
+        let p = new["development_prompt"].as_str().unwrap();
+        assert!(p.contains("pist start DEMO-71 svc-a --expect svc-a=feature/DEMO-72-new"));
+        assert!(!p.contains("svc-a=feature/DEMO-72\n"));
+        store
+            .add_package(key, "Duplicate", "svc-a", "feature/DEMO-73")
+            .unwrap();
+        let ambiguous = store.analysis_get(key).unwrap();
+        assert_eq!(ambiguous["ready"], false);
+        assert!(ambiguous["development_prompt"].is_null());
+    }
+
+    #[test]
+    fn legacy_work_without_binding_fields_loads_and_waits_for_review() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::new(t.path());
+        let dir = store.dir("DEMO-1").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("work.json"),
+            r#"{"key":"DEMO-1","packages":[
+              {"id":"p1","title":"plan only","repo":"","branch":"","status":"todo","pr_url":"","note":"","subtask":""},
+              {"id":"p2","title":"old","repo":"svc","branch":"","status":"todo","pr_url":"","note":"","subtask":""}]}"#,
+        )
+        .unwrap();
+        let w = store.load("DEMO-1").unwrap();
+        assert_eq!(w.packages.len(), 2);
+        assert_eq!(w.planning_only_package_ids(), vec!["p1"]);
+        assert!(
+            w.package_bindings_need_review(),
+            "branchless service package needs review"
+        );
+        assert!(!w.development_ready());
+        assert_eq!(store.analysis_get("DEMO-1").unwrap()["ready"], false);
+    }
+
+    #[test]
     fn staged_work_preserves_history_and_gates_exact_revision() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
@@ -727,7 +1775,14 @@ mod tests {
             "read-only does not persist"
         );
         store.add_note(key, "old note").unwrap();
-        store.add_package(key, "Existing work", "repo", "").unwrap();
+        store
+            .add_package(key, "Existing work", "repo", "feature/DEMO-11")
+            .unwrap();
+        // Legacy complete binding fixture: the history/revision assertions below
+        // still exercise the old approved workflow without an incomplete child.
+        let mut seeded = store.load(key).unwrap();
+        seeded.packages[0].subtask = "DEMO-11".into();
+        store.save(&seeded).unwrap();
         let (_, copilot) = store
             .attach_copilot(key, "prior-copilot-id", &cwd, None)
             .unwrap();
@@ -815,7 +1870,26 @@ mod tests {
         assert_eq!(info["ready"], true);
         let development = info["development_prompt"].as_str().unwrap();
         assert!(development.contains("r1"));
-        assert!(development.contains("git branch feature/<ALT-GÖREV-KEY> <tam-commit-SHA>"));
+        // Parent story key is the Pist profile; the child's task branch is named explicitly.
+        assert!(development.contains(&format!(
+            "pist worktree {key} <servis> --from <tam-commit-SHA> --origin-url"
+        )));
+        assert!(development.contains("--branch <paketteki branch>"));
+        assert!(development.contains("pist worktree DEMO-1 repo --from <tam-commit-SHA> --origin-url <onaylı-origin-URL> --branch feature/DEMO-11"));
+        assert!(development.contains("pist start DEMO-1 repo --expect repo=feature/DEMO-11"));
+        assert!(development.contains(info["package_binding_digest"].as_str().unwrap()));
+        assert!(development.contains("--expected-binding <güncel-digest>"));
+        assert!(development.contains("--expected-subtask <kayıtlı-child>"));
+        assert!(development.contains("--expected-repo <tam-servis>"));
+        assert!(development.contains("benim ayrı açık onayımı almadan"));
+        assert!(development.contains("planning_only_packages"));
+        assert!(development.contains("boş expect kullanma"));
+        assert!(development.contains("aynı servis/alt görev için birden çok belirsiz paket"));
+        assert!(development.contains(
+            "yalnız [libs] altında tanımlı kütüphanenin katı worktree hazırlığı mümkündür"
+        ));
+        assert!(development.contains("Yalnız ayarlı çalıştırılabilir [services] girdisi için start (library-only [libs] için doğrudan start yok)"));
+        assert!(!development.contains("pist worktree <ALT-GÖREV-KEY>"));
         assert!(!development.contains("git branch feature/<ALT-GÖREV-KEY> <canlı-ref>"));
         assert!(development.contains("mevcut HEAD ve yerel değişiklikleri koruyarak"));
         assert!(development.contains("yeni HEAD bildirilen SHA ile aynı değilse"));

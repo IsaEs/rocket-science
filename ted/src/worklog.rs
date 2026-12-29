@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+mod inventory;
+pub use inventory::{Inventory, InventoryRequest, inventory};
+
 const COMMIT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,58 +468,63 @@ impl Store {
         self.load_from(&claim.dir, date)
     }
     fn load_from(&self, dir: &Dir, date: &str) -> Result<Option<Draft>> {
-        let path = self.path(date)?;
+        self.path(date)?;
         match read_regular(dir, &format!("{date}.json"))? {
-            Some(text) => {
-                let mut draft: Draft = serde_json::from_str(&text)
-                    .with_context(|| format!("Invalid draft file {}", path.display()))?;
-                if draft.date != date {
-                    bail!("Worklog draft date mismatch");
-                }
-                let mut keys = std::collections::HashSet::new();
-                for entry in &mut draft.entries {
-                    if !valid_issue_key(&entry.key) || !keys.insert(entry.key.clone()) {
-                        bail!("Invalid/duplicate worklog issue");
-                    }
-                    if let Some(receipt) = &entry.receipt {
-                        if receipt.token != digest(&receipt.payload)?
-                            || receipt.payload.issue != entry.key
-                            || receipt.payload.date != date
-                            || receipt.payload.minutes != entry.minutes
-                            || receipt.payload.comment != entry.comment.trim()
-                        {
-                            bail!("Worklog receipt mismatch");
-                        }
-                        match (entry.status, receipt.outcome.as_str()) {
-                            (EntryStatus::Sent, "confirmed" | "observed")
-                                if receipt
-                                    .id
-                                    .as_ref()
-                                    .is_some_and(|id| id.parse::<u64>().is_ok_and(|n| n > 0))
-                                    && receipt.blocked_reason.is_none() => {}
-                            (EntryStatus::Failed, "rate_limited" | "not_dispatched")
-                                if receipt.id.is_none() && receipt.blocked_reason.is_none() => {}
-                            (EntryStatus::Blocked, "blocked")
-                                if receipt.id.is_none()
-                                    && receipt.payload.backend == "tempo"
-                                    && matches!(
-                                        receipt.blocked_reason.as_deref(),
-                                        Some("ambiguous_search" | "existing_marker_conflict")
-                                    ) => {}
-                            (EntryStatus::Uncertain, _) => {}
-                            _ => bail!("Inconsistent worklog receipt"),
-                        }
-                    } else if entry.status == EntryStatus::Blocked {
-                        bail!("Blocked worklog has no verified preflight receipt");
-                    } else if entry.status == EntryStatus::Failed {
-                        entry.status = EntryStatus::Uncertain;
-                        entry.error = Some("Legacy failure: remote write may have happened; reconcile before any further submission".into());
-                    }
-                }
-                Ok(Some(draft))
-            }
+            Some(text) => self.decode_draft(date, &text).map(Some),
             None => Ok(None),
         }
+    }
+
+    // Keep receipt and legacy normalization semantics identical for the
+    // existing send loader and the separately bounded inventory read.
+    fn decode_draft(&self, date: &str, text: &str) -> Result<Draft> {
+        let path = self.path(date)?;
+        let mut draft: Draft = serde_json::from_str(text)
+            .with_context(|| format!("Invalid draft file {}", path.display()))?;
+        if draft.date != date {
+            bail!("Worklog draft date mismatch");
+        }
+        let mut keys = std::collections::HashSet::new();
+        for entry in &mut draft.entries {
+            if !valid_issue_key(&entry.key) || !keys.insert(entry.key.clone()) {
+                bail!("Invalid/duplicate worklog issue");
+            }
+            if let Some(receipt) = &entry.receipt {
+                if receipt.token != digest(&receipt.payload)?
+                    || receipt.payload.issue != entry.key
+                    || receipt.payload.date != date
+                    || receipt.payload.minutes != entry.minutes
+                    || receipt.payload.comment != entry.comment.trim()
+                {
+                    bail!("Worklog receipt mismatch");
+                }
+                match (entry.status, receipt.outcome.as_str()) {
+                    (EntryStatus::Sent, "confirmed" | "observed")
+                        if receipt
+                            .id
+                            .as_ref()
+                            .is_some_and(|id| id.parse::<u64>().is_ok_and(|n| n > 0))
+                            && receipt.blocked_reason.is_none() => {}
+                    (EntryStatus::Failed, "rate_limited" | "not_dispatched")
+                        if receipt.id.is_none() && receipt.blocked_reason.is_none() => {}
+                    (EntryStatus::Blocked, "blocked")
+                        if receipt.id.is_none()
+                            && receipt.payload.backend == "tempo"
+                            && matches!(
+                                receipt.blocked_reason.as_deref(),
+                                Some("ambiguous_search" | "existing_marker_conflict")
+                            ) => {}
+                    (EntryStatus::Uncertain, _) => {}
+                    _ => bail!("Inconsistent worklog receipt"),
+                }
+            } else if entry.status == EntryStatus::Blocked {
+                bail!("Blocked worklog has no verified preflight receipt");
+            } else if entry.status == EntryStatus::Failed {
+                entry.status = EntryStatus::Uncertain;
+                entry.error = Some("Legacy failure: remote write may have happened; reconcile before any further submission".into());
+            }
+        }
+        Ok(draft)
     }
 
     /// Atomically writes through the pinned same-directory claim.

@@ -150,7 +150,11 @@ fn tools() -> Vec<Value> {
     entries.extend(crate::mcp_compare::tools());
     entries.extend(crate::mcp_pr::tools());
     entries.extend(crate::mcp_monitoring::tools());
+    entries.extend(crate::mcp_log_inspection::tools());
     entries.push(crate::agent_inventory::tool());
+    entries.push(json!({"name":"ted_worklog_inventory","description":"Read saved local worklog receipt classifications for an exact date; no remote calls, writes, approvals, retry permission, or raw diagnostics.",
+        "inputSchema":{"type":"object","properties":{"date":string()},"required":["date"],"additionalProperties":false},
+        "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
     entries.extend(workspace_tools());
     entries.extend(project_tools());
     entries.extend(crate::mcp_workflow::tools());
@@ -320,7 +324,7 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "analysis_get",
-        "Read current structured Jira work analysis, exact revision, reviewed status, prepared Claude analysis/development sessions, and manually copyable prompts. Local only; no Jira/network.",
+        "Read current structured Jira work analysis, exact revision, prepared Claude/Copilot sessions and manually copyable prompts. Check ready and development_mode, not the presence of the historical approval field alone: same-session approvals use analysis.same_session_approval and a matching exact source. same_session_candidate is local target evidence only, not approval or a live session claim. Local only; no Jira/network.",
         json!({"key":strg()}),
         &["key"],
         true,
@@ -341,8 +345,8 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "analysis_approve",
-        "Only after the user reviews the exact current analysis and explicitly approves development: save approval and prepare a linked Claude or Copilot development UUID in the same cwd. If unresolved questions remain, user must explicitly accept them with their reason. Never launch or transition Jira.",
-        json!({"key":strg(),"expected_revision":{"type":"integer","minimum":0},"confirmed":flag(),"accept_questions":flag(),"question_reason":strg(),"provider":{"type":"string","enum":["claude","copilot"]}}),
+        "Only after the user reviews the exact current analysis and explicitly approves development: save approval and prepare manual development instructions. mode same_session reuses the exact analysis record (explicit selection, same provider only). Read analysis_get.same_session_candidate, show the exact binding to the user, and supply expected_same_session equal to that fingerprint; fingerprint is not authorization. new_session reserves a distinct UUID in the original cwd, required for different providers. Omitting mode retains the existing choice or defaults to separate development UUID for API compatibility. If unresolved questions remain, user must explicitly accept them with their reason. Never launch or transition Jira.",
+        json!({"key":strg(),"expected_revision":{"type":"integer","minimum":0},"confirmed":flag(),"accept_questions":flag(),"question_reason":strg(),"provider":{"type":"string","enum":["claude","copilot"]},"mode":{"type":"string","enum":["same_session","new_session"]},"expected_same_session":strg()}),
         &["key", "expected_revision", "confirmed"],
         false,
     );
@@ -397,9 +401,16 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "package_set",
-        "Update local package status/note/PR URL only.",
-        json!({"key":strg(),"id":strg(),"status":strg(),"note":strg(),"pr_url":strg()}),
+        "Update local status/note/PR URL only; branch binding must be separate after explicit user confirmation, with exact expected_binding from work_get and exact recorded expected_subtask and expected_repo; never guess or self-approve. No Git/Jira writes.",
+        json!({"key":strg(),"id":strg(),"status":strg(),"note":strg(),"pr_url":strg(),"branch":strg(),"expected_binding":strg(),"expected_subtask":strg(),"expected_repo":strg(),"confirm_binding":flag()}),
         &["key", "id"],
+        false,
+    );
+    tool(
+        "package_review",
+        "Only after the user reviews the exact current package list and explicitly confirms. Uses expected_binding from work_get; clears pending package-review state without changing approved analysis or launching anything.",
+        json!({"key":strg(),"expected_binding":strg(),"confirm_binding":flag()}),
+        &["key", "expected_binding", "confirm_binding"],
         false,
     );
     entries
@@ -670,8 +681,26 @@ async fn handle_with_cache(
                         .await?,
                     )?);
                 }
+                if crate::mcp_log_inspection::handles(name) {
+                    return crate::mcp_log_inspection::call(name, args, config, cwd, state_dir)
+                        .await;
+                }
                 if crate::mcp_monitoring::handles(name) {
                     return crate::mcp_monitoring::call(name, args, config, cwd, state_dir).await;
+                }
+                if name == "ted_worklog_inventory" {
+                    if !args.is_object() {
+                        bail!("arguments must be an object");
+                    }
+                    let request: crate::worklog::InventoryRequest = serde_json::from_value(args)
+                        .map_err(|_| {
+                            anyhow::anyhow!("Invalid worklog inventory arguments (date required)")
+                        })?;
+                    let store = crate::worklog::Store::new(state_dir);
+                    return Ok(serde_json::to_value(crate::worklog::inventory(
+                        &store,
+                        &request.date,
+                    )?)?);
                 }
                 if name == "ted_agent_inventory" {
                     if !args.is_object() {
@@ -1118,7 +1147,17 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 99);
+        let names: Vec<String> = tools()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        let unique: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "tool names are unique");
+        assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
+        assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
+        assert_eq!(names.len(), 107);
+        assert!(names.iter().any(|n| n == "ted_workspace_package_set"));
+        assert!(names.iter().any(|n| n == "ted_workspace_package_review"));
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

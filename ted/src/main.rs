@@ -118,6 +118,13 @@ enum Command {
         #[command(subcommand)]
         command: PrCommand,
     },
+    /// Read-only evidence before a live-based feature meets an epic branch: source
+    /// push, fresh epic commit, optional PR lookup and a no-write conflict check.
+    /// Prints JSON; a failed lookup is never a conflict; nothing is ever permitted.
+    EpicIntegration {
+        #[command(subcommand)]
+        command: EpicIntegrationCommand,
+    },
     /// Pods of the cluster namespace, read-only (through radar).
     Pods {
         #[command(subcommand)]
@@ -380,6 +387,15 @@ enum Command {
         #[command(subcommand)]
         command: TriageCommand,
     },
+    /// Explicitly opted-in Trace/Analyzer aggregate counts only (no raw logs or saved report edits).
+    LogInspect {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: LogInspectCommand,
+    },
     /// Scan Graylog over several days and group errors by exception (see `[analyzer]`); prints JSON.
     Analyze {
         #[arg(long)]
@@ -412,6 +428,41 @@ enum Command {
         fixture: PathBuf,
         #[arg(required = true, last = true)]
         args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum LogInspectCommand {
+    /// Opted-in environments and configured field names (no queries or endpoints).
+    TraceConfig,
+    /// Search one configured field and opted-in environment, aggregate counts only.
+    TraceSearch {
+        #[arg(long)]
+        field: String,
+        #[arg(long)]
+        env: String,
+        #[arg(long = "stream")]
+        streams: Vec<String>,
+        #[arg(long)]
+        range: Option<u32>,
+        value: String,
+    },
+    /// Query IDs and opted-in environments (no query text).
+    AnalyzerConfig,
+    /// Count groups for an exact configured query in one opted-in environment.
+    AnalyzerRun {
+        #[arg(long)]
+        query: String,
+        #[arg(long)]
+        env: String,
+        #[arg(long = "stream")]
+        streams: Vec<String>,
+        #[arg(long, conflicts_with_all = ["from", "to"])]
+        days: Option<u32>,
+        #[arg(long, requires = "to")]
+        from: Option<String>,
+        #[arg(long, requires = "from")]
+        to: Option<String>,
     },
 }
 
@@ -659,6 +710,11 @@ enum WorklogCommand {
         #[arg(long)]
         date: Option<String>,
     },
+    /// Read local receipt metadata only; no remote calls, approval, or writes.
+    Inventory {
+        #[arg(long)]
+        date: Option<String>,
+    },
     /// Preview the exact worklog payload; no writes.
     Preview {
         #[arg(long)]
@@ -759,6 +815,42 @@ enum WorkflowCommand {
 }
 
 #[derive(Subcommand)]
+enum EpicIntegrationCommand {
+    Check {
+        /// Git top-level of the checkout.
+        #[arg(long)]
+        repo: PathBuf,
+        /// Non-production environment of the epic (needs an [[epic_integration.allow]] entry).
+        #[arg(long)]
+        environment: String,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        repo_slug: String,
+        #[arg(long)]
+        pr: u64,
+        #[arg(long)]
+        feature_ref: String,
+        #[arg(long)]
+        feature_sha: String,
+        #[arg(long)]
+        epic_ref: String,
+        #[arg(long)]
+        expected_epic_sha: Option<String>,
+        /// Development sub-task key the PR belongs to (without it the task link is unknown).
+        #[arg(long)]
+        jira_subtask: Option<String>,
+        /// Story the sub-task must belong to.
+        #[arg(long)]
+        jira_story: Option<String>,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum PrCommand {
     Evaluate {
         #[arg(long)]
@@ -777,6 +869,26 @@ enum PrCommand {
         /// Only show what would be approved.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Read-only PR technical advisory for an allow-listed epic branch.
+    /// Deployment mapping is unknown; prints JSON and exits 2 (not authorized).
+    EpicCheck {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[arg(long)]
+        environment: String,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        deployment_key: String,
+        #[arg(long)]
+        epic_ref: String,
+        #[arg(long)]
+        pr: u64,
     },
     /// PRs you review, own or take part in, with approval/check state (JSON).
     List {
@@ -1190,6 +1302,26 @@ enum PackageCommand {
         pr_url: Option<String>,
         #[arg(long)]
         note: Option<String>,
+        /// Exact task branch for this existing package (used by strict `pist worktree --branch`).
+        #[arg(long)]
+        branch: Option<String>,
+        /// Exact package_binding_digest from ted work show.
+        #[arg(long)]
+        expected_binding: Option<String>,
+        #[arg(long)]
+        expected_subtask: Option<String>,
+        #[arg(long)]
+        expected_repo: Option<String>,
+        #[arg(long)]
+        confirm_binding: bool,
+    },
+    /// Re-review exact package bindings after a branch change; does not alter analysis approval.
+    Review {
+        key: String,
+        #[arg(long)]
+        expected_binding: String,
+        #[arg(long)]
+        confirm_binding: bool,
     },
 }
 
@@ -1579,6 +1711,38 @@ async fn run(command: Command) -> Result<()> {
                     .await?,
             )?;
         }
+        Command::EpicIntegration {
+            command:
+                EpicIntegrationCommand::Check {
+                    repo,
+                    environment,
+                    project,
+                    repo_slug,
+                    pr,
+                    feature_ref,
+                    feature_sha,
+                    epic_ref,
+                    expected_epic_sha,
+                    jira_subtask,
+                    jira_story,
+                    config,
+                    cwd,
+                },
+        } => {
+            let (settings, _) = load_config(&config)?;
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            let report = ted::epic_integration::check_value(
+                &bridge,
+                &settings.epic_integration,
+                serde_json::json!({"repo":repo,"environment":environment,"project":project,
+                    "repo_slug":repo_slug,"pr":pr,"feature_ref":feature_ref,
+                    "feature_sha":feature_sha,"epic_ref":epic_ref,
+                    "expected_epic_sha":expected_epic_sha,
+                    "jira_subtask":jira_subtask,"jira_story":jira_story}),
+            )
+            .await?;
+            emit(&report)?;
+        }
         Command::Pr {
             command: PrCommand::Evaluate { policy, snapshot },
         } => {
@@ -1589,6 +1753,33 @@ async fn run(command: Command) -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&policy.evaluate(&snapshot)?)?
             );
+        }
+        Command::Pr {
+            command:
+                PrCommand::EpicCheck {
+                    config,
+                    cwd,
+                    environment,
+                    project,
+                    repo,
+                    deployment_key,
+                    epic_ref,
+                    pr,
+                },
+        } => {
+            let (settings, _) = load_config(&config)?;
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            let verdict = ted::epic_pr::check_value(
+                &bridge,
+                &settings.epic_pr,
+                serde_json::json!({"environment":environment,"project":project,"repo":repo,
+                    "deployment_key":deployment_key,"epic_ref":epic_ref,"pr":pr}),
+            )
+            .await?;
+            emit(&verdict)?;
+            if verdict["allowed"] != true {
+                std::process::exit(2);
+            }
         }
         Command::Pr {
             command: PrCommand::List { config, cwd },
@@ -2312,6 +2503,13 @@ async fn run(command: Command) -> Result<()> {
                         .with_context(|| format!("No draft for {date}"))?;
                     print_draft(&draft);
                 }
+                WorklogCommand::Inventory { date } => {
+                    let date = date.unwrap_or_else(worklog::today);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&worklog::inventory(&store, &date)?)?
+                    );
+                }
                 WorklogCommand::Preview { date } => {
                     let date = date.unwrap_or_else(worklog::today);
                     let claim = store.claim(&date)?;
@@ -2606,7 +2804,13 @@ async fn run(command: Command) -> Result<()> {
             match command {
                 WorkCommand::List => println!("{}", serde_json::to_string_pretty(&store.keys()?)?),
                 WorkCommand::Show { key } => {
-                    let mut value = serde_json::to_value(store.load(&key)?)?;
+                    let work = store.load(&key)?;
+                    let mut value = serde_json::to_value(&work)?;
+                    value["package_binding_digest"] = work.package_binding_digest().into();
+                    value["package_bindings_need_review"] =
+                        work.package_bindings_need_review().into();
+                    value["planning_only_packages"] =
+                        serde_json::json!(work.planning_only_package_ids());
                     value["plan_file"] = store
                         .dir(&key)?
                         .join("plan.md")
@@ -2694,13 +2898,37 @@ async fn run(command: Command) -> Result<()> {
                             status,
                             pr_url,
                             note,
+                            branch,
+                            expected_binding,
+                            expected_subtask,
+                            expected_repo,
+                            confirm_binding,
                         },
-                } => print(&store.set_package(
+                } => print(&store.set_package_guarded(
                     &key,
                     &id,
                     status.as_deref(),
                     pr_url.as_deref(),
                     note.as_deref(),
+                    branch.as_deref(),
+                    ted::work::BindingConsent {
+                        expected_binding: expected_binding.as_deref(),
+                        expected_subtask: expected_subtask.as_deref(),
+                        expected_repo: expected_repo.as_deref(),
+                        confirm_binding,
+                    },
+                )?)?,
+                WorkCommand::Package {
+                    command:
+                        PackageCommand::Review {
+                            key,
+                            expected_binding,
+                            confirm_binding,
+                        },
+                } => print(&store.review_package_bindings(
+                    &key,
+                    &expected_binding,
+                    confirm_binding,
                 )?)?,
                 WorkCommand::Session {
                     command:
@@ -2992,6 +3220,43 @@ async fn run(command: Command) -> Result<()> {
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::LogInspect {
+            config,
+            cwd,
+            command,
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let (name, args) = match command {
+                LogInspectCommand::TraceConfig => ("ted_trace_config", serde_json::json!({})),
+                LogInspectCommand::TraceSearch {
+                    field,
+                    env,
+                    streams,
+                    range,
+                    value,
+                } => (
+                    "ted_trace_search",
+                    serde_json::json!({
+                        "field":field,"environment":env,"streams":streams,"range_seconds":range,"value":value
+                    }),
+                ),
+                LogInspectCommand::AnalyzerConfig => ("ted_analyzer_config", serde_json::json!({})),
+                LogInspectCommand::AnalyzerRun {
+                    query,
+                    env,
+                    streams,
+                    days,
+                    from,
+                    to,
+                } => (
+                    "ted_analyzer_run",
+                    serde_json::json!({
+                        "query_id":query,"environment":env,"streams":streams,"days":days,"from":from,"to":to
+                    }),
+                ),
+            };
+            emit(&ted::mcp_log_inspection::call(name, args, &settings, &cwd, &state_dir).await?)?;
         }
         Command::Analyze {
             config,

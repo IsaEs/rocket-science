@@ -615,6 +615,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/work/{key}/packages/{id}", post(set_work_package))
         .route("/work/{key}/notes", post(add_work_note))
         .route("/worklog/{date}", get(get_draft).put(save_draft))
+        .route("/worklog/{date}/inventory", get(worklog_inventory))
         .route("/worklog/{date}/logged", get(logged_worklogs))
         .route("/worklog/{date}/prepare", post(prepare_draft))
         .route("/worklog/{date}/preview", get(preview_worklog))
@@ -664,6 +665,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/agent/runs", post(agent_start))
         .route("/agent/runs/{id}/log", get(agent_log))
         .route("/agent/runs/{id}/stop", post(agent_stop))
+        .route(
+            "/log-inspect/{operation}",
+            post(log_inspect).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/trace/config", get(trace_config))
         .route("/trace/search", post(trace_search))
         .route("/analyzer/config", get(analyzer_config))
@@ -721,6 +726,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/workflow-runs/{id}/abandon", post(workflow_abandon))
         .route("/workflow/trigger", post(workflow_trigger))
         .route("/workflow/triggers", get(workflow_triggers))
+        .route("/epic-pr/check", post(epic_pr_check))
         .route("/pr-gate", get(gate_state))
         .route("/pr-gate/run", post(gate_run))
         .route("/compare/config", get(compare_config))
@@ -1217,6 +1223,28 @@ async fn set_live(
     match written {
         Ok(_) => list_live(State(app), Query(Fresh::default())).await,
         Err(err) => failure(err),
+    }
+}
+
+/// Same bounded aggregate contract as CLI/MCP, never the detailed UI jobs.
+async fn log_inspect(
+    State(app): State<Arc<App>>,
+    UrlPath(operation): UrlPath<String>,
+    Json(args): Json<Value>,
+) -> Response {
+    let name = match operation.as_str() {
+        "trace-config" => "ted_trace_config",
+        "trace-search" => "ted_trace_search",
+        "analyzer-config" => "ted_analyzer_config",
+        "analyzer-run" => "ted_analyzer_run",
+        _ => return error(StatusCode::NOT_FOUND, "Unknown log inspection operation"),
+    };
+    match crate::mcp_log_inspection::call(name, args, &app.config, &app.radar_cwd, &app.state_dir)
+        .await
+    {
+        Ok(result) => Json(result).into_response(),
+        // Shared policy already masks upstream errors before they reach this adapter.
+        Err(err) => error(StatusCode::BAD_REQUEST, &err.to_string()),
     }
 }
 
@@ -2122,9 +2150,17 @@ async fn get_work(State(app): State<Arc<App>>, UrlPath(key): UrlPath<String>) ->
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PackagePatch {
     status: Option<String>,
     note: Option<String>,
+    pr_url: Option<String>,
+    branch: Option<String>,
+    expected_binding: Option<String>,
+    expected_subtask: Option<String>,
+    expected_repo: Option<String>,
+    #[serde(default)]
+    confirm_binding: bool,
 }
 
 async fn set_work_package(
@@ -2133,12 +2169,19 @@ async fn set_work_package(
     Json(body): Json<PackagePatch>,
 ) -> Response {
     let result = blocking(&app, move |app| {
-        app.work_store.set_package(
+        app.work_store.set_package_guarded(
             &key,
             &id,
             body.status.as_deref(),
-            None,
+            body.pr_url.as_deref(),
             body.note.as_deref(),
+            body.branch.as_deref(),
+            crate::work::BindingConsent {
+                expected_binding: body.expected_binding.as_deref(),
+                expected_subtask: body.expected_subtask.as_deref(),
+                expected_repo: body.expected_repo.as_deref(),
+                confirm_binding: body.confirm_binding,
+            },
         )
     })
     .await;
@@ -2168,6 +2211,16 @@ async fn get_draft(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) 
     match app.store.load(&date) {
         Ok(Some(draft)) => worklog_view(draft),
         Ok(None) => error(StatusCode::NOT_FOUND, "No draft for this day"),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn worklog_inventory(
+    State(app): State<Arc<App>>,
+    UrlPath(date): UrlPath<String>,
+) -> Response {
+    match blocking(&app, move |app| worklog::inventory(&app.store, &date)).await {
+        Ok(view) => Json(view).into_response(),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     }
 }
@@ -2629,12 +2682,26 @@ async fn workflow_abandon(
     }
 }
 
+/// Read-only epic PR verdict; same JSON as the CLI and MCP tool.
+async fn epic_pr_check(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
+    match crate::epic_pr::check_value(&app.bridge(), &app.config.epic_pr, body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
 async fn gate_state(State(app): State<Arc<App>>) -> Response {
     let cfg = &app.config.pr_gate;
     Json(json!({
         "available": cfg.has_auto_rules(),
         "on": app.settings.lock().await.pr_gate(),
         "interval_minutes": cfg.interval_minutes,
+        "schedule": {
+            "workdays": cfg.workdays,
+            "start": cfg.poll_window_start,
+            "end": cfg.poll_window_end,
+            "allowed_now": cfg.allowed_now(),
+        },
         "rules": cfg.rules,
         "error": *app.gate_error.lock().await,
         "state": app.gate_store.load(),
@@ -2648,6 +2715,9 @@ async fn gate_run(State(app): State<Arc<App>>) -> Response {
             StatusCode::BAD_REQUEST,
             "ted.toml içinde [[pr_gate.rules]] auto_approve kuralı yok",
         );
+    }
+    if let Err(err) = app.config.pr_gate.require_allowed_now() {
+        return error(StatusCode::BAD_REQUEST, &err.to_string());
     }
     match run_gate(&app).await {
         Ok(()) => gate_state(State(app)).await,
@@ -2702,7 +2772,7 @@ async fn gate_loop(app: Arc<App>) {
     let mut interval = tokio::time::interval(every);
     loop {
         interval.tick().await;
-        if !app.settings.lock().await.pr_gate() {
+        if !app.settings.lock().await.pr_gate() || !app.config.pr_gate.allowed_now() {
             continue;
         }
         if let Err(err) = run_gate(&app).await {

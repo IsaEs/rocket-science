@@ -12,6 +12,7 @@ mod live;
 mod manual;
 mod mcp;
 mod mirror;
+mod mirror_agent;
 mod mirror_graph;
 mod mirror_md;
 mod mirror_wiki;
@@ -288,6 +289,9 @@ worklog-add yazma işlemidir. --dry-run ve --idempotency-key seçeneklerini ince
         /// settings.json çözümlemesi için mevcut mutlak çalışma dizini (varsayılan: süreç dizini).
         #[arg(long)]
         cwd: Option<std::path::PathBuf>,
+        /// Yalnız seçili profilin birebir mutlak kökü ile yerel ayna ajan okumalarını etkinleştir.
+        #[arg(long, value_name = "ABSOLUTE_ROOT")]
+        allow_local_mirror: Option<PathBuf>,
     },
     /// Örnek settings.json yapılandırma dosyasını oluşturur
     Init {
@@ -785,6 +789,26 @@ enum ConfluenceAction {
         #[arg(long, alias = "out", short = 'm')]
         mirror: Option<PathBuf>,
     },
+    /// Opt-in yerel ayna ajan araması: sayfa/versiyon/hash ve sınırlı satır alıntıları.
+    LocalSearch {
+        term: String,
+        #[arg(long, default_value_t = mirror_agent::DEFAULT_HITS)]
+        limit: usize,
+        /// Profildeki mutlak kökün aynısı; alternatif kök seçmez.
+        #[arg(long, value_name = "ABSOLUTE_ROOT")]
+        confirm_root: PathBuf,
+    },
+    /// Opt-in yerel ayna ajan okuması: kesin sayısal ID ve sınırlı satır aralığı.
+    LocalPage {
+        page_id: String,
+        #[arg(long, default_value_t = 1)]
+        start_line: usize,
+        #[arg(long, default_value_t = mirror_agent::DEFAULT_LINES)]
+        line_count: usize,
+        /// Profildeki mutlak kökün aynısı; alternatif kök seçmez.
+        #[arg(long, value_name = "ABSOLUTE_ROOT")]
+        confirm_root: PathBuf,
+    },
     /// page.md ile son çekilen sürüm arasındaki farkı gösterir (ağ gerekmez)
     Diff {
         /// Sayfa ID veya sayfa klasörü
@@ -939,6 +963,9 @@ enum BitbucketAction {
         start: u32,
         #[arg(short, long, default_value_t = 25)]
         limit: u32,
+        /// displayId'si tam bu ada eşit tek branch'i bulur (tüm sayfalar taranır)
+        #[arg(long, conflicts_with_all = ["filter", "order_by", "start"])]
+        exact: Option<String>,
     },
     /// Pull Request listesini getirir
     Prs {
@@ -982,9 +1009,21 @@ enum BitbucketAction {
     Builds {
         /// Git commit hash
         commit: String,
+        /// Tüm sayfaları okuyup tam listeyi döndürür (start 0, size, isLastPage true)
+        #[arg(long)]
+        all: bool,
     },
     /// Pull request ayrıntılarını ve değişen dosyaları getirir
     ViewPr {
+        #[arg(short, long)]
+        project: String,
+        #[arg(short, long)]
+        repo: String,
+        #[arg(long)]
+        pr: u64,
+    },
+    /// Bitbucket merge ön kontrolü (`canMerge`, `conflicted`, `vetoes`); yalnız okur, merge etmez
+    MergeStatus {
         #[arg(short, long)]
         project: String,
         #[arg(short, long)]
@@ -1440,10 +1479,17 @@ fn print_mirror_status(data: &Value, json: bool) -> Result<()> {
     for page in data["pages"].as_array().into_iter().flatten() {
         let dirty = page["dirty"] == true;
         let ahead = page["remote_ahead"] == true;
-        if dirty || ahead {
+        let unknown = page.get("dirty").is_some_and(Value::is_null);
+        if dirty || ahead || unknown {
             println!(
                 "{}{} {} (id {}, v{})",
-                if dirty { "M" } else { " " },
+                if unknown {
+                    "?"
+                } else if dirty {
+                    "M"
+                } else {
+                    " "
+                },
                 if ahead { "U" } else { " " },
                 page["path"].as_str().unwrap_or("-"),
                 page["id"].as_str().unwrap_or("-"),
@@ -1451,10 +1497,64 @@ fn print_mirror_status(data: &Value, json: bool) -> Result<()> {
             );
         }
     }
-    println!(
-        "{} sayfa, {} yerelde değişmiş (M), {} Confluence'ta daha yeni (U), {} _stale altında",
-        data["total"], data["dirty"], data["remote_ahead"], data["stale"]
-    );
+    if data["remote_checked"] == false {
+        println!(
+            "{} sayfa, {} yerelde değişmiş (M), {} _stale altında; uzak sürüm denetlenmedi",
+            data["total"], data["dirty"], data["stale"]
+        );
+    } else {
+        println!(
+            "{} sayfa, {} yerelde değişmiş (M), {} Confluence'ta daha yeni (U), {} _stale altında",
+            data["total"], data["dirty"], data["remote_ahead"], data["stale"]
+        );
+    }
+    if data["complete"] == false {
+        println!(
+            "{} sayfanın değişiklik durumu bilinmiyor (?)",
+            data["dirty_unknown"]
+        );
+        print_local_mirror_partial(data);
+    }
+    Ok(())
+}
+
+fn print_local_mirror_partial(data: &Value) {
+    if data["complete"] == false {
+        println!("KISMİ SONUÇ: Sayılar/sonuçlar tam olmayabilir; eksiksiz veya temiz olduğu varsayılmamalı.");
+        if data["limit_reached"] == true {
+            println!("Arama sonuç sınırına ulaşıldı; başka eşleşmeler olabilir.");
+        }
+        if data["output_limited"] == true {
+            println!("Arama çıktı bayt sınırına ulaşıldı; başka eşleşmeler olabilir.");
+        }
+        if data["too_large"] == true {
+            println!("Fark hesaplama sınırını aştı.");
+        }
+        if data["truncated"] == true {
+            println!("Fark çıktısı sınır nedeniyle kısaltıldı.");
+        }
+        for issue in data["issues"].as_array().into_iter().flatten() {
+            println!(
+                "{}: {}",
+                issue["path"].as_str().unwrap_or("-"),
+                issue["error"].as_str().unwrap_or("?")
+            );
+        }
+        if data["issue_count"].as_u64().unwrap_or(0)
+            > data["issues"].as_array().map_or(0, |a| a.len()) as u64
+        {
+            println!("Bazı sorunlar çıktı sınırı nedeniyle listelenmedi.");
+        }
+    }
+}
+
+fn local_mirror_result(data: &Value) -> Result<()> {
+    if data["issue_count"].as_u64().unwrap_or(0) > 0 || data["too_large"] == true {
+        // Like other partial Radar reads: preserve the JSON/text evidence, but
+        // do not let an automation mistake incomplete inspection for success.
+        std::io::Write::flush(&mut std::io::stdout())?;
+        return Err(ExitStatus(PARTIAL_EXIT_CODE).into());
+    }
     Ok(())
 }
 
@@ -1563,7 +1663,11 @@ async fn run() -> Result<std::process::ExitCode> {
     let raw_args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let cli =
         Cli::parse_from(std::iter::once(std::ffi::OsString::from("radar")).chain(raw_args.clone()));
-    if let Commands::Mcp { cwd } = &cli.command {
+    if let Commands::Mcp {
+        cwd,
+        allow_local_mirror,
+    } = &cli.command
+    {
         if let Some(dir) = cwd {
             if !dir.is_absolute() || !dir.is_dir() {
                 anyhow::bail!("MCP çalışma dizini mevcut mutlak bir dizin olmalıdır");
@@ -1577,6 +1681,7 @@ async fn run() -> Result<std::process::ExitCode> {
             cli.graylog_environment.clone(),
             cli.cluster.clone(),
             cli.fresh,
+            allow_local_mirror.as_deref(),
         )
         .await?;
         return Ok(std::process::ExitCode::SUCCESS);
@@ -1718,6 +1823,8 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
                 | ConfluenceAction::Status { .. }
                 | ConfluenceAction::Find { .. }
                 | ConfluenceAction::Show { .. }
+                | ConfluenceAction::LocalSearch { .. }
+                | ConfluenceAction::LocalPage { .. }
                 | ConfluenceAction::Diff { .. }
                 | ConfluenceAction::Push { .. }
                 | ConfluenceAction::Migrate { .. }
@@ -2008,6 +2115,119 @@ async fn execute_cli(
                 }
             }
             return Ok(());
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::LocalSearch {
+                    term,
+                    limit,
+                    confirm_root,
+                },
+        } => {
+            if settings_path.is_some() {
+                anyhow::bail!("Ayna ajan okuması doğrudan CLI süreci gerektirir");
+            }
+            let settings = mirror_agent::load_settings(Some(&cwd))?;
+            let scope = mirror_agent::Scope::from_settings(
+                &settings,
+                cli.profile.as_deref(),
+                &confirm_root,
+            )?;
+            let data = scope.search(&term, limit)?;
+            print_json(&data)?;
+            return local_mirror_result(&data);
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::LocalPage {
+                    page_id,
+                    start_line,
+                    line_count,
+                    confirm_root,
+                },
+        } => {
+            if settings_path.is_some() {
+                anyhow::bail!("Ayna ajan okuması doğrudan CLI süreci gerektirir");
+            }
+            let settings = mirror_agent::load_settings(Some(&cwd))?;
+            let scope = mirror_agent::Scope::from_settings(
+                &settings,
+                cli.profile.as_deref(),
+                &confirm_root,
+            )?;
+            let data = scope.page(&page_id, start_line, line_count)?;
+            print_json(&data)?;
+            return local_mirror_result(&data);
+        }
+        Commands::Confluence {
+            action: ConfluenceAction::Show { target, mirror },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            let data = mirror::show(&dir, &cwd, &target)?;
+            print_json(&data)?;
+            return local_mirror_result(&data);
+        }
+        Commands::Confluence {
+            action: ConfluenceAction::Diff { target, mirror },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            let data = mirror::diff(&dir, &cwd, &target)?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                for l in data["lines"].as_array().into_iter().flatten() {
+                    let op = l["op"].as_str().unwrap_or("=");
+                    println!(
+                        "{} {}",
+                        if op == "=" { " " } else { op },
+                        l["text"].as_str().unwrap_or("")
+                    );
+                }
+                println!("+{} -{}", data["added"], data["removed"]);
+                print_local_mirror_partial(&data);
+            }
+            return local_mirror_result(&data);
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::Find {
+                    term,
+                    mirror,
+                    limit,
+                },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            let data = mirror::find(&dir, &term, limit)?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                for hit in data["hits"].as_array().into_iter().flatten() {
+                    println!(
+                        "{}:{}: {}",
+                        hit["file"].as_str().unwrap_or("-"),
+                        hit["line"],
+                        hit["text"].as_str().unwrap_or("")
+                    );
+                    if hit["text_truncated"] == true {
+                        println!("  [Satır kısaltıldı]");
+                    }
+                }
+                println!("{} eşleşme", data["count"]);
+                print_local_mirror_partial(&data);
+            }
+            return local_mirror_result(&data);
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::Status {
+                    mirror,
+                    remote: false,
+                },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            let data = mirror::status(None, &dir).await?;
+            print_mirror_status(&data, cli.json)?;
+            return local_mirror_result(&data);
         }
         Commands::Daemon { .. } => anyhow::bail!("Daemon yönetimi doğrudan çalıştırılmalıdır"),
         Commands::Update { .. } => anyhow::bail!("Güncelleme doğrudan çalıştırılmalıdır"),
@@ -2424,66 +2644,6 @@ async fn execute_cli(
                 return Err(ExitStatus(1).into());
             }
         }
-        Commands::Confluence {
-            action: ConfluenceAction::Show { target, mirror },
-        } => {
-            let dir = mirror::resolve_dir(&cwd, mirror)?;
-            print_json(&mirror::show(&dir, &cwd, &target)?)?;
-        }
-        Commands::Confluence {
-            action: ConfluenceAction::Diff { target, mirror },
-        } => {
-            let dir = mirror::resolve_dir(&cwd, mirror)?;
-            let data = mirror::diff(&dir, &cwd, &target)?;
-            if cli.json {
-                print_json(&data)?;
-            } else {
-                for l in data["lines"].as_array().into_iter().flatten() {
-                    let op = l["op"].as_str().unwrap_or("=");
-                    println!(
-                        "{} {}",
-                        if op == "=" { " " } else { op },
-                        l["text"].as_str().unwrap_or("")
-                    );
-                }
-                println!("+{} -{}", data["added"], data["removed"]);
-            }
-        }
-        Commands::Confluence {
-            action:
-                ConfluenceAction::Find {
-                    term,
-                    mirror,
-                    limit,
-                },
-        } => {
-            let dir = mirror::resolve_dir(&cwd, mirror)?;
-            let data = mirror::find(&dir, &term, limit)?;
-            if cli.json {
-                print_json(&data)?;
-            } else {
-                for hit in data["hits"].as_array().into_iter().flatten() {
-                    println!(
-                        "{}:{}: {}",
-                        hit["file"].as_str().unwrap_or("-"),
-                        hit["line"],
-                        hit["text"].as_str().unwrap_or("")
-                    );
-                }
-                println!("{} eşleşme", data["count"]);
-            }
-        }
-        Commands::Confluence {
-            action:
-                ConfluenceAction::Status {
-                    mirror,
-                    remote: false,
-                },
-        } => {
-            let dir = mirror::resolve_dir(&cwd, mirror)?;
-            let data = mirror::status(None, &dir).await?;
-            print_mirror_status(&data, cli.json)?;
-        }
         Commands::Confluence { action } => {
             let cfg = profile
                 .confluence
@@ -2494,6 +2654,8 @@ async fn execute_cli(
             match action {
                 ConfluenceAction::Find { .. }
                 | ConfluenceAction::Show { .. }
+                | ConfluenceAction::LocalSearch { .. }
+                | ConfluenceAction::LocalPage { .. }
                 | ConfluenceAction::Diff { .. }
                 | ConfluenceAction::Migrate { .. }
                 | ConfluenceAction::Graph { .. }
@@ -2746,9 +2908,12 @@ async fn execute_cli(
                     order_by,
                     start,
                     limit,
+                    exact,
                 } => {
-                    print_json(
-                        &bb.list_repository_items_ordered(
+                    let data = if let Some(name) = exact {
+                        bb.exact_branch(&project, &repo, &name).await?
+                    } else {
+                        bb.list_repository_items_ordered(
                             &project,
                             &repo,
                             "branches",
@@ -2757,8 +2922,9 @@ async fn execute_cli(
                             start,
                             limit,
                         )
-                        .await?,
-                    )?;
+                        .await?
+                    };
+                    print_json(&data)?;
                 }
                 BitbucketAction::DashboardPrs { role, state, limit } => {
                     let data = bb.dashboard_prs(role.as_deref(), &state, limit).await?;
@@ -2830,8 +2996,12 @@ async fn execute_cli(
                         _ => anyhow::bail!("Diff format 'text', 'compact' veya 'json' olmalı"),
                     }
                 }
-                BitbucketAction::Builds { commit } => {
-                    let data = bb.build_status(&commit).await?;
+                BitbucketAction::Builds { commit, all } => {
+                    let data = if all {
+                        bb.build_status_all(&commit).await?
+                    } else {
+                        bb.build_status(&commit).await?
+                    };
                     if cli.json {
                         print_json(&data)?;
                     } else if let Some(values) = data["values"].as_array() {
@@ -2847,6 +3017,10 @@ async fn execute_cli(
                 }
                 BitbucketAction::ViewPr { project, repo, pr } => {
                     let data = bb.view_pr(&project, &repo, pr).await?;
+                    print_json(&data)?;
+                }
+                BitbucketAction::MergeStatus { project, repo, pr } => {
+                    let data = bb.merge_status(&project, &repo, pr).await?;
                     print_json(&data)?;
                 }
                 BitbucketAction::PrComments {

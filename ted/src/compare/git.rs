@@ -78,7 +78,7 @@ pub fn fast(path: &Path) -> GitInfo {
 }
 
 async fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let run = crate::background_process::async_command("git")
+    let run = crate::background_process::async_tool_command("git")
         .arg("-C")
         .arg(root)
         .args(args)
@@ -175,7 +175,7 @@ pub fn resolve_ref(root: &Path, gitdir: &Path, name: &str) -> Option<String> {
             return found;
         }
     }
-    let out = crate::background_process::command("git")
+    let out = crate::background_process::tool_command("git")
         .arg("-C")
         .arg(root)
         .args([
@@ -194,7 +194,7 @@ pub fn resolve_ref(root: &Path, gitdir: &Path, name: &str) -> Option<String> {
 
 /// Content of `rel` at commit `sha`; `None` when the file is not there.
 pub fn show(root: &Path, sha: &str, rel: &str) -> Option<String> {
-    let out = crate::background_process::command("git")
+    let out = crate::background_process::tool_command("git")
         .arg("-C")
         .arg(root)
         .arg("show")

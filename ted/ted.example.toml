@@ -105,6 +105,7 @@ types = [
 [[trace.environments]]
 name = "test"
 graylog_environment = "test"     # radar --graylog-environment; empty = radar default
+mcp_summary = false             # explicit named-environment aggregate-only MCP opt-in; never raw logs
 streams = [{ id = "000000000000000000000001", label = "Uygulama" }]
 
 # Optional: Graylog analyzer (Analiz screen, `ted analyze`). Scans several days through radar and
@@ -213,6 +214,9 @@ review_instructions = ""               # copied into the review task file for th
 [pr_gate]
 enabled = false            # default of the UI switch
 interval_minutes = 5
+workdays = [1, 2, 3, 4, 5] # Monday–Friday (ISO weekdays)
+poll_window_start = "08:00"  # local time, inclusive
+poll_window_end = "24:00"    # local time, exclusive (midnight)
 notify = true
 
 # [[pr_gate.rules]]
@@ -232,6 +236,26 @@ notify = true
 # id = "release"
 # target_pattern = '^release/'
 # decision = "review"      # never auto-approve these
+
+# Optional read-only technical advisory (`ted pr epic-check`, MCP ted_epic_pr_check,
+# POST /api/epic-pr/check). Deployment task mapping is unknown; allowed=false
+# even when technical_checks_passed=true. Off by default; never approves, pushes or merges.
+# production-like environments (prod, production, prd, live) are always refused.
+# See docs/EPIC-PR.md.
+[epic_pr]
+enabled = false
+# min_approvals = 1                 # approvals of the exact source commit
+# required_builds = ["ci"]          # build keys that must be successful; empty: all reported builds
+# assume_no_drafts = false          # true only for servers that never send `draft`
+
+# [[epic_pr.allow]]
+# environment = "test"
+# project = "PROJ"
+# repo = "app"
+# deployment_key = "app-a"          # opaque allow-list label, NOT verified Jira deployment task
+# epic_ref = "epic/example"         # target branch, exact
+# purpose = "test"                  # required; this gate is only for test deployments
+# source_repos = []                 # forks that may be answered, "PROJ/fork"; default: same repo only
 
 # Optional: self-update. Release builds check the release they came from at start and
 # every interval_hours, install new ted/radar/pist binaries next to ted.exe and restart
@@ -320,6 +344,16 @@ keep_builds = 10          # locally observed builds, not remote history
 #   ted review prepare ... --run     ted work prepare KEY --run [--terminal]
 [agent]
 session_root = ""            # Optional absolute parent of repos and .worktrees; new CLI sessions only
+# Expected clone identity per service for strict `pist worktree --from ... --origin-url ...`.
+# The development prompt names these URLs (credentials in them are dropped and never shown).
+# `origin_url` is treated as confirmed. Without it, `path` (a local clone) is read with
+# `git remote get-url origin` and the prompt says it came from the repository, not from config.
+# The `path` fallback does NOT protect against a wrong clone (it just reports what that clone
+# says); only a configured `origin_url` does.
+# [agent.repos.order]
+# origin_url = "https://git.example.com/scm/PROJ/order-service.git"
+# [agent.repos.billing]
+# path = "/work/repos/billing"
 # command = ["copilot", "-p", "TASK.md dosyasındaki görevi uygula"]
 # Claude Code (uses your own gateway setup; sessions show in VS Code / `claude --resume`):
 # command = ["claude", "--session-id", "{session}", "-p", "TASK.md dosyasındaki görevi uygula"]

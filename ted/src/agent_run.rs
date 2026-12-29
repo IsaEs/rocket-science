@@ -64,6 +64,84 @@ pub struct AgentConfig {
     pub terminal: Vec<String>,
     /// OpenAI-compatible gateway for agents that use it (`{model}` is replaced in `command`).
     pub ai: AiConfig,
+    /// Optional per-repository facts for strict worktree creation, keyed by service name
+    /// (`[agent.repos.order]`).
+    pub repos: std::collections::BTreeMap<String, AgentRepo>,
+}
+
+/// Expected clone identity of one service repository.
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct AgentRepo {
+    /// Exact expected `remote.origin.url` (credentials in it are ignored and never shown).
+    pub origin_url: Option<String>,
+    /// Local clone; when `origin_url` is not set, its `remote.origin.url` is read instead.
+    pub path: Option<PathBuf>,
+}
+
+/// Same URL without `user:password@`.
+pub(crate) fn strip_userinfo(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = match rest.split_once('/') {
+                Some((a, p)) => (a, Some(p)),
+                None => (rest, None),
+            };
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            match path {
+                Some(path) => format!("{scheme}://{host}/{path}"),
+                None => format!("{scheme}://{host}"),
+            }
+        }
+        None => url.to_string(),
+    }
+}
+
+/// Prompt lines naming the expected origin URL per configured service. A configured
+/// `origin_url` is stated as confirmed; one read from the local clone is marked as taken
+/// from the repository only. Credentials never reach the prompt.
+pub(crate) fn origin_hints(repos: &std::collections::BTreeMap<String, AgentRepo>) -> String {
+    let mut out = String::new();
+    for (service, repo) in repos {
+        let line = if let Some(url) = repo.origin_url.as_deref().filter(|u| !u.trim().is_empty()) {
+            Some((
+                strip_userinfo(url.trim()),
+                "ayarda doğrulanmış (agent.repos.origin_url)",
+            ))
+        } else if let Some(path) = repo.path.as_deref() {
+            let mut git = crate::background_process::tool_command("git");
+            git.arg("-C")
+                .arg(path)
+                .args(["remote", "get-url", "origin"]);
+            // Outer GIT_DIR / GIT_WORK_TREE / GIT_CONFIG_* must not redirect the read.
+            for (key, _) in std::env::vars_os() {
+                if key
+                    .to_string_lossy()
+                    .to_ascii_uppercase()
+                    .starts_with("GIT_")
+                {
+                    git.env_remove(key);
+                }
+            }
+            git.output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|u| !u.is_empty())
+                .map(|u| {
+                    (
+                        strip_userinfo(&u),
+                        "yerel klondan okundu, ayarla doğrulanmadı",
+                    )
+                })
+        } else {
+            None
+        };
+        if let Some((url, source)) = line {
+            out.push_str(&format!("- {service}: {url} ({source})\n"));
+        }
+    }
+    out
 }
 
 /// One model of the OpenAI-compatible gateway. The gateway has no model discovery, so
@@ -155,7 +233,7 @@ impl AiConfig {
             "messages": [{"role": "user", "content": "ping"}]
         })
         .to_string();
-        let mut child = tokio::process::Command::new("curl")
+        let mut child = crate::background_process::async_command("curl")
             .args([
                 "-sS",
                 "-m",
@@ -942,5 +1020,72 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert_eq!(launcher.get(&run.id).unwrap().status, RunStatus::Stopped);
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn urls_lose_credentials_and_hints_state_their_source() {
+        assert_eq!(
+            strip_userinfo("https://user:secret@git.example.com/scm/p/r.git"),
+            "https://git.example.com/scm/p/r.git"
+        );
+        assert_eq!(strip_userinfo("git@host:p/r.git"), "git@host:p/r.git");
+        let dir = std::env::temp_dir().join(format!("ted-origin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["init", "-q"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args([
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://u:p@git.example.com/p/b.git",
+                ])
+                .status()
+                .unwrap();
+        }
+        let mut repos = std::collections::BTreeMap::new();
+        repos.insert(
+            "a".to_string(),
+            AgentRepo {
+                origin_url: Some("https://tok:en@git.example.com/p/a.git".into()),
+                path: None,
+            },
+        );
+        repos.insert("none".to_string(), AgentRepo::default());
+        if ok {
+            repos.insert(
+                "b".to_string(),
+                AgentRepo {
+                    origin_url: None,
+                    path: Some(dir.clone()),
+                },
+            );
+        }
+        let hints = origin_hints(&repos);
+        assert!(hints.contains("- a: https://git.example.com/p/a.git (ayarda doğrulanmış"));
+        assert!(!hints.contains("none"));
+        if ok {
+            assert!(hints.contains(
+                "- b: https://git.example.com/p/b.git (yerel klondan okundu, ayarla doğrulanmadı)"
+            ));
+        }
+        for secret in ["tok", "en@", "u:p", "secret"] {
+            assert!(!hints.contains(secret), "{secret}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

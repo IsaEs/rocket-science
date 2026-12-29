@@ -173,15 +173,15 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
     if !valid_claude_id(&s.external_id) {
         bail!("Bu kayıt tam yerel sağlayıcı UUID'si içermiyor; özgün kayıt korunuyor.");
     }
+    if !s.package.is_empty() && !w.package_target_ready(&s.package) {
+        bail!("Planlama, eksik veya incelenmemiş paket için development oturumu açılamaz");
+    }
     if s.analysis_session
         .as_ref()
         .is_some_and(|m| m.stage == crate::analysis_work::AnalysisStage::Development)
-        && !w
-            .analysis
-            .as_ref()
-            .is_some_and(crate::analysis_work::AnalysisState::ready)
+        && !w.development_ready()
     {
-        bail!("Development için güncel analiz revizyonunu inceleyip onaylayın");
+        bail!("Development için güncel analiz ve paket bağlarını inceleyip onaylayın");
     }
     let cwd = s.cwd.clone().or_else(|| {
         if provider != CliProvider::Claude {
@@ -478,6 +478,10 @@ pub enum Request {
     },
     AnalysisApprove {
         key: String,
+        #[serde(default)]
+        mode: Option<crate::analysis_work::DevelopmentMode>,
+        #[serde(default)]
+        expected_same_session: Option<String>,
         expected_revision: u64,
         confirmed: bool,
         #[serde(default)]
@@ -533,6 +537,19 @@ pub enum Request {
         status: Option<String>,
         note: Option<String>,
         pr_url: Option<String>,
+        /// Exact task branch for an existing package (e.g. the child task's feature branch).
+        #[serde(default)]
+        branch: Option<String>,
+        expected_binding: Option<String>,
+        expected_subtask: Option<String>,
+        expected_repo: Option<String>,
+        #[serde(default)]
+        confirm_binding: bool,
+    },
+    PackageReview {
+        key: String,
+        expected_binding: String,
+        confirm_binding: bool,
     },
 }
 fn default_memory_limit() -> usize {
@@ -554,7 +571,9 @@ pub async fn execute(
     state_dir: &Path,
 ) -> Result<Value> {
     use Request::*;
-    let store = Store::new(state_dir).with_session_root(&config.agent.session_root);
+    let store = Store::new(state_dir)
+        .with_session_root(&config.agent.session_root)
+        .with_origin_hints(crate::agent_run::origin_hints(&config.agent.repos));
     match req {
         Overview => overview(config, state_dir),
         LiveVersions => {
@@ -703,14 +722,18 @@ pub async fn execute(
             accept_questions,
             question_reason,
             provider,
+            mode,
+            expected_same_session,
         } => {
-            let (work, id) = store.analysis_approve_provider(
+            let (work, id) = store.analysis_approve_mode(
                 &key,
                 expected_revision,
                 confirmed,
                 accept_questions,
                 &question_reason,
                 provider,
+                mode,
+                expected_same_session.as_deref(),
             )?;
             Ok(json!({"id":id,"work":work}))
         }
@@ -765,12 +788,33 @@ pub async fn execute(
             status,
             note,
             pr_url,
-        } => Ok(json!(store.set_package(
+            branch,
+            expected_binding,
+            expected_subtask,
+            expected_repo,
+            confirm_binding,
+        } => Ok(json!(store.set_package_guarded(
             &key,
             &id,
             status.as_deref(),
             pr_url.as_deref(),
-            note.as_deref()
+            note.as_deref(),
+            branch.as_deref(),
+            crate::work::BindingConsent {
+                expected_binding: expected_binding.as_deref(),
+                expected_subtask: expected_subtask.as_deref(),
+                expected_repo: expected_repo.as_deref(),
+                confirm_binding
+            }
+        )?)),
+        PackageReview {
+            key,
+            expected_binding,
+            confirm_binding,
+        } => Ok(json!(store.review_package_bindings(
+            &key,
+            &expected_binding,
+            confirm_binding
         )?)),
     }
 }

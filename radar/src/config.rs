@@ -161,6 +161,8 @@ impl DatabaseConfig {
 pub struct ProfileConfig {
     pub jira: Option<ServiceEndpoint>,
     pub confluence: Option<ServiceEndpoint>,
+    /// Explicit opt-in for bounded local mirror agent reads (separate from remote Confluence).
+    pub confluence_local: Option<ConfluenceLocalConfig>,
     pub bitbucket: Option<ServiceEndpoint>,
     #[serde(default)]
     pub bitbucket_default_reviewers: Vec<String>,
@@ -184,6 +186,14 @@ pub struct ProfileConfig {
     #[serde(default)]
     pub databases: HashMap<String, DatabaseConfig>,
     pub default_database: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ConfluenceLocalConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    pub root: Option<PathBuf>,
 }
 
 /// Graylog'da parçalı (chunk) yazılan mesajların birleştirilmesi. Hepsi isteğe bağlıdır.
@@ -504,6 +514,7 @@ mod tests {
                 allow_process_environment: None,
             }),
             confluence: None,
+            confluence_local: None,
             bitbucket: None,
             bitbucket_default_reviewers: Vec::new(),
             sonarqube: Some(ServiceEndpoint {

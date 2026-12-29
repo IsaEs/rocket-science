@@ -356,7 +356,7 @@ pub async fn approve_pr(
         );
     }
     let mut result =
-        crate::pr_approval::apply_locked(bridge, &_claim, &preview.identity, true).await?;
+        crate::pr_approval::apply_locked(bridge, &_claim, &preview.identity, true, None).await?;
     if result["dispatched"] == true {
         // Dispatch confirmed, not proof of target-conditional atomicity.
         // Missing remote source evidence is never labelled current manual approval.

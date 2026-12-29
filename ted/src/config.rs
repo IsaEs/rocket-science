@@ -27,6 +27,8 @@ pub struct TedConfig {
     #[serde(default)]
     pub pr_gate: crate::pr_gate::PrGateConfig,
     #[serde(default)]
+    pub epic_pr: crate::epic_pr::EpicPrConfig,
+    #[serde(default)]
     pub update: UpdateConfig,
     #[serde(default)]
     pub deploy: crate::deploy::DeployConfig,
@@ -40,6 +42,8 @@ pub struct TedConfig {
     pub release_notes: crate::release_notes::ReleaseNotesConfig,
     #[serde(default)]
     pub agent: crate::agent_run::AgentConfig,
+    #[serde(default)]
+    pub epic_integration: crate::epic_integration::EpicIntegrationConfig,
 }
 
 /// Self-update of ted and the radar/pist next to it from published releases.
@@ -246,6 +250,10 @@ pub struct TraceEnvironment {
     /// radar Graylog environment; empty uses radar's default.
     #[serde(default)]
     pub graylog_environment: String,
+    /// Explicit local administrator opt-in to MCP aggregate log evidence only.
+    /// Requires a named Radar environment and an explicit stream allowlist.
+    #[serde(default)]
+    pub mcp_summary: bool,
     #[serde(default)]
     pub streams: Vec<TraceStream>,
 }
@@ -472,6 +480,9 @@ impl TedConfig {
         self.compare.validate()?;
         self.prs.validate()?;
         self.pr_gate.validate()?;
+        self.epic_pr.validate()?;
+        self.epic_pr.validate_against(&self.deploy)?;
+        self.epic_integration.validate()?;
         self.deploy.validate()?;
         self.releases.validate()?;
         self.triage.validate()?;
