@@ -294,8 +294,8 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "development_preflight",
-        "Read-only exact Jira development child plan for explicitly configured affected services; requires approved analysis revision and exact draft/package digests from work_get. Read Jira child inventory and create-screen metadata, validate required fields and exact option IDs. Never write/create, bind packages, launch or authorize apply.",
-        json!({"key":strg(),"services":{"type":"array","items":strg(),"minItems":1,"maxItems":12,"uniqueItems":true},"expected_revision":{"type":"integer","minimum":0},"expected_draft_digest":strg(),"expected_binding":strg()}),
+        "Read-only exact Jira development child plan for explicitly configured affected services; requires approved analysis revision and exact draft/package digests from work_get. Read Jira child inventory and create-screen metadata, validate required fields and exact option IDs. Optional require_complete_scope rejects omitted local services and unresolved planning-only rows before remote reads. Never write/create, bind packages, launch or authorize apply.",
+        json!({"key":strg(),"services":{"type":"array","items":strg(),"minItems":1,"maxItems":crate::development_preflight::MAX_SERVICES,"uniqueItems":true},"require_complete_scope":flag(),"expected_revision":{"type":"integer","minimum":0},"expected_draft_digest":strg(),"expected_binding":strg()}),
         &[
             "key",
             "services",
