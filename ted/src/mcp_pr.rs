@@ -3,7 +3,7 @@
 //! and need `confirmed=true` (the agent must have the user's explicit go-ahead). Merging
 //! and review-state changes other than the user's own approval do not exist here.
 use crate::{config::TedConfig, pods, pr_ops, prs::DraftStore, radar_bridge::RadarBridge};
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -52,7 +52,7 @@ pub fn tools() -> Vec<Value> {
             "inputSchema":pr_schema(json!({"expected":{"type":"string","minLength":64,"maxLength":64},"confirmed":{"type":"boolean"}}),&["expected","confirmed"]),"annotations":write}),
         json!({"name":"ted_epic_pr_check","description":"Read-only technical advisory for a PR into an allow-listed epic branch ([epic_pr], off by default). Re-reads PR, builds, reviews and merge status twice. Deployment mapping is unknown: allowed is always false even when technical_checks_passed is true. Never approves, pushes, merges or deploys.",
             "inputSchema":{"type":"object","properties":{"environment":{"type":"string"},"project":{"type":"string"},"repo":{"type":"string"},"deployment_key":{"type":"string"},"epic_ref":{"type":"string"},"pr":{"type":"integer","minimum":1}},"required":["environment","project","repo","deployment_key","epic_ref","pr"],"additionalProperties":false},"annotations":ro}),
-        json!({"name":"ted_epic_integration_check","description":"Read-only evidence before a live-based feature meets an epic: exact source push, fresh epic commit, exact PR, conflict check in a scratch repository (no checkout config, driver or hook runs; nothing fetched) re-read freshness check and the exact Jira link (sub-task of the story, PR in its development panel; a key in the title or branch is only a hint) and an integration proposal that stays blocked. Needs an exact [[epic_integration.allow]] entry; repo must be a Git top-level inside the configured worktree roots and its origin exactly the configured origin_url. merge_permitted and integration_eligible are always false.",
+        json!({"name":"ted_epic_integration_check","description":"Read-only evidence before a live-based feature meets an epic: exact source push, fresh epic commit, exact PR, conflict check in a scratch repository (no checkout config, driver or hook runs; nothing fetched) re-read freshness check and the exact Jira link (sub-task of the story, PR in its development panel; a key in the title or branch is only a hint) and a typed workflow advisory; later deploy/test/release are not observed. The executable integration proposal stays blocked. Needs an exact [[epic_integration.allow]] entry; repo must be a Git top-level inside the configured worktree roots and its origin exactly the configured origin_url. merge_permitted and integration_eligible are always false.",
             "inputSchema":{"type":"object","properties":{"repo":{"type":"string"},"environment":{"type":"string"},"project":{"type":"string"},"repo_slug":{"type":"string"},"pr":{"type":"integer","minimum":1},"feature_ref":{"type":"string"},"feature_sha":{"type":"string"},"epic_ref":{"type":"string"},"expected_epic_sha":{"type":"string"},"jira_subtask":{"type":"string"},"jira_story":{"type":"string"}},"required":["repo","environment","project","repo_slug","pr","feature_ref","feature_sha","epic_ref"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}}),
         json!({"name":"ted_pods_list","description":"Pods of a namespace with phase and restart counts. Read-only.",
             "inputSchema":pod_schema(json!({}),&[]),"annotations":ro}),
@@ -127,20 +127,13 @@ pub async fn call(
         return crate::epic_pr::check_value(&bridge, &config.epic_pr, args).await;
     }
     if name == "ted_epic_integration_check" {
-        // Only repositories under the configured worktree roots; the CLI is not so limited.
-        let repo = args["repo"].as_str().context("repo is required")?;
-        let repo = std::fs::canonicalize(repo).context("repo cannot be resolved")?;
-        let roots = crate::project_workspace::configured_roots(&config.agent.session_root);
-        if !roots
-            .iter()
-            .filter_map(|r| std::fs::canonicalize(r).ok())
-            .any(|r| repo.starts_with(r))
-        {
-            bail!("repo is not inside the configured worktree roots");
-        }
-        let mut args = args;
-        args["repo"] = json!(repo);
-        return crate::epic_integration::check_value(&bridge, &config.epic_integration, args).await;
+        return crate::epic_integration::check_value_scoped(
+            &bridge,
+            &config.epic_integration,
+            &config.agent.session_root,
+            args,
+        )
+        .await;
     }
     if name == "ted_pr_list" {
         if args.as_object().is_none_or(|a| !a.is_empty()) {
