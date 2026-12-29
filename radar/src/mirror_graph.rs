@@ -1,8 +1,9 @@
 //! Ayna üstünde deterministik graf (yapay zekasız): sayfa, bölüm, Jira anahtarı, dış bağlantı.
 //! Çıktı `_graph/nodes.jsonl` ve `_graph/edges.jsonl`; ajanlar doğrudan okuyabilir.
 
-use crate::mirror::{ensure_mirror, scan_pages, PageMeta};
+use crate::mirror::{ensure_mirror, scan_pages, AgentRoot, PageMeta};
 use anyhow::{bail, Result};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
@@ -190,36 +191,220 @@ pub fn build(dir: &Path, jira_projects: &[String]) -> Result<Value> {
     Ok(json!({"nodes": nodes.len(), "edges": edges.len(), "broken_links": broken.len()}))
 }
 
+const MAX_NODES: usize = 20_000;
+const MAX_EDGES: usize = 100_000;
+const MAX_LINE: usize = 16 * 1024;
+const MAX_NODE_ID: usize = 1024;
+const MAX_LEGACY_OUTPUT: usize = 4 * 1024 * 1024;
+pub const MAX_AGENT_DEPTH: u32 = 3;
+pub const MAX_AGENT_NODES: usize = 100;
+pub const MAX_AGENT_EDGES: usize = 400;
+
+type Edge = (String, String, String);
+
 struct Graph {
     nodes: BTreeMap<String, Value>,
-    edges: Vec<(String, String, String)>,
+    edges: Vec<Edge>,
+    // One edge-index entry per endpoint (self-edge only once); construct
+    // once, then BFS touches only the adjacency of visited vertices.
+    adjacency: HashMap<String, Vec<usize>>,
 }
 
-fn load(dir: &Path) -> Result<Graph> {
-    ensure_mirror(dir)?;
-    let gdir = dir.join("_graph");
-    if !gdir.join("edges.jsonl").exists() {
-        bail!("Graf yok. Önce `radar confluence graph build` çalıştırın.");
-    }
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_NODE_ID && !id.chars().any(char::is_control)
+}
+
+// Parse required identity fields directly from JSON. Reading a Value first
+// would silently keep the last duplicate field and manufacture an apparently
+// complete topology from contradictory cached input. Optional legacy labels
+// are still untrusted display payload and are never returned by the agent view.
+#[derive(Deserialize)]
+struct CachedNode {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, Value>,
+}
+#[derive(Deserialize)]
+struct CachedEdge {
+    from: String,
+    to: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+fn parse_graph(nodes_text: &str, edges_text: &str) -> Result<Graph> {
     let mut nodes = BTreeMap::new();
-    for line in fs::read_to_string(gdir.join("nodes.jsonl"))?.lines() {
-        if let Ok(v) = serde_json::from_str::<Value>(line) {
-            if let Some(id) = v["id"].as_str() {
-                nodes.insert(id.to_string(), v.clone());
+    for line in nodes_text.lines().filter(|l| !l.trim().is_empty()) {
+        anyhow::ensure!(
+            line.len() <= MAX_LINE && nodes.len() < MAX_NODES,
+            "Graph node bound exceeded"
+        );
+        anyhow::ensure!(line.trim_start().starts_with('{'), "Malformed graph node");
+        let CachedNode {
+            id,
+            kind,
+            mut fields,
+        } = serde_json::from_str(line).map_err(|_| anyhow::anyhow!("Malformed graph node"))?;
+        anyhow::ensure!(valid_id(&id), "Invalid graph node identity");
+        anyhow::ensure!(
+            ["page", "section", "jira", "site"].contains(&kind.as_str())
+                && id.starts_with(&format!("{kind}:")),
+            "Invalid graph node type"
+        );
+        if kind == "page" {
+            anyhow::ensure!(
+                id.strip_prefix("page:")
+                    .is_some_and(crate::mirror_agent::valid_page_id),
+                "Invalid graph page identity"
+            );
+        }
+        fields.insert("id".into(), json!(id));
+        fields.insert("type".into(), json!(kind));
+        anyhow::ensure!(
+            nodes.insert(id, Value::Object(fields)).is_none(),
+            "Duplicate graph node identity"
+        );
+    }
+    let mut edges = Vec::new();
+    let mut unique = BTreeSet::new();
+    let mut adjacency: HashMap<String, Vec<usize>> = HashMap::new();
+    for line in edges_text.lines().filter(|l| !l.trim().is_empty()) {
+        anyhow::ensure!(
+            line.len() <= MAX_LINE && edges.len() < MAX_EDGES,
+            "Graph edge bound exceeded"
+        );
+        anyhow::ensure!(line.trim_start().starts_with('{'), "Malformed graph edge");
+        let CachedEdge {
+            from: f,
+            to: t,
+            kind: ty,
+        } = serde_json::from_str(line).map_err(|_| anyhow::anyhow!("Malformed graph edge"))?;
+        anyhow::ensure!(valid_id(&f) && valid_id(&t), "Invalid graph edge endpoint");
+        let (Some(a), Some(b)) = (nodes.get(&f), nodes.get(&t)) else {
+            bail!("Dangling graph edge");
+        };
+        let kinds = match ty.as_str() {
+            "parent_of" | "links_to" => ("page", "page"),
+            "contains" => ("page", "section"),
+            "mentions_jira" => ("page", "jira"),
+            "links_site" => ("page", "site"),
+            _ => bail!("Unknown graph edge type"),
+        };
+        anyhow::ensure!(
+            a["type"] == kinds.0 && b["type"] == kinds.1,
+            "Graph edge endpoint type mismatch"
+        );
+        let e = (f.clone(), t.clone(), ty);
+        anyhow::ensure!(unique.insert(e.clone()), "Duplicate graph edge");
+        let ix = edges.len();
+        adjacency.entry(f.clone()).or_default().push(ix);
+        if t != f {
+            adjacency.entry(t).or_default().push(ix);
+        }
+        edges.push(e);
+    }
+    Ok(Graph {
+        nodes,
+        edges,
+        adjacency,
+    })
+}
+
+fn load(dir: &Path, pinned: Option<&AgentRoot>) -> Result<Graph> {
+    let (nodes, edges) = crate::mirror::derived_graph_files(dir, pinned).map_err(|_| {
+        anyhow::anyhow!("Missing, unsafe or oversized cached graph; no automatic rebuild")
+    })?;
+    parse_graph(&nodes, &edges)
+}
+
+fn adjacent<'a>(g: &'a Graph, id: &str) -> impl Iterator<Item = (usize, &'a Edge)> {
+    g.adjacency
+        .get(id)
+        .into_iter()
+        .flatten()
+        .map(|&ix| (ix, &g.edges[ix]))
+}
+
+fn legacy_output(mut v: Value) -> Result<Value> {
+    v["source"] = json!("derived_local_graph");
+    v["provenance"] = json!("unverified_legacy_cache");
+    v["authoritative"] = json!(false);
+    v["source_revision_verified"] = json!(false);
+    v["snapshot_generation_verified"] = json!(false);
+    anyhow::ensure!(
+        serde_json::to_string_pretty(&v)?.len() <= MAX_LEGACY_OUTPUT,
+        "Graph response bound exceeded"
+    );
+    Ok(v)
+}
+
+/// Agent graph view intentionally projects only numeric page IDs and known
+/// link kinds. Cached title/path, section, Jira, site, raw fields and wiki
+/// contents are never returned. Legacy graph lacks source digest and an
+/// atomic generation manifest; topology is a candidate, never current fact.
+pub fn agent_neighbors(root: &AgentRoot, page_id: &str, depth: u32, limit: usize) -> Result<Value> {
+    anyhow::ensure!(
+        crate::mirror_agent::valid_page_id(page_id)
+            && (1..=MAX_AGENT_DEPTH).contains(&depth)
+            && (1..=MAX_AGENT_NODES).contains(&limit),
+        "Invalid graph query bounds"
+    );
+    let g = load(Path::new(""), Some(root))?;
+    let start = format!("page:{page_id}");
+    anyhow::ensure!(
+        g.nodes.contains_key(&start),
+        "Page not found in cached graph"
+    );
+    let mut seen = BTreeMap::from([(start.clone(), 0u32)]);
+    let mut queue = VecDeque::from([start]);
+    let mut selected = BTreeSet::new();
+    let mut truncated = false;
+    while let Some(cur) = queue.pop_front() {
+        let d = seen[&cur];
+        if d >= depth {
+            continue;
+        }
+        for (ix, (f, t, ty)) in adjacent(&g, &cur) {
+            if !matches!(ty.as_str(), "links_to" | "parent_of") {
+                continue;
+            }
+            let other = if f == &cur { t } else { f };
+            if !seen.contains_key(other) {
+                if seen.len() >= limit {
+                    truncated = true;
+                    continue;
+                }
+                seen.insert(other.clone(), d + 1);
+                queue.push_back(other.clone());
+            }
+            if selected.len() >= MAX_AGENT_EDGES && !selected.contains(&ix) {
+                truncated = true;
+            } else {
+                selected.insert(ix);
             }
         }
     }
-    let mut edges = Vec::new();
-    for line in fs::read_to_string(gdir.join("edges.jsonl"))?.lines() {
-        if let Ok(v) = serde_json::from_str::<Value>(line) {
-            edges.push((
-                v["from"].as_str().unwrap_or("").to_string(),
-                v["to"].as_str().unwrap_or("").to_string(),
-                v["type"].as_str().unwrap_or("").to_string(),
-            ));
-        }
-    }
-    Ok(Graph { nodes, edges })
+    let nodes: Vec<_> = seen
+        .iter()
+        .map(|(id, d)| json!({"page_id": &id[5..], "distance": d}))
+        .collect();
+    let edges: Vec<_> = selected
+        .iter()
+        .map(|&ix| {
+            let (f, t, ty) = &g.edges[ix];
+            json!({"from_page_id": &f[5..], "to_page_id": &t[5..], "type": ty})
+        })
+        .collect();
+    Ok(
+        json!({"source":"derived_local_graph","provenance":"unverified_legacy_cache",
+        "authoritative":false,"source_revision_verified":false,"snapshot_generation_verified":false,
+        "start_page_id":page_id,"nodes":nodes,"edges":edges,
+        "cached_traversal_complete":!truncated,"truncated":truncated,
+        "issue_count":if truncated {1} else {0},
+        "note":"Candidate topology only; read exact page/version/hash through local-context before using it as evidence. Wiki notes remain derived."}),
+    )
 }
 
 fn node_ref(g: &Graph, id: &str) -> Value {
@@ -238,28 +423,25 @@ fn norm_id(id: &str) -> String {
 }
 
 pub fn neighbors(dir: &Path, id: &str, depth: u32) -> Result<Value> {
-    let g = load(dir)?;
+    let g = load(dir, None)?;
     let start = norm_id(id);
     if !g.nodes.contains_key(&start) {
         bail!("Grafta {start} düğümü yok");
     }
-    let mut seen: HashMap<String, u32> = HashMap::from([(start.clone(), 0)]);
+    let mut seen: BTreeMap<String, u32> = BTreeMap::from([(start.clone(), 0)]);
     let mut queue = VecDeque::from([start.clone()]);
     let mut out_edges = Vec::new();
+    let mut emitted = BTreeSet::new();
     while let Some(cur) = queue.pop_front() {
         let d = seen[&cur];
         if d >= depth {
             continue;
         }
-        for (f, t, ty) in &g.edges {
-            let other = if *f == cur {
-                t
-            } else if *t == cur {
-                f
-            } else {
-                continue;
-            };
-            out_edges.push(json!({"from": f, "to": t, "type": ty}));
+        for (ix, (f, t, ty)) in adjacent(&g, &cur) {
+            let other = if *f == cur { t } else { f };
+            if emitted.insert(ix) {
+                out_edges.push(json!({"from": f, "to": t, "type": ty}));
+            }
             if !seen.contains_key(other) {
                 seen.insert(other.clone(), d + 1);
                 queue.push_back(other.clone());
@@ -274,12 +456,16 @@ pub fn neighbors(dir: &Path, id: &str, depth: u32) -> Result<Value> {
             n
         })
         .collect();
-    Ok(json!({"start": start, "nodes": nodes, "edges": out_edges}))
+    legacy_output(json!({"start": start, "nodes": nodes, "edges": out_edges}))
 }
 
 pub fn path(dir: &Path, from: &str, to: &str) -> Result<Value> {
-    let g = load(dir)?;
+    let g = load(dir, None)?;
     let (a, b) = (norm_id(from), norm_id(to));
+    anyhow::ensure!(
+        g.nodes.contains_key(&a) && g.nodes.contains_key(&b),
+        "Graph path endpoint not found"
+    );
     let mut prev: HashMap<String, String> = HashMap::new();
     let mut queue = VecDeque::from([a.clone()]);
     let mut seen = BTreeSet::from([a.clone()]);
@@ -293,28 +479,22 @@ pub fn path(dir: &Path, from: &str, to: &str) -> Result<Value> {
             }
             p.reverse();
             let nodes: Vec<Value> = p.iter().map(|id| node_ref(&g, id)).collect();
-            return Ok(json!({"found": true, "length": p.len() - 1, "path": nodes}));
+            return legacy_output(json!({"found": true, "length": p.len() - 1, "path": nodes}));
         }
-        for (f, t, _) in &g.edges {
-            let other = if *f == cur {
-                t
-            } else if *t == cur {
-                f
-            } else {
-                continue;
-            };
+        for (_, (f, t, _)) in adjacent(&g, &cur) {
+            let other = if *f == cur { t } else { f };
             if seen.insert(other.clone()) {
                 prev.insert(other.clone(), cur.clone());
                 queue.push_back(other.clone());
             }
         }
     }
-    Ok(json!({"found": false}))
+    legacy_output(json!({"found": false}))
 }
 
 /// Hiçbir sayfadan bağlantı almayan ve kimseye bağlanmayan sayfalar (üst-alt ilişkisi sayılmaz).
 pub fn orphans(dir: &Path) -> Result<Value> {
-    let g = load(dir)?;
+    let g = load(dir, None)?;
     let mut linked: BTreeSet<&str> = BTreeSet::new();
     for (f, t, ty) in &g.edges {
         if ty == "links_to" {
@@ -328,22 +508,56 @@ pub fn orphans(dir: &Path) -> Result<Value> {
         .filter(|(id, n)| n["type"] == "page" && !linked.contains(id.as_str()))
         .map(|(_, n)| n.clone())
         .collect();
-    Ok(json!({"count": list.len(), "pages": list}))
+    legacy_output(json!({"count": list.len(), "pages": list}))
 }
 
 pub fn broken_links(dir: &Path) -> Result<Value> {
-    ensure_mirror(dir)?;
-    let p = dir.join("_graph").join("broken-links.json");
-    if !p.exists() {
-        bail!("Graf yok. Önce `radar confluence graph build` çalıştırın.");
-    }
-    let list: Vec<Value> = serde_json::from_str(&fs::read_to_string(p)?)?;
-    Ok(json!({"count": list.len(), "links": list}))
+    let text = crate::mirror::derived_broken_links(dir)
+        .map_err(|_| anyhow::anyhow!("Missing, unsafe or oversized cached broken-link report"))?;
+    let list: Vec<Value> = serde_json::from_str(&text)
+        .map_err(|_| anyhow::anyhow!("Malformed cached broken-link report"))?;
+    legacy_output(json!({"count": list.len(), "links": list}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_duplicate_required_json_fields_are_ambiguous() {
+        let nodes = r#"{"id":"page:1","type":"page"}
+{"id":"page:2","type":"page"}"#;
+        for bad in [
+            r#"{"id":"page:1","id":"page:2","type":"page"}"#,
+            r#"{"id":"page:1","type":"site","type":"page"}"#,
+            r#"{"id":"page:1","type":"page","type":"page"}"#,
+            r#"{"id":"page:1","\u0069d":"page:2","type":"page"}"#,
+            r#"["page:1","page"]"#,
+            r#"{"id":"page:1"}"#,
+        ] {
+            assert!(
+                parse_graph(bad, "").is_err(),
+                "ambiguous node identity accepted"
+            );
+        }
+        for bad in [
+            r#"{"from":"page:2","from":"page:1","to":"page:2","type":"links_to"}"#,
+            r#"{"from":"page:1","to":"page:1","to":"page:2","type":"links_to"}"#,
+            r#"{"from":"page:1","to":"page:2","type":"parent_of","type":"links_to"}"#,
+            r#"["page:1","page:2","links_to"]"#,
+            r#"{"from":"page:1","to":"page:2"}"#,
+        ] {
+            assert!(
+                parse_graph(nodes, bad).is_err(),
+                "ambiguous edge identity accepted"
+            );
+        }
+        assert!(parse_graph(
+            nodes,
+            r#"{"from":"page:1","to":"page:2","type":"links_to"}"#
+        )
+        .is_ok());
+    }
 
     #[test]
     fn jira_keys_skip_common_false_positives() {
@@ -367,5 +581,60 @@ mod tests {
             Some("456".into())
         );
         assert_eq!(page_id_in_url("https://x/y"), None);
+    }
+    #[test]
+    fn adjacency_matches_scan_oracle_and_never_scans_unrelated_edges() {
+        for n in [2_000, 20_000] {
+            let nodes = (1..=n)
+                .map(|i| json!({"id":format!("page:{i}"),"type":"page"}).to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let edges = (1..n).map(|i| json!({"from":format!("page:{i}"),"to":format!("page:{}",i+1),"type":"links_to"}).to_string()).collect::<Vec<_>>().join("\n");
+            let begin = std::time::Instant::now();
+            let g = parse_graph(&nodes, &edges).unwrap();
+            let parse_ms = begin.elapsed().as_secs_f64() * 1000.0;
+            let now = std::time::Instant::now();
+            let mut queue = VecDeque::from(["page:1".to_owned()]);
+            let mut seen = BTreeSet::from(["page:1".to_owned()]);
+            let mut visits = 0usize;
+            while let Some(cur) = queue.pop_front() {
+                for (_, (a, b, _)) in adjacent(&g, &cur) {
+                    visits += 1;
+                    let other = if a == &cur { b } else { a };
+                    if seen.insert(other.clone()) {
+                        queue.push_back(other.clone());
+                    }
+                }
+            }
+            let adjacency_ms = now.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(seen.len(), n);
+            assert_eq!(visits, 2 * (n - 1));
+            if n == 2_000 {
+                let old_start = std::time::Instant::now();
+                let mut old_seen = BTreeSet::from(["page:1".to_owned()]);
+                let mut old_queue = VecDeque::from(["page:1".to_owned()]);
+                let mut old_visits = 0usize;
+                while let Some(cur) = old_queue.pop_front() {
+                    for (a, b, _) in &g.edges {
+                        old_visits += 1;
+                        let other = if a == &cur {
+                            b
+                        } else if b == &cur {
+                            a
+                        } else {
+                            continue;
+                        };
+                        if old_seen.insert(other.clone()) {
+                            old_queue.push_back(other.clone());
+                        }
+                    }
+                }
+                assert_eq!(old_seen, seen);
+                assert_eq!(old_visits, n * (n - 1));
+                eprintln!("graph {n}: parse {parse_ms:.2}ms; adjacency {adjacency_ms:.2}ms/{visits}; scan {:.2}ms/{old_visits}",old_start.elapsed().as_secs_f64()*1000.0);
+            } else {
+                eprintln!("graph {n}: parse {parse_ms:.2}ms; adjacency {adjacency_ms:.2}ms/{visits}; equivalent full scan would visit {}",n*(n-1));
+            }
+        }
     }
 }

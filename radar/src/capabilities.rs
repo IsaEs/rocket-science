@@ -40,6 +40,8 @@ const READ: &[&str] = &[
     "confluence local-page",
     "confluence sync-preview",
     "confluence local-context",
+    "confluence local-graph-neighbors",
+    "confluence local-wiki-provenance",
     "confluence diff",
     "confluence graph build",
     "confluence graph neighbors",

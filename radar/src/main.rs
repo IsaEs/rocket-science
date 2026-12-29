@@ -845,6 +845,21 @@ enum ConfluenceAction {
         #[arg(long, value_name = "ABSOLUTE_ROOT")]
         confirm_root: PathBuf,
     },
+    /// Opt-in yerel türetilmiş graf adayları (sayısal ID, doğrulanmamış önbellek).
+    LocalGraphNeighbors {
+        page_id: String,
+        #[arg(long, default_value_t = 1)]
+        depth: u32,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long, value_name = "ABSOLUTE_ROOT")]
+        confirm_root: PathBuf,
+    },
+    /// Opt-in türetilmiş wiki kaynakları: yerel sürüm/hash gözlemi, yazma yok.
+    LocalWikiProvenance {
+        #[arg(long, value_name = "ABSOLUTE_ROOT")]
+        confirm_root: PathBuf,
+    },
     /// page.md ile son çekilen sürüm arasındaki farkı gösterir (ağ gerekmez)
     Diff {
         /// Sayfa ID veya sayfa klasörü
@@ -1880,6 +1895,8 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
                 | ConfluenceAction::LocalPage { .. }
                 | ConfluenceAction::SyncPreview { .. }
                 | ConfluenceAction::LocalContext { .. }
+                | ConfluenceAction::LocalGraphNeighbors { .. }
+                | ConfluenceAction::LocalWikiProvenance { .. }
                 | ConfluenceAction::Diff { .. }
                 | ConfluenceAction::Push { .. }
                 | ConfluenceAction::Migrate { .. }
@@ -2325,6 +2342,44 @@ async fn execute_cli(
                 &confirm_root,
             )?;
             let data = scope.context(&section)?;
+            print_json(&data)?;
+            return local_mirror_result(&data);
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::LocalGraphNeighbors {
+                    page_id,
+                    depth,
+                    limit,
+                    confirm_root,
+                },
+        } => {
+            if settings_path.is_some() {
+                anyhow::bail!("Ayna ajan okuması doğrudan CLI süreci gerektirir");
+            }
+            let settings = mirror_agent::load_settings(Some(&cwd))?;
+            let scope = mirror_agent::Scope::from_settings(
+                &settings,
+                cli.profile.as_deref(),
+                &confirm_root,
+            )?;
+            let data = scope.graph_neighbors(&page_id, depth, limit)?;
+            print_json(&data)?;
+            return local_mirror_result(&data);
+        }
+        Commands::Confluence {
+            action: ConfluenceAction::LocalWikiProvenance { confirm_root },
+        } => {
+            if settings_path.is_some() {
+                anyhow::bail!("Ayna ajan okuması doğrudan CLI süreci gerektirir");
+            }
+            let settings = mirror_agent::load_settings(Some(&cwd))?;
+            let scope = mirror_agent::Scope::from_settings(
+                &settings,
+                cli.profile.as_deref(),
+                &confirm_root,
+            )?;
+            let data = scope.wiki_provenance()?;
             print_json(&data)?;
             return local_mirror_result(&data);
         }
@@ -2850,6 +2905,8 @@ async fn execute_cli(
                 | ConfluenceAction::LocalPage { .. }
                 | ConfluenceAction::SyncPreview { .. }
                 | ConfluenceAction::LocalContext { .. }
+                | ConfluenceAction::LocalGraphNeighbors { .. }
+                | ConfluenceAction::LocalWikiProvenance { .. }
                 | ConfluenceAction::Diff { .. }
                 | ConfluenceAction::Migrate { .. }
                 | ConfluenceAction::Graph { .. }
