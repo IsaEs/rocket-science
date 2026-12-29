@@ -1,0 +1,710 @@
+//! Bounded, explicit local-only mirror reads. This module does not use the
+//! remote client or writer paths, and never follows links within the mirror.
+//! The selected root is trusted; concurrent hostile filesystem replacement is
+//! not a security sandbox. Recheck paths at open/read time and fail closed.
+
+use super::{
+    line_diff, render_page, sha_hex, Marker, PageMeta, MARKER, MARKER_SCHEMA, STALE_DIR, STALE_NOTE,
+};
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+
+const META_LIMIT: usize = 64 * 1024;
+const MARKER_LIMIT: usize = 256 * 1024;
+const PAGE_LIMIT: usize = 1024 * 1024;
+const READ_LIMIT: usize = 32 * 1024 * 1024;
+const ENTRY_LIMIT: usize = 20_000;
+const PAGE_COUNT_LIMIT: usize = 2_000;
+const DEPTH_LIMIT: usize = 64;
+const ISSUE_LIMIT: usize = 64;
+const STATUS_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const CHILD_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const PATH_LIMIT: usize = 4096;
+const HIT_LIMIT: usize = 1_000;
+const HIT_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const LINE_LIMIT: usize = 4 * 1024;
+const DIFF_LINE_COUNT: usize = 50_000;
+const DIFF_OUTPUT_LINES: usize = 2_000;
+const DIFF_OUTPUT_BYTES: usize = 1024 * 1024;
+
+fn link_like(meta: &Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    // Directory junctions and other Windows reparse points are never traversed,
+    // even when Rust doesn't classify them as symlinks.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn relative_name(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        ".".into()
+    } else {
+        path.to_string_lossy().replace('\\', "/")
+    }
+}
+
+fn assert_relative(path: &Path) -> Result<()> {
+    if path
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        bail!("Ayna içi normal göreli yol gerekli (.. veya mutlak yol bileşeni kullanılamaz)");
+    }
+    if path.as_os_str().len() > PATH_LIMIT {
+        bail!("Yerel ayna yol uzunluğu sınırı aşıldı");
+    }
+    if path.components().count() > DEPTH_LIMIT + 2 {
+        bail!("Yerel ayna yol derinliği sınırı aşıldı");
+    }
+    Ok(())
+}
+
+fn public_page_path(path: &Path) -> Result<()> {
+    assert_relative(path)?;
+    if path.as_os_str().is_empty()
+        || path.components().any(|c| {
+            let n = c.as_os_str().to_str();
+            n.is_none_or(|n| n.starts_with('_') || n.starts_with('.'))
+        })
+    {
+        bail!("Sayfa yolu ayna içindeki normal sayfa klasörü olmalı (_stale/_wiki dahil değil)");
+    }
+    Ok(())
+}
+
+fn open_regular(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // Do not follow a final-component link introduced between stat and open.
+    // Nonblocking Unix opens also avoid hanging on a FIFO replacement.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    options.open(path)
+}
+
+fn same_file(a: &Metadata, b: &Metadata) -> bool {
+    if a.len() != b.len() || a.modified().ok() != b.modified().ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if a.dev() != b.dev() || a.ino() != b.ino() {
+            return false;
+        }
+    }
+    true
+}
+
+struct LocatedPage {
+    path: PathBuf,
+    meta: PageMeta,
+    pages: Option<Vec<(PathBuf, PageMeta)>>,
+}
+
+struct Reader {
+    selected: PathBuf,
+    root: PathBuf,
+    bytes: usize,
+    entries: usize,
+    issue_count: usize,
+    issues: Vec<Value>,
+}
+
+impl Reader {
+    fn new(dir: &Path) -> Result<Self> {
+        let selected: PathBuf = dir.components().collect();
+        let meta = fs::symlink_metadata(&selected).context("Ayna klasörü okunamadı")?;
+        if link_like(&meta) || !meta.is_dir() {
+            bail!("Ayna kökü normal bir klasör olmalı (symlink/junction değil)");
+        }
+        let root = selected.canonicalize().context("Ayna kökü çözümlenemedi")?;
+        let mut reader = Self {
+            selected,
+            root,
+            bytes: 0,
+            entries: 0,
+            issue_count: 0,
+            issues: Vec::new(),
+        };
+        let marker = reader
+            .read_text(Path::new(MARKER), MARKER_LIMIT)
+            .context("Geçerli yerel .radar-mirror gerekli; taşıma/yenileme otomatik yapılmaz")?;
+        let marker: Marker = serde_json::from_str(&marker).context("Ayna işaretçisi geçersiz")?;
+        if marker.schema != MARKER_SCHEMA {
+            bail!("Desteklenmeyen yerel ayna şeması: {}", marker.schema);
+        }
+        Ok(reader)
+    }
+
+    /// Check every descendant component without following a symlink/reparse point.
+    /// Missing paths are distinct from unsafe/unreadable ones.
+    fn checked(&self, rel: &Path) -> Result<Option<Metadata>> {
+        assert_relative(rel)?;
+        let root_meta = fs::symlink_metadata(&self.root).context("Ayna kökü artık okunamıyor")?;
+        if link_like(&root_meta) || !root_meta.is_dir() || self.root.canonicalize()? != self.root {
+            bail!("Ayna kökü değişti");
+        }
+        if rel.as_os_str().is_empty() {
+            return Ok(Some(root_meta));
+        }
+        let mut full = self.root.clone();
+        let mut components = rel.components().peekable();
+        while let Some(part) = components.next() {
+            full.push(part.as_os_str());
+            let meta = match fs::symlink_metadata(&full) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            if link_like(&meta) {
+                bail!("Symlink/junction/reparse noktası reddedildi");
+            }
+            if components.peek().is_some() {
+                if !meta.is_dir() {
+                    bail!("Ara yol klasör değil");
+                }
+            } else {
+                if !full.canonicalize()?.starts_with(&self.root) {
+                    bail!("Yol ayna kökü dışına çözülüyor");
+                }
+                return Ok(Some(meta));
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_text(&mut self, rel: &Path, cap: usize) -> Result<String> {
+        let before = self.checked(rel)?.ok_or_else(|| anyhow!("Dosya yok"))?;
+        if !before.is_file() {
+            bail!("Normal dosya gerekli");
+        }
+        if self.bytes >= READ_LIMIT {
+            bail!("Toplam yerel okuma sınırı aşıldı");
+        }
+        let limit = cap.min(READ_LIMIT.saturating_sub(self.bytes));
+        if before.len() > limit as u64 {
+            bail!("Dosya/toplam okuma bayt sınırı aşıldı ({limit})");
+        }
+        let mut file = open_regular(&self.root.join(rel))?;
+        let opened = file.metadata()?;
+        if !opened.is_file() || link_like(&opened) || !same_file(&before, &opened) {
+            bail!("Dosya açılış sırasında değişti veya normal dosya değil");
+        }
+        let mut buf = Vec::new();
+        let read = (&mut file).take(limit as u64 + 1).read_to_end(&mut buf);
+        self.bytes = self.bytes.saturating_add(buf.len());
+        read?;
+        if buf.len() > limit {
+            bail!("Dosya/toplam okuma bayt sınırı aşıldı ({limit})");
+        }
+        let after = self
+            .checked(rel)?
+            .ok_or_else(|| anyhow!("Dosya okuma sırasında kayboldu"))?;
+        if !same_file(&opened, &file.metadata()?) || !same_file(&opened, &after) {
+            bail!("Dosya okuma sırasında değişti");
+        }
+        String::from_utf8(buf).context("Yerel dosya UTF-8 değil")
+    }
+
+    fn meta(&mut self, path: &Path) -> Result<PageMeta> {
+        let meta: PageMeta =
+            serde_json::from_str(&self.read_text(&path.join("meta.json"), META_LIMIT)?)
+                .context("meta.json geçersiz")?;
+        if meta.id.is_empty() || meta.id.len() > 64 || !meta.id.bytes().all(|b| b.is_ascii_digit())
+        {
+            bail!("meta.json sayfa kimliği geçersiz");
+        }
+        Ok(meta)
+    }
+
+    fn issue(&mut self, rel: &Path, error: impl std::fmt::Display) {
+        self.issue_count += 1;
+        if self.issues.len() < ISSUE_LIMIT {
+            self.issues.push(json!({
+                "path": relative_name(rel),
+                "error": error.to_string()
+            }));
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.issue_count == 0
+    }
+
+    fn evidence(&self, value: &mut Value) {
+        value["source"] = json!("local_mirror");
+        value["complete"] = json!(self.complete());
+        value["issue_count"] = json!(self.issue_count);
+        value["issues"] = json!(self.issues);
+        value["bytes_read"] = json!(self.bytes);
+        value["entries_scanned"] = json!(self.entries);
+    }
+
+    ///  Iterative bounded walk; stable order for entries actually inspected.
+    ///  Never follow links even if they resolve within the mirror.
+    fn dirs(&mut self, start: &Path, reserved: bool) -> Vec<PathBuf> {
+        let mut stack = vec![(start.to_path_buf(), 0usize)];
+        let mut found = Vec::new();
+        while let Some((rel, depth)) = stack.pop() {
+            if self.entries >= ENTRY_LIMIT {
+                self.issue(&rel, "Ayna tarama kayıt sınırı aşıldı");
+                break;
+            }
+            let rd = match self.checked(&rel) {
+                Ok(Some(meta)) if meta.is_dir() => fs::read_dir(self.root.join(&rel)),
+                Ok(None) => continue,
+                Ok(Some(_)) => {
+                    self.issue(&rel, "Klasör değil");
+                    continue;
+                }
+                Err(e) => {
+                    self.issue(&rel, e);
+                    continue;
+                }
+            };
+            let rd = match rd {
+                Ok(rd) => rd,
+                Err(e) => {
+                    self.issue(&rel, e);
+                    continue;
+                }
+            };
+            if !rel.as_os_str().is_empty() && rel != start {
+                found.push(rel.clone());
+            }
+            let mut next = Vec::new();
+            for entry in rd {
+                if self.entries >= ENTRY_LIMIT {
+                    self.issue(&rel, "Ayna tarama kayıt sınırı aşıldı");
+                    break;
+                }
+                self.entries += 1;
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        self.issue(&rel, e);
+                        continue;
+                    }
+                };
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    self.issue(&rel, "UTF-8 olmayan klasör/dosya adı atlandı");
+                    continue;
+                };
+                if !reserved && (name_str.starts_with('_') || name_str.starts_with('.')) {
+                    continue;
+                }
+                let child = rel.join(name);
+                // DirEntry::metadata does not follow links; explicit reads and
+                // directory descent still re-check each component.
+                match entry.metadata() {
+                    Ok(meta) if link_like(&meta) => {
+                        self.issue(&child, "Symlink/junction/reparse noktası reddedildi")
+                    }
+                    Ok(meta) if meta.is_dir() => {
+                        if depth >= DEPTH_LIMIT {
+                            self.issue(&child, "Ayna tarama derinlik sınırı aşıldı");
+                        } else {
+                            next.push((child, depth + 1));
+                        }
+                    }
+                    Ok(_) => {} // ordinary files are read only via explicit names
+                    Err(e) => self.issue(&child, e),
+                }
+            }
+            next.sort_by(|a, b| b.0.cmp(&a.0));
+            stack.extend(next);
+        }
+        found
+    }
+
+    fn pages(&mut self) -> Vec<(PathBuf, PageMeta)> {
+        let mut pages = Vec::new();
+        let mut seen = BTreeSet::new();
+        for dir in self.dirs(Path::new(""), false) {
+            if pages.len() >= PAGE_COUNT_LIMIT {
+                self.issue(&dir, "Sayfa tarama sınırı aşıldı");
+                break;
+            }
+            match self.checked(&dir.join("meta.json")) {
+                Ok(None) => {
+                    match self.checked(&dir.join("page.md")) {
+                        Ok(Some(_)) => self.issue(&dir, "page.md var fakat meta.json yok"),
+                        Ok(None) => {}
+                        Err(e) => self.issue(&dir, e),
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    self.issue(&dir, e);
+                    continue;
+                }
+                Ok(Some(_)) => {}
+            }
+            match self.meta(&dir) {
+                Ok(meta) => {
+                    if !seen.insert(meta.id.clone()) {
+                        self.issue(&dir, "Yinelenen yerel sayfa kimliği");
+                    }
+                    pages.push((dir, meta));
+                }
+                Err(e) => self.issue(&dir, e),
+            }
+        }
+        pages
+    }
+
+    fn stale_count(&mut self) -> usize {
+        let mut count = 0;
+        for dir in self.dirs(Path::new(STALE_DIR), true) {
+            match self.checked(&dir.join(STALE_NOTE)) {
+                Ok(Some(meta)) if meta.is_file() => count += 1,
+                Ok(Some(_)) => self.issue(&dir, "stale.json normal dosya değil"),
+                Ok(None) => {}
+                Err(e) => self.issue(&dir, e),
+            }
+        }
+        count
+    }
+
+    fn relative_candidate(&self, full: &Path) -> Option<PathBuf> {
+        full.strip_prefix(&self.selected)
+            .or_else(|_| full.strip_prefix(&self.root))
+            .ok()
+            .map(Path::to_path_buf)
+    }
+
+    /// A direct path is resolved only lexically under the selected root before
+    /// any filesystem read. Numeric ID lookup requires a complete scan.
+    fn locate(&mut self, cwd: &Path, target: &str) -> Result<LocatedPage> {
+        if target.is_empty() {
+            bail!("Sayfa kimliği veya klasörü gerekli");
+        }
+        if target.chars().all(|c| c.is_ascii_digit()) {
+            let pages = self.pages();
+            if !self.complete() {
+                bail!("Ayna taraması eksik/belirsiz; kimlik doğrulanamadı. Kesin ayna içi sayfa yolunu kullanın veya status ile sorunları inceleyin");
+            }
+            let (path, meta) = pages
+                .iter()
+                .find(|(_, m)| m.id == target)
+                .ok_or_else(|| anyhow!("Aynada {target} kimlikli sayfa yok"))?;
+            return Ok(LocatedPage {
+                path: path.clone(),
+                meta: meta.clone(),
+                pages: Some(pages),
+            });
+        }
+        let mut target: PathBuf = Path::new(target)
+            .components()
+            .filter(|c| *c != Component::CurDir)
+            .collect();
+        if target.file_name().is_some_and(|n| n == "page.md") {
+            target.pop();
+        }
+        if target.components().any(|c| c == Component::ParentDir) {
+            bail!("Sayfa yolunda .. kullanılamaz");
+        }
+        let mut candidates = Vec::new();
+        if target.is_absolute() {
+            candidates.push(
+                self.relative_candidate(&target)
+                    .ok_or_else(|| anyhow!("Sayfa yolu ayna kökü dışında"))?,
+            );
+        } else {
+            // Preserve cwd-relative lookup only if it is lexically inside this
+            // root. Never inspect any cwd-relative path outside the mirror.
+            if let Some(rel) = self.relative_candidate(&cwd.join(&target)) {
+                candidates.push(rel);
+            }
+            candidates.push(target);
+        }
+        for rel in candidates {
+            public_page_path(&rel)?;
+            if self.checked(&rel.join("meta.json"))?.is_some() {
+                let meta = self.meta(&rel)?;
+                return Ok(LocatedPage {
+                    path: rel,
+                    meta,
+                    pages: None,
+                });
+            }
+        }
+        bail!("Ayna içinde sayfa klasörü bulunamadı (meta.json yok)")
+    }
+}
+
+pub(super) fn status(dir: &Path) -> Result<Value> {
+    let mut reader = Reader::new(dir)?;
+    let pages = reader.pages();
+    let scanned = pages.len();
+    let mut rows = Vec::new();
+    let mut output_bytes = 0usize;
+    for (rel, meta) in pages {
+        let (dirty, reason) = match reader.read_text(&rel.join("page.md"), PAGE_LIMIT) {
+            Ok(md) => (Some(sha_hex(&md) != meta.content_hash), None),
+            Err(e) => {
+                let why = e.to_string();
+                reader.issue(&rel.join("page.md"), &why);
+                (None, Some(why))
+            }
+        };
+        let row = json!({
+            "id": meta.id, "title": meta.title, "path": relative_name(&rel),
+            "version": meta.version, "dirty": dirty, "dirty_error": reason,
+            "space": meta.space, "parent_id": meta.parent_id, "ancestors": meta.ancestors
+        });
+        let encoded = serde_json::to_string(&row)?.len();
+        if output_bytes.saturating_add(encoded) > STATUS_OUTPUT_BYTES {
+            reader.issue(&rel, "Durum çıktı bayt sınırı aşıldı");
+            break;
+        }
+        output_bytes += encoded;
+        rows.push(row);
+    }
+    let dirty = rows.iter().filter(|r| r["dirty"] == true).count();
+    let unknown = rows.iter().filter(|r| r["dirty"].is_null()).count();
+    let before_stale = reader.issue_count;
+    let stale = reader.stale_count();
+    let mut value = json!({
+        "total": rows.len(), "pages_scanned": scanned, "dirty": dirty, "dirty_unknown": unknown,
+        "remote_ahead": 0, "remote_checked": false, "stale": stale, "stale_complete": reader.issue_count == before_stale, "pages": rows
+    });
+    reader.evidence(&mut value);
+    Ok(value)
+}
+
+fn clipped(s: &str, cap: usize) -> (&str, bool) {
+    if s.len() <= cap {
+        return (s, false);
+    }
+    let mut end = cap;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
+pub(super) fn find(dir: &Path, term: &str, limit: usize) -> Result<Value> {
+    if term.trim().is_empty() || term.len() > LINE_LIMIT || !(1..=HIT_LIMIT).contains(&limit) {
+        bail!("Arama için boş olmayan terim (en çok {LINE_LIMIT} bayt) ve 1..={HIT_LIMIT} limit gerekli");
+    }
+    let mut reader = Reader::new(dir)?;
+    let pages = reader.pages();
+    let needle = term.to_lowercase();
+    let mut hits = Vec::new();
+    let mut limit_reached = false;
+    let mut output_limited = false;
+    let mut output_bytes = 0usize;
+    'outer: for (rel, meta) in pages {
+        let md = match reader.read_text(&rel.join("page.md"), PAGE_LIMIT) {
+            Ok(md) => md,
+            Err(e) => {
+                reader.issue(&rel.join("page.md"), e);
+                continue;
+            }
+        };
+        for (n, line) in md.lines().enumerate() {
+            if line.to_lowercase().contains(&needle) {
+                let (text, text_truncated) = clipped(line.trim(), LINE_LIMIT);
+                let (title, title_truncated) = clipped(&meta.title, LINE_LIMIT);
+                let hit = json!({
+                    "id": meta.id, "title": title, "title_truncated": title_truncated,
+                    "file": relative_name(&rel.join("page.md")), "line": n + 1,
+                    "text": text, "text_truncated": text_truncated
+                });
+                let encoded = serde_json::to_string(&hit)?.len();
+                if output_bytes.saturating_add(encoded) > HIT_OUTPUT_BYTES {
+                    output_limited = true;
+                    break 'outer;
+                }
+                output_bytes += encoded;
+                hits.push(hit);
+                if hits.len() == limit {
+                    limit_reached = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    let mut value = json!({
+        "term": term, "count": hits.len(), "hits": hits, "limit_reached": limit_reached,
+        "output_limited": output_limited
+    });
+    reader.evidence(&mut value);
+    if limit_reached || output_limited {
+        value["complete"] = json!(false);
+    }
+    Ok(value)
+}
+
+pub(super) fn show(dir: &Path, cwd: &Path, target: &str) -> Result<Value> {
+    let mut reader = Reader::new(dir)?;
+    let LocatedPage {
+        path: rel,
+        meta,
+        pages,
+    } = reader.locate(cwd, target)?;
+    let markdown = reader.read_text(&rel.join("page.md"), PAGE_LIMIT)?;
+    let dirty = sha_hex(&markdown) != meta.content_hash;
+    let mut children = Vec::new();
+    let mut output_bytes = 0usize;
+    for (child_path, child) in pages
+        .unwrap_or_else(|| reader.pages())
+        .into_iter()
+        .filter(|(_, m)| m.parent_id.as_deref() == Some(meta.id.as_str()))
+    {
+        let item = json!({"id": child.id, "title": child.title});
+        let encoded = serde_json::to_string(&item)?.len();
+        if output_bytes.saturating_add(encoded) > CHILD_OUTPUT_BYTES {
+            reader.issue(&child_path, "Alt sayfa çıktı bayt sınırı aşıldı");
+            break;
+        }
+        output_bytes += encoded;
+        children.push(item);
+    }
+    let mut value = json!({
+        "id": meta.id, "title": meta.title, "space": meta.space, "version": meta.version,
+        "parent_id": meta.parent_id, "ancestors": meta.ancestors, "pulled_at": meta.pulled_at,
+        "dirty": dirty, "raw_blocks": meta.raw_blocks, "children": children, "markdown": markdown
+    });
+    reader.evidence(&mut value);
+    Ok(value)
+}
+
+pub(super) fn diff(dir: &Path, cwd: &Path, target: &str) -> Result<Value> {
+    let mut reader = Reader::new(dir)?;
+    let LocatedPage {
+        path: rel, meta, ..
+    } = reader.locate(cwd, target)?;
+    let raw = reader.read_text(&rel.join("raw.xhtml"), PAGE_LIMIT)?;
+    let current = reader.read_text(&rel.join("page.md"), PAGE_LIMIT)?;
+    if sha_hex(&raw) != meta.baseline_hash {
+        bail!("raw.xhtml son çekilen baseline hash ile eşleşmiyor; fark güvenilir değil");
+    }
+    if !crate::mirror_md::bounded_local_render_input(&raw) {
+        bail!("Yerel XHTML ayrıştırma/derinlik sınırı aşıldı; fark hesaplanmadı");
+    }
+    let (baseline, _) = render_page(&json!({
+        "id": meta.id, "title": meta.title, "space": {"key": meta.space},
+        "version": {"number": meta.version}, "body": {"storage": {"value": raw}}
+    }))?;
+    let mut value = json!({
+        "id": meta.id, "title": meta.title, "version": meta.version,
+        "changed": baseline != current, "added": null, "removed": null, "lines": []
+    });
+    let too_big = baseline.len() > PAGE_LIMIT
+        || baseline
+            .lines()
+            .count()
+            .saturating_add(current.lines().count())
+            > DIFF_LINE_COUNT;
+    let full = if too_big {
+        None
+    } else {
+        let (old, new): (Vec<_>, Vec<_>) = (baseline.lines().collect(), current.lines().collect());
+        line_diff(&old, &new)
+    };
+    reader.evidence(&mut value);
+    let Some(full) = full else {
+        value["too_large"] = json!(true);
+        value["complete"] = json!(false);
+        return Ok(value);
+    };
+    let added = full.iter().filter(|(k, _)| *k == '+').count();
+    let removed = full.iter().filter(|(k, _)| *k == '-').count();
+    let mut lines = Vec::new();
+    let mut bytes = 0usize;
+    let mut truncated = false;
+    for (i, (k, l)) in full.iter().enumerate() {
+        let lo = i.saturating_sub(2);
+        let hi = (i + 3).min(full.len());
+        if !full[lo..hi].iter().any(|(op, _)| *op != '=') {
+            continue;
+        }
+        if lines.len() >= DIFF_OUTPUT_LINES || bytes.saturating_add(l.len()) > DIFF_OUTPUT_BYTES {
+            truncated = true;
+            break;
+        }
+        bytes += l.len();
+        lines.push(json!({"op": k.to_string(), "text": l}));
+    }
+    value["added"] = json!(added);
+    value["removed"] = json!(removed);
+    value["lines"] = json!(lines);
+    value["truncated"] = json!(truncated);
+    if truncated {
+        value["complete"] = json!(false);
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_and_walk_budgets_stop_without_touching_files_after_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(MARKER), r#"{"schema":2,"sources":[]}"#).unwrap();
+        fs::create_dir(tmp.path().join("page")).unwrap();
+        fs::write(tmp.path().join("page/page.md"), "bounded").unwrap();
+        let mut reader = Reader::new(tmp.path()).unwrap();
+        reader.bytes = READ_LIMIT - 3;
+        assert!(reader
+            .read_text(Path::new("page/page.md"), PAGE_LIMIT)
+            .is_err());
+        assert_eq!(reader.bytes, READ_LIMIT - 3);
+
+        reader.entries = ENTRY_LIMIT;
+        assert!(reader.pages().is_empty());
+        assert!(!reader.complete());
+        assert_eq!(reader.entries, ENTRY_LIMIT);
+    }
+
+    #[test]
+    fn scan_depth_reports_partial_instead_of_recursive_walk() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(MARKER), r#"{"schema":2,"sources":[]}"#).unwrap();
+        let mut path = tmp.path().to_path_buf();
+        for _ in 0..=DEPTH_LIMIT {
+            path.push("d");
+            fs::create_dir(&path).unwrap();
+        }
+        let mut reader = Reader::new(tmp.path()).unwrap();
+        assert!(reader.pages().is_empty());
+        assert!(!reader.complete());
+        assert!(reader
+            .issues
+            .iter()
+            .any(|i| i["error"].as_str().unwrap().contains("derinlik")));
+    }
+
+    #[test]
+    fn bounded_utf8_clipping_preserves_character_boundaries() {
+        assert_eq!(clipped("abç", 3), ("ab", true));
+        assert_eq!(clipped("abç", 4), ("abç", false));
+    }
+}

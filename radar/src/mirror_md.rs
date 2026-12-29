@@ -141,6 +141,46 @@ fn next_tok(rest: &str) -> Option<(Tok, usize)> {
     Some((Tok::Text(rest[..end].to_string()), end))
 }
 
+/// Local diff preflight before recursive rendering. The existing renderer
+/// remains unchanged for remote pull/push; only this explicit local read uses
+/// these limits. Unparseable or deeply nested input must not reach it.
+pub(super) fn bounded_local_render_input(xhtml: &str) -> bool {
+    const MAX_DEPTH: usize = 64;
+    const MAX_TOKENS: usize = 50_000;
+    let mut pos = 0;
+    let mut depth = 0usize;
+    let mut tokens = 0;
+    while pos < xhtml.len() {
+        let Some((tok, used)) = next_tok(&xhtml[pos..]) else {
+            return false;
+        };
+        tokens += 1;
+        if used == 0 || tokens > MAX_TOKENS {
+            return false;
+        }
+        match tok {
+            Tok::Start {
+                self_closing: false,
+                ..
+            } => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return false;
+                }
+            }
+            Tok::End(_) => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+            }
+            _ => {}
+        }
+        pos += used;
+    }
+    depth == 0
+}
+
 /// Üst düzey parçalar: `(kaynak, bir_eleman_mi)`. Boşluk dışı düz metin de parça olur.
 pub fn split_top_level(xhtml: &str) -> Result<Vec<(String, bool)>> {
     let mut out = Vec::new();
