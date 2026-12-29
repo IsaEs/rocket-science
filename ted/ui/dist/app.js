@@ -5667,7 +5667,7 @@ async function showPr(panel, p, refreshList, fresh = false) {
         return;
     const diffBox = h("div", { class: "prdiff" }, h("p", { class: "muted", textContent: "Diff yükleniyor…" }));
     const draftBox = h("div");
-    const note = h("div");
+    const note = h("div", { ariaLive: "polite" });
     const story = h("a", { href: "#", textContent: "Story kontrolünde aç" });
     story.addEventListener("click", (e) => {
         e.preventDefault();
@@ -5680,26 +5680,48 @@ async function showPr(panel, p, refreshList, fresh = false) {
     approve.hidden = !d.can_approve;
     approve.addEventListener("click", async () => {
         approve.disabled = true;
+        note.textContent = "Onay önkontrolü yapılıyor…";
+        const current = () => activeScreen === "prs" && panel.isConnected && panel.dataset.prRequest === request;
         try {
             const preview = await api(`${base}/approve-preview`);
-            if (panel.dataset.prRequest !== request)
+            if (!current())
                 return;
-            if (!preview.eligible)
-                throw new Error("PR kimliği veya manuel onay koşulları doğrulanamadı");
+            if (!preview.eligible) {
+                // Build/merge warnings are advisory for manual review; the exact
+                // backend identity/reviewer rejection—not a generic message—is useful.
+                const failed = (preview.validation.checks ?? []).filter(c => c.status === "fail" && c.name !== "builds" && c.name !== "merge").map(c => c.detail);
+                const reason = failed.filter(v => typeof v === "string" && v.trim().length > 0);
+                showError(note, new Error("Onay gönderilmedi. " + (reason.length ? [...new Set(reason)].join(" · ") :
+                    (preview.message ? preview.message + " · " : "") + "Radar bağlantısını ve Ayarlar’daki Bitbucket kullanıcı adını kontrol edip PR'ı yenileyin.")));
+                return;
+            }
             if (preview.already_approved) {
                 note.textContent = "Bitbucket onayı gözlemlendi; yeni onay gönderilmedi.";
                 return;
             }
             const i = preview.identity;
             const checks = (preview.validation.checks ?? []).map(c => `${c.name}: ${c.status} · ${c.detail}`).join("\n");
-            if (!confirm(`Bitbucket manuel onay (merge yok)\n${i.project}/${i.repo} #${i.pr} · ${i.actor}\n${i.from}: ${i.source}\n${i.to}: ${i.target}\n${checks}\nBu kesin revizyonu onaylıyor musun?`))
+            if (!confirm(`Bitbucket manuel onay (merge yok)\n${i.project}/${i.repo} #${i.pr} · ${i.actor}\n${i.from}: ${i.source}\n${i.to}: ${i.target}\n${checks}\nBu kesin revizyonu onaylıyor musun?`)) {
+                note.textContent = "Onay iptal edildi; Bitbucket'a gönderilmedi.";
+                return;
+            }
+            if (!current())
                 return;
             const result = await api(`${base}/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ expected: preview.expected, confirmed: true }) });
-            note.textContent = result.dispatched === true ? (result.revision_verified ? "Onay gönderildi" : "Onay gönderimi doğrulandı; revizyon kanıtı eksik") : result.message ?? "Yeni onay gönderilmedi";
-            await refreshList();
+            if (!current())
+                return;
+            if (result.dispatched === true) {
+                note.textContent = result.revision_verified ? "Onay gönderildi" : "Onay gönderimi doğrulandı; revizyon kanıtı eksik";
+                await refreshList();
+            }
+            else {
+                // Keep the rejection/observation visible; a refresh previously erased it.
+                note.textContent = result.message ?? "Yeni onay gönderilmedi";
+            }
         }
         catch (error) {
-            showError(note, error);
+            if (current())
+                showError(note, error);
         }
         finally {
             approve.disabled = false;
@@ -5710,14 +5732,13 @@ async function showPr(panel, p, refreshList, fresh = false) {
         h("div", { class: "meta" }, h("span", { textContent: `${p.repo} #${p.id}` }), h("span", { class: "mono", textContent: `${p.from} → ${p.to}` }), (d.item.issue ?? p.issue) ? h("span", { textContent: `Story ${d.item.issue ?? p.issue}` }) : null, p.url ? h("a", { href: p.url, target: "_blank", rel: "noreferrer", textContent: "Bitbucket'ta aç" }) : null),
         h("div", { class: "bar checks-row" }, buildPill(d.builds), sonarPill(d.sonar), d.config_files.length ? pill("Kural: config değişikliği", "indeterminate") : pill("Kurallar: tamam", "done"), approvalPill(d.item)),
         reviewSummary({ ...d.item, group: p.group }),
+        d.can_approve && h("section", { class: "pr-reviewers", ariaLabel: "Manuel PR onayı" }, h("div", { class: "pr-reviewers-header" }, h("h3", { textContent: "Manuel onay" }), approve), h("p", { class: "muted small", textContent: "Yorum veya review taslağı gerekmez. Yalnız Bitbucket onayı verir; merge yapmaz." }), note),
         d.config_files.length > 0 && h("p", { class: "warn" }, `Config dosyası değişti (${d.config_files.join(", ")}); ortam config'lerini kontrol edin. `, (d.item.issue ?? p.issue) ? story : null),
         d.description && h("details", {}, h("summary", { textContent: "Açıklama" }), h("div", { class: "desc", textContent: d.description })),
         h("h3", { textContent: `Değişen dosyalar (${d.files.length})` }),
         diffBox,
         h("h3", { textContent: "Review taslağı" }),
         draftBox,
-        h("div", { class: "bar" }, h("span", { class: "grow" }), approve),
-        note,
     ]));
     void loadDiff(base, diffBox);
     void drawDrafts(base, d, draftBox);
@@ -6224,7 +6245,23 @@ async function drawIssueDeploy(box, getDev, retry) {
     }
 }
 const deployOpen = new Set();
+const deployDetailsOpen = new Set();
 let deployOnlyAction = false;
+const DEPLOY_COMPACT_PREF = "ted.deploy.compact";
+let deployCompact = false;
+try {
+    deployCompact = localStorage.getItem(DEPLOY_COMPACT_PREF) === "1";
+}
+catch { /* optional display preference */ }
+// This opens TED's existing read-only Jira issue view; that view supplies the
+// validated external Jira URL. Never invent a browse URL from a Git ref.
+function deployIssueLink(key) {
+    if (!/^[A-Z][A-Z0-9]*-\d+$/.test(key))
+        return h("span", { textContent: key });
+    const link = h("button", { type: "button", class: "linkish deploy-issue-link", textContent: key, title: key + " Jira işini aç" });
+    link.addEventListener("click", () => openWorkspaceIssue(key));
+    return link;
+}
 async function renderDeploy() {
     if (activeScreen !== 'deploy')
         return;
@@ -6234,7 +6271,8 @@ async function renderDeploy() {
     const refresh = h("button", { type: "button", textContent: "Şimdi kontrol et" });
     const auto = h("input", { type: "checkbox" });
     const only = h("input", { type: "checkbox", checked: deployOnlyAction });
-    target.replaceChildren(h("div", { class: "bar" }, h("label", { class: "toggle" }, auto, " Otomatik deploy"), h("label", { class: "toggle" }, only, " Yalnız aksiyon gerekenler"), h("span", { class: "grow" }), info, refresh), body);
+    const compactCards = h("input", { type: "checkbox", checked: deployCompact });
+    target.replaceChildren(h("div", { class: "bar" }, h("label", { class: "toggle" }, auto, " Otomatik deploy"), h("label", { class: "toggle" }, only, " Yalnız aksiyon gerekenler"), h("label", { class: "toggle" }, compactCards, " Küçük kartlar"), h("span", { class: "grow" }), info, refresh), body);
     let data = null;
     let checkingId = null;
     let fullBusy = false;
@@ -6260,7 +6298,7 @@ async function renderDeploy() {
                 .filter((i) => i.env === env.name && (!deployOnlyAction || i.phase !== "up_to_date"))
                 .sort((a, b) => PHASES[a.phase][2] - PHASES[b.phase][2] || b.pending_count - a.pending_count || a.service.localeCompare(b.service));
             out.push(h("div", { class: "grp", textContent: `${env.label} · ${items.length}${env.auto ? "" : " · otomatik deploy kapalı"}` }));
-            out.push(h("div", { class: "list" }, ...(items.length ? items.map(card) : [h("p", { class: "muted pad", textContent: "Görev yok." })])));
+            out.push(h("div", { class: deployCompact && items.length ? "deploy-compact-grid" : "list" }, ...(items.length ? items.map(card) : [h("p", { class: "muted pad", textContent: "Görev yok." })])));
         }
         body.replaceChildren(...out);
     };
@@ -6269,7 +6307,11 @@ async function renderDeploy() {
         const [label, kind] = deployDisplayPhase(i);
         const open = deployOpen.has(id);
         const lines = [];
-        lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}${i.checked_at ? ` · görev kontrolü ${secAgo(i.checked_at)} önce` : ""}`));
+        const epicKey = /^(?:refs\/heads\/)?epic\/([A-Z][A-Z0-9]*-\d+)(?:[_-][^/]+)?$/.exec(i.branch ?? "")?.[1];
+        // The backend's task key remains authoritative for task check/deploy.
+        // If a custom branch mapping differs, label the branch's Jira task separately.
+        const otherEpic = epicKey && epicKey !== i.key ? epicKey : null;
+        lines.push(h("div", { class: "sub deploy-identity" }, deployCompact ? null : deployIssueLink(i.key), `${deployCompact ? "" : " · "}${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}`, !deployCompact && otherEpic ? h("span", {}, " · Epic işi: ", deployIssueLink(otherEpic)) : null, i.checked_at ? ` · görev kontrolü ${secAgo(i.checked_at)} önce` : ""));
         if (i.head)
             lines.push(h("div", { class: "sub" }, `${i.verification_required ? "Doğrulanan commit" : "deploy"}: ${short(i.deployed)} → branch: ${short(i.head)}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`));
         if (i.deploy_tag)
@@ -6334,6 +6376,21 @@ async function renderDeploy() {
             b.addEventListener("click", () => void deployNow(i));
             actions.push(b);
         }
+        if (deployCompact) {
+            // Keep the summary short. All evidence and deploy controls remain in the
+            // expanded card, so compact mode never encourages hidden-warning actions.
+            const details = h("details", { class: "deploy-compact-details", open: deployDetailsOpen.has(id) }, h("summary", { textContent: "Ayrıntılar" }), h("div", { class: "deploy-detail-body" }, ...lines, h("div", { class: "actions" }, ...actions.slice(1))));
+            details.addEventListener("toggle", () => {
+                if (!details.isConnected)
+                    return;
+                if (details.open)
+                    deployDetailsOpen.add(id);
+                else
+                    deployDetailsOpen.delete(id);
+            });
+            return h("div", { class: "row deploy deploy-compact-card" }, h("div", { class: "deploy-card-head" }, h("span", { class: "key", textContent: i.service }), pill(label, kind)), h("div", { class: "sub deploy-identity" }, deployIssueLink(i.key), otherEpic ? h("span", {}, " · Epic işi: ", deployIssueLink(otherEpic)) : null, ` · ${i.status}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`), i.error || i.verification_error || i.attempt || (i.last && !i.last.ok && i.phase !== "up_to_date") ?
+                h("div", { class: "sub warn", textContent: "Ayrıntılarda doğrulama veya deploy uyarısı var." }) : null, h("div", { class: "actions" }, check), details);
+        }
         return h("div", { class: "row deploy" }, h("span", { class: "key", textContent: i.service }), pill(label, kind), h("span", { class: "actions" }, ...actions), ...lines);
     };
     const deployNow = async (i) => {
@@ -6378,6 +6435,14 @@ async function renderDeploy() {
     });
     only.addEventListener("change", () => {
         deployOnlyAction = only.checked;
+        draw();
+    });
+    compactCards.addEventListener("change", () => {
+        deployCompact = compactCards.checked;
+        try {
+            localStorage.setItem(DEPLOY_COMPACT_PREF, deployCompact ? "1" : "0");
+        }
+        catch { /* optional display preference */ }
         draw();
     });
     refresh.addEventListener("click", async () => {

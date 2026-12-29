@@ -244,7 +244,8 @@ fn main() {
         let final_read_failed=!dry && std::path::Path::new("pr-approve-final-read-5xx").exists();
         let eligible=!final_read_failed && source==current_source && target==current_target && actor=="me" && !std::path::Path::new("pr-approve-blocked").exists() && (mode=="manual" || !std::path::Path::new("pr-approve-build-failed").exists());
         let dispatched=!dry && eligible && !already && !std::path::Path::new("pr-approve-final-moved").exists();
-        let verified=dispatched && !std::path::Path::new("pr-approve-no-evidence").exists();
+        let malformed_commit=std::path::Path::new("pr-approve-malformed-commit").exists();
+        let verified=dispatched && !malformed_commit && !std::path::Path::new("pr-approve-no-evidence").exists();
         if dispatched {
             let mut log=fs::OpenOptions::new().create(true).append(true).open("pr-approve-writes").unwrap();
             writeln!(log,"{mode} {source} {target} {actor}").unwrap();
@@ -252,10 +253,11 @@ fn main() {
             if std::path::Path::new("pr-approve-slow").exists(){thread::sleep(Duration::from_millis(750));}
             if std::path::Path::new("pr-approve-lost").exists(){process::exit(1);}
         }
-        let reviewed=if verified {format!(r#","lastReviewedCommit":"{source}""#)}else{String::new()};
-        let result=if dispatched {format!(r#","result":{{"user":{{"slug":"{actor}"}},"status":"APPROVED"{reviewed}}}"#)} else { String::new() };
+        let reviewed=if malformed_commit {r#","lastReviewedCommit":42"#.to_owned()}else if verified {format!(r#","lastReviewedCommit":"{source}""#)}else{String::new()};
+        let approval_flag=if std::path::Path::new("pr-approve-conflicting-flag").exists(){r#","approved":false"#}else if std::path::Path::new("pr-approve-malformed-flag").exists(){r#","approved":"true""#}else{""};
+        let result=if dispatched {format!(r#","result":{{"user":{{"slug":"{actor}"}},"status":"APPROVED"{reviewed}{approval_flag}}}"#)} else { String::new() };
         let build=if std::path::Path::new("pr-approve-build-failed").exists(){"fail"}else{"pass"};
-        let message=if final_read_failed {"Final PR read failed: HTTP 503; no approval sent"}else{"fixture"};
+        let message=if final_read_failed {"Final PR read failed: HTTP 503; no approval sent"}else if std::path::Path::new("pr-approve-blocked").exists() {"Configured reviewer is not authenticated Bitbucket token owner; no approval sent"}else{"fixture"};
         println!(r#"{{"exact_contract":1,"project":"{project}","repo":"{repo}","pr":{pr},"user_slug":"{actor}","source_commit":"{source}","target_commit":"{target}","from":"{from}","to":"{to}","mode":"{mode}","validation":{{"already_approved":{already},"checks":[{{"name":"builds","status":"{build}","detail":"fixture"}}]}},"eligible":{eligible},"approved":{},"dispatched":{dispatched},"dry_run":{dry},"revision_verified":{verified},"message":"{message}"{result}}}"#,already||dispatched);
         return;
     }

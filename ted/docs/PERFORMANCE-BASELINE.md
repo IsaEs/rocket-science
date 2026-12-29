@@ -253,3 +253,7 @@ cargo test --release --manifest-path ted/Cargo.toml --test project_search_perf r
 
 Linux bulut ölçümü ve yorum: `docs/SEARCH-SYMBOLS.md`. Windows sayıları CI
 artefaktı `search-symbols.json` içindedir.
+
+### Kısmi performans kanıtı
+
+Windows workflow süre bütçesi 65 dk (Git path pilotu en fazla 15 dk). UI/binary/search-text/search-symbols tamamlanınca `windows-perf-baseline-core` ayrı checkpoint yüklenir. Bu artifact Git path pilotunun tamamlandığı veya performans eşiğinin karşılandığı anlamına gelmez. Tam rapor yalnız tüm adımlar geçince `windows-perf-baseline` olarak yüklenir. Test korpusu ve ölçüm kuralları değişmez.

@@ -1519,6 +1519,36 @@ async fn direct_pr_approval_preview_lock_and_replay_across_surfaces() {
         remove(marker);
     }
     assert_eq!(writes(), 0);
+    // A legitimate denial is explained identically through all three
+    // entry points, not collapsed to a generic "identity or conditions".
+    set("pr-approve-blocked");
+    let denied = preview();
+    assert_eq!(denied["eligible"], false);
+    assert!(denied["message"].as_str().unwrap().contains("token owner"));
+    assert_eq!(
+        denied,
+        tool_ok(rpc(root, "ted_pr_approve_preview", target.clone()))
+    );
+    assert_eq!(
+        (200, denied.clone()),
+        http(port, token, &preview_path, None).await
+    );
+    let blocked_apply = pr_cli(
+        root,
+        &[
+            "approve",
+            "DEMO",
+            "coupon-svc",
+            "42",
+            "--expected",
+            &expected(&denied),
+            "--yes",
+        ],
+    );
+    assert!(!blocked_apply.status.success());
+    assert!(String::from_utf8_lossy(&blocked_apply.stderr).contains("token owner"));
+    assert_eq!(writes(), 0);
+    remove("pr-approve-blocked");
     // Already approved, without reviewed-commit evidence, is observation, not TED provenance.
     set("review-approved");
     let seen = preview();
@@ -1942,4 +1972,83 @@ async fn automatic_gate_closed_window_denies_cli_and_http_but_manual_and_dry_run
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn exact_malformed_write_receipts_block_retry_and_provenance() {
+    let _serial = serial().await;
+    for scenario in [
+        "pr-approve-conflicting-flag",
+        "pr-approve-malformed-flag",
+        "pr-approve-malformed-commit",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let fake = radar(root);
+        let cfg = format!(
+            "version=1\n[radar]\nexecutable={}\n[daemon]\nstate_dir='state'\n[workflows]\ndirectory='workflows'\n[prs]\nuser_slug='me'\n",
+            toml::Value::String(fake.to_string_lossy().into_owned())
+        );
+        std::fs::write(root.join("ted.toml"), cfg).unwrap();
+        let preview = ok_json(pr_cli(
+            root,
+            &["approve-preview", "DEMO", "coupon-svc", "42"],
+        ));
+        let exp = expected(&preview);
+        std::fs::write(root.join(scenario), "yes").unwrap();
+        let apply = || {
+            pr_cli(
+                root,
+                &[
+                    "approve",
+                    "DEMO",
+                    "coupon-svc",
+                    "42",
+                    "--expected",
+                    &exp,
+                    "--yes",
+                ],
+            )
+        };
+        let out = apply();
+        assert!(
+            !out.status.success(),
+            "{scenario}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let writes = || {
+            std::fs::read_to_string(root.join("pr-approve-writes"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        assert_eq!(writes(), 1);
+        let ledger: Value = serde_json::from_slice(
+            &std::fs::read(root.join("state/pr-approval-receipts.json")).unwrap(),
+        )
+        .unwrap();
+        let entries = ledger["receipts"].as_object().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries.values().next().unwrap()["status"], "attempted");
+        assert!(
+            ted::pr_gate::Store::new(&root.join("state"))
+                .load()
+                .history
+                .is_empty()
+        );
+        std::fs::remove_file(root.join(scenario)).unwrap();
+        std::fs::remove_file(root.join("review-approved")).unwrap();
+        assert!(!apply().status.success());
+        assert_eq!(writes(), 1);
+        std::fs::write(root.join("pr-approve-source-moved"), "yes").unwrap();
+        assert_eq!(
+            rpc(
+                root,
+                "ted_pr_approve_preview",
+                json!({"project":"DEMO","repo":"coupon-svc","pr":42})
+            )["isError"],
+            true
+        );
+        assert_eq!(writes(), 1);
+    }
 }

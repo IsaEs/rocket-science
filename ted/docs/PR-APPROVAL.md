@@ -22,6 +22,14 @@ kuralları ise build/conflict kontrollerinde başarısız olduğunda göndermez.
 Her iki yolda açık PR, tanımlı reviewer'ın gerçek Radar token sahibi
 olması, reviewer üyeliği, kendi PR'ı olmaması, draft olmaması ve tam
 kaynak/hedef kimliği şarttır. Radar göndermeden hemen önce tekrar okur.
+Manuel onay, PR ekranında Review taslağı/yorum yayınlamadan ayrı bir
+işlemdir; otomatik çalışma saatinden bağımsızdır. Eski Bitbucket yanıtında
+reviewer `status` alanı yoksa ancak `approved` açık bir boolean ise,
+doğrulanmış tekil reviewer'ın manuel onay durumu okunur. Eksik iki alan,
+bilinmeyen/çelişkili durum, farklı token sahibi, stale/değişen commit veya
+atanmamış reviewer durumunda gönderim yapılmaz; nedeni önizlemede gösterilir.
+Otomatik onay için açık `status` zorunluluğu değişmez.
+
 Bitbucket participant PUT işleminin kaynak/hedef commit koşullu atomik
 precondition'ı olmadığı için son okuma ile PUT arasındaki uzak yarış
 tamamen önlenemez. TED merge yapmaz.
