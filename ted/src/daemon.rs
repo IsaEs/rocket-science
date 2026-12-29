@@ -724,6 +724,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/workflow/trigger", post(workflow_trigger))
         .route("/workflow/triggers", get(workflow_triggers))
         .route("/epic-pr/check", post(epic_pr_check))
+        .route("/epic-integration/check", post(epic_integration_check))
         .route("/pr-gate", get(gate_state))
         .route("/pr-gate/run", post(gate_run))
         .route("/compare/config", get(compare_config))
@@ -2726,6 +2727,21 @@ async fn workflow_abandon(
 /// Read-only epic PR verdict; same JSON as the CLI and MCP tool.
 async fn epic_pr_check(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
     match crate::epic_pr::check_value(&app.bridge(), &app.config.epic_pr, body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+/// Read-only scoped epic workflow advisory; same contract as the MCP tool.
+async fn epic_integration_check(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
+    match crate::epic_integration::check_value_scoped(
+        &app.bridge(),
+        &app.config.epic_integration,
+        &app.config.agent.session_root,
+        body,
+    )
+    .await
+    {
         Ok(v) => Json(v).into_response(),
         Err(err) => failure(err),
     }

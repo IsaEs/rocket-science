@@ -121,7 +121,7 @@ fn set_pr(fx: &Fx, branch: &str, source: &str, target: &str) {
     let repo = json!({"slug":"svc","project":{"key":"DEMO"}});
     std::fs::write(
         fx.root.join("pr.json"),
-        json!({"pull_request":{"id":7,"state":"OPEN",
+        json!({"pull_request":{"id":7,"state":"OPEN","draft":false,
             "fromRef":{"id":format!("refs/heads/{branch}"),"latestCommit":source,"repository":repo},
             "toRef":{"id":"refs/heads/epic/example","latestCommit":target,"repository":repo}},
             "changes":[]})
@@ -838,6 +838,8 @@ fn task_link_comes_only_from_jira_and_never_enables_a_proposal() {
         "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7/overview?x=1",
         "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7#frag",
         "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7/anything",
+        "https://git.example.invalid/PROJECTS/DEMO/repos/svc/pull-requests/7",
+        "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7/OVERVIEW",
         "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7/",
     ] {
         let mut e = good_panel()[0].clone();
@@ -976,4 +978,287 @@ fn task_link_over_mcp_matches_cli_and_second_pass_changes_void_it() {
             let _ = std::fs::remove_file(fx.root.join("jseen"));
         }
     }
+}
+
+#[test]
+fn advisory_never_skips_feature_pr_and_preserves_isolation() {
+    let fx = fixture();
+    set_jira(&fx, good_issue(), good_panel());
+    let a = jira_args(&fx);
+    let before = snapshot(&fx.work);
+    let (_, r) = cli(&fx, &a);
+    let w = &r["workflow_advisory"];
+    assert_eq!(w["next_check"], "review_isolated_epic_integration");
+    assert_eq!(w["current_ancestry"], "diverged");
+    assert_eq!(w["feature_pr"], "observed");
+    assert_eq!(w["epic_task_association"], "observed");
+    assert_eq!(w["isolated_epic_integration_review"], "needs_review");
+    assert_eq!(w["deploy_and_test"], "not_observed");
+    assert_eq!(w["release_pr"], "not_observed");
+    for field in [
+        "live_baseline_verified",
+        "human_assignment_verified",
+        "deployment_mapping_verified",
+        "technical_pr_checks_verified",
+        "execution_authorized",
+    ] {
+        assert_eq!(w[field], false, "{field}");
+    }
+    assert_eq!(r["integration_proposal"]["state"], "blocked");
+    assert_eq!(r["proposed_steps"], json!([]));
+    assert_eq!(r["merge_permitted"], false);
+    assert_eq!(snapshot(&fx.work), before);
+
+    let open: Value =
+        serde_json::from_slice(&std::fs::read(fx.root.join("pr.json")).unwrap()).unwrap();
+    for (draft, want) in [
+        (Some(json!(true)), "draft"),
+        (None, "unknown"),
+        (Some(json!("false")), "unknown"),
+    ] {
+        let mut pr = open.clone();
+        if let Some(value) = draft {
+            pr["pull_request"]["draft"] = value;
+        } else {
+            pr["pull_request"].as_object_mut().unwrap().remove("draft");
+        }
+        write(&fx.root, "pr.json", &pr.to_string());
+        let (_, r) = cli(&fx, &a);
+        assert_eq!(r["workflow_advisory"]["pr_readiness"], want);
+        assert_eq!(r["workflow_advisory"]["next_check"], "verify_pr_readiness");
+    }
+    std::fs::remove_file(fx.root.join("pr.json")).unwrap();
+    assert_eq!(
+        cli(&fx, &a).1["workflow_advisory"]["next_check"],
+        "verify_open_feature_pr"
+    );
+    write(&fx.root, "pr.json", &open.to_string());
+    std::fs::remove_file(fx.root.join("prs.json")).unwrap();
+    assert_eq!(
+        cli(&fx, &a).1["workflow_advisory"]["next_check"],
+        "verify_jira_task_link"
+    );
+    set_jira(&fx, good_issue(), good_panel());
+
+    // A change in a verified fact (still open -> still open) invalidates the
+    // two-pass advice; reducing both passes to a verified boolean was insufficient.
+    let _ = std::fs::remove_file(fx.root.join("jseen"));
+    let mut issue2 = good_issue();
+    issue2["fields"]["status"]["statusCategory"]["key"] = json!("new");
+    write(&fx.root, "issue2.json", &issue2.to_string());
+    let r = cli(&fx, &a).1;
+    assert_eq!(r["recheck"]["state"], "changed");
+    assert_eq!(
+        r["workflow_advisory"]["next_check"],
+        "refresh_changed_evidence"
+    );
+    assert_eq!(r["workflow_advisory"]["current_ancestry"], "unknown");
+    assert!(!r["task_link_verified"].as_bool().unwrap());
+    std::fs::remove_file(fx.root.join("issue2.json")).unwrap();
+    let _ = std::fs::remove_file(fx.root.join("seen"));
+    let mut pr2 = open.clone();
+    pr2["pull_request"]["draft"] = json!(true);
+    write(&fx.root, "pr2.json", &pr2.to_string());
+    assert_eq!(
+        cli(&fx, &a).1["workflow_advisory"]["next_check"],
+        "refresh_changed_evidence"
+    );
+    std::fs::remove_file(fx.root.join("pr2.json")).unwrap();
+    assert_eq!(snapshot(&fx.work), before);
+
+    // Exact conflict: the only advice is to *review on the epic side*, not
+    // alter the feature's baseline, create another branch or trigger deploy.
+    git(&fx.work, &["push", "-q", "origin", "feature/conflict"]);
+    set_pr(&fx, "feature/conflict", &fx.conflict, &fx.epic);
+    let mut panel = good_panel();
+    panel[0]["from"] = json!("feature/conflict");
+    set_jira(&fx, good_issue(), panel);
+    let mut a = args(&fx, "feature/conflict", &fx.conflict);
+    a["jira_subtask"] = json!("PROJ-12");
+    a["jira_story"] = json!("PROJ-10");
+    assert_eq!(
+        cli(&fx, &a).1["workflow_advisory"]["next_check"],
+        "review_isolated_epic_conflict"
+    );
+
+    // Even if the PR remains OPEN, feature already present on the epic calls
+    // for a reconciliation review, never another merge or deployment.
+    git(&fx.work, &["checkout", "-q", "epic/example"]);
+    git(
+        &fx.work,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "synthetic integrate",
+            "feature/clean",
+        ],
+    );
+    let epic = git(&fx.work, &["rev-parse", "HEAD"]);
+    git(&fx.work, &["push", "-q", "origin", "epic/example"]);
+    set_pr(&fx, "feature/clean", &fx.clean, &epic);
+    set_jira(&fx, good_issue(), good_panel());
+    let r = cli(&fx, &jira_args(&fx)).1;
+    assert_eq!(
+        r["workflow_advisory"]["current_ancestry"],
+        "already_in_epic"
+    );
+    assert_eq!(
+        r["workflow_advisory"]["next_check"],
+        "review_already_integrated"
+    );
+    assert_eq!(r["workflow_advisory"]["deploy_and_test"], "not_observed");
+
+    // Feature descended from current epic tip: not proof of wrongdoing, but
+    // ancestry is unsafe to interpret as an independent live-based history.
+    git(&fx.work, &["checkout", "-q", "-b", "feature/contaminated"]);
+    write(&fx.work, "extra.txt", "feature");
+    git(&fx.work, &["add", "."]);
+    git(&fx.work, &["commit", "-qm", "feature from epic"]);
+    let sha = git(&fx.work, &["rev-parse", "HEAD"]);
+    git(&fx.work, &["push", "-q", "origin", "feature/contaminated"]);
+    set_pr(&fx, "feature/contaminated", &sha, &epic);
+    let mut panel = good_panel();
+    panel[0]["from"] = json!("feature/contaminated");
+    set_jira(&fx, good_issue(), panel);
+    let mut a = args(&fx, "feature/contaminated", &sha);
+    a["jira_subtask"] = json!("PROJ-12");
+    a["jira_story"] = json!("PROJ-10");
+    let before = snapshot(&fx.work);
+    let r = cli(&fx, &a).1;
+    assert_eq!(
+        r["workflow_advisory"]["current_ancestry"],
+        "feature_contains_epic_tip"
+    );
+    assert_eq!(
+        r["workflow_advisory"]["next_check"],
+        "review_feature_history"
+    );
+    assert_eq!(r["workflow_advisory"]["execution_authorized"], false);
+    assert_eq!(snapshot(&fx.work), before);
+}
+
+#[test]
+fn ambiguous_allow_and_multiple_origin_urls_are_refused() {
+    let fx = fixture();
+    let cfg = std::fs::read_to_string(fx.root.join("ted.toml")).unwrap();
+    let allow = cfg.split_once("[[epic_integration.allow]]").unwrap().1;
+    write(
+        &fx.root,
+        "ted.toml",
+        &format!("{cfg}\n[[epic_integration.allow]]{allow}"),
+    );
+    let a = jira_args(&fx);
+    assert!(
+        !cli(&fx, &a).0,
+        "duplicate allow records cannot be selected by order"
+    );
+    write(&fx.root, "ted.toml", &cfg);
+    assert!(!cli(&fx, &args(&fx, "main", &fx.base)).0);
+    assert!(!cli(&fx, &args(&fx, "release/foo", &fx.base)).0);
+    // Another epic in the same repo is not an independent feature source.
+    write(
+        &fx.root,
+        "ted.toml",
+        &format!(
+            "{cfg}\n[[epic_integration.allow]]{}",
+            allow.replace("refs/heads/epic/example", "refs/heads/epic/other")
+        ),
+    );
+    assert!(!cli(&fx, &args(&fx, "epic/other", &fx.epic)).0);
+    write(&fx.root, "ted.toml", &cfg);
+    let origin = fx.root.join("DEMO").join("svc.git");
+    git(
+        &fx.work,
+        &[
+            "config",
+            "--local",
+            "--add",
+            "remote.origin.url",
+            origin.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !cli(&fx, &a).0,
+        "ambiguous origin must fail even if both values are identical"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_http_advisory_matches_cli_and_mcp_and_requires_token() {
+    use chrono::Datelike;
+    use std::time::Duration;
+    use ted::{
+        config::TedConfig,
+        daemon::{self, Options},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let fx = fixture();
+    set_jira(&fx, good_issue(), good_panel());
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let other_day = (chrono::Local::now().weekday().num_days_from_monday() + 3) % 7 + 1;
+    let cfg = format!("{}\n[daemon]\nport={port}\nstate_dir='state'\n[worklog]\nworkdays=[{other_day}]\nauto_send=false\nnotify=false\n[update]\nenabled=false\n[deploy]\nenabled=false\n[pr_gate]\nenabled=false\n[jenkins]\nenabled=false\n", std::fs::read_to_string(fx.root.join("ted.toml")).unwrap()).replace("directory='workflows'","directory='workflows'\nrunner=false");
+    write(&fx.root, "ted.toml", &cfg);
+    let cfg_path = fx.root.join("ted.toml");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(daemon::run_desktop(
+        Options {
+            config: TedConfig::parse(&cfg).unwrap(),
+            config_path: cfg_path,
+            radar_cwd: fx.root.clone(),
+            state_dir: fx.root.join("state"),
+            open_browser: false,
+            keep_session: false,
+        },
+        ready_tx,
+        stop_rx,
+    ));
+    let url = tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = url.split_once("#token=").unwrap().1.to_owned();
+    async fn request(port: u16, token: &str, body: Value) -> (u16, Value) {
+        let body = body.to_string();
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream.write_all(format!("POST /api/epic-integration/check HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-Ted-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let status = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = text.split_once("\r\n\r\n").unwrap().1;
+        (
+            status,
+            serde_json::from_str(body).unwrap_or_else(|_| json!(body)),
+        )
+    }
+    let a = jira_args(&fx);
+    let before = snapshot(&fx.work);
+    let (status, via_http) = request(port, &token, a.clone()).await;
+    assert_eq!(status, 200, "{via_http}");
+    assert_eq!(strip(via_http.clone()), strip(cli(&fx, &a).1));
+    assert_eq!(strip(via_http), strip(tool_ok(mcp_call(&fx, a.clone()))));
+    let (status, _) = request(port, "invalid", a.clone()).await;
+    assert!(status >= 400);
+    let outside = tempfile::tempdir().unwrap();
+    let mut bad = a.clone();
+    bad["repo"] = json!(outside.path());
+    assert!(request(port, &token, bad.clone()).await.0 >= 400);
+    assert_eq!(mcp_call(&fx, bad)["isError"], true);
+    let mut bad = a;
+    bad["merge"] = json!(true);
+    assert!(request(port, &token, bad.clone()).await.0 >= 400);
+    assert_eq!(mcp_call(&fx, bad)["isError"], true);
+    assert_eq!(snapshot(&fx.work), before);
+    let _ = stop_tx.send(());
+    server.await.unwrap().unwrap();
 }
