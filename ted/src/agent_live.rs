@@ -380,7 +380,7 @@ impl Registration {
 /// Record evidence for a process TED itself just spawned. Fails closed when
 /// the OS cannot confirm that the pid is a running process.
 pub fn register(state_dir: &Path, spec: &Spec, pid: u32) -> Result<Registration> {
-    register_bound(state_dir, spec, pid, None, false)
+    register_bound(state_dir, spec, pid, None, None)
 }
 
 /// Bind the freshly spawned native child to one durable handoff claim. No
@@ -395,7 +395,7 @@ pub fn register_handoff(
         workspace::valid_claude_id(claim_token),
         "Invalid handoff claim token"
     );
-    register_bound(state_dir, spec, pid, Some(claim_token.to_owned()), false)
+    register_bound(state_dir, spec, pid, Some(claim_token.to_owned()), None)
 }
 
 /// Registration of a native handoff *resume*: the UUID already has the evidence of this
@@ -406,12 +406,19 @@ pub fn register_handoff_resume(
     spec: &Spec,
     pid: u32,
     claim_token: &str,
+    previous: &HandoffProcess,
 ) -> Result<Registration> {
     ensure!(
         workspace::valid_claude_id(claim_token),
         "Invalid handoff claim token"
     );
-    register_bound(state_dir, spec, pid, Some(claim_token.to_owned()), true)
+    register_bound(
+        state_dir,
+        spec,
+        pid,
+        Some(claim_token.to_owned()),
+        Some(previous),
+    )
 }
 
 fn register_bound(
@@ -419,7 +426,7 @@ fn register_bound(
     spec: &Spec,
     pid: u32,
     handoff_claim: Option<String>,
-    resume: bool,
+    resume: Option<&HandoffProcess>,
 ) -> Result<Registration> {
     file_name(&spec.native_session_id)?;
     let Probe::Present(process_token) = probe(pid) else {
@@ -445,7 +452,7 @@ fn register_bound(
     let _guard = lock(&dir)?;
     if evidence.handoff_claim.is_some() {
         let existing = load(Some(&dir), &evidence.native_session_id);
-        if resume {
+        if let Some(previous) = resume {
             let claim = Claim {
                 native_session_id: Some(evidence.native_session_id.clone()),
                 kind: spec.kind.clone(),
@@ -454,16 +461,12 @@ fn register_bound(
                 provider: Some(spec.provider.clone()),
                 cwd: Some(spec.cwd.clone()),
             };
+            // The existing evidence must be exactly the process this handoff recorded as
+            // completed (a normal exit has stamped `ended_at`; that is history, not a
+            // different process), and the OS must verify it gone.
             ensure!(
                 matches!(&existing, Loaded::Found(old)
-                    if old.handoff_claim.is_some()
-                        && old.provider == evidence.provider
-                        && old.kind == evidence.kind
-                        && old.record_id == evidence.record_id
-                        && old.issue == evidence.issue
-                        && old.cwd == evidence.cwd
-                        && old.ended_at.is_none()
-                        && old.pid != pid)
+                    if matches_handoff(old, &claim, previous) && old.pid != pid)
                     && assess(state_dir, std::slice::from_ref(&claim))
                         .remove(0)
                         .exit_verified,

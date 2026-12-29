@@ -2892,24 +2892,32 @@ fn native_resume_needs_verified_exit_and_replaces_the_process_proof() {
             panic!("claim expected (first={first})");
         };
         let child = sleeper();
-        let register = if first {
-            agent_live::register_handoff
+        let registration = if first {
+            agent_live::register_handoff(
+                &state,
+                &spec(&uuid, "DEMO-1", &target, &repo),
+                child.id(),
+                &token,
+            )
         } else {
-            agent_live::register_handoff_resume
-        };
-        let registration = register(
-            &state,
-            &spec(&uuid, "DEMO-1", &target, &repo),
-            child.id(),
-            &token,
-        )
+            let previous = store.handoff_completed_process("DEMO-1", &target).unwrap();
+            agent_live::register_handoff_resume(
+                &state,
+                &spec(&uuid, "DEMO-1", &target, &repo),
+                child.id(),
+                &token,
+                &previous,
+            )
+        }
         .unwrap();
         store
             .handoff_complete_launch("DEMO-1", &target, &uuid, &token, &registration)
             .unwrap();
-        child
+        (child, registration)
     };
-    // A resume registration with no earlier handoff evidence is refused.
+    let (first, first_registration) = start(true);
+    // A resume registration while the earlier process is still alive is refused.
+    let previous = store.handoff_completed_process("DEMO-1", &target).unwrap();
     let stray = sleeper();
     assert!(
         agent_live::register_handoff_resume(
@@ -2917,11 +2925,11 @@ fn native_resume_needs_verified_exit_and_replaces_the_process_proof() {
             &spec(&uuid, "DEMO-1", &target, &repo),
             stray.id(),
             "11111111-2222-4333-8444-555555555555",
+            &previous,
         )
         .is_err()
     );
     kill(stray);
-    let first = start(true);
     // The first process is alive: no resume spec, no claim, no second writer.
     assert!(ted::workspace::resume_spec(&state, "DEMO-1", &target).is_err());
     assert_eq!(
@@ -2929,11 +2937,13 @@ fn native_resume_needs_verified_exit_and_replaces_the_process_proof() {
         LaunchClaim::AlreadyLaunched
     );
     kill(first);
+    // TED's terminal records a normal exit in the evidence (`ended_at`) before the next start.
+    assert!(agent_live::mark_ended(&state, &first_registration).unwrap());
     // Exact exit verified: the native resume is `--resume UUID` and takes a fresh claim.
     let spec_now = ted::workspace::resume_spec(&state, "DEMO-1", &target).unwrap();
     assert!(!spec_now.new_session);
     assert_eq!(spec_now.args, vec!["--resume".to_string(), uuid.clone()]);
-    let second = start(false);
+    let (second, _) = start(false);
     // The new process replaced the proof: alive again, rollback refused, no third claim.
     assert!(ted::workspace::resume_spec(&state, "DEMO-1", &target).is_err());
     assert!(rollback(&store, &state, 1, true).is_err());

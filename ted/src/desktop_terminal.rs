@@ -1190,7 +1190,18 @@ fn start_terminal(
         };
         match &token {
             Some(t) if !actual_new => {
-                ted::agent_live::register_handoff_resume(&host.state_dir, &spec, pid, t)
+                match ted::work::Store::new(&host.state_dir)
+                    .handoff_completed_process(&selection.key, &selection.id)
+                {
+                    Ok(previous) => ted::agent_live::register_handoff_resume(
+                        &host.state_dir,
+                        &spec,
+                        pid,
+                        t,
+                        &previous,
+                    ),
+                    Err(e) => Err(e),
+                }
             }
             Some(t) => ted::agent_live::register_handoff(&host.state_dir, &spec, pid, t),
             None => ted::agent_live::register(&host.state_dir, &spec, pid),
