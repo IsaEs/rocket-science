@@ -438,7 +438,9 @@ impl Lab {
             || !std::fs::canonicalize(push_path).is_ok_and(|p| p == expected)
             || c.merge_sha != reviewed_sha
             || self.sha(&self.worktree, "HEAD") != c.merge_sha
-            || self.git(&self.worktree, &["status", "--porcelain"]) != ""
+            || !self
+                .git(&self.worktree, &["status", "--porcelain"])
+                .is_empty()
             || self.git(&self.worktree, &["show", "-s", "--format=%P", &c.merge_sha])
                 != format!("{} {}", c.pr.target, c.pr.source)
         {
