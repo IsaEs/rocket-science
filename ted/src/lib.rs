@@ -67,5 +67,6 @@ pub mod workflow_runner;
 pub mod worklog;
 pub mod workspace;
 
+mod package_live_proof;
 pub mod project_memory;
 pub mod project_workspace;

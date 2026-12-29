@@ -208,7 +208,7 @@ fn workspace_tools() -> Vec<Value> {
         entries.push(json!({
         "name":format!("ted_workspace_{name}"),"description":desc,
         "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},
-        "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":matches!(name,"issues"|"work_context"|"morning"|"resume")}
+        "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":matches!(name,"issues"|"work_context"|"morning"|"resume"|"package_live_proof")}
     }))
     };
     tool(
@@ -223,6 +223,19 @@ fn workspace_tools() -> Vec<Value> {
         "Read the current shared TED/Radar/Pist service -> production tag/branch list locally via configured Radar. Use the matching ref as the starting baseline for new work; not evidence of an actual deploy. No changes or remote polling.",
         json!({}),
         &[],
+        true,
+    );
+    tool(
+        "package_live_proof",
+        "Read-only fresh exact package baseline proof: verifies approved analysis/binding, explicit TED agent.repos and Pist clone, exact live key, local tracking ref/tag and two fresh Git ls-remote observations. Only credential-free HTTPS or configured absolute local origin; no fetch, fallback, writes, worktree creation, or deploy/authorization evidence. May contact the configured origin.",
+        json!({"key":strg(),"package":strg(),"expected_revision":{"type":"integer","minimum":0},"expected_binding":strg(),"live_key":strg()}),
+        &[
+            "key",
+            "package",
+            "expected_revision",
+            "expected_binding",
+            "live_key",
+        ],
         true,
     );
     tool(
@@ -1115,7 +1128,14 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 108);
+        assert_eq!(names.len(), 109);
+        let live_proof = tools()
+            .into_iter()
+            .find(|t| t["name"] == "ted_workspace_package_live_proof")
+            .unwrap();
+        assert_eq!(live_proof["annotations"]["readOnlyHint"], true);
+        assert_eq!(live_proof["annotations"]["openWorldHint"], true);
+        assert_eq!(live_proof["inputSchema"]["additionalProperties"], false);
         assert!(names.iter().any(|n| n == "ted_workspace_package_set"));
         assert!(names.iter().any(|n| n == "ted_workspace_package_review"));
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());

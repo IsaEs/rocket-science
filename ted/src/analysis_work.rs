@@ -458,6 +458,12 @@ fn managed_pist_hints(work: &Work) -> String {
             "{} / {} için yalnız güncel onay tekrar doğrulanınca komut örneği (SHA/origin yer tutucu, otomatik çalışmaz):\n  pist worktree {} {} --from <tam-commit-SHA> --origin-url <onaylı-origin-URL> --branch {}\n  Yalnız ayarlı çalıştırılabilir [services] girdisi için start (library-only [libs] için doğrudan start yok):\n  pist start {} {} --expect {}={}\n",
             package.id, package.subtask, work.key, service, branch, work.key, service, service, branch
         ));
+        if let Some(state) = &work.analysis {
+            let proof = json!({"key":work.key,"package":package.id,"expected_revision":state.revision,
+                "expected_binding":work.package_binding_digest(),"live_key":"<seçilen-tam-canlı-kayıt-anahtarı>"});
+            out.push_str(&format!("  Yeni iş için önce izinli salt okunur ted_workspace_package_live_proof çağır: {proof}. Seçilen kayıt, origin, tam commit ve güncel yerel ref iki uzak gözlemle eşleşmeli. Hata/eksik kanıtta dur; yetkili fetch gerekiyorsa kullanıcıya sor. Bu kanıt worktree açma/onay veya deploy yetkisi değildir.
+"));
+        }
         let prepare = json!({"profile":work.key,"services":[service],"from":"<tam-commit-SHA>","origin_url":"<onaylı-origin-URL>","branch":branch});
         let start = json!({"profile":work.key,"services":[service],"expect":{(service):branch}});
         out.push_str(&format!("  Pist MCP worktree argümanları (yer tutucuları doğrula): {prepare}\n  Aşağıdaki MCP start da yalnız ayarlı [services] girdisi için; [libs] için çağırma.\n  Pist MCP start argümanları: {start}\n"));
