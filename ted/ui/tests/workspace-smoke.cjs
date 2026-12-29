@@ -124,6 +124,13 @@ const fs = require("node:fs"), path = require("node:path");
   await linkedCard.getByRole("button",{name:"Claude’da aç",exact:true}).click();
   await linkedCard.getByText("TED native handoff only",{exact:true}).waitFor();
   assert.deepEqual(handoffRequests,["handoff_preview","handoff_preview","handoff_preview","handoff_create"]);
+  // A started target offers a continue button and says in plain words when and why it may be refused.
+  linked.handoff.launched=true;linked.handoff.launch_state="live";
+  await page.reload();
+  const liveCard=page.locator(".session-card").filter({hasText:"Claude · s9"});
+  await liveCard.waitFor();
+  assert.equal(await liveCard.getByRole("button",{name:"Claude’da devam et",exact:true}).isDisabled(),false);
+  await liveCard.getByText("Önceki sürecin çıkışı işletim sisteminde doğrulanınca",{exact:false}).waitFor();
   assert.equal(await sourceCard.count(),1,"source is preserved");
   const legacyCard=page.locator(".session-card").filter({has:page.getByText("Copilot · s6",{exact:true})});
   await legacyCard.getByText("Claude’a aktar",{exact:true}).click();
