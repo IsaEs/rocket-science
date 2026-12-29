@@ -21,9 +21,9 @@ On a clean authorized developer machine (no real company files, VDI, tokens,
 network, Git remotes or actual workspace access), run the ignored library test:
 
 ```sh
-TED_SEARCH_PARENT_PILOT_FILES=20000 TED_SEARCH_PARENT_PILOT_OUT=stage.json \\
-  TMPDIR=/approved/synthetic/scratch \\
-  cargo test --release --locked --manifest-path ted/Cargo.toml --lib \\
+TED_SEARCH_PARENT_PILOT_FILES=20000 TED_SEARCH_PARENT_PILOT_OUT=stage.json \
+  TMPDIR=/approved/synthetic/scratch \
+  cargo test --release --locked --manifest-path ted/Cargo.toml --lib \
     parent_open_stage_profile -- --ignored --nocapture --test-threads=1
 ```
 
