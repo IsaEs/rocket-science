@@ -50,8 +50,9 @@ pub struct TedConfig {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields, default)]
 pub struct UpdateConfig {
-    /// The daemon checks at start and every `interval_hours`, installs new releases
-    /// and restarts itself. Only release builds (with a tag) update themselves.
+    /// The daemon checks at start and every `interval_hours` and announces a new
+    /// release. It never installs or restarts by itself, whatever an older config
+    /// says; installing is the explicit `ted update`. Only tagged release builds check.
     pub enabled: bool,
     pub interval_hours: u32,
     /// `owner/repo`; defaults to the repository that published this build.
@@ -250,6 +251,10 @@ pub struct TraceEnvironment {
     /// radar Graylog environment; empty uses radar's default.
     #[serde(default)]
     pub graylog_environment: String,
+    /// Explicit local administrator opt-in to MCP aggregate log evidence only.
+    /// Requires a named Radar environment and an explicit stream allowlist.
+    #[serde(default)]
+    pub mcp_summary: bool,
     #[serde(default)]
     pub streams: Vec<TraceStream>,
 }

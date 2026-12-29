@@ -301,6 +301,24 @@ pub async fn search(
     cfg: &TraceConfig,
     request: &SearchRequest,
 ) -> Result<SearchResult> {
+    search_inner(bridge, cfg, request, false).await
+}
+
+/// Enforce the page cap even if an upstream response exceeds its requested limit.
+pub(crate) async fn search_summary(
+    bridge: &RadarBridge<'_>,
+    cfg: &TraceConfig,
+    request: &SearchRequest,
+) -> Result<SearchResult> {
+    search_inner(bridge, cfg, request, true).await
+}
+
+async fn search_inner(
+    bridge: &RadarBridge<'_>,
+    cfg: &TraceConfig,
+    request: &SearchRequest,
+    strict_limit: bool,
+) -> Result<SearchResult> {
     let query = build_query(cfg, &request.field, &request.value)?;
     let range_seconds = request.range_seconds.unwrap_or(cfg.range_seconds);
     if !(60..=MAX_RANGE_SECONDS).contains(&range_seconds) {
@@ -370,8 +388,11 @@ pub async fn search(
     for (stream_id, result) in results {
         match result {
             Ok(data) => {
-                let batch = data["messages"].as_array().cloned().unwrap_or_default();
+                let mut batch = data["messages"].as_array().cloned().unwrap_or_default();
                 truncated |= batch.len() >= cfg.limit as usize;
+                if strict_limit {
+                    batch.truncate(cfg.limit as usize);
+                }
                 messages.extend(batch);
             }
             Err(err) => {

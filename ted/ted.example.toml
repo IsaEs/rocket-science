@@ -105,6 +105,7 @@ types = [
 [[trace.environments]]
 name = "test"
 graylog_environment = "test"     # radar --graylog-environment; empty = radar default
+mcp_summary = false             # explicit named-environment aggregate-only MCP opt-in; never raw logs
 streams = [{ id = "000000000000000000000001", label = "Uygulama" }]
 
 # Optional: Graylog analyzer (Analiz screen, `ted analyze`). Scans several days through radar and
@@ -256,9 +257,9 @@ enabled = false
 # purpose = "test"                  # required; this gate is only for test deployments
 # source_repos = []                 # forks that may be answered, "PROJ/fork"; default: same repo only
 
-# Optional: self-update. Release builds check the release they came from at start and
-# every interval_hours, install new ted/radar/pist binaries next to ted.exe and restart
-# the daemon (the open UI tab keeps working). `ted update` does the same by hand.
+# Optional: update check. Release builds check the release they came from at start and
+# every interval_hours and announce a new one. Nothing is installed or restarted
+# automatically (whatever this section held in older configs); run `ted update` to install.
 [update]
 enabled = true
 interval_hours = 6

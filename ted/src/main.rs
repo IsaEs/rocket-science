@@ -62,6 +62,34 @@ enum ClaudeMcpCommand {
 }
 
 #[derive(Subcommand)]
+enum TerminalHostAction {
+    /// Run the host in this process (started by TED from its private copy).
+    #[command(hide = true)]
+    Run {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// The host was started inside the caller's job (breakaway refused).
+        #[arg(long)]
+        in_caller_job: bool,
+    },
+    /// Print the terminal protocol number of this binary (used by update checks).
+    #[command(hide = true)]
+    Protocol,
+    /// Print the host state and number of running terminals as JSON.
+    Status {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Stop the host. Refused while terminals run, unless --force (which ends them).
+    Stop {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Launch TED's desktop window and keep monitoring in the system tray.
     Desktop {
@@ -77,6 +105,11 @@ enum Command {
         quit: bool,
         #[arg(long, hide = true)]
         keep_session: bool,
+    },
+    /// Persistent terminal host: owns the terminal tabs' processes so they survive closing or updating TED.
+    TerminalHost {
+        #[command(subcommand)]
+        action: TerminalHostAction,
     },
     /// Çevrimdışı kullanım kılavuzu; config, örnekler ve güvenlik.
     Manual {
@@ -253,6 +286,9 @@ enum Command {
         /// Also replace a local (untagged) build.
         #[arg(long)]
         force: bool,
+        /// Print the stored update status and terminal host state as JSON; no network.
+        #[arg(long, conflicts_with_all = ["check", "force"])]
+        status: bool,
     },
     /// Prepare, review and send the day's worklog.
     #[command(
@@ -387,6 +423,15 @@ enum Command {
         #[command(subcommand)]
         command: TriageCommand,
     },
+    /// Explicitly opted-in Trace/Analyzer aggregate counts only (no raw logs or saved report edits).
+    LogInspect {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: LogInspectCommand,
+    },
     /// Scan Graylog over several days and group errors by exception (see `[analyzer]`); prints JSON.
     Analyze {
         #[arg(long)]
@@ -419,6 +464,41 @@ enum Command {
         fixture: PathBuf,
         #[arg(required = true, last = true)]
         args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum LogInspectCommand {
+    /// Opted-in environments and configured field names (no queries or endpoints).
+    TraceConfig,
+    /// Search one configured field and opted-in environment, aggregate counts only.
+    TraceSearch {
+        #[arg(long)]
+        field: String,
+        #[arg(long)]
+        env: String,
+        #[arg(long = "stream")]
+        streams: Vec<String>,
+        #[arg(long)]
+        range: Option<u32>,
+        value: String,
+    },
+    /// Query IDs and opted-in environments (no query text).
+    AnalyzerConfig,
+    /// Count groups for an exact configured query in one opted-in environment.
+    AnalyzerRun {
+        #[arg(long)]
+        query: String,
+        #[arg(long)]
+        env: String,
+        #[arg(long = "stream")]
+        streams: Vec<String>,
+        #[arg(long, conflicts_with_all = ["from", "to"])]
+        days: Option<u32>,
+        #[arg(long, requires = "to")]
+        from: Option<String>,
+        #[arg(long, requires = "from")]
+        to: Option<String>,
     },
 }
 
@@ -1360,6 +1440,22 @@ async fn run(command: Command) -> Result<()> {
     match command {
         Command::Desktop { .. } => bail!("Desktop must run on the main thread"),
         Command::Manual { topic } => print!("{}", manual::render(topic)),
+        Command::TerminalHost { action } => match action {
+            TerminalHostAction::Protocol => println!("{}", ted::terminal_host::PROTOCOL),
+            TerminalHostAction::Run {
+                state_dir,
+                in_caller_job,
+            } => ted::terminal_host::run_process(&state_dir, in_caller_job)?,
+            TerminalHostAction::Status { state_dir } => emit(&serde_json::to_value(
+                ted::terminal_host::status(&state_dir),
+            )?)?,
+            TerminalHostAction::Stop { state_dir, force } => {
+                match ted::terminal_host::Client::connect(&state_dir) {
+                    Ok(client) => client.shutdown(force).map_err(|e| anyhow::anyhow!(e))?,
+                    Err(e) => bail!("{e}"),
+                }
+            }
+        },
         Command::Project {
             config,
             cwd,
@@ -1962,15 +2058,21 @@ async fn run(command: Command) -> Result<()> {
             config,
             check,
             force,
+            status,
         } => {
             let config = match config {
                 Some(path) => path,
                 None => default_config_path()?,
             };
-            let (settings, _) = load_config(&config)?;
-            let report =
-                tokio::task::spawn_blocking(move || ted::update::run(&settings, check, force))
-                    .await??;
+            let (settings, state_dir) = load_config(&config)?;
+            if status {
+                emit(&serde_json::to_value(ted::update::status(&state_dir))?)?;
+                return Ok(());
+            }
+            let report = tokio::task::spawn_blocking(move || {
+                ted::update::run(&settings, &state_dir, check, force)
+            })
+            .await??;
             println!(
                 "Latest release: {} (this ted: {})",
                 report.latest,
@@ -3016,6 +3118,43 @@ async fn run(command: Command) -> Result<()> {
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::LogInspect {
+            config,
+            cwd,
+            command,
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let (name, args) = match command {
+                LogInspectCommand::TraceConfig => ("ted_trace_config", serde_json::json!({})),
+                LogInspectCommand::TraceSearch {
+                    field,
+                    env,
+                    streams,
+                    range,
+                    value,
+                } => (
+                    "ted_trace_search",
+                    serde_json::json!({
+                        "field":field,"environment":env,"streams":streams,"range_seconds":range,"value":value
+                    }),
+                ),
+                LogInspectCommand::AnalyzerConfig => ("ted_analyzer_config", serde_json::json!({})),
+                LogInspectCommand::AnalyzerRun {
+                    query,
+                    env,
+                    streams,
+                    days,
+                    from,
+                    to,
+                } => (
+                    "ted_analyzer_run",
+                    serde_json::json!({
+                        "query_id":query,"environment":env,"streams":streams,"days":days,"from":from,"to":to
+                    }),
+                ),
+            };
+            emit(&ted::mcp_log_inspection::call(name, args, &settings, &cwd, &state_dir).await?)?;
         }
         Command::Analyze {
             config,

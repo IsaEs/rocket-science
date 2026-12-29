@@ -144,6 +144,16 @@ function measureDims(){
     return d&&d.cols>=20&&d.rows>=5?d:null;
   }catch{return null;}finally{pane.remove();}
 }
+// What xterm.js answers by itself to cursor, attribute, status, mode, window and
+// colour queries. Each reply arrives as one onData call.
+const AUTO_REPLIES=[
+  /^\x1b\[\??\d+(;\d+)*R$/,
+  /^\x1b\[[?>=]?[\d;]*c$/,
+  /^\x1b\[\??\d+n$/,
+  /^\x1b\[\??\d+(;\d+)?\$y$/,
+  /^\x1b\[\d+(;\d+)+t$/,
+  /^\x1b\](?:4;\d+|1[0-2]);rgb:[0-9a-fA-F\/]+(?:\x07|\x1b\\)$/,
+];
 function addTab(selection,restored=false){
   const id=selection.session_id;
   if(tabs.has(id))return tabs.get(id);
@@ -156,13 +166,19 @@ function addTab(selection,restored=false){
     // The process died with the app: show what it printed, offer to resume.
     button.textContent=selection.key+" · Kapalı";
     invoke("terminal_history",{sessionId:id}).then(bytes=>{
-      if(bytes.length)term.write(Uint8Array.from(bytes));
+      t.replaying=true;
+      const done=()=>{t.replaying=false;};
+      if(bytes.length)term.write(Uint8Array.from(bytes),done);else done();
       term.writeln("\r\n[TED yeniden açıldı · Süreç uygulamayla birlikte kapanmıştı. Önceki çıktı yukarıda; 'Oturumu devam ettir' ile aynı oturuma devam edebilirsin.]");
     }).catch(e=>message(e));
   }
   // Never interpret terminal output as HTML, never register a URL-opening handler.
   term.onData(data=>{
+    // Replies the terminal view generates while old output is replayed (cursor
+    // position, device attributes, colour queries) are not input of the user.
+    // Only those known replies are dropped; keys typed meanwhile still go through.
     if(t.exited||starting)return;
+    if(t.replaying&&AUTO_REPLIES.some(re=>re.test(data)))return;
     t.send=t.send.then(()=>invoke("terminal_write",{sessionId:id,data})).catch(e=>message(e));
   });
   term.onResize(()=>{if(visibleIds().includes(id))resize(t);});
@@ -233,7 +249,10 @@ async function poll(){
       // Ignore a late read from an earlier PTY of the same UUID.
       if(starting||tabs.get(id)!==t)continue;
       if(out.dropped_bytes){t.term.reset();t.term.writeln("[TED · Arka plan çıktısının "+out.dropped_bytes+" baytı bellek sınırını aştı. Oturum geçmişi korunuyor.]");}
-      if(out.bytes.length)await new Promise(resolve=>t.term.write(Uint8Array.from(out.bytes),resolve));
+      if(out.bytes.length){
+        t.replaying=out.replay===true;
+        try{await new Promise(resolve=>t.term.write(Uint8Array.from(out.bytes),resolve));}finally{t.replaying=false;}
+      }
       if(!starting&&tabs.get(id)===t&&out.exit_code!==null&&out.bytes.length===0){
         t.exited=true;updateCollapsedCount();t.button.textContent=t.selection.key+" · Bitti";
         t.term.writeln("\r\n[CLI kapandı · çıkış "+out.exit_code+". Oturum kaydı korunuyor.]");

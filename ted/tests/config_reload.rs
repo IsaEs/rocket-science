@@ -72,6 +72,51 @@ async fn config_save_reloads_owned_daemon_twice_with_same_token_and_clean_stop()
     );
     let output = request(port, token, "GET", "/output", None).await.unwrap();
     assert!(output["active"].is_array() && output["history"].is_array());
+    // Installing names a release that the last check found; nothing was checked,
+    // so neither a real tag nor a malformed one is accepted, and nothing changes.
+    for tag in ["v2026.12.99", "../x"] {
+        assert!(
+            request(
+                port,
+                token,
+                "POST",
+                "/update/install",
+                Some(json!({ "tag": tag, "manifest_sha256":"a".repeat(64), "source_id":"b".repeat(64) }))
+            )
+            .await
+            .is_none()
+        );
+    }
+    let stored = request(port, token, "GET", "/update", None).await.unwrap();
+    assert_eq!(stored["state"], "unknown");
+    assert!(stored["latest"].is_null());
+    // Seed only synthetic read-only status. A valid tag with a different
+    // manifest or source must be refused before any release network request.
+    let checked = json!({
+        "installed_version":"fixture", "installed_tag":"v1",
+        "running_version":"fixture", "running_tag":"v1",
+        "latest":"v2", "manifest_sha256":"a".repeat(64), "source_id":"b".repeat(64),
+        "state":"available", "detail":null, "notes_url":null, "checked_at":null, "tools":[]
+    });
+    let status_path = state.join("update-status.json");
+    std::fs::write(&status_path, serde_json::to_vec(&checked).unwrap()).unwrap();
+    for body in [
+        json!({"tag":"v2","manifest_sha256":"c".repeat(64),"source_id":"b".repeat(64)}),
+        json!({"tag":"v2","manifest_sha256":"a".repeat(64),"source_id":"c".repeat(64)}),
+        json!({"tag":"v3","manifest_sha256":"a".repeat(64),"source_id":"b".repeat(64)}),
+        json!({"tag":"v2"}),
+    ] {
+        assert!(
+            request(port, token, "POST", "/update/install", Some(body))
+                .await
+                .is_none()
+        );
+    }
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&status_path).unwrap()).unwrap(),
+        checked
+    );
+    std::fs::remove_file(status_path).unwrap();
     let mut runtime =
         request(port, token, "GET", "/config", None).await.unwrap()["runtime_id"].clone();
     for run_at in ["23:58", "23:57"] {
