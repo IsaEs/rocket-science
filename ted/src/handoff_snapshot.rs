@@ -79,6 +79,78 @@ pub fn canonical_toplevel(cwd: &Path) -> Option<PathBuf> {
     cwd.starts_with(&top).then_some(top)
 }
 
+/// Ordinary launch admission must distinguish a verified checkout from a
+/// genuinely non-Git directory. Failure to resolve Git identity is not proof
+/// that the directory is unrelated to a reserved worktree.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OrdinaryCheckout {
+    Git {
+        cwd: PathBuf,
+        cwd_id: (u64, u64),
+        top: PathBuf,
+        top_id: (u64, u64),
+    },
+    NonGit {
+        cwd: PathBuf,
+        cwd_id: (u64, u64),
+    },
+}
+
+pub(crate) fn ordinary_checkout(cwd: Option<&Path>) -> anyhow::Result<OrdinaryCheckout> {
+    use anyhow::{Context, ensure};
+    use cap_fs_ext::MetadataExt;
+    let directory_id = |path: &Path| -> anyhow::Result<(u64, u64)> {
+        let dir = Dir::open_ambient_dir(path, ambient_authority())?;
+        let metadata = dir.dir_metadata()?;
+        ensure!(
+            metadata.is_dir(),
+            "Ordinary launch directory is not a directory"
+        );
+        Ok((metadata.dev(), metadata.ino()))
+    };
+    let cwd = cwd.context("Ordinary launch directory is unknown")?;
+    ensure!(
+        cwd.is_absolute(),
+        "Ordinary launch directory must be absolute"
+    );
+    let canonical = std::fs::canonicalize(cwd).context("Ordinary launch directory unavailable")?;
+    let cwd_id = directory_id(&canonical)?;
+    if let Some(top) = canonical_toplevel(cwd) {
+        ensure!(
+            canonical.starts_with(&top),
+            "Ordinary checkout identity changed"
+        );
+        let top_id = directory_id(&top)?;
+        return Ok(OrdinaryCheckout::Git {
+            cwd: canonical,
+            cwd_id,
+            top,
+            top_id,
+        });
+    }
+    // A .git entry (including a linked worktree pointer or broken link) at
+    // any ancestor makes a failed Git probe ambiguous; never classify it as
+    // a non-Git launch. Also do not treat an apparent bare repository as
+    // an ordinary directory merely because --show-toplevel failed.
+    for ancestor in canonical.ancestors() {
+        let exists = |name: &str| -> anyhow::Result<bool> {
+            match std::fs::symlink_metadata(ancestor.join(name)) {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e).context("Ordinary checkout ancestry unavailable"),
+            }
+        };
+        ensure!(
+            !(exists(".git")? || (exists("HEAD")? && exists("objects")? && exists("refs")?)),
+            "Git checkout identity unresolved; ordinary launch denied"
+        );
+    }
+    Ok(OrdinaryCheckout::NonGit {
+        cwd: canonical,
+        cwd_id,
+    })
+}
+
 /// Read-only git call with a hard time and output budget; failure or overrun is `None`.
 fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut command = crate::background_process::tool_command("git");

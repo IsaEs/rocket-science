@@ -2182,6 +2182,49 @@ impl Store {
         Ok(None)
     }
 
+    /// Non-Git admission has no checkout lock. Refuse any pending reservation
+    /// whose scope cannot be proven disjoint, including a workspace ancestor
+    /// containing a reserved checkout and an unresolved reservation cwd.
+    fn pending_handoff_near_non_git(
+        &self,
+        cwd: &Path,
+        current: &Work,
+    ) -> Result<Option<(String, String)>> {
+        let inspect = |w: &Work| -> Result<Option<(String, String)>> {
+            for row in &w.sessions {
+                let Some(h) = &row.handoff else { continue };
+                let reserved = match h.state() {
+                    LaunchState::Ended => false,
+                    LaunchState::Pending | LaunchState::Starting => true,
+                    LaunchState::Live | LaunchState::Interrupted => {
+                        !self.completed_exit_verified(&w.key, row)
+                    }
+                };
+                if !reserved {
+                    continue;
+                }
+                let top = row
+                    .cwd
+                    .as_deref()
+                    .and_then(crate::handoff_snapshot::canonical_toplevel)
+                    .context("Handoff reservation checkout unresolved; ordinary launch denied")?;
+                if cwd.starts_with(&top) || top.starts_with(cwd) {
+                    return Ok(Some((w.key.clone(), row.id.clone())));
+                }
+            }
+            Ok(None)
+        };
+        if let Some(blocked) = inspect(current)? {
+            return Ok(Some(blocked));
+        }
+        for w in self.other_records(&current.key, true)? {
+            if let Some(blocked) = inspect(&w)? {
+                return Ok(Some(blocked));
+            }
+        }
+        Ok(None)
+    }
+
     /// Restoring a record resets its own `owner_generation` to 0, so that number alone can repeat
     /// (handoff, rollback, handoff). A monotonic per-issue epoch, bumped on every rollback and
     /// never reset, is folded into everything an approval binds to: an approval from before a
@@ -2407,8 +2450,12 @@ impl Store {
         let cwd = selected
             .map(|(_, _, cwd)| cwd)
             .or(before_row.cwd.as_deref());
-        let top = cwd.and_then(crate::handoff_snapshot::canonical_toplevel);
-        let checkout = top.as_deref().map(|t| self.lock_checkout(t)).transpose()?;
+        use crate::handoff_snapshot::{OrdinaryCheckout, ordinary_checkout};
+        let identity = ordinary_checkout(cwd)?;
+        let checkout = match &identity {
+            OrdinaryCheckout::Git { top, .. } => Some(self.lock_checkout(top)?),
+            OrdinaryCheckout::NonGit { .. } => None,
+        };
         // Preserve the existing checkout -> Claude UUID -> issue lock order.
         // UUID validation remains a short critical section, not a process lease.
         let _uuid_lock = if crate::workspace::CliProvider::for_session(before_row)
@@ -2465,14 +2512,23 @@ impl Store {
             row.cwd.as_deref()
         };
         ensure!(
-            current_cwd.and_then(crate::handoff_snapshot::canonical_toplevel) == top,
+            ordinary_checkout(current_cwd)? == identity,
             "Ordinary checkout changed while acquiring lock"
         );
-        if let Some(top) = &top
-            && let Some((other_key, other_id)) = self.pending_handoff_on(top, &w, None)?
-        {
+        let reservation = match &identity {
+            OrdinaryCheckout::Git { top, .. } => self.pending_handoff_on(top, &w, None)?,
+            OrdinaryCheckout::NonGit { cwd, .. } => self.pending_handoff_near_non_git(cwd, &w)?,
+        };
+        if let Some((other_key, other_id)) = reservation {
             bail!("Ordinary launch refused: checkout held by handoff {other_key}/{other_id}");
         }
+        // Recheck the identity after inspecting reservations, too. A genuine
+        // non-Git directory receives no checkout lock, so never let a changed
+        // pathname or newly detectable Git checkout inherit that admission.
+        ensure!(
+            ordinary_checkout(current_cwd)? == identity,
+            "Ordinary checkout changed during reservation check"
+        );
         Ok(checkout)
     }
 
