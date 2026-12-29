@@ -20,8 +20,8 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const ROW_H: f32 = 35.0; // 32 px satır + 3 px boşluk (.row margin-bottom)
-const SANS: &str = "Segoe UI";
+pub(crate) const ROW_H: f32 = 35.0; // 32 px satır + 3 px boşluk (.row margin-bottom)
+pub(crate) const SANS: &str = "Segoe UI";
 const MONO: &str = "Cascadia Mono";
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -48,7 +48,7 @@ fn parse_trees(map: BTreeMap<String, Value>) -> BTreeMap<String, Tree> {
 }
 
 #[derive(Clone)]
-enum SvcRow {
+pub(crate) enum SvcRow {
     Service(usize),
     Group {
         key: String,
@@ -66,37 +66,42 @@ enum SvcRow {
 }
 
 pub struct PistApp {
-    runner: Arc<Runner>,
-    data: Data,
-    rendered: String,
-    profile: String,
-    trees: BTreeMap<String, Tree>,
-    banner: Option<String>,
-    refreshing: bool,
-    ticks: u64,
-    sections: BTreeMap<String, bool>,
-    svc_search: Entity<TextInput>,
-    new_profile: Entity<TextInput>,
-    log_search: Entity<TextInput>,
-    _subs: Vec<Subscription>,
-    svc_rows: Vec<SvcRow>,
-    svc_scroll: UniformListScrollHandle,
-    confirm_delete: Option<Instant>,
-    lines: VecDeque<LogLine>,
-    last_seq: u64,
-    visible: Vec<LogLine>,
-    log_rows: Vec<LogRow>,
-    expanded: HashSet<u64>,
-    log_scroll: UniformListScrollHandle,
-    service_filter: String,
-    errors_only: bool,
-    select_open: bool,
-    copied_until: Option<Instant>,
-    services_h: f32,
-    drag: Option<(f32, f32)>,
+    pub(crate) runner: Arc<Runner>,
+    pub(crate) data: Data,
+    pub(crate) rendered: String,
+    pub(crate) profile: String,
+    pub(crate) trees: BTreeMap<String, Tree>,
+    pub(crate) banner: Option<String>,
+    pub(crate) refreshing: bool,
+    pub(crate) ticks: u64,
+    pub(crate) sections: BTreeMap<String, bool>,
+    pub(crate) svc_search: Entity<TextInput>,
+    pub(crate) new_profile: Entity<TextInput>,
+    pub(crate) log_search: Entity<TextInput>,
+    pub(crate) _subs: Vec<Subscription>,
+    pub(crate) svc_rows: Vec<SvcRow>,
+    pub(crate) svc_scroll: UniformListScrollHandle,
+    pub(crate) confirm_delete: Option<Instant>,
+    pub(crate) lines: VecDeque<LogLine>,
+    pub(crate) last_seq: u64,
+    pub(crate) visible: Vec<LogLine>,
+    pub(crate) log_rows: Vec<LogRow>,
+    pub(crate) expanded: HashSet<u64>,
+    pub(crate) log_scroll: UniformListScrollHandle,
+    pub(crate) service_filter: String,
+    pub(crate) errors_only: bool,
+    pub(crate) select_open: bool,
+    pub(crate) copied_until: Option<Instant>,
+    pub(crate) services_h: f32,
+    pub(crate) drag: Option<(f32, f32)>,
+    pub(crate) dialog: crate::dialogs::Dialog,
+    pub(crate) vers: crate::dialogs::VersionsState,
+    pub(crate) group_name: Entity<TextInput>,
+    pub(crate) layout_result: String,
+    pub(crate) armed_group: Option<(String, Instant)>,
 }
 
-fn pill(p: &Palette, label: impl Into<SharedString>) -> Stateful<Div> {
+pub(crate) fn pill(p: &Palette, label: impl Into<SharedString>) -> Stateful<Div> {
     let label: SharedString = label.into();
     div()
         .id(label.clone())
@@ -113,7 +118,7 @@ fn pill(p: &Palette, label: impl Into<SharedString>) -> Stateful<Div> {
 }
 
 impl PistApp {
-    fn new(runner: Arc<Runner>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(runner: Arc<Runner>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let svc_search = cx.new(|cx| TextInput::new(cx, "Servis ara", "Servis ara"));
         let new_profile = cx.new(|cx| TextInput::new(cx, "PROJ-123", "Yeni profil adı"));
         let log_search = cx.new(|cx| TextInput::new(cx, "Ara", "Loglarda ara"));
@@ -139,6 +144,16 @@ impl PistApp {
             |this, input, e: &TextInputEvent, window, cx| {
                 if matches!(e, TextInputEvent::Submit) {
                     this.submit_profile(input.clone(), window, cx);
+                }
+            },
+        ));
+        let group_name = cx.new(|cx| TextInput::new(cx, "essential", "Yeni grup adı"));
+        subs.push(cx.subscribe_in(
+            &group_name,
+            window,
+            |this, input, e: &TextInputEvent, window, cx| {
+                if matches!(e, TextInputEvent::Submit) {
+                    this.add_group(input.clone(), window, cx);
                 }
             },
         ));
@@ -171,6 +186,11 @@ impl PistApp {
             copied_until: None,
             services_h: 0.0,
             drag: None,
+            dialog: crate::dialogs::Dialog::None,
+            vers: Default::default(),
+            group_name,
+            layout_result: String::new(),
+            armed_group: None,
         };
         app.refresh(cx);
         cx.spawn(async move |this, cx| {
@@ -230,7 +250,7 @@ impl PistApp {
         }
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.refreshing {
             return;
         }
@@ -295,7 +315,7 @@ impl PistApp {
         }
     }
 
-    fn load_trees(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn load_trees(&mut self, cx: &mut Context<Self>) {
         if self.profile == LIVE {
             return;
         }
@@ -330,7 +350,7 @@ impl PistApp {
     }
 
     /// İşi arka planda çalıştırır; hata afişe düşer, ardından anlık yenilenir.
-    fn run_bg(
+    pub(crate) fn run_bg(
         &mut self,
         cx: &mut Context<Self>,
         work: impl FnOnce() -> Result<(), String> + Send + 'static,
@@ -351,7 +371,7 @@ impl PistApp {
     }
 
     // ---- profil mantığı (app.js ile aynı kurallar) ----
-    fn members(&self) -> BTreeMap<String, String> {
+    pub(crate) fn members(&self) -> BTreeMap<String, String> {
         if let Some(m) = self.data.profiles.get(&self.profile) {
             return m.clone();
         }
@@ -366,19 +386,19 @@ impl PistApp {
         }
     }
 
-    fn in_profile(set: &BTreeMap<String, String>, name: &str) -> bool {
+    pub(crate) fn in_profile(set: &BTreeMap<String, String>, name: &str) -> bool {
         set.get(name).is_some_and(|s| s != "off")
     }
 
-    fn is_hidden(&self, name: &str) -> bool {
+    pub(crate) fn is_hidden(&self, name: &str) -> bool {
         self.data.hidden.iter().any(|h| h == name)
     }
 
-    fn shown(&self, name: &str) -> bool {
+    pub(crate) fn shown(&self, name: &str) -> bool {
         !self.is_hidden(name) || busy(self.data.status.get(name))
     }
 
-    fn selected(&self) -> Vec<String> {
+    pub(crate) fn selected(&self) -> Vec<String> {
         let set = self.members();
         self.data
             .services
@@ -472,7 +492,7 @@ impl PistApp {
     }
 
     // ---- servis listesi ----
-    fn rebuild_services(&mut self, cx: &App) {
+    pub(crate) fn rebuild_services(&mut self, cx: &App) {
         let query = self.svc_search.read(cx).text().trim().to_lowercase();
         let d = &self.data;
         let mut rows: Vec<SvcRow> = Vec::new();
@@ -733,7 +753,16 @@ impl Render for PistApp {
                     }))),
             )
             .child(div().flex_1())
-            .child(div().px(px(11.)).py(px(6.)).child("Canlı sürümler"))
+            .child(
+                div()
+                    .id("open-versions")
+                    .px(px(11.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .child("Canlı sürümler")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_versions(None, cx))),
+            )
             .child(div().px(px(11.)).py(px(6.)).child("Ayarlar"));
 
         let header = div()
@@ -755,7 +784,16 @@ impl Render for PistApp {
                     }),
             )
             .child(div().w(px(200.)).child(self.svc_search.clone()))
-            .child(div().px(px(11.)).py(px(5.)).child("Grupla / gizle"))
+            .child(
+                div()
+                    .id("open-layout")
+                    .px(px(11.))
+                    .py(px(5.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .child("Grupla / gizle")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_layout(cx))),
+            )
             .child(div().flex_1())
             .when(can_delete, |d| {
                 let armed = self.confirm_delete.is_some();
@@ -1060,7 +1098,9 @@ impl Render for PistApp {
             .child(split)
             .child(log_panel);
 
+        let overlay = self.dialog_overlay(&p, cx);
         div()
+            .relative()
             .size_full()
             .flex()
             .bg(p.bg)
@@ -1069,6 +1109,7 @@ impl Render for PistApp {
             .text_size(px(14.))
             .child(sidebar)
             .child(main)
+            .children(overlay)
     }
 }
 
@@ -1077,11 +1118,15 @@ impl PistApp {
         let row = self.svc_rows[ix].clone();
         match row {
             SvcRow::HiddenNote(n) => div()
+                .id("hidden-note")
                 .h(px(ROW_H))
                 .flex()
                 .items_center()
+                .px(px(10.))
                 .text_color(p.muted)
+                .cursor_pointer()
                 .child(format!("{n} servis gizli · göster / düzenle"))
+                .on_click(cx.listener(|this, _, _, cx| this.open_layout(cx)))
                 .into_any_element(),
             SvcRow::LibHeader => div()
                 .h(px(ROW_H))
@@ -1402,6 +1447,7 @@ impl PistApp {
             .child(pick_label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if pick_target == LIVE {
+                    this.open_versions(Some(pick_name.clone()), cx);
                     return;
                 }
                 let mut next = this.members();

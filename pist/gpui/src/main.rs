@@ -1,5 +1,6 @@
 //! pist GPUI penceresi. Komut satırı ve MCP, Tauri sürümüyle aynı çekirdekten (`pist` kütüphanesi) gelir.
 mod data;
+mod dialogs;
 mod text_input;
 mod theme;
 mod ui;
