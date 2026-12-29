@@ -233,7 +233,7 @@ struct Out {
 /// in the checkout (`rev-parse --show-toplevel`, `remote get-url`), never a network or
 /// worktree command.
 async fn run(dir: &Path, args: &[&str], isolated: Option<&Path>) -> Result<Out> {
-    let mut command = crate::background_process::async_command("git");
+    let mut command = crate::background_process::async_tool_command("git");
     command.arg("--no-pager");
     command
         .args(args)
