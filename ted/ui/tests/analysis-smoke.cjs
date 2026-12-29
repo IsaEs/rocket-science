@@ -16,15 +16,17 @@ const path=require("node:path"),fs=require("node:fs");
   const analysisUuid="8bafb3ab-7ab1-4cd6-b0f4-ff10ff231111";
   const developmentUuid="8bafb3ab-7ab1-4cd6-b0f4-ff10ff231222";
   const base={agent:"Claude",url:"",package:"",started_at:"2026-12-23T05:00:00Z",ended_at:null,note:"",cwd};
-  let bindingPending=false,invalidTarget=false;
+  let bindingPending=false,invalidTarget=false,driftFingerprint=false,driftDigest=false,driftMode=false,driftIdentity=false;
+  let nativeApprovals=0;
   const recorded=()=>same?work.analysis?.same_session_approval:work.analysis?.approval;
   const ready=()=>!!recorded()&&work.analysis.revision===recorded().revision&&!bindingPending&&!(same&&invalidTarget);
-  const candidate=()=>sessions.length===1&&!invalidTarget?{binding:{record_id:"s1",provider:"copilot",external_id:analysisUuid,cwd,canonical_cwd:cwd},fingerprint:"a".repeat(64)}:null;
+  const candidate=()=>sessions.length===1&&!invalidTarget?{binding:{record_id:"s1",provider:"copilot",external_id:analysisUuid,cwd,canonical_cwd:driftIdentity?"C:/fixture/other repo":cwd},fingerprint:(driftFingerprint?"c":"a").repeat(64)}:null;
   const shell=path.join(__dirname,".."), requests=[], errors=[];
   let failRefreshAfterSave=false, failNextWorkRead=false;
   const draftDigest=()=>require("node:crypto").createHash("sha256").update(JSON.stringify(work.analysis?.draft??{})).digest("hex");
   const bindingDigest="b".repeat(64);
   await page.exposeFunction("fixtureNativeApproval",async (req)=>{
+     nativeApprovals++;
 
      assert.equal(req.expected_revision,work.analysis.revision);assert.equal(req.expected_draft_digest,draftDigest());assert.equal(req.expected_package_digest,bindingDigest);
      if(work.analysis.draft.open_questions){assert.equal(req.accept_questions,true);assert.ok(req.question_reason.trim());}
@@ -62,7 +64,7 @@ const path=require("node:path"),fs=require("node:fs");
      work.analysis={revision:0,draft:{...blank},updated_at:null,approval:null};
      sessions.push({...base,agent:"Copilot",id:"s1",external_id:analysisUuid,analysis_session:{stage:"analysis",launched:false}});
      return send({id:"s1",work});
-    case "analysis_get":return send({analysis:work.analysis,draft_digest:draftDigest(),package_binding_digest:bindingDigest,ready:ready(),development_error:invalidTarget?"Hedef değişti":null,same_session_candidate:candidate(),
+    case "analysis_get":return send({analysis:work.analysis,draft_digest:draftDigest(),package_binding_digest:driftDigest?"d".repeat(64):bindingDigest,development_mode:driftMode?"new_session":same?"same_session":"new_session",package_bindings_need_review:bindingPending,ready:ready(),development_error:invalidTarget?"Hedef değişti":null,same_session_candidate:candidate(),
       analysis_prompt:"Claude ile iş kurallarını çıkar, TED MCP analysis_save ile kaydet. Kod değiştirme.",
       development_prompt:ready()?`Onaylı r${work.analysis.revision}: ${work.analysis.draft.requirements}; ${recorded().question_reason}`:null});
     case "analysis_save":
@@ -94,7 +96,7 @@ const path=require("node:path"),fs=require("node:fs");
   assert.match(await panel.getByRole("textbox",{name:"Copilot analiz yönergesi"}).inputValue(),/TED MCP analysis_save/);
   await panel.getByRole("button",{name:"Analiz terminalini aç"}).click();
   await panel.getByText("copilot --session-id "+analysisUuid,{exact:true}).waitFor();
-  assert.equal(await panel.getByRole("button",{name:"Development’a geç"}).isDisabled(),true);
+  assert.equal(await panel.getByRole("button",{name:/^(Aynı oturumda development’a geç|Yeni development oturumu onayla)$/}).isDisabled(),true);
   assert.equal(await panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"}).isVisible(),false);
   await panel.getByRole("button",{name:"Sonraki adım"}).click();
   assert.equal(await panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"}).isVisible(),true);
@@ -114,7 +116,7 @@ const path=require("node:path"),fs=require("node:fs");
   const formBox=await panel.locator(".analysis-fields").boundingBox();
   assert.ok(box.width>=formBox.width*.9&&box.height>=180,"active field must use the available width and readable height");
   if(process.env.TED_SCREENSHOT_DIR)await panel.locator(".analysis-draft").screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"analysis-saved-desktop.png")});
-  let advance=panel.getByRole("button",{name:"Development’a geç"});
+  let advance=panel.getByRole("button",{name:/^(Aynı oturumda development’a geç|Yeni development oturumu onayla)$/});
   await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
   assert.equal(await advance.isDisabled(),true,"unresolved questions block development");
   await panel.getByRole("checkbox",{name:"Açık soruları kabul et"}).check();
@@ -151,10 +153,10 @@ const path=require("node:path"),fs=require("node:fs");
     await panel.getByLabel("Development oturum seçimi").selectOption("same_session");
     await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
   }
-  await panel.getByRole("button",{name:"Development’a geç"}).click();
+  await panel.getByRole("button",{name:/^(Aynı oturumda development’a geç|Yeni development oturumu onayla)$/}).click();
   await panel.getByRole("heading",{name:same?"Aynı analiz oturumunda development":"Claude development oturumu"}).waitFor();
   await panel.getByText("Onaylı analiz · r2",{exact:true}).waitFor();
-  await panel.getByRole("button",{name:"Onaylı özeti göster"}).click();
+  await panel.getByRole("button",{name:same?"Aynı oturumda development’a devam et":"Onaylı özeti göster",exact:true}).click();
   await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).waitFor();
   assert.match(await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).inputValue(),/Revised business rule/);
   if(same){
@@ -162,6 +164,7 @@ const path=require("node:path"),fs=require("node:fs");
     assert.equal(await panel.getByRole("button",{name:"Development terminalini aç"}).count(),0);
     assert.equal(await panel.getByRole("button",{name:"Analiz terminalini aç"}).count(),1);
     assert.ok(await panel.getByText(/Onay hedefi: copilot/).isVisible());
+    if(process.env.TED_SCREENSHOT_DIR)await panel.locator(".analysis-continuation").screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"analysis-same-session-continuation.png")});
   }else{
     await panel.getByRole("button",{name:"Development terminalini aç"}).click();
     await panel.getByText("claude --session-id "+developmentUuid,{exact:true}).waitFor();
@@ -169,20 +172,44 @@ const path=require("node:path"),fs=require("node:fs");
   if(same){
     // Revalidation on copy, not only periodic render, prevents stale manual instructions.
     invalidTarget=true;
-    await panel.locator(".analysis-prompt").filter({hasText:"Onaylı özeti göster"}).getByRole("button",{name:"Yönergeyi kopyala"}).click();
+    await panel.locator(".analysis-prompt").filter({hasText:"Aynı oturumda development’a devam et"}).getByRole("button",{name:"Yönergeyi kopyala"}).click();
     await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).waitFor({state:"hidden"});
     invalidTarget=false;
+    // Even a successful reported ready flag and unchanged prompt are insufficient
+    // if mode, exact target fingerprint or reviewed package digest drift.
+    const continueSame=panel.getByRole("button",{name:"Aynı oturumda development’a devam et",exact:true});
+    for(const field of ["fingerprint","digest","mode","identity"]){
+      driftFingerprint=field==="fingerprint";driftDigest=field==="digest";driftMode=field==="mode";driftIdentity=field==="identity";
+      await continueSame.click();
+      await panel.getByText(/Onaylı analiz veya aynı oturum hedefi değişti/).waitFor();
+      assert.equal(await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).isVisible(),false);
+    }
+    driftFingerprint=driftDigest=driftMode=driftIdentity=false;
+    await continueSame.click();
+    await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).waitFor();
+    const openedDraft=panel.getByText("Analiz taslağı · r2",{exact:true});
+    await openedDraft.click();
+    const requirements=panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"});
+    await requirements.fill("Unsaved refinement");
+    assert.equal(await continueSame.isDisabled(),true);
+    assert.equal(await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).isVisible(),false);
+    await requirements.fill("Revised business rule");
+    assert.equal(await continueSame.isEnabled(),true);
+    await openedDraft.click();
+    assert.equal(sessions.length,1);
+    assert.equal(nativeApprovals,1,"the continuation must not repeat approval");
+    assert.equal(requests.filter(r=>["resume","analysis_start","analysis_approve","session_retry"].includes(r.action)).length,1,"only original analysis start, no continuation launch or write");
     bindingPending=true;
     await panel.getByRole("button",{name:"Analizi yenile"}).click();
     await panel.getByText(/Paket bağları eksik, belirsiz veya değişti/).waitFor();
-    assert.equal(await panel.getByRole("button",{name:"Onaylı özeti göster"}).count(),0);
+    assert.equal(await panel.getByRole("button",{name:"Aynı oturumda development’a devam et"}).count(),0);
     bindingPending=false;invalidTarget=true;
     await panel.getByRole("button",{name:"Analizi yenile"}).click();
     await panel.getByText("Hedef değişti",{exact:true}).waitFor();
-    assert.equal(await panel.getByRole("button",{name:"Onaylı özeti göster"}).count(),0);
+    assert.equal(await panel.getByRole("button",{name:"Aynı oturumda development’a devam et"}).count(),0);
     invalidTarget=false;
     await panel.getByRole("button",{name:"Analizi yenile"}).click();
-    await panel.getByRole("button",{name:"Onaylı özeti göster"}).waitFor();
+    await panel.getByRole("button",{name:"Aynı oturumda development’a devam et"}).waitFor();
   }
   await panel.getByText("Analiz taslağı · r2",{exact:true}).click();
   await panel.getByRole("button",{name:"Adım 5: Açık sorular",exact:true}).click();
@@ -194,9 +221,9 @@ const path=require("node:path"),fs=require("node:fs");
     assert.equal(await panel.getByRole("button",{name:"Development terminalini aç"}).count(),0);
     assert.equal(await panel.getByLabel("Development oturum seçimi").isDisabled(),true,"approved mode remains bound on reapproval");
   }else assert.equal(await panel.getByRole("button",{name:"Development terminalini aç"}).isDisabled(),true);
-  assert.equal(await panel.getByRole("button",{name:"Onaylı özeti göster"}).count(),0);
+  assert.equal(await panel.getByRole("button",{name:same?"Aynı oturumda development’a devam et":"Onaylı özeti göster"}).count(),0);
   await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
-  await panel.getByRole("button",{name:"Development’a geç"}).click();
+  await panel.getByRole("button",{name:/^(Aynı oturumda development’a geç|Yeni development oturumu onayla)$/}).click();
   await panel.getByText("Onaylı analiz · r3",{exact:true}).waitFor();
   assert.equal(sessions.length,same?1:2,"same linked development target is retained");
   await page.getByRole("tab",{name:"Oturumlar",exact:true}).click();
