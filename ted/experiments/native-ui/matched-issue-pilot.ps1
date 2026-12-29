@@ -1,0 +1,293 @@
+# Hosted Windows synthetic probe only. No deployment, user session, or production binary.
+param(
+    [Parameter(Mandatory)][string] $Source,
+    [Parameter(Mandatory)][string] $Scratch,
+    [Parameter(Mandatory)][string] $Report
+)
+$ErrorActionPreference = 'Stop'
+$Repo = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
+$Source = (Resolve-Path $Source).Path
+$Scratch = [IO.Path]::GetFullPath($Scratch)
+$Report = [IO.Path]::GetFullPath($Report)
+if (Test-Path $Scratch) { throw 'Scratch must be new.' }
+if (Test-Path $Report) { throw 'Existing report must not be overwritten.' }
+$null = New-Item -ItemType Directory -Path $Scratch
+$null = New-Item -ItemType Directory -Force -Path (Split-Path $Report)
+$Pin = 'dae5f99965b8da7f845223060411f6ad9058de72'
+$GpuiLock = '2a749f4339da8908907e2d3e88ab28f15edab8b24cd5cda210289f7370607944'
+$TedLock = 'fb041ec4548b050dd40f586963f7729fa2ebb42ab58d69fc10923573209ff499'
+$result = [ordered]@{
+    schema=1; report_only=$true; native_windows_pilot=$true
+    production_migration_authorized=$false; comparable_to_ted_app=$false
+    vdi_verified=$false; native_scanout_verified=$false; gpu_mode_verified=$false
+    gpui_source=$Pin; gpui_lock_sha256=$GpuiLock; ted_lock_sha256=$TedLock
+    ted_head=$null; rustc=$null; os=[Environment]::OSVersion.VersionString
+    architecture=[System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
+    logical_processors=[Environment]::ProcessorCount
+    build=@{}; runs=@(); outcome='started'; failure_stage=$null
+    limits=@(
+        'Both arms are standalone full-list fixtures, not TED with daemon/terminal.',
+        'GPUI next-frame callback versus WebView two requestAnimationFrame callbacks are presentation observations, not scanout timestamps.',
+        'Startup uses external observer clock; ready-marker poll overhead is included.',
+        'Process ancestry sampled counters; private committed bytes, CPU lower bounds, not exclusive RAM or renderer attribution.',
+        'No system install, no company data, no VDI or production superiority claim.'
+    )
+}
+function Save-Report { $result | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $Report -Encoding utf8 }
+Save-Report
+$stage='preflight'
+try {
+    if (-not $IsWindows -or $result.architecture -ne 'X64' -or -not [Environment]::UserInteractive) {
+        throw 'Interactive isolated Windows x64 runner required.'
+    }
+    $result.ted_head=(& git -C $Repo rev-parse HEAD).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'TED commit unavailable.' }
+    if ((& git -C $Source rev-parse HEAD).Trim() -ne $Pin -or $LASTEXITCODE -ne 0) { throw 'GPUI commit mismatch.' }
+    if ((Get-FileHash (Join-Path $Source 'Cargo.lock') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $GpuiLock) { throw 'GPUI lock mismatch.' }
+    if ((Get-FileHash (Join-Path $Repo 'ted/Cargo.lock') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $TedLock) { throw 'TED lock mismatch; re-pin separately.' }
+    $clean=@(& git -C $Source status --porcelain=v1 --untracked-files=all)
+    if ($LASTEXITCODE -ne 0 -or $clean.Count -ne 0) { throw 'GPUI source not clean.' }
+    $result.rustc=(& rustc -vV)-join "`n"
+    if ($LASTEXITCODE -ne 0 -or $result.rustc -notmatch 'release: 1\.100\.0' -or $result.rustc -notmatch 'host: x86_64-pc-windows-msvc') {
+        throw 'Exact Rust 1.100 MSVC required.'
+    }
+    $stage='build-gpui'
+    $gpuiExample=Join-Path $Source 'crates/gpui/examples/ted_issue_pilot.rs'
+    if (Test-Path $gpuiExample) { throw 'Existing GPUI example denied.' }
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'gpui-issue-pilot.rs') -Destination $gpuiExample
+    $result.build.gpui_fixture_sha256=(Get-FileHash $gpuiExample -Algorithm SHA256).Hash.ToLowerInvariant()
+    $env:CARGO_BUILD_JOBS='2'
+    $env:CARGO_INCREMENTAL='0'
+    $env:GIT_TERMINAL_PROMPT='0'
+    $env:CARGO_TARGET_DIR=Join-Path $Scratch 'gpui-target'
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    Push-Location $Source
+    try {
+        & cargo build --locked --release -p gpui --example ted_issue_pilot --target x86_64-pc-windows-msvc
+        if ($LASTEXITCODE -ne 0) { throw 'GPUI fixture build failed.' }
+    } finally { Pop-Location }
+    $result.build.gpui_build_ms=$timer.ElapsedMilliseconds
+    & git -C $Source diff --quiet HEAD --
+    if ($LASTEXITCODE -ne 0) { throw 'Tracked GPUI source changed.' }
+    if ((Get-FileHash (Join-Path $Source 'Cargo.lock') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $GpuiLock) { throw 'GPUI lock changed.' }
+    $after=@(& git -C $Source status --porcelain=v1 --untracked-files=all)
+    if ($LASTEXITCODE -ne 0 -or $after.Count -ne 1 -or $after[0] -ne '?? crates/gpui/examples/ted_issue_pilot.rs') { throw 'Unexpected GPUI checkout change.' }
+    $gpuiExe=Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/examples/ted_issue_pilot.exe'
+    $result.build.gpui_exe_sha256=(Get-FileHash $gpuiExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    Save-Report
+    $stage='build-webview'
+    $ted=Join-Path $Repo 'ted'
+    $examples=Join-Path $ted 'examples'
+    $null=New-Item -ItemType Directory -Force -Path $examples
+    $webviewExample=Join-Path $examples 'native_issue_pilot.rs'
+    if (Test-Path $webviewExample) { throw 'Existing WebView example denied.' }
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'webview-issue-pilot.rs') -Destination $webviewExample
+    $result.build.webview_fixture_sha256=(Get-FileHash $webviewExample -Algorithm SHA256).Hash.ToLowerInvariant()
+    $result.build.webview_html_sha256=(Get-FileHash (Join-Path $PSScriptRoot 'webview-issue-pilot.html') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $env:CARGO_TARGET_DIR=Join-Path $Scratch 'webview-target'
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    Push-Location $ted
+    try {
+        & cargo build --locked --release --example native_issue_pilot --target x86_64-pc-windows-msvc
+        if ($LASTEXITCODE -ne 0) { throw 'WebView fixture build failed.' }
+    } finally { Pop-Location }
+    $result.build.webview_build_ms=$timer.ElapsedMilliseconds
+    if ((Get-FileHash (Join-Path $ted 'Cargo.lock') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $TedLock) { throw 'TED lock changed.' }
+    & git -C $Repo diff --quiet HEAD --
+    if ($LASTEXITCODE -ne 0) { throw 'Tracked TED source changed.' }
+    $webviewExe=Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/examples/native_issue_pilot.exe'
+    $result.build.webview_exe_sha256=(Get-FileHash $webviewExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    Save-Report
+
+    # Existing exact process identity/ancestry sampler. Never enumerate or kill by process name.
+    . (Join-Path $Repo '.github/scripts/performance-native-processes.ps1')
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class PilotForeground {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+}
+'@
+    $shell = New-Object -ComObject WScript.Shell
+    function Assert-OwnedForeground([Diagnostics.Process] $child) {
+        if ($child.HasExited) { throw 'Owned fixture exited.' }
+        $null = $shell.AppActivate($child.Id)
+        Start-Sleep -Milliseconds 80
+        [uint32]$foregroundPid=0
+        $null=[PilotForeground]::GetWindowThreadProcessId([PilotForeground]::GetForegroundWindow(),[ref]$foregroundPid)
+        if ($foregroundPid -ne [uint32]$child.Id) { throw 'Foreground is not the owned fixture; no input sent.' }
+    }
+
+    function Summarize-Samples([Object[]]$rows) {
+        if ($rows.Count -lt 2) { return @{available=$false;sample_count=$rows.Count} }
+        $private=@($rows | ForEach-Object { ($_.processes | Measure-Object -Property private_bytes -Sum).Sum })
+        [double]$cpu=0
+        for($i=1;$i -lt $rows.Count;$i++){
+            $before=@{}
+            foreach($p in $rows[$i-1].processes){$before[$p.identity]=$p.cpu_seconds}
+            foreach($p in $rows[$i].processes){
+                if($before.ContainsKey($p.identity)){$cpu+=[Math]::Max(0,[double]$p.cpu_seconds-[double]$before[$p.identity])}
+            }
+        }
+        $elapsed=($rows[-1].epoch_ms-$rows[0].epoch_ms)/1000.0
+        $oneCore=if($elapsed -gt 0){[Math]::Round(100*$cpu/$elapsed,3)}else{$null}
+        return [ordered]@{available=$true;sample_count=$rows.Count;covered_seconds=$elapsed
+            private_first_mib=[Math]::Round($private[0]/1MB,3);private_last_mib=[Math]::Round($private[-1]/1MB,3)
+            private_peak_mib=[Math]::Round(($private|Measure-Object -Maximum).Maximum/1MB,3)
+            sampled_cpu_seconds_lower_bound=[Math]::Round($cpu,3)
+            one_core_cpu_percent_lower_bound=$oneCore}
+    }
+
+    function Observe-Arm([string]$Arm,[string]$Exe,[int]$Count,[string]$Fixture,[int]$Order) {
+        $runDir=Join-Path $Scratch ("run-{0}-{1}-{2}" -f $Count,$Order,$Arm)
+        $null=New-Item -ItemType Directory -Path $runDir
+        $output=Join-Path $runDir 'stdout.txt'
+        $errors=Join-Path $runDir 'stderr.txt'
+        $arguments=@(('"{0}"' -f $Fixture))
+        if ($Arm -eq 'webview') { $arguments += ('"{0}"' -f (Join-Path $runDir 'profile')) }
+        $record=[ordered]@{
+            arm=$Arm; issue_count=$Count; order=$Order
+            fixture_sha256=(Get-FileHash $Fixture -Algorithm SHA256).Hash.ToLowerInvariant()
+            executable_sha256=(Get-FileHash $Exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            first_window_ms=$null; ready_marker_ms=$null; ready_evidence=$null; events=@(); samples=@(); process_summary=$null
+            sampled_cleanup_confirmed=$false; outcome='started'
+        }
+        $samples=[Collections.Generic.List[Object]]::new()
+        $events=[Collections.Generic.List[Object]]::new()
+        $known=[Collections.Generic.HashSet[string]]::new()
+        $tracker=@{last=-1000;first_window=$null}
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        $child=Start-Process -FilePath $Exe -ArgumentList $arguments -WorkingDirectory $runDir -RedirectStandardOutput $output -RedirectStandardError $errors -PassThru
+        try {
+            function Observe-Sample {
+                $child.Refresh()
+                if ($child.HasExited) { throw 'Fixture exited before observation.' }
+                if ($null -eq $tracker.first_window -and $child.MainWindowHandle -ne [IntPtr]::Zero) {
+                    $tracker.first_window=$watch.ElapsedMilliseconds
+                }
+                if ($watch.ElapsedMilliseconds - $tracker.last -ge 1000) {
+                    try { $samples.Add((Get-NativePerfSample $child $known)); $tracker.last=$watch.ElapsedMilliseconds }
+                    catch { if ($events.Count -gt 0) { throw }; $tracker.last=$watch.ElapsedMilliseconds }
+                }
+            }
+            function Wait-Event([int]$Sequence) {
+                $deadline=$watch.ElapsedMilliseconds+20000
+                do {
+                    Observe-Sample
+                    $found=@()
+                    if (Test-Path $output) {
+                        foreach ($line in (Get-Content -LiteralPath $output)) {
+                            if ($line.StartsWith('PILOT ')) {
+                                try {
+                                    $row=$line.Substring(6) | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+                                    if ($row.seq -eq $Sequence) { $found+=,$row }
+                                } catch { # A partial final line can be observed while the process writes.
+                                }
+                            }
+                        }
+                    }
+                    if ($found.Count -gt 1) { throw 'Duplicate event sequence.' }
+                    if ($found.Count -eq 1) { return $found[0] }
+                    Start-Sleep -Milliseconds 25
+                } while ($watch.ElapsedMilliseconds -lt $deadline)
+                throw 'Fixture event deadline exceeded.'
+            }
+            function Validate-Event($event,[string]$operation,[int]$N,[string]$Selected,[int]$ScrollExpected) {
+                if ($event.operation -ne $operation -or $event.count -ne $N -or $event.selected -ne $Selected) {
+                    throw 'Fixture operation, count or selection mismatch.'
+                }
+                if ($event.observation -ne $(if($Arm -eq 'gpui'){'gpui_next_frame_callback'}else{'webview_two_animation_frames'}) -or
+                    $null -eq $event.frame_observation_ms -or -not [double]::IsFinite([double]$event.frame_observation_ms) -or $event.frame_observation_ms -lt 0) { throw 'Invalid frame observation.' }
+                if ($null -eq $event.scroll_px -or -not [double]::IsFinite([double]$event.scroll_px) -or [Math]::Abs([double]$event.scroll_px - $ScrollExpected) -gt 8) { throw 'Fixture scroll observation mismatch.' }
+                if (($operation -eq 'activate' -and $event.activated -ne $Selected) -or
+                    ($operation -in @('ready','filter','clear','page_down','down') -and $null -ne $event.activated)) {
+                    throw 'Fixture activation mismatch.'
+                }
+            }
+            $ready=Wait-Event 0
+            $record.ready_evidence=$ready
+            Validate-Event $ready 'ready' $Count 'DEMO-1' 0
+            $record.ready_marker_ms=$watch.ElapsedMilliseconds
+            Assert-OwnedForeground $child
+            Observe-Sample
+            $record.first_window_ms=$tracker.first_window
+            if ($null -eq $record.first_window_ms) { throw 'Owned window observation unavailable.' }
+            # Pre-declared first cycle warm-up; eight measured cycles each.
+            $seq=0
+            for ($cycle=0;$cycle -lt 9;$cycle++) {
+                $operations=@(
+                    @{key='{F2}'; name='filter'; count=1; selected="DEMO-$Count"; scroll=0},
+                    @{key='{F3}'; name='clear'; count=$Count; selected='DEMO-1'; scroll=0},
+                    @{key='{PGDN}'; name='page_down'; count=$Count; selected='DEMO-25'; scroll=672},
+                    @{key='{DOWN}'; name='down'; count=$Count; selected='DEMO-26'; scroll=672},
+                    @{key='{ENTER}'; name='activate'; count=$Count; selected='DEMO-26'; scroll=672}
+                )
+                foreach ($op in $operations) {
+                    Assert-OwnedForeground $child
+                    $seq++
+                    $inputAt=$watch.ElapsedMilliseconds
+                    $shell.SendKeys($op.key)
+                    $event=Wait-Event $seq
+                    $event.warmup=($cycle -eq 0)
+                    $event.driver_to_marker_ms=$watch.ElapsedMilliseconds-$inputAt
+                    $event.validated=$false
+                    $events.Add($event)
+                    Validate-Event $event $op.name $op.count $op.selected $op.scroll
+                    $event.validated=$true
+                    Start-Sleep -Milliseconds 35
+                }
+            }
+            # Bounded settle retained for process observation, not leak proof.
+            $settle=$watch.ElapsedMilliseconds+3000
+            while ($watch.ElapsedMilliseconds -lt $settle) { Observe-Sample; Start-Sleep -Milliseconds 50 }
+            $record.outcome='verified_fixture'
+        } finally {
+            $record.events=@($events.ToArray())
+            $record.samples=@($samples.ToArray())
+            $record.process_summary=Summarize-Samples $record.samples
+            if (-not $child.HasExited) {
+                $null=$child.CloseMainWindow()
+                if (-not $child.WaitForExit(4000)) {
+                    # Only the owned fixture Process object and its descendant tree.
+                    $child.Kill($true)
+                    $null=$child.WaitForExit(4000)
+                }
+            }
+            # Observe known descendant identity leftovers, never terminate name matches.
+            $cleanupWatch=[Diagnostics.Stopwatch]::StartNew()
+            do {
+                Start-Sleep -Milliseconds 500
+                $left=@(Get-CimInstance Win32_Process -Property ProcessId,CreationDate | Where-Object {
+                    $null -ne $_.CreationDate -and $known.Contains("$($_.ProcessId):$(([datetime]$_.CreationDate).ToUniversalTime().Ticks)")
+                })
+            } while ($left.Count -gt 0 -and $cleanupWatch.ElapsedMilliseconds -lt 8000)
+            $record.sampled_cleanup_confirmed=$child.HasExited -and $left.Count -eq 0
+            $result.runs+=,$record
+            Save-Report
+            if (-not $record.sampled_cleanup_confirmed) { throw 'Owned process cleanup could not be confirmed.' }
+        }
+    }
+
+    foreach ($count in @(500,2000)) {
+        $fixture=Join-Path $Scratch "issues-$count.json"
+        $tasks=@(for($i=1;$i -le $count;$i++){
+            [ordered]@{key="DEMO-$i";summary="Synthetic issue $i";status='Open';status_category='new';issue_type='Task';priority='';updated='2026-12-25';children=@()}
+        })
+        [ordered]@{tasks=$tasks} | ConvertTo-Json -Depth 5 -Compress | Set-Content -LiteralPath $fixture -Encoding utf8NoBOM
+        # ABBA on 500, reverse on 2K, same fixture/binaries/runner.
+        $order=if($count -eq 500){@('gpui','webview','webview','gpui')}else{@('webview','gpui','gpui','webview')}
+        $index=0
+        foreach ($arm in $order) {
+            $index++; $stage="observe-$count-$index-$arm"
+            Observe-Arm $arm $(if($arm -eq 'gpui'){$gpuiExe}else{$webviewExe}) $count $fixture $index
+        }
+    }
+    $result.outcome='verified_matched_fixture_observations'
+} catch {
+    $result.failure_stage=$stage
+    $result.outcome='incomplete'
+    Save-Report
+    throw "Matched fixture pilot incomplete at $stage. See report (no superiority claim)."
+}
+Save-Report

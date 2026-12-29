@@ -1,0 +1,58 @@
+# Report-only standalone synthetic comparison. No package, install, or release.
+name: Matched native issue UI pilot
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/gpui-matched-issue-pilot.yml"
+      - "ted/experiments/native-ui/gpui-issue-pilot.rs"
+      - "ted/experiments/native-ui/webview-issue-pilot.*"
+      - "ted/experiments/native-ui/matched-issue-pilot.ps1"
+permissions:
+  contents: read
+concurrency:
+  group: matched-issue-pilot-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  matched-windows:
+    runs-on: windows-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: zed-industries/gpui
+          ref: dae5f99965b8da7f845223060411f6ad9058de72
+          path: .gpui-matched-source
+          persist-credentials: false
+      - name: Materialize exact upstream bytes on disposable runner
+        shell: pwsh
+        run: |
+          git config --local core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { throw 'Failed TED checkout CRLF policy.' }
+          git checkout-index --force --all --index
+          if ($LASTEXITCODE -ne 0) { throw 'Failed TED exact checkout.' }
+          git -C .gpui-matched-source config --local core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to configure CRLF policy.' }
+          git -C .gpui-matched-source config --local core.symlinks false
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to configure symlink policy.' }
+          git -C .gpui-matched-source config --local core.filemode false
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to configure file mode.' }
+          git -C .gpui-matched-source checkout-index --force --all --index
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream materialization failed.' }
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: 1.100.0
+      - name: Build matched fixture examples and observe keyboard/frame/process evidence
+        timeout-minutes: 55
+        shell: pwsh
+        run: |
+          & ./ted/experiments/native-ui/matched-issue-pilot.ps1 -Source .gpui-matched-source -Scratch (Join-Path $env:RUNNER_TEMP 'matched-issue-pilot') -Report matched-issue-results/report.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: matched-issue-pilot-report
+          path: matched-issue-results/report.json
+          if-no-files-found: warn

@@ -1,0 +1,58 @@
+<!doctype html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'">
+<title>WebView issue fixture</title>
+<style>
+*{box-sizing:border-box}html,body{height:100%;margin:0}body{display:flex;flex-direction:column;background:#fff;color:#172033;font:14px system-ui,sans-serif;outline:none}
+#head{height:64px;flex:none;padding:8px;background:#f1f5f9}
+#list{flex:1;min-height:0;overflow-y:auto}.row{height:28px;display:flex;align-items:center;padding:0 8px;border-bottom:1px solid #e5e7eb}
+.row.selected{background:#dbeafe}.key{width:140px;flex:none}.type{width:130px;flex:none}.summary{flex:1}.status{width:120px;flex:none}
+</style></head><body tabindex="0">
+<div id="head"><div id="summary"></div><div>F2 filter last | F3 clear | PageDown | Down | Enter</div></div>
+<div id="list" role="listbox" aria-label="Synthetic issues"></div>
+<script type="application/json" id="fixture">__FIXTURE_JSON__</script>
+<script>
+"use strict";
+const started=performance.now();
+const rows=JSON.parse(document.getElementById("fixture").textContent).tasks;
+const list=document.getElementById("list");
+let visible=rows.map((_,i)=>i),selected=0,activated=null,seq=0,busy=true;
+function draw(){
+ const fragment=document.createDocumentFragment();
+ for(let i=0;i<visible.length;i++){
+  const row=rows[visible[i]], node=document.createElement("div");
+  node.className="row"+(i===selected?" selected":"");node.setAttribute("role","option");node.setAttribute("aria-selected",String(i===selected));
+  for(const [key,value] of [["key",row.key],["type",row.issue_type],["summary",row.summary],["status",row.status]]){
+   const span=document.createElement("span");span.className=key;span.textContent=value;node.append(span);
+  }
+  fragment.append(node);
+ }
+ list.replaceChildren(fragment);
+ document.getElementById("summary").textContent=visible.length+" issues | selected "+rows[visible[selected]].key+" | activated "+(activated??"-");
+}
+async function report(operation,start){
+ await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const evidence={seq,operation,count:visible.length,selected:rows[visible[selected]].key,activated,
+  scroll_px:list.scrollTop,frame_observation_ms:performance.now()-start,observation:"webview_two_animation_frames",viewport_width:innerWidth,viewport_height:innerHeight,device_pixel_ratio:devicePixelRatio,runtime:operation==="ready"?navigator.userAgent:undefined};
+ const result=await fetch(location.pathname+"/event",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(evidence)});
+ if(result.ok)busy=false;
+}
+document.addEventListener("keydown",event=>{
+ if(busy)return;
+ const start=performance.now();
+ let operation;
+ switch(event.key){
+ case "F2": visible=rows.map((_,i)=>i).filter(i=>rows[i].key===rows.at(-1).key);selected=0;activated=null;operation="filter";break;
+ case "F3": visible=rows.map((_,i)=>i);selected=0;activated=null;operation="clear";break;
+ case "PageDown": selected=Math.min(selected+24,visible.length-1);operation="page_down";break;
+ case "ArrowDown": selected=Math.min(selected+1,visible.length-1);operation="down";break;
+ case "Enter": activated=rows[visible[selected]].key;operation="activate";break;
+ default:return;
+ }
+ event.preventDefault();busy=true;seq++;
+ const before=list.scrollTop;draw();
+ list.scrollTop=operation==="filter"||operation==="clear"?0:operation==="page_down"?selected*28:before;
+ if(operation==="down")list.children[selected].scrollIntoView({block:"nearest"});
+ void report(operation,start);
+});
+draw();document.body.focus();void report("ready",started);
+</script></body></html>
