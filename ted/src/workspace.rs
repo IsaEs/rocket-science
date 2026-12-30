@@ -348,6 +348,10 @@ pub enum Request {
     TodayQueue {
         keys: Vec<String>,
     },
+    AgentOverlap {
+        left: crate::agent_overlap::Selection,
+        right: crate::agent_overlap::Selection,
+    },
     DevelopmentPreflight {
         key: String,
         services: Vec<String>,
@@ -541,7 +545,11 @@ pub async fn execute(
     let store = Store::new(state_dir).with_session_root(&config.agent.session_root);
     let store = if matches!(
         &req,
-        PackageLiveProof { .. } | WorkflowReadiness { .. } | ReadModel { .. } | TodayQueue { .. }
+        PackageLiveProof { .. }
+            | WorkflowReadiness { .. }
+            | ReadModel { .. }
+            | TodayQueue { .. }
+            | AgentOverlap { .. }
     ) {
         store
     } else {
@@ -590,6 +598,9 @@ pub async fn execute(
         TodayQueue { keys } => Ok(serde_json::to_value(crate::work_read_model::today::read(
             config, state_dir, &keys,
         )?)?),
+        AgentOverlap { left, right } => Ok(serde_json::to_value(
+            crate::agent_overlap::read(config, state_dir, left, right).await?,
+        )?),
         DevelopmentPreflight {
             key,
             services,
