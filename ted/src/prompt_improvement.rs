@@ -782,6 +782,59 @@ pub fn compare(input: CompareInput) -> Result<Comparison> {
     })
 }
 
+/// Compact, native human confirmation for a desktop request. The entire
+/// manually selected original is displayed by the OS, not merely a hash or
+/// caller-supplied summary. All additional outbound content is a fixed rewrite
+/// instruction and observations drawn exactly from that original. The UI also
+/// displays the full outbound text. Larger inputs stay on the existing CLI
+/// workflow rather than risk a clipped/unreadable native dialog.
+pub fn native_confirmation_summary(
+    loaded: &LoadedTarget,
+    choice: Option<&str>,
+    input: &ImproveInput,
+) -> Result<String> {
+    let prepared = validate_improve_input(input, |prepared| {
+        Ok(target_for_prepared(loaded, choice, prepared)?.target_sha256)
+    })?;
+    let target = target_for_prepared(loaded, choice, &prepared)?;
+    let summary = format!(
+        "İncelenen prompt tek bir HTTPS isteğiyle gönderilecek.\nModel: {}\nHedef: {}\nKimlik bilgisi referansı: {}\nGönderim SHA256: {}\n\n--- Tam orijinal metin ---\n{}\n--- Metin sonu ---\n\nSabit iyileştirme yönergesi ve metindeki korunan ifadeler de gönderilir. Yanıt sadece karşılaştırma önerisidir; araç, komut veya terminal çalışmaz. Gönderilsin mi?",
+        target.requested_model,
+        target.canonical_endpoint,
+        target.token_env,
+        prepared.outbound_sha256,
+        prepared.original
+    );
+    // Keep this conservative for a native MessageBox (not a scrollable editor).
+    // The webview cannot override these limits. Never truncate what is sent.
+    if prepared.original.encode_utf16().count() > 768
+        || prepared.original.lines().count() > 10
+        || summary.encode_utf16().count() > 1500
+    {
+        bail!("Prompt too long for native confirmation; use the reviewed CLI workflow");
+    }
+    Ok(summary)
+}
+
+fn validate_improve_input(
+    input: &ImproveInput,
+    current_target: impl FnOnce(&PreparedDraft) -> Result<String>,
+) -> Result<PreparedDraft> {
+    let prepared = prepare(&input.draft)?;
+    if prepared.revision != input.expected_revision
+        || prepared.outbound_sha256 != input.expected_outbound_sha256
+    {
+        bail!("Prompt draft or outbound preview changed; prepare and review again");
+    }
+    if prepared.possible_credential {
+        bail!("Prompt may contain a credential; remove it before requesting model improvement");
+    }
+    if input.expected_target_sha256 != current_target(&prepared)? {
+        bail!("Prompt target changed; review the current destination again");
+    }
+    Ok(prepared)
+}
+
 /// Callers must explicitly request transmission after showing both draft and
 /// exact outbound digest. It remains a review-only result, not an approval.
 pub async fn improve(
@@ -812,18 +865,7 @@ where
     if !explicitly_send {
         bail!("Prompt improvement requires explicit --send");
     }
-    let prepared = prepare(&input.draft)?;
-    if prepared.revision != input.expected_revision
-        || prepared.outbound_sha256 != input.expected_outbound_sha256
-    {
-        bail!("Prompt draft or outbound preview changed; prepare and review again");
-    }
-    if prepared.possible_credential {
-        bail!("Prompt may contain a credential; remove it before requesting model improvement");
-    }
-    if input.expected_target_sha256 != current_target(&prepared)? {
-        bail!("Prompt target changed; review the current destination again");
-    }
+    let prepared = validate_improve_input(&input, current_target)?;
     let reply = provider(prepared.outbound_text).await?;
     let comparison = compare(CompareInput {
         draft: input.draft,
@@ -1213,6 +1255,57 @@ name={model:?}
 token_env={token_ref:?}
 "#
         )
+    }
+
+    #[test]
+    fn native_prompt_summary_binds_full_original_and_exact_recipient() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ted.toml");
+        std::fs::write(
+            &path,
+            config_text("https://a.example.invalid/v1", "model-a", "TEST_REF_A"),
+        )
+        .unwrap();
+        let loaded = load_target(&path).unwrap();
+        let make = |original: &str| {
+            let draft = draft(original);
+            let prepared = prepare(&draft).unwrap();
+            let target = target_preview(&loaded, None, &draft).unwrap();
+            ImproveInput {
+                draft,
+                expected_revision: prepared.revision,
+                expected_outbound_sha256: prepared.outbound_sha256,
+                expected_target_sha256: target.target_sha256,
+            }
+        };
+        let mut request = make("Tam metin TEST-42.\nSilme.");
+        let summary = native_confirmation_summary(&loaded, None, &request).unwrap();
+        assert!(summary.contains(&request.draft.original));
+        assert!(summary.contains("https://a.example.invalid/v1/chat/completions"));
+        assert!(summary.contains("model-a"));
+        assert!(summary.contains("TEST_REF_A"));
+        assert!(summary.contains(&request.expected_outbound_sha256));
+        request.expected_revision = "0".repeat(64);
+        assert!(native_confirmation_summary(&loaded, None, &request).is_err());
+        let mut request = make("Tam metin TEST-42.");
+        request.expected_outbound_sha256 = "0".repeat(64);
+        assert!(native_confirmation_summary(&loaded, None, &request).is_err());
+        let mut request = make("Tam metin TEST-42.");
+        request.expected_target_sha256 = "0".repeat(64);
+        assert!(native_confirmation_summary(&loaded, None, &request).is_err());
+        let request = make("api_key=synthetic-secret");
+        assert!(native_confirmation_summary(&loaded, None, &request).is_err());
+        assert!(native_confirmation_summary(&loaded, None, &make(&"x".repeat(769))).is_err());
+        assert!(native_confirmation_summary(&loaded, None, &make(&"x\n".repeat(11))).is_err());
+
+        // No request or token lookup occurs when previewed config changes.
+        let request = make("Tam metin TEST-42.");
+        std::fs::write(
+            &path,
+            config_text("https://b.example.invalid/v1", "model-a", "TEST_REF_A"),
+        )
+        .unwrap();
+        assert!(native_confirmation_summary(&load_target(&path).unwrap(), None, &request).is_err());
     }
 
     #[tokio::test]

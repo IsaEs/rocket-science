@@ -6,12 +6,28 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
 (async()=>{
  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
  try{
-  const page=await browser.newPage({viewport:{width:1250,height:800}});
+  const page=await browser.newPage({viewport:{width:1250,height:800},userAgent:"Mozilla/5.0 (Windows NT 10.0; Win64; x64)"});
   const shell=path.join(__dirname,".."),errors=[],calls=[],outbound=[];
   page.on("pageerror",e=>errors.push(e.message));
-  let targetVersion=1,credential=false,delay=false,pending;
+  let targetVersion=1,credential=false,delay=false,pending,modelReplyBlocked=false;
   await page.exposeFunction("syntheticReview", async (command,args)=>{
     calls.push({command,args});
+    if(command==="prompt_improve_native"){
+      assert.deepEqual(Object.keys(args).sort(),["input","model"]);
+      const value=JSON.parse(args.input);
+      assert.equal(value.expected_revision,rev);
+      assert.equal(value.expected_outbound_sha256,out);
+      assert.equal(value.expected_target_sha256,targetVersion===1?digest:"5".repeat(64));
+      assert.equal(args.model,"fixture-model");
+      if(delay){await new Promise(resolve=>{pending=resolve;});}
+      return {requested_model:"fixture-model",comparison:{
+        schema_version:1,revision:rev,original:value.draft.original,
+        proposal:modelReplyBlocked?"DEMO-99 model suggestion":"DEMO-42 model suggestion",
+        decision:modelReplyBlocked?"blocked":"review_required",human_review_required:true,
+        unchanged:false,original_protected:[],proposal_protected:[],count_changes:[],
+        protected_sequence_changed:modelReplyBlocked,blocked_reasons:modelReplyBlocked?["fixture"]:[],limitations:[],diff:{}
+      }};
+    }
     assert.equal(command,"prompt_review_native");
     assert.deepEqual(Object.keys(args).sort(),["action","input","model"]);
     const value=JSON.parse(args.input);
@@ -69,6 +85,8 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
   const prepare=page.getByRole("button",{name:"Yerel önizle",exact:true});
   const target=page.getByRole("button",{name:"Model hedefini önizle"});
   const exportBtn=page.getByRole("button",{name:"CLI istek JSON'unu hazırla"});
+  const improve=page.getByRole("button",{name:"Modelden iyileştirme iste"});
+  const nativeCalls=()=>calls.filter(c=>c.command==="prompt_improve_native");
   const compare=page.getByRole("button",{name:"Yerel karşılaştır"});
   const check=page.getByRole("checkbox",{name:/Tam gönderilecek metni/});
   const original=page.getByRole("textbox",{name:"Orijinal prompt"});
@@ -98,7 +116,7 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
   await page.getByText(/Model adı 512 UTF-8 bayt sınırını aştı/).waitFor();
   await model.fill("fixture-model");
   await target.click();await page.getByText("Model hedefi hazır. Her iki önizlemeyi incele.",{exact:true}).waitFor();
-  assert(await exportBtn.isDisabled());await check.check();
+  assert(await exportBtn.isDisabled());assert(await improve.isDisabled());await check.check();
   targetVersion=2;
   await exportBtn.click();await page.getByText("Model hedefi değişti. Hedefi yeniden önizle ve incele.").waitFor();
   assert(await exportBtn.isDisabled());assert.equal(await page.getByRole("textbox",{name:"CLI istek JSON"}).count(),0);
@@ -108,6 +126,20 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
   const request=JSON.parse(await page.getByRole("textbox",{name:"CLI istek JSON"}).inputValue());
   assert.deepEqual(request,{draft:{original:await original.inputValue(),protected:["DEMO-42"]},expected_revision:rev,expected_outbound_sha256:out,expected_target_sha256:"5".repeat(64)});
   assert.equal(await page.getByText(/--model=fixture-model --send/).count(),1);
+  assert.equal(nativeCalls().length,0);
+  // A changed target refuses before calling the native send boundary.
+  targetVersion=3;await improve.click();
+  await page.getByText("Model hedefi değişti. Hedefi yeniden önizle ve incele.").waitFor();
+  assert.equal(nativeCalls().length,0);
+  await target.click();await page.getByText("Model hedefi hazır. Her iki önizlemeyi incele.").waitFor();
+  await check.check();await improve.click();
+  await page.getByText("Model önerisi hazır. İnsan incelemesi gerekli.").waitFor();
+  assert.equal(await proposal.inputValue(),"DEMO-42 model suggestion");
+  assert.equal(nativeCalls().length,1);assert(await improve.isDisabled());
+  modelReplyBlocked=true;await check.check();await improve.click();
+  await page.getByText("Model önerisi bloke; kullanma.").waitFor();
+  assert.equal(await proposal.inputValue(),"DEMO-99 model suggestion");
+  assert.equal(nativeCalls().length,2);assert(await improve.isDisabled());
   await proposal.fill("ü".repeat(9000));assert(await compare.isDisabled());
   assert.equal((await proposal.inputValue()).length,9000);
   await page.getByText(/Öneri sınırı aşıldı/).waitFor();
@@ -126,7 +158,22 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
   assert(await target.isDisabled());
   await page.getByRole("button",{name:"Temizle",exact:true}).click();
   assert.equal(await original.inputValue(),"");assert.equal(await proposal.inputValue(),"");
-  assert(calls.every(c=>["prepare","target","compare"].includes(c.args.action)));
+  // A late model result cannot populate a different page/new draft.
+  await original.fill("DEMO-42");await protectedText.fill("DEMO-42");
+  await model.fill("fixture-model");
+  await prepare.click();await page.getByText("Yerel önizleme hazır.",{exact:true}).waitFor();
+  await target.click();await page.getByText("Model hedefi hazır. Her iki önizlemeyi incele.",{exact:true}).waitFor();
+  await check.check();
+  delay=true;pending=null;await improve.click();
+  for(let i=0;i<50&&!pending;i++)await new Promise(r=>setTimeout(r,20));
+  assert(pending);assert(await original.isDisabled());assert(await improve.isDisabled());
+  await page.getByRole("button",{name:"AI · Arayüz eylemleri",exact:true}).click();
+  pending();delay=false;
+  await page.getByRole("button",{name:"AI · Prompt",exact:true}).click();
+  assert.equal(await page.getByRole("textbox",{name:"Orijinal prompt"}).inputValue(),"");
+  await page.waitForTimeout(100);
+  assert.equal(await page.getByRole("textbox",{name:"Önerilen prompt"}).inputValue(),"");
+  assert(calls.every(c=>c.command==="prompt_improve_native" || ["prepare","target","compare"].includes(c.args.action)));
   assert.equal(outbound.length,0,JSON.stringify(outbound));
   assert.equal(errors.length,0,JSON.stringify(errors));
   // Browser-only dashboard must not pretend the native operations are available.
@@ -137,6 +184,7 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
   await plain.getByRole("button",{name:"AI · Prompt",exact:true}).click();
   await plain.getByRole("textbox",{name:"Orijinal prompt"}).fill("test");
   assert(await plain.getByRole("button",{name:"Yerel önizle",exact:true}).isDisabled());
+  assert(await plain.getByRole("button",{name:"Modelden iyileştirme iste"}).isDisabled());
   console.log("Prompt review: actual dashboard local preview, explicit target recheck, exact JSON export, compare/block, credential gate, cancel/stale and browser refusal PASS");
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

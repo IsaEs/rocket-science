@@ -356,10 +356,10 @@ işlem güvenli şekilde durur. Yalnız tek tamamlanmış düz metin cevabı JSO
 olarak stdout'a yazılır; çıktı harici veri, talimat veya onay değildir.
 HTTP hatası, zaman aşımı, iptal ve eksik/çok büyük cevap otomatik
 yeniden gönderilmez (gateway isteği zaten işlemiş olabilir).
-MCP/HTTP/UI metin gönderimi henüz açılmadı; her gönderim için ayrı kullanıcı
-onayı ve güncel editör bağlamı sonraki dilimde uygulanacaktır.
+MCP/HTTP ve serbest sohbet UI gönderimi kapalıdır. Windows masaüstünde kısa
+yazılı prompt iyileştirmesi ayrı sistem onayı ve exact taslak/hedef kontrolüyle kullanılabilir.
 
-Yazılı prompt iyileştirme (Ayarlar → AI · Prompt: masaüstünde yerel önizleme, hedef ve karşılaştırma; gönderim yalnız CLI):
+Yazılı prompt iyileştirme (Ayarlar → AI · Prompt: yerel önizleme, hedef ve karşılaştırma; Windows masaüstünde kısa metinler için yerel sistem onayı, uzun metinler için CLI):
   ted agent prompt prepare < draft.json
   ted agent prompt compare < compare.json
   ted agent prompt target --config ted.toml --model model-a < draft.json
