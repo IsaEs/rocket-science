@@ -104,6 +104,10 @@ pub struct CopilotHandoff {
     /// Absent on legacy records; not a live ownership or human-authentication proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_preview: Option<String>,
+    /// Local fingerprint of the reserved target and linked source metadata.
+    /// This is an optimistic integrity check, not a signature or ownership proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_target: Option<String>,
     /// Only means the first process was started, not that Claude saved a conversation.
     #[serde(default)]
     pub launched: bool,
@@ -1373,6 +1377,63 @@ impl Store {
         Ok(format!("{:x}", Sha256::digest(snapshot)))
     }
 
+    /// Bind only immutable creation fields. Lifecycle changes (launch, ending,
+    /// last seen, checkpoint) are deliberately outside this local fingerprint.
+    fn handoff_target_identity(target: &AgentSession) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let h = target.handoff.as_ref().context("Aktarım bağı eksik")?;
+        let identity = serde_json::to_vec(&(
+            "ted-handoff-target-v1",
+            &target.id,
+            &target.agent,
+            &target.external_id,
+            &target.cwd,
+            &target.package,
+            &target.repo,
+            &target.branch,
+            &h.source_provider,
+            &h.source_record_id,
+            &h.source_external_id,
+            &h.context,
+            &h.approved_preview,
+        ))?;
+        Ok(format!("{:x}", Sha256::digest(identity)))
+    }
+
+    /// A replay must identify the same reserved Claude row, not merely a row
+    /// with the source ID and old preview digest. Do not treat a stored
+    /// fingerprint as authentication or launch authorization.
+    fn verify_guarded_handoff_target(
+        w: &Work,
+        source: &AgentSession,
+        target: &AgentSession,
+    ) -> Result<()> {
+        let h = target.handoff.as_ref().context("Aktarım bağı eksik")?;
+        if !target.agent.eq_ignore_ascii_case("Claude")
+            || !crate::workspace::valid_claude_id(&target.external_id)
+            || w.sessions.iter().filter(|row| row.id == target.id).count() != 1
+            || w.sessions
+                .iter()
+                .filter(|row| row.external_id.eq_ignore_ascii_case(&target.external_id))
+                .count()
+                != 1
+            || h.source_provider != "copilot"
+            || h.source_record_id != source.id
+            || h.source_external_id != source.external_id
+            || target.cwd != source.cwd
+            || target.package != source.package
+            || target.repo != source.repo
+            || target.branch != source.branch
+            || h.approved_preview.is_none()
+            || h.approved_target.as_deref() != Some(Self::handoff_target_identity(target)?.as_str())
+        {
+            bail!(
+                "Bağlı Claude kayıt kimliği veya kaynak bağı değişti/belirsiz; kayıtlar korunuyor"
+            );
+        }
+        Ok(())
+    }
+
     /// Only read local work metadata; never scan provider files or fetch Jira.
     pub fn handoff_preview(&self, key: &str, source_id: &str) -> Result<serde_json::Value> {
         let w = self.load(key)?;
@@ -1392,6 +1453,14 @@ impl Store {
         let existing = targets.next();
         if targets.next().is_some() {
             bail!("Birden fazla bağlı Claude kaydı var; kayıtlar korunuyor");
+        }
+        if let Some(target) = existing
+            && target
+                .handoff
+                .as_ref()
+                .is_some_and(|h| h.approved_preview.is_some() || h.approved_target.is_some())
+        {
+            Self::verify_guarded_handoff_target(&w, s, target)?;
         }
         let expected_preview = if !s.external_id.trim().is_empty() {
             Self::handoff_snapshot(&w, s).ok()
@@ -1515,6 +1584,14 @@ impl Store {
             if targets.next().is_some() {
                 bail!("Birden fazla bağlı Claude kaydı var; kayıtlar korunuyor");
             }
+            if expected_preview.is_some()
+                || existing
+                    .handoff
+                    .as_ref()
+                    .is_some_and(|h| h.approved_preview.is_some() || h.approved_target.is_some())
+            {
+                Self::verify_guarded_handoff_target(&w, &source, existing)?;
+            }
             if existing.handoff.as_ref().is_some_and(|h| {
                 h.context == context
                     && expected_preview
@@ -1542,7 +1619,7 @@ impl Store {
         {
             bail!("Çalışma dizini veya kaynak değişti; tekrar inceleyin");
         }
-        w.sessions.push(AgentSession {
+        let mut target = AgentSession {
             id: id.clone(),
             agent: "Claude".into(),
             external_id,
@@ -1564,11 +1641,21 @@ impl Store {
                 source_external_id: source.external_id,
                 context: context.into(),
                 approved_preview: expected_preview.map(str::to_owned),
+                approved_target: None,
                 launched: false,
             }),
             analysis_session: None,
             cli_prepared: None,
-        });
+        };
+        if expected_preview.is_some() {
+            let identity = Self::handoff_target_identity(&target)?;
+            target
+                .handoff
+                .as_mut()
+                .context("Aktarım bağı eksik")?
+                .approved_target = Some(identity);
+        }
+        w.sessions.push(target);
         self.save(&w)?;
         self.log(
             key,

@@ -1134,6 +1134,89 @@ mod tests {
                 .is_err()
         );
         assert_eq!(store.load(key).unwrap(), saved);
+        assert!(
+            target
+                .approved_target
+                .as_deref()
+                .is_some_and(|v| v.len() == 64)
+        );
+
+        // Matching preview/context alone must not make an altered existing
+        // target an idempotent success (or point the UI at an ambiguous row).
+        for alteration in [
+            "id",
+            "uuid",
+            "agent",
+            "cwd",
+            "repo",
+            "branch",
+            "package",
+            "source_external",
+            "context",
+            "duplicate_id",
+            "duplicate_uuid",
+        ] {
+            let mut corrupt = saved.clone();
+            let target = &mut corrupt.sessions[1];
+            match alteration {
+                "id" => target.id = "s999".into(),
+                "uuid" => target.external_id = "00000000-0000-4000-8000-000000000000".into(),
+                "agent" => target.agent = "Copilot".into(),
+                "cwd" => target.cwd = None,
+                "repo" => target.repo = "other".into(),
+                "branch" => target.branch = "feature/OTHER-1".into(),
+                "package" => target.package = "other".into(),
+                "source_external" => {
+                    target.handoff.as_mut().unwrap().source_external_id = "other".into()
+                }
+                "context" => target.handoff.as_mut().unwrap().context = "altered".into(),
+                "duplicate_id" | "duplicate_uuid" => {
+                    let mut other = target.clone();
+                    other.handoff = None;
+                    if alteration == "duplicate_id" {
+                        other.external_id = "00000000-0000-4000-8000-000000000001".into();
+                    } else {
+                        other.id = "s999".into();
+                        other.external_id = other.external_id.to_ascii_uppercase();
+                    }
+                    corrupt.sessions.push(other);
+                }
+                _ => unreachable!(),
+            }
+            store.save(&corrupt).unwrap();
+            assert!(store.handoff_preview(key, &source).is_err(), "{alteration}");
+            assert!(
+                store
+                    .handoff_create_bound(key, &source, "summary", true, Some(&token))
+                    .is_err(),
+                "{alteration}"
+            );
+            assert_eq!(store.load(key).unwrap(), corrupt, "{alteration}");
+        }
+        store.save(&saved).unwrap();
+        assert_eq!(
+            store
+                .handoff_create_bound(key, &source, "summary", true, Some(&token))
+                .unwrap()
+                .1,
+            id
+        );
+        // Launch lifecycle and legitimate checkpoints do not change identity.
+        let mut launched = saved.clone();
+        launched.sessions[1].handoff.as_mut().unwrap().launched = true;
+        launched.sessions[1].checkpoint = "continued work".into();
+        store.save(&launched).unwrap();
+        assert_eq!(
+            store.handoff_preview(key, &source).unwrap()["existing_claude_id"],
+            id
+        );
+        assert_eq!(
+            store
+                .handoff_create_bound(key, &source, "summary", true, Some(&token))
+                .unwrap()
+                .1,
+            id
+        );
     }
 
     #[test]
