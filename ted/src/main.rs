@@ -1251,6 +1251,17 @@ enum AgentCommand {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Send one explicitly reviewed UTF-8 text prompt (stdin only, max 64 KiB).
+    /// The configured gateway receives the text; nothing is sent to an agent or terminal.
+    Chat {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        model: Option<String>,
+        /// Explicitly consent to transmitting the stdin text to the configured model.
+        #[arg(long)]
+        send: bool,
+    },
     /// Agent runs, newest first (JSON).
     Runs {
         #[arg(long)]
@@ -2858,6 +2869,41 @@ async fn run(command: Command) -> Result<()> {
                     }
                 }
             }
+        }
+        Command::Agent {
+            command:
+                AgentCommand::Chat {
+                    config,
+                    model,
+                    send,
+                },
+        } => {
+            if !send {
+                bail!("Text chat requires explicit --send; review the text before transmitting it");
+            }
+            let (settings, _) = load_config(&config)
+                .map_err(|_| anyhow::anyhow!("Text chat configuration could not be loaded"))?;
+            if !settings.agent.ai.text_chat_enabled {
+                bail!("Text chat is disabled; enable [agent.ai] text_chat_enabled explicitly");
+            }
+            // Stdin avoids prompt disclosure in process argv/history. Read a
+            // bounded explicit input; no editor/clipboard/config/session scan.
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .take((ted::internal_ai::MAX_PROMPT_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|_| anyhow::anyhow!("Text chat input could not be read"))?;
+            let prompt = String::from_utf8(bytes)
+                .map_err(|_| anyhow::anyhow!("Text chat input must be UTF-8"))?;
+            let reply = tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => bail!("Text chat cancelled; request not retried"),
+                result = ted::internal_ai::chat(&settings.agent.ai, model.as_deref(), &prompt) => result?,
+            };
+            // JSON keeps terminal control characters escaped. No automatic
+            // agent dispatch, tool execution or application-state mutation.
+            println!("{}", serde_json::to_string(&reply)?);
         }
         Command::Agent {
             command: AgentCommand::Stop { config, run },

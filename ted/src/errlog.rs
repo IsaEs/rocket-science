@@ -92,6 +92,19 @@ fn record(kind: &str, chain: &[String]) {
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    // Text chat consumes explicit stdin and may have a user-supplied model
+    // selection. Do not persist argv or even future diagnostics for this
+    // disclosure operation; only the fact of failure is useful to the log.
+    if args.first().is_some_and(|a| a == "agent") && args.get(1).is_some_and(|a| a == "chat") {
+        let _ = write_entry(
+            &dir,
+            now_secs(),
+            kind,
+            "agent chat [arguments omitted]",
+            &["Text chat failed; diagnostic omitted".to_owned()],
+        );
+        return;
+    }
     let _ = write_entry(&dir, now_secs(), kind, &args.join(" "), chain);
 }
 
