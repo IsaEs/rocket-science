@@ -20,3 +20,24 @@
 
 Gerçek Windows/VDI'da kullanıcı kabulü gereklidir. Bu ilk ölçüm, WebView ve
 terminal süreçlerini de kapsayan native süreç ağacı/etkileşim ölçümü değildir.
+
+## UI / CLI / MCP kapsam istisnası
+
+Bu ekran bir iş kuralı veya genel kaynak sorgulama aracı değil, açıkça
+başlatılmış **interaktif UI gözlemidir**. HTTP örneğinin kapsamı çağrıyı
+yanıtlayan daemon'un kendi işlemidir; zamanlayıcı gecikmesi ise çağrıyı yapan
+aynı tarayıcı belgesine aittir. Ayrı bir `ted workspace` CLI veya stdio MCP
+sürecinde `std::process::id()` kullanmak başka bir işlemi ölçer ve
+aynı kanıt değildir.
+
+Mevcut loopback HTTP GET `/api/performance/sample` yalnız zaten yetkili
+TED oturumu tarafından erişilebilir; yeni CLI/MCP adı, hedef PID veya token
+taşıma yolu eklenmedi. CLI/MCP işleyicisine UI oturum token'ını otomatik
+okutmak, mevcut workspace okuma yetkisini daemon oturumu yetkisine
+dönüştürür. Bu, sırf eşit arayüz sağlamak için yapılmamalıdır. Uzak ajanlara
+token veya kullanıcı bilgisinin aktarılması da önerilmez. Bu nedenle
+işletim sözleşmesindeki business-operation parity kapsamında yanlış bir
+CLI/MCP eşlemesi yapılmaz. İçe aktarılan CI raporu hâlâ mevcut ayrı CLI
+adapter'ının çıktısıdır. İleride aynı daemon'a farklı istemcilerden canlı
+ölçüm gerekirse açık, ayrı ve gözden geçirilmiş yetkilendirme sözleşmesi
+gerekir; tarayıcı gözlemleri yine GUI'ye özgü kalır.
