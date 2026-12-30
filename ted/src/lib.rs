@@ -29,6 +29,7 @@ pub mod git_diff;
 pub mod internal_ai;
 pub mod issues;
 pub mod jenkins;
+mod live_performance;
 pub mod mcp;
 pub mod mcp_approvals;
 pub mod mcp_compare;

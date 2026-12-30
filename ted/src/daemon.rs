@@ -597,6 +597,10 @@ async fn updater(app: Arc<App>) {
 pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/status", get(status))
+        .route(
+            "/performance/sample",
+            get(crate::live_performance::current_sample),
+        )
         .route("/output", get(output_snapshot))
         .route("/activity", get(activity_summary))
         .route("/issues", get(list_issues))

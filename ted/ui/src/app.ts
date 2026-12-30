@@ -9,6 +9,7 @@
 /// <reference path="local-evidence-panels.ts" />
 /// <reference path="worklog-inventory-panel.ts" />
 /// <reference path="performance-panel.ts" />
+/// <reference path="live-performance.ts" />
 /// <reference path="prompt-review.ts" />
 /// <reference path="ai-ui-actions.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
@@ -119,7 +120,7 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   headers.set("X-Ted-Token", token);
   if (init.body) headers.set("Content-Type", "application/json");
   // Background polling stays out of the progress line.
-  const tracked = !/^\/(status|activity)(\?|\/|$)/.test(path);
+  const tracked = !/^\/(status|activity|performance\/sample)(\?|\/|$)/.test(path);
   if (tracked) shellBusy(1);
   try {
     const response = await fetch(`/api${path}`, { ...init, headers });
