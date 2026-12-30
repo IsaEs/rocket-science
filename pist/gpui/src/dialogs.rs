@@ -717,7 +717,7 @@ impl PistApp {
                                 .pb(px(18.))
                                 .pr(px(if scrolls { 33. } else { 18. }))
                                 .child(body)
-                                .when(kind != Dialog::Adopt, |d| {
+                                .when(!matches!(kind, Dialog::Adopt | Dialog::FreePort), |d| {
                                     d.child(div().flex().justify_end().mt(px(10.)).child(close))
                                 }),
                         )
