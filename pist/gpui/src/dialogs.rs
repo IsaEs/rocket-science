@@ -1,6 +1,6 @@
 //! Kipli pencereler: Canlı sürümler ve Gruplar/gizlenenler (`ui/app.js` ile aynı davranış).
 use crate::theme::Palette;
-use crate::ui::{PistApp, SANS, pill};
+use crate::ui::{NativePopup, PistApp, SANS, pill};
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
 use pist::ui_api;
@@ -270,32 +270,24 @@ impl PistApp {
                     div()
                         .id(SharedString::from(format!("vlist:{name}")))
                         .absolute()
-                        .top(px(34.))
+                        .top_full()
                         .left_0()
                         .w_full()
                         .max_h(px(240.))
                         .overflow_y_scroll()
-                        .occlude()
-                        .bg(p.panel)
-                        .border_1()
-                        .border_color(p.line)
-                        .rounded(px(8.))
-                        .py(px(4.))
+                        .popup_list(p)
                         .children(all.into_iter().map(|v| {
                             let current = v == saved;
                             let svc = svc.clone();
                             let value = v.clone();
                             div()
                                 .id(SharedString::from(format!("v:{svc}:{v}")))
-                                .px(px(11.))
-                                .py(px(3.))
                                 .cursor_pointer()
                                 .tab_index(0)
                                 .focus_visible(|s| {
                                     s.border_1().border_color(crate::theme::FOCUS_RING)
                                 })
-                                .when(current, |d| d.bg(p.accent_soft).text_color(p.accent))
-                                .hover(|d| d.bg(p.accent_soft))
+                                .popup_item(p, self, format!("v:{svc}:{v}"), current, cx)
                                 .child(if v.is_empty() {
                                     "Repodaki açık hali".to_owned()
                                 } else {

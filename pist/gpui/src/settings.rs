@@ -5,7 +5,7 @@ use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::Palette;
 
 type PickFn = Rc<dyn Fn(&mut PistApp, String, &mut Context<PistApp>)>;
-use crate::ui::{PistApp, pill};
+use crate::ui::{NativePopup, PistApp, pill};
 use crate::vm::{self, Kind};
 use gpui::{
     AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window, div, prelude::*,
@@ -1237,32 +1237,24 @@ impl PistApp {
                     div()
                         .id(SharedString::from(format!("ddl:{id}")))
                         .absolute()
-                        .top(px(34.))
+                        .top_full()
                         .left_0()
                         .w_full()
                         .max_h(px(240.))
                         .overflow_y_scroll()
-                        .occlude()
-                        .bg(p.panel)
-                        .border_1()
-                        .border_color(p.line)
-                        .rounded(px(8.))
-                        .py(px(4.))
+                        .popup_list(p)
                         .children(options.into_iter().map(|(v, l)| {
                             let cur = v == current;
                             let pick = on_pick.clone();
                             let value = v.clone();
                             div()
                                 .id(SharedString::from(format!("ddo:{id}:{v}")))
-                                .px(px(11.))
-                                .py(px(3.))
                                 .cursor_pointer()
                                 .tab_index(0)
                                 .focus_visible(|s| {
                                     s.border_1().border_color(crate::theme::FOCUS_RING)
                                 })
-                                .when(cur, |d| d.bg(p.accent_soft).text_color(p.accent))
-                                .hover(|d| d.bg(p.accent_soft))
+                                .popup_item(p, self, format!("d:{id}:{v}"), cur, cx)
                                 .child(l)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.settings.select_open = None;

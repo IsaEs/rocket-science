@@ -121,6 +121,7 @@ pub struct PistApp {
     pub(crate) issues: std::collections::HashMap<String, Value>,
     pub(crate) root_focus: gpui::FocusHandle,
     pub(crate) focus_pending: bool,
+    pub(crate) pop_hover: Option<String>,
     sb_seen: [bool; 4],
     sb_key: (crate::dialogs::Dialog, bool, String, bool),
     sb_settle: u8,
@@ -164,6 +165,93 @@ pub(crate) struct AdoptReq {
 pub(crate) struct Tip {
     pub y: f32,
     pub body: Option<Result<Value, String>>,
+}
+
+/// WebView2'nin yerel `<select>` açılır listesinin ölçülmüş görünümü (koyu tema): 1 px #616161
+/// kenarlık, köşe yuvarlaması yok, 27 px satır, tek vurgulu satır (#C3C3C3 üstünde #101010 yazı).
+/// Vurgu fareyi izler; fare listede değilse seçili satırda durur.
+pub(crate) struct PopupColors {
+    border: gpui::Hsla,
+    bg: gpui::Hsla,
+    text: gpui::Hsla,
+    hl: gpui::Hsla,
+    hl_text: gpui::Hsla,
+}
+
+fn popup_colors(p: &Palette) -> PopupColors {
+    if p.bg.l < 0.5 {
+        PopupColors {
+            border: gpui::rgb(0x616161).into(),
+            bg: p.panel,
+            text: p.text,
+            hl: gpui::rgb(0xC3C3C3).into(),
+            hl_text: gpui::rgb(0x101010).into(),
+        }
+    } else {
+        PopupColors {
+            border: gpui::rgb(0x767676).into(),
+            bg: p.panel,
+            text: p.text,
+            hl: gpui::rgb(0xE0E0E0).into(),
+            hl_text: gpui::rgb(0x101010).into(),
+        }
+    }
+}
+
+pub(crate) trait NativePopup: Sized {
+    fn popup_list(self, p: &Palette) -> Self;
+    fn popup_item(
+        self,
+        p: &Palette,
+        app: &PistApp,
+        key: String,
+        current: bool,
+        cx: &mut Context<PistApp>,
+    ) -> Self;
+}
+
+impl NativePopup for Stateful<Div> {
+    fn popup_list(self, p: &Palette) -> Self {
+        let c = popup_colors(p);
+        self.occlude()
+            .bg(c.bg)
+            .border_1()
+            .border_color(c.border)
+            .text_color(c.text)
+    }
+
+    fn popup_item(
+        self,
+        p: &Palette,
+        app: &PistApp,
+        key: String,
+        current: bool,
+        cx: &mut Context<PistApp>,
+    ) -> Self {
+        let c = popup_colors(p);
+        // Tek vurgulu satır: fare listedeyse fare altındaki, değilse seçili olan.
+        let lit = match &app.pop_hover {
+            Some(k) => *k == key,
+            None => current,
+        };
+        self.h(px(27.))
+            .flex_none()
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .when(lit, |d| d.bg(c.hl).text_color(c.hl_text))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    if this.pop_hover.as_deref() != Some(key.as_str()) {
+                        this.pop_hover = Some(key.clone());
+                        cx.notify();
+                    }
+                } else if this.pop_hover.as_deref() == Some(key.as_str()) {
+                    this.pop_hover = None;
+                    cx.notify();
+                }
+            }))
+    }
 }
 
 pub(crate) fn pill(p: &Palette, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -272,6 +360,7 @@ impl PistApp {
             issues: Default::default(),
             root_focus: cx.focus_handle(),
             focus_pending: false,
+            pop_hover: None,
             sb_seen: [false; 4],
             sb_key: (crate::dialogs::Dialog::None, false, String::new(), false),
             sb_settle: 0,
@@ -1315,6 +1404,9 @@ impl Render for PistApp {
             self.scrollable(Sb::Dialog),
             self.scrollable(Sb::Form),
         ];
+        if !(self.select_open || self.vers.open.is_some() || self.settings.select_open.is_some()) {
+            self.pop_hover = None;
+        }
         if self.dialog == crate::dialogs::Dialog::Adopt && !self.adopt_still_valid() {
             self.dialog = crate::dialogs::Dialog::None;
             self.adopt_req = None;
@@ -1703,19 +1795,15 @@ impl Render for PistApp {
                                 div()
                                     .id("filter-list")
                                     .absolute()
-                                    .top(px(36.))
+                                    .top_full()
                                     .left_0()
-                                    .min_w(px(160.))
+                                    .w_full()
+                                    .min_w(px(124.))
                                     .max_h(px((f32::from(window.viewport_size().height)
                                         - (services_h + 128.0))
                                         .clamp(120.0, 320.0)))
                                     .overflow_y_scroll()
-                                    .occlude()
-                                    .bg(p.panel)
-                                    .border_1()
-                                    .border_color(p.line)
-                                    .rounded(px(8.))
-                                    .py(px(4.))
+                                    .popup_list(&p)
                                     .children(items.into_iter().map(|name| {
                                         let label = if name.is_empty() {
                                             "Tüm servisler".to_owned()
@@ -1725,17 +1813,12 @@ impl Render for PistApp {
                                         let current = name == self.service_filter;
                                         div()
                                             .id(SharedString::from(format!("filter:{name}")))
-                                            .px(px(11.))
-                                            .py(px(4.))
                                             .cursor_pointer()
                                             .tab_index(0)
                                             .focus_visible(|s| {
                                                 s.border_1().border_color(crate::theme::FOCUS_RING)
                                             })
-                                            .when(current, |d| {
-                                                d.bg(p.accent_soft).text_color(p.accent)
-                                            })
-                                            .hover(|d| d.bg(p.accent_soft))
+                                            .popup_item(&p, self, format!("f:{name}"), current, cx)
                                             .child(label)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.set_service_filter(name.clone(), cx)
