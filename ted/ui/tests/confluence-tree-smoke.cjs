@@ -32,7 +32,7 @@ const path = require("node:path");
       "/api/confluence/config": { mirror_configured: true, mirror_dir: "/m", allow_push: false, allow_local_agent_reads: true },
     };
     const dir = path.join(__dirname, "..");
-    await page.route("**/*", route => {
+    await page.route("**/*", async route => {
       const url = new URL(route.request().url());
       if (url.hostname !== "ted.test") return route.abort();
       if (url.pathname === "/api/confluence" && route.request().method() === "POST") {
