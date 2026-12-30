@@ -437,6 +437,7 @@ fn manifest_registry_matches_real_cli_mcp_and_routes() {
         "agent_overlap",
         "deploy_evidence_summary",
         "internal_ai_cli",
+        "ai_ui_plan",
     ] {
         assert!(
             groups.contains(required),

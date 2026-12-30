@@ -1276,6 +1276,11 @@ enum AgentCommand {
         #[command(subcommand)]
         action: PromptAction,
     },
+    /// Validate manually supplied UI presentation JSON; preview only, no execution.
+    UiPlan {
+        #[command(subcommand)]
+        action: UiPlanAction,
+    },
     /// Agent runs, newest first (JSON).
     Runs {
         #[arg(long)]
@@ -1293,6 +1298,12 @@ enum AgentCommand {
         config: PathBuf,
         run: String,
     },
+}
+
+#[derive(Subcommand)]
+enum UiPlanAction {
+    /// Strict raw JSON stdin, bounded 4096 bytes; no execution.
+    Preview,
 }
 
 #[derive(Subcommand)]
@@ -3023,6 +3034,15 @@ async fn run(command: Command) -> Result<()> {
                     println!("{}", serde_json::to_string(&result)?);
                 }
             }
+        }
+        Command::Agent {
+            command:
+                AgentCommand::UiPlan {
+                    action: UiPlanAction::Preview,
+                },
+        } => {
+            let result = ted::ui_action_plan::read_preview(std::io::stdin().lock())?;
+            println!("{}", serde_json::to_string(&result)?);
         }
         Command::Agent {
             command: AgentCommand::Stop { config, run },

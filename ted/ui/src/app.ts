@@ -8,6 +8,7 @@
 /// <reference path="local-work-panel.ts" />
 /// <reference path="performance-panel.ts" />
 /// <reference path="prompt-review.ts" />
+/// <reference path="ai-ui-actions.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
 
@@ -4953,7 +4954,7 @@ async function renderDay():Promise<void>{
 const navGroups: Record<string,[string,string][]> = {
   today: [], issues: [], project: [], prs: [], worklog: [], approvals: [], confluence: [], files: [],
   services: [["deploy","Deploy"],["jenkins","Jenkins"],["compare","Karşılaştır"],["errors","Hata Takibi · Analiz"]],
-  config: [["config","Ayarlar"],["live","Canlı sürümler"],["agents","Agent Manager"],["performance","Performans"],["prompt-review","AI · Prompt"]],
+  config: [["config","Ayarlar"],["live","Canlı sürümler"],["agents","Agent Manager"],["performance","Performans"],["prompt-review","AI · Prompt"],["ai-ui-actions","AI · Arayüz eylemleri"]],
 };
 let activeScreen = "today";
 let projectIssueKey="";
@@ -5002,7 +5003,7 @@ function show(name: string, leaveConfirmed = false): void {
   }));
   secondary.hidden=navGroups[group].length===0;
   renderIssueTabs();
-  const views: Record<string, () => Promise<void>> = { project:async()=>projectExplorer.mount(view,projectIssueKey||issueTabs.current()), today:renderDay,deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors:renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig, performance: renderPerformance, "prompt-review": renderPromptReview };
+  const views: Record<string, () => Promise<void>> = { project:async()=>projectExplorer.mount(view,projectIssueKey||issueTabs.current()), today:renderDay,deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors:renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig, performance: renderPerformance, "prompt-review": renderPromptReview, "ai-ui-actions": renderAiUiActions };
   view=h("div",{class:"screen-view"});
   root.replaceChildren(view);
   root.scrollTop=0;
@@ -5063,7 +5064,7 @@ function setupCommandPalette(): void {
     ["Günüm","today","Alt+1"],["İşler","issues","Alt+2"],["Proje / Explorer","project","Alt+3"],["PR'lar","prs","Alt+4"],
     ["Deploy / Servisler","deploy","Alt+5"],["Jenkins","jenkins"],["Hata Takibi · Analiz","errors"],["Karşılaştır","compare"],
     ["Worklog","worklog","Alt+6"],["Onaylar","approvals","Alt+7"],["Dokümanlar","confluence","Alt+8"],["Dosyalar","files","Alt+9"],
-    ["Ayarlar","config","Ctrl+,"],["Canlı sürümler","live"],["AI · Prompt","prompt-review"],
+    ["Ayarlar","config","Ctrl+,"],["Canlı sürümler","live"],["AI · Prompt","prompt-review"],["AI · Arayüz eylemleri","ai-ui-actions"],
   ];
   const screenItems: PaletteItem[] = screens.map(([label,id,key])=>({label,group:"Ekranlar",hint:key,run:()=>show(id)}));
   const panelItems: PaletteItem[] = [

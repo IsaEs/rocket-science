@@ -121,6 +121,20 @@ class UtilityDock {
     if (next === "pods") this.callbacks.showPods(true);
     if (next === "trace") this.callbacks.showTrace();
   }
+  /** Manual AI proposal adapter. Only Output can change; never park/hide a
+   * terminal or alter a different active panel, even if UI state drifted
+   * since the proposal preview. No hideTerminal callback is invoked. */
+  presentOutputOnly(open: boolean): boolean {
+    if (this.parkingTerminal || (this.active !== null && this.active !== "output")) return false;
+    const next = open ? "output" : null;
+    if (this.active === next) return true;
+    this.stopPolling(this.active);
+    this.active = next;
+    this.maximized = false;
+    this.apply();
+    if (open) this.callbacks.showOutput(true);
+    return true;
+  }
   // Live panels (Output, Pod logs) poll only while they are the visible tab.
   private stopPolling(panel: UtilityPanel | null): void {
     if (panel === "output") this.callbacks.showOutput(false);

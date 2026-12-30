@@ -1,0 +1,24 @@
+{
+  "schema": "ted.operation-contract",
+  "schema_version": 1,
+  "group": "ai_ui_plan",
+  "http_auth": "daemon_token",
+  "fixture_tests": ["ai_ui_plan_parity"],
+  "ui_tests": ["ai-ui-actions-smoke.cjs"],
+  "mcp_prefixes": ["ted_ai_ui_"],
+  "held_mcp_prefixes": ["ted_ai_ui_apply", "ted_ai_ui_execute"],
+  "held_http_prefixes": ["/api/ai-ui/apply", "/api/ai-ui/execute"],
+  "operations": [
+    {
+      "id": "ai_ui.preview",
+      "http": "POST /api/ai-ui/preview",
+      "cli": "agent ui-plan preview",
+      "mcp": "ted_ai_ui_preview",
+      "mcp_required": ["proposal"],
+      "effect": "read",
+      "availability": "available",
+      "remote_read": false
+    }
+  ],
+  "boundary": "Stateless preview only. Strict raw UTF-8 proposal <=4096 bytes, schema_version 1, 1–3 distinct parameter-free local presentation actions; duplicate or unknown inner fields, action, version or any parameter refused. Full raw digest binds exact whitespace and order. No model/network, tool/command execution, path/URL, storage or process access. CLI/MCP/HTTP never apply or authorize. Exact native dashboard UI may separately present one reviewed step on explicit human click after fresh matching preview: open/close Output (bounded local snapshots only; refuses other dock panels/terminal and does not invoke hideTerminal), or open Agent Manager (bounded local recorded inventory/OS read; no control). No automatic sequence or model result/credentials returned to a model. Browser UI preview only. Any other operation remains held."
+}
