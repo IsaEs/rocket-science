@@ -411,9 +411,15 @@ impl Reader {
     }
 
     fn meta(&mut self, path: &Path) -> Result<PageMeta> {
-        let meta: PageMeta =
-            serde_json::from_str(&self.read_text(&path.join("meta.json"), META_LIMIT)?)
-                .context("meta.json geçersiz")?;
+        self.meta_mode(path, false)
+    }
+
+    fn meta_mode(&mut self, path: &Path, strict_object: bool) -> Result<PageMeta> {
+        let text = self.read_text(&path.join("meta.json"), META_LIMIT)?;
+        let meta: PageMeta = serde_json::from_str(&text).context("meta.json geçersiz")?;
+        if strict_object && !legacy_meta_object(&text)? {
+            bail!("Invalid legacy metadata object");
+        }
         if meta.id.is_empty() || meta.id.len() > 64 || !meta.id.bytes().all(|b| b.is_ascii_digit())
         {
             bail!("meta.json sayfa kimliği geçersiz");
@@ -523,6 +529,10 @@ impl Reader {
     }
 
     fn pages(&mut self) -> Vec<(PathBuf, PageMeta)> {
+        self.pages_mode(false)
+    }
+
+    fn pages_mode(&mut self, full_bundle: bool) -> Vec<(PathBuf, PageMeta)> {
         let mut pages = Vec::new();
         let mut seen = BTreeSet::new();
         for dir in self.dirs(Path::new(""), false) {
@@ -530,12 +540,33 @@ impl Reader {
                 self.issue(&dir, "Sayfa tarama sınırı aşıldı");
                 break;
             }
+            if full_bundle {
+                // Retirement markers belong only to retired page directories.
+                // A note in the active catalog contradicts active membership,
+                // even when all other page bytes happen to match the baseline.
+                match self.checked(&dir.join(STALE_NOTE)) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => self.issue(&dir, "Retirement marker in active catalog"),
+                    Err(e) => self.issue(&dir, e),
+                }
+            }
             match self.checked(&dir.join("meta.json")) {
                 Ok(None) => {
                     match self.checked(&dir.join("page.md")) {
                         Ok(Some(_)) => self.issue(&dir, "page.md var fakat meta.json yok"),
                         Ok(None) => {}
                         Err(e) => self.issue(&dir, e),
+                    }
+                    if full_bundle {
+                        // A partial page write may have left only raw or
+                        // derived files. Its missing ID prevents catalog proof.
+                        match any_derived_or_raw(self, &dir) {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                self.issue(&dir, "Partial legacy bundle with missing metadata")
+                            }
+                            Err(e) => self.issue(&dir, e),
+                        }
                     }
                     continue;
                 }
@@ -545,7 +576,7 @@ impl Reader {
                 }
                 Ok(Some(_)) => {}
             }
-            match self.meta(&dir) {
+            match self.meta_mode(&dir, full_bundle) {
                 Ok(meta) => {
                     if !seen.insert(meta.id.clone()) {
                         self.issue(&dir, "Yinelenen yerel sayfa kimliği");
@@ -984,6 +1015,7 @@ pub(crate) enum SyncLocalEvidence {
     Stale,
     Ambiguous,
     Incomplete,
+    BundleBlocked(&'static str),
 }
 
 fn sync_page_id(id: &str) -> bool {
@@ -1025,14 +1057,54 @@ fn valid_sync_meta(meta: &PageMeta) -> bool {
 /// a retired copy is never treated as an eligible active source. The existing
 /// reader boundary is a trusted root, not a hostile concurrent-FS sandbox.
 pub(super) fn sync_local_snapshot(root: &AgentRoot, page_id: &str) -> Result<SyncLocalEvidence> {
+    sync_local_snapshot_mode(root, page_id, false)
+}
+
+fn legacy_meta_object(text: &str) -> Result<bool> {
+    let shape: Value = serde_json::from_str(text)?;
+    Ok(shape.is_object()
+        && shape["ancestors"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().all(Value::is_object)))
+}
+
+fn any_derived_or_raw(reader: &Reader, dir: &Path) -> Result<bool> {
+    for name in ["raw.xhtml", "raw-blocks.json", "outline.md"] {
+        if reader.checked(&dir.join(name))?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn sync_local_snapshot_mode(
+    root: &AgentRoot,
+    page_id: &str,
+    full_bundle: bool,
+) -> Result<SyncLocalEvidence> {
     ensure_sync_page_id(page_id)?;
     let mut reader = Reader::new_pinned(root)?;
-    let mut active = reader.pages();
+    let active = reader.pages_mode(full_bundle);
+    let mut ids: BTreeSet<_> = if full_bundle {
+        active.iter().map(|(_, meta)| meta.id.clone()).collect()
+    } else {
+        BTreeSet::new()
+    };
     // The root and reserved _stale container are not themselves page dirs.
     for rel in ["meta.json", "page.md", "_stale/meta.json", "_stale/page.md"] {
         if reader.checked(Path::new(rel))?.is_some() {
             return Ok(SyncLocalEvidence::Incomplete);
         }
+    }
+    if full_bundle
+        && (any_derived_or_raw(&reader, Path::new(""))?
+            || any_derived_or_raw(&reader, Path::new(STALE_DIR))?
+            || reader.checked(Path::new(STALE_NOTE))?.is_some()
+            || reader
+                .checked(&Path::new(STALE_DIR).join(STALE_NOTE))?
+                .is_some())
+    {
+        return Ok(SyncLocalEvidence::Incomplete);
     }
     let mut stale_matches = 0usize;
     let mut scanned = active.len();
@@ -1043,8 +1115,11 @@ pub(super) fn sync_local_snapshot(root: &AgentRoot, page_id: &str) -> Result<Syn
                     return Ok(SyncLocalEvidence::Incomplete);
                 }
                 scanned += 1;
-                let meta = reader.meta(&path)?;
+                let meta = reader.meta_mode(&path, full_bundle)?;
                 if !sync_page_id(&meta.id) {
+                    return Ok(SyncLocalEvidence::Incomplete);
+                }
+                if full_bundle && !ids.insert(meta.id.clone()) && meta.id != page_id {
                     return Ok(SyncLocalEvidence::Incomplete);
                 }
                 if meta.id == page_id {
@@ -1054,6 +1129,7 @@ pub(super) fn sync_local_snapshot(root: &AgentRoot, page_id: &str) -> Result<Syn
             Ok(None) => {
                 if reader.checked(&path.join("page.md"))?.is_some()
                     || reader.checked(&path.join(STALE_NOTE))?.is_some()
+                    || (full_bundle && any_derived_or_raw(&reader, &path)?)
                 {
                     return Ok(SyncLocalEvidence::Incomplete);
                 }
@@ -1074,7 +1150,7 @@ pub(super) fn sync_local_snapshot(root: &AgentRoot, page_id: &str) -> Result<Syn
     if stale_matches == 1 {
         return Ok(SyncLocalEvidence::Stale);
     }
-    let Some((path, meta)) = active.drain(..).find(|(_, m)| m.id == page_id) else {
+    let Some((path, meta)) = active.iter().find(|(_, m)| m.id == page_id).cloned() else {
         return Ok(SyncLocalEvidence::Missing);
     };
     if !valid_sync_meta(&meta) {
@@ -1098,7 +1174,7 @@ pub(super) fn sync_local_snapshot(root: &AgentRoot, page_id: &str) -> Result<Syn
     if sha_hex(&raw) != meta.baseline_hash || !crate::mirror_md::bounded_local_render_input(&raw) {
         return Ok(SyncLocalEvidence::Incomplete);
     }
-    let (rendered, _) = render_page(&json!({
+    let (rendered, raws) = render_page(&json!({
       "id":meta.id,"title":meta.title,"space":{"key":meta.space},"version":{"number":meta.version},
       "body":{"storage":{"value":raw}}
     }))?;
@@ -1109,19 +1185,251 @@ pub(super) fn sync_local_snapshot(root: &AgentRoot, page_id: &str) -> Result<Syn
         .checked(Path::new(""))?
         .context("Pinned mirror root unavailable")?;
     let content_sha256 = sha_hex(&markdown);
-    let revision = sha_hex(&serde_json::to_string(&(
-        "mirror-sync-preview-local-v1",
-        sha_hex(&marker),
-        relative_name(&path),
-        sha_hex(&meta_text),
-        &content_sha256,
-        &meta.baseline_hash,
-    ))?);
+    let revision = if full_bundle {
+        // Metadata-only validation of the legacy source declaration. This is
+        // not an origin attestation or permission to adopt a managed object.
+        let marker_shape: Value = serde_json::from_str(&marker)?;
+        if !marker_shape.is_object()
+            || !marker_shape["sources"]
+                .as_array()
+                .is_some_and(|sources| sources.iter().all(Value::is_object))
+        {
+            return Ok(SyncLocalEvidence::BundleBlocked(
+                "source_membership_unverified",
+            ));
+        }
+        let Some(lineage) =
+            observed_source_lineage(&mut reader, &marker_view, &active, &path, &meta, &meta_text)?
+        else {
+            return Ok(SyncLocalEvidence::BundleBlocked(
+                "source_membership_unverified",
+            ));
+        };
+        let (raw_blocks, outline) = match (
+            reader.read_text(&path.join("raw-blocks.json"), PAGE_LIMIT),
+            reader.read_text(&path.join("outline.md"), PAGE_LIMIT),
+        ) {
+            (Ok(raw_blocks), Ok(outline)) => (raw_blocks, outline),
+            _ => {
+                return Ok(SyncLocalEvidence::BundleBlocked(
+                    "derived_files_unavailable",
+                ))
+            }
+        };
+        // The legacy writer emits these exact bytes. Do not accept a
+        // differently serialized/duplicated JSON map as validated evidence.
+        let expected_blocks = serde_json::to_string_pretty(&raws)? + "\n";
+        let expected_outline = super::outline_of(&rendered);
+        if expected_blocks.len() > PAGE_LIMIT || expected_outline.len() > PAGE_LIMIT {
+            return Ok(SyncLocalEvidence::BundleBlocked(
+                "derived_files_over_budget",
+            ));
+        }
+        if raws.len() != meta.raw_blocks
+            || raw_blocks != expected_blocks
+            || outline != expected_outline
+        {
+            return Ok(SyncLocalEvidence::BundleBlocked("derived_files_mismatch"));
+        }
+        reader
+            .checked(Path::new(""))?
+            .context("Pinned mirror root unavailable")?;
+        // All five byte identities, legacy source facts and pinned root identity
+        // are bound; no path, file content or individual hash leaves this API.
+        sha_hex(&serde_json::to_string(&(
+            "legacy-mirror-bundle-observation-v1",
+            root.identity.0,
+            root.identity.1.to_string(),
+            sha_hex(&marker),
+            relative_name(&path),
+            lineage,
+            sha_hex(&meta_text),
+            &content_sha256,
+            &meta.baseline_hash,
+            sha_hex(&raw_blocks),
+            sha_hex(&outline),
+        ))?)
+    } else {
+        // Keep the existing one-page remote preview contract unchanged.
+        sha_hex(&serde_json::to_string(&(
+            "mirror-sync-preview-local-v1",
+            sha_hex(&marker),
+            relative_name(&path),
+            sha_hex(&meta_text),
+            &content_sha256,
+            &meta.baseline_hash,
+        ))?)
+    };
     Ok(SyncLocalEvidence::Active(Box::new(SyncLocalSnapshot {
         meta,
         content_sha256,
         revision,
     })))
+}
+
+/// Source membership is observed only when the selected legacy path is
+/// consistent with one explicitly declared source and each local ancestor
+/// from that source. Never use marker strings to construct a filesystem path.
+fn observed_source_lineage(
+    reader: &mut Reader,
+    marker: &Marker,
+    active: &[(PathBuf, PageMeta)],
+    path: &Path,
+    meta: &PageMeta,
+    selected_meta_bytes: &str,
+) -> Result<Option<Vec<String>>> {
+    let mut ids = BTreeSet::new();
+    let mut dirs = BTreeSet::new();
+    if marker.sources.is_empty()
+        || marker.sources.len() > PAGE_COUNT_LIMIT
+        || !marker.sources.iter().all(|s| {
+            sync_page_id(&s.root_page_id)
+                && !s.root_title.trim().is_empty()
+                && s.root_title.len() <= 2048
+                && !s.root_title.chars().any(char::is_control)
+                && !s.dir_name.is_empty()
+                && s.dir_name.len() <= 128
+                && s.dir_name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && ids.insert(&s.root_page_id)
+                && dirs.insert(&s.dir_name)
+        })
+    {
+        return Ok(None);
+    }
+    let mut lineage: Vec<&str> = meta.ancestors.iter().map(|a| a.id.as_str()).collect();
+    lineage.push(&meta.id);
+    let candidates: Vec<_> = marker
+        .sources
+        .iter()
+        .filter_map(|source| {
+            lineage
+                .iter()
+                .position(|id| *id == source.root_page_id.as_str())
+                .map(|at| (source, at))
+        })
+        .collect();
+    let [(source, at)] = candidates.as_slice() else {
+        return Ok(None);
+    };
+    let parts: Vec<_> = path.components().map(|part| part.as_os_str()).collect();
+    if parts.len() != lineage.len() - at
+        || parts.first().and_then(|p| p.to_str()) != Some(&source.dir_name)
+    {
+        return Ok(None);
+    }
+    let mut facts = Vec::new();
+    for (depth, id) in lineage[*at..].iter().enumerate() {
+        // Join only already-checked components of the selected active path.
+        let ancestor_path: PathBuf = parts[..=depth].iter().collect();
+        let Some((_, ancestor)) = active.iter().find(|(p, _)| p == &ancestor_path) else {
+            return Ok(None);
+        };
+        let lineage_index = at + depth;
+        if ancestor.id != *id
+            || !valid_sync_meta(ancestor)
+            || ancestor.space != meta.space
+            || ancestor.ancestors.len() != lineage_index
+            || ancestor
+                .ancestors
+                .iter()
+                .zip(&meta.ancestors)
+                .any(|(a, b)| a.id != b.id || a.title != b.title)
+            || (depth == 0 && ancestor.title != source.root_title)
+            || (lineage_index < meta.ancestors.len()
+                && ancestor.title != meta.ancestors[lineage_index].title)
+        {
+            return Ok(None);
+        }
+        // Re-read the exact metadata; derive accepts array-form structs, so
+        // also require the legacy object shape. No file bytes leave this API.
+        let text = reader.read_text(&ancestor_path.join("meta.json"), META_LIMIT)?;
+        let fresh: PageMeta = serde_json::from_str(&text)?;
+        if !legacy_meta_object(&text)?
+            || serde_json::to_vec(&fresh)? != serde_json::to_vec(ancestor)?
+            || (ancestor_path == path && text != selected_meta_bytes)
+        {
+            return Ok(None);
+        }
+        facts.push(sha_hex(&serde_json::to_string(&(
+            relative_name(&ancestor_path),
+            sha_hex(&text),
+        ))?));
+    }
+    Ok(Some(facts))
+}
+
+fn bundle_outcome(
+    evidence: Result<SyncLocalEvidence>,
+) -> std::result::Result<Box<SyncLocalSnapshot>, &'static str> {
+    match evidence {
+        Ok(SyncLocalEvidence::Active(snapshot)) => Ok(snapshot),
+        Ok(SyncLocalEvidence::Missing) => Err("local_missing"),
+        Ok(SyncLocalEvidence::Stale) => Err("local_stale"),
+        Ok(SyncLocalEvidence::Ambiguous) => Err("local_ambiguous"),
+        Ok(SyncLocalEvidence::BundleBlocked(reason)) => Err(reason),
+        _ => Err("local_incomplete"),
+    }
+}
+
+/// Two bounded independent observations detect observed changes, not a
+/// transactional snapshot. A prior digest is a comparison only, not authority.
+fn bundle_readiness_observe(
+    page_id: &str,
+    expected_revision: Option<&str>,
+    mut observe: impl FnMut() -> Result<SyncLocalEvidence>,
+) -> Value {
+    let mut data = json!({
+        "schema":1,"source":"legacy_mirror_bundle_readiness","page_id":page_id,
+        "complete":false,"issue_count":1,"outcome":"local_incomplete","local":null,
+        "remote_checked":false,"origin_verified":false,"managed_generation_verified":false,
+        "checkout_state":"unknown","apply_available":false,"write_allowed":false,
+        "consistency":"two_bounded_observations_not_atomic"
+    });
+    let first = match bundle_outcome(observe()) {
+        Ok(snapshot) => snapshot,
+        Err(reason) => {
+            data["outcome"] = json!(reason);
+            return data;
+        }
+    };
+    if !matches!(bundle_outcome(observe()), Ok(second) if first.revision == second.revision) {
+        data["outcome"] = json!("local_changed_during_check");
+        return data;
+    }
+    if expected_revision.is_some_and(|expected| expected != first.revision) {
+        data["outcome"] = json!("revision_mismatch");
+        return data;
+    }
+    let dirty = first.content_sha256 != first.meta.content_hash;
+    data["complete"] = json!(true);
+    data["issue_count"] = json!(0);
+    data["outcome"] = json!(if dirty {
+        "local_dirty"
+    } else {
+        "clean_bundle_observed"
+    });
+    data["local"] = json!({
+        "version":first.meta.version,"dirty":dirty,"source_membership_observed":true,
+        "all_five_files_observed":true,"derived_files_match_baseline":true,
+        "revision":first.revision
+    });
+    data
+}
+
+pub(super) fn local_bundle_readiness(
+    root: &AgentRoot,
+    page_id: &str,
+    expected_revision: Option<&str>,
+) -> Result<Value> {
+    ensure_sync_page_id(page_id)?;
+    if expected_revision.is_some_and(|s| !crate::mirror_agent::valid_hash(s)) {
+        bail!("Canonical lowercase SHA-256 revision required");
+    }
+    Ok(bundle_readiness_observe(page_id, expected_revision, || {
+        sync_local_snapshot_mode(root, page_id, true)
+    }))
 }
 
 fn ensure_sync_page_id(page_id: &str) -> Result<()> {
@@ -1806,6 +2114,38 @@ pub(super) fn derived_broken_links(dir: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_observation_refuses_change_between_two_real_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(MARKER), json!({"schema":2,"sources":[{"root_page_id":"1","root_title":"Fixture","dir_name":"page"}]}).to_string()).unwrap();
+        let page = tmp.path().join("page");
+        super::super::write_page_dir(
+            &page,
+            &json!({
+                "id":"1","title":"Fixture","space":{"key":"DEMO"},"version":{"number":3},
+                "body":{"storage":{"value":"<p>baseline</p>"}},"ancestors":[]
+            }),
+        )
+        .unwrap();
+        let root = pin_agent_root(tmp.path()).unwrap();
+        let mut count = 0;
+        let data = bundle_readiness_observe("1", None, || {
+            count += 1;
+            if count == 2 {
+                fs::write(page.join("page.md"), "edited between observations").unwrap();
+            }
+            sync_local_snapshot_mode(&root, "1", true)
+        });
+        assert_eq!(count, 2);
+        assert_eq!(data["outcome"], "local_changed_during_check");
+        assert_eq!(data["complete"], false);
+        assert!(data["local"].is_null());
+        assert_eq!(
+            fs::read_to_string(page.join("page.md")).unwrap(),
+            "edited between observations"
+        );
+    }
 
     #[test]
     fn context_withholds_credential_shaped_documents_before_line_selection() {

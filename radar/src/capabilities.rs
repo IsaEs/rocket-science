@@ -37,6 +37,7 @@ const READ: &[&str] = &[
     "confluence local-search",
     "confluence local-page",
     "confluence sync-preview",
+    "confluence local-bundle-readiness",
     "confluence local-context",
     "confluence local-graph-neighbors",
     "confluence local-wiki-provenance",
