@@ -27,17 +27,29 @@ const overlap=(req,mode)=>{
 const acceptedAt=Math.floor(Date.now()/1000)-30;
 const scopedRevision=key=>key==="DEMO-1"?"d".repeat(64):"e".repeat(64);
 const acceptedIntent={expected_sha:sha,accepted_at:acceptedAt,revision:"f".repeat(64)};
-const deployItem=(key,env,service)=>({key,env,service,summary:"Synthetic fixture",status:"Ready to Test",repo:"DEMO/service",branch:"epic/"+key+"_dev",head:otherSha,head_seen_at:1609300000,version:"fixture",build_status:"SUCCESS",build_url:null,deployed:sha,pending:[],pending_count:0,pending_more:false,phase:"up_to_date",attempt:null,last:null,error:null,evidence_scope_revision:scopedRevision(key),expected_intent:key==="DEMO-1"?acceptedIntent:key==="DEMO-4"?{...acceptedIntent,accepted_at:acceptedAt-4000}:null});
+const deployItem=(key,env,service)=>({key,env,service,summary:"Synthetic fixture",status:"Ready to Test",repo:"DEMO/service",branch:"epic/"+key+"_dev",head:otherSha,head_seen_at:1609300000,version:"fixture",build_status:"SUCCESS",build_url:null,deployed:sha,pending:[],pending_count:0,pending_more:false,phase:"up_to_date",attempt:null,last:null,error:null,evidence_scope_revision:key==="DEMO-4"?null:scopedRevision(key),expected_intent:key==="DEMO-1"?acceptedIntent:key==="DEMO-4"?{...acceptedIntent,accepted_at:acceptedAt-4000}:null});
 const deploy=(req,mode)=>{
  const unknown={state:"unknown",reason:"exact_link_not_observed"};
  const fact=(state,reason)=>({state,reason});
  const build={evidence:fact("verified","recorded_exact_numbered_build_observation_only"),build_number:12,outcome:"success",checked_at:1609300000};
+ const expired=mode==="expired"||req.key==="DEMO-4";
  const mismatched=mode==="mismatch",differentSha=req.expected_sha===otherSha?sha:otherSha;
- return {schema:"ted.deploy-evidence-summary",schema_version:1,authority:"local_recorded_advisory_only_no_deploy_test_or_release_authority",coverage:"selected_task_and_exact_numbered_build_local_snapshots_not_live_or_atomic",scope:mode==="wrong"?{...req,service:"other"}:req,release_readiness:"not_assessed",recorded_scope_revision:mode==="scope"?"1".repeat(64):scopedRevision(req.key),recorded_expected_intent:req.key==="DEMO-1"?(mode==="intent"?{...acceptedIntent,revision:"2".repeat(64)}:acceptedIntent):null,evaluated_at:1609300000,task_checked_at:1609300000,task_freshness:"within_requested_window",
+ const report={schema:"ted.deploy-evidence-summary",schema_version:1,authority:"local_recorded_advisory_only_no_deploy_test_or_release_authority",coverage:"selected_task_and_exact_numbered_build_local_snapshots_not_live_or_atomic",scope:mode==="wrong"?{...req,service:"other"}:req,release_readiness:"not_assessed",recorded_scope_revision:mode==="scope"?"1".repeat(64):scopedRevision(req.key),recorded_expected_intent:req.key==="DEMO-1"?(mode==="intent"?{...acceptedIntent,revision:"2".repeat(64)}:acceptedIntent):null,evaluated_at:1609300000,task_checked_at:1609300000,task_freshness:"within_requested_window",
    summary:fact(mismatched?"mismatch":"partial",mismatched?"recorded_deployment_mismatch_tests_and_runtime_unknown":"recorded_deployment_matches_but_tests_and_runtime_unknown"),
    deployment:{expected_sha:req.expected_sha,recorded_deployed_sha:mismatched?differentSha:req.expected_sha,recorded_head_sha:otherSha,deployed_relation:mismatched?"differs_from_expected":"matches_expected",head_relation:"differs_from_expected",pending_commit_count:1,evidence:fact(mismatched?"mismatch":"verified",mismatched?"verified_recorded_deployed_sha_differs_from_expected":"expected_sha_matches_recorded_exact_build_tag_commit_only"),note:"SECRET-RAW-DEPLOY"},
    tests:{evidence:mode==="bad-tests"?fact("verified","wrong"):unknown,run_id:null,total:null,passed:null,failed:null,skipped:null},runtime_health:unknown,recorded_tag:{evidence:fact("verified","recorded_exact_numbered_build_observation_only"),build_number:12,captured_at:1609300000,observed_tag_sha256:digest,resolved_tag_sha256:digest},
    recorded_linked_build:build,exact_jenkins_watcher_build:build,deploy_source:{state:"recorded",record_sha256:digest,checked_at:1609300000},jenkins_source:{state:"recorded",record_sha256:digest,checked_at:1609300000}};
+ if(expired){
+   report.recorded_scope_revision=null;
+   report.recorded_expected_intent=null;
+   report.task_freshness="stale";
+   report.summary=fact("unknown","task_observation_stale_missing_or_failed");
+   report.deployment={expected_sha:req.expected_sha,recorded_deployed_sha:null,recorded_head_sha:null,deployed_relation:"unknown",head_relation:"unknown",pending_commit_count:null,evidence:unknown};
+   report.recorded_tag={evidence:unknown,build_number:null,captured_at:null,observed_tag_sha256:null,resolved_tag_sha256:null};
+   report.recorded_linked_build=report.exact_jenkins_watcher_build={evidence:unknown,build_number:null,outcome:"unknown",checked_at:null};
+   report.jenkins_source=null;
+ }
+ return report;
 };
 (async()=>{
  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
@@ -182,6 +194,9 @@ const deploy=(req,mode)=>{
   await automatic.getByText("Yerel kanıt okunamadı veya kapsam doğrulanamadı.").waitFor();
   modeDeploy="scope";await autoButton.click();
   await automatic.getByText("Yerel kanıt okunamadı veya kapsam doğrulanamadı.").waitFor();
+  modeDeploy="expired";await autoButton.click();
+  await automatic.getByText("Yerel deploy kanıtı bilinmiyor. Kayıt eski veya kapsam artık doğrulanamıyor; kartı yenile.").waitFor();
+  assert.equal(await automatic.getByText("Kayıtlı deploy SHA eşleşiyor; test ve canlı sağlık bilinmiyor",{exact:false}).count(),0);
   modeDeploy="normal";
   await automatic.getByRole("button",{name:"Başka SHA karşılaştır"}).click();
   assert.equal(await autoInput.inputValue(),"");
@@ -237,6 +252,13 @@ const deploy=(req,mode)=>{
   assert.equal(await expired.getByRole("textbox",{name:"Beklenen tam commit SHA"}).inputValue(),"","stale binding must be manual");
   assert.equal(await expired.getByRole("button",{name:"Yerel deploy kanıtını oku"}).isDisabled(),true);
   assert.equal(countDeploy(),beforeAmbiguous);
+  await expired.getByRole("textbox",{name:"Beklenen tam commit SHA"}).fill(sha);
+  await expired.getByRole("checkbox",{name:"Beklenen SHA doğrulandı"}).check();
+  await expired.getByRole("button",{name:"Yerel deploy kanıtını oku"}).click();
+  await expired.getByText("Bilinmiyor",{exact:true}).first().waitFor();
+  assert.equal(await expired.getByText("Yerel kanıt okunamadı veya kapsam doğrulanamadı.").count(),0);
+  assert.equal(await expired.getByText("Kayıtlı deploy SHA eşleşiyor; test ve canlı sağlık bilinmiyor",{exact:false}).count(),0);
+  assert.equal(countDeploy(),beforeAmbiguous+1);
   for(const width of [1440,823,390]){
    await page.setViewportSize({width,height:950});
    assert.ok(await deployPanel.evaluate(el=>el.scrollWidth<=el.clientWidth+1),"deploy card evidence overflow "+width);

@@ -76,7 +76,15 @@ function deployCardEvidence(item:DeployItem,unique:boolean):HTMLDetailsElement{
         const result=localRecord(v);
         // The service can be remapped and a new intent recorded while the
         // card is open. Reject a result from any different observation.
-        if(result.recorded_scope_revision!==scopeRevision)throw new Error("Deploy kartı kaydı değişti.");
+        if(result.recorded_scope_revision!==scopeRevision){
+          // An otherwise valid card can expire while open. Validate the
+          // response envelope but expose only unknown until a fresh redraw.
+          if(scopeRevision&&result.recorded_scope_revision===null&&localRecord(result.summary).state==="unknown"){
+            renderDeployEvidence(v,selected);
+            return h("p",{class:"warn small",textContent:"Yerel deploy kanıtı bilinmiyor. Kayıt eski veya kapsam artık doğrulanamıyor; kartı yenile."});
+          }
+          throw new Error("Deploy kartı kaydı değişti.");
+        }
         if(!scopeRevision&&localRecord(result.summary).state!=="unknown")throw new Error("Kayıt kapsamı belirsiz.");
         if(expectedIntent){
           const observed=deployRecordedIntent(result.recorded_expected_intent);

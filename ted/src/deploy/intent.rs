@@ -249,6 +249,12 @@ pub(crate) fn card_projection(
     now: i64,
 ) -> (Option<String>, Option<ExpectedIntent>) {
     let row = Observation::from(item);
+    if !row
+        .checked_at
+        .is_some_and(|at| fresh(at, now, super::summary::DEFAULT_MAX_AGE_SECONDS))
+    {
+        return (None, None);
+    }
     (
         row.scope_revision(cfg),
         item.expected_commit_binding
@@ -336,6 +342,22 @@ mod tests {
                 .unwrap()
                 .retained(&c, &i, NOW + 5)
         );
+    }
+    #[test]
+    fn manual_card_scope_requires_fresh_observation() {
+        let c = cfg();
+        let mut i = row();
+        let max_age = i64::from(super::super::summary::DEFAULT_MAX_AGE_SECONDS);
+        for at in [None, Some(0), Some(NOW - max_age - 1), Some(NOW + 1)] {
+            i.checked_at = at;
+            assert!(card_projection(&c, &i, NOW).0.is_none());
+            assert!(card_projection(&c, &i, NOW).1.is_none());
+        }
+        for at in [NOW - max_age, NOW] {
+            i.checked_at = Some(at);
+            assert!(card_projection(&c, &i, NOW).0.is_some());
+            assert!(card_projection(&c, &i, NOW).1.is_none());
+        }
     }
     #[test]
     fn target_scope_age_and_attempt_must_all_match() {
