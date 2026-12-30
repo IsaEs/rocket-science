@@ -83,14 +83,14 @@ pub fn free_port_and_start(runner: &Arc<Runner>, profile: String, service: Strin
     })
 }
 
-/// `free_port_and_start`'ın onaylı sürümü: yalnız `expected` (pid, ad) süreçleri hâlâ portu tutuyorsa
+/// `free_port_and_start`'ın onaylı sürümü: yalnız `expected` (pid, ad, başlangıç zamanı) süreçleri hâlâ portu tutuyorsa
 /// onları kapatır ve servisi başlatır.
 pub fn free_confirmed_and_start(
     runner: &Arc<Runner>,
     profile: String,
     service: String,
     approved_port: u64,
-    expected: Vec<(u32, String)>,
+    expected: Vec<crate::ports::Owner>,
 ) -> Result<()> {
     let runner = runner.clone();
     blocking(move || {
@@ -103,10 +103,6 @@ pub fn free_confirmed_and_start(
                 "{service} servisinin portu onaydan sonra değişti ({approved_port} → {port}); yeniden onaylayın."
             )));
         }
-        let expected: Vec<crate::ports::Owner> = expected
-            .into_iter()
-            .map(|(pid, name)| crate::ports::Owner { pid, name })
-            .collect();
         crate::ports::free_exact(port, &expected).map_err(err)?;
         runner.start(config, &state, &profile, &service)
     })

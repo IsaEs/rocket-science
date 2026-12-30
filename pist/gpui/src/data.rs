@@ -24,7 +24,7 @@ pub struct Status {
     pub branch: Option<String>,
     pub state: String,
     pub detail: String,
-    pub blocked_by: Vec<(String, u64)>,
+    pub blocked_by: Vec<pist::ports::Owner>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -119,17 +119,8 @@ impl Data {
                         detail: s(&x, "detail").unwrap_or_default(),
                         blocked_by: x
                             .get("blocked_by")
-                            .and_then(Value::as_array)
-                            .map(|a| {
-                                a.iter()
-                                    .map(|o| {
-                                        (
-                                            s(o, "name").unwrap_or_default(),
-                                            o.get("pid").and_then(Value::as_u64).unwrap_or(0),
-                                        )
-                                    })
-                                    .collect()
-                            })
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok())
                             .unwrap_or_default(),
                     };
                     (k, st)

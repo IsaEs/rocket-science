@@ -23,10 +23,6 @@ use std::time::{Duration, Instant};
 
 pub(crate) use pist::state_queue::{ticket as state_ticket, turn as state_turn};
 
-/// Beta: "Portu boşalt" kapalı. Süreç kimliği başlangıç zamanına bağlanıp sonuç doğrulanana kadar
-/// başka bir sürecin kapatılması riski alınmaz (kod hazır, düğme gizli).
-const FREE_PORT_ENABLED: bool = false;
-
 pub(crate) const ROW_H: f32 = 35.33; // 32 px satır + 3 px boşluk (.row margin-bottom)
 pub(crate) const SANS: &str = "Segoe UI";
 pub(crate) const MONO: &str = "Cascadia Mono";
@@ -152,7 +148,7 @@ pub(crate) struct FreeReq {
     pub profile: String,
     pub service: String,
     pub port: u64,
-    pub who: Vec<(u32, String)>,
+    pub who: Vec<pist::ports::Owner>,
 }
 
 /// Seçili worktree'yi kaydetmeden önce gösterilen önizleme (kullanıcı onayı bekler).
@@ -2165,15 +2161,10 @@ impl PistApp {
         } else {
             None
         };
-        let free_who: Option<Vec<(u32, String)>> = status
+        let free_who: Option<Vec<pist::ports::Owner>> = status
             .as_ref()
             .filter(|s| s.state == "failed" && !s.blocked_by.is_empty())
-            .map(|s| {
-                s.blocked_by
-                    .iter()
-                    .map(|(n, pid)| (*pid as u32, n.clone()))
-                    .collect()
-            });
+            .map(|s| s.blocked_by.clone());
         let can_adopt =
             blocked.is_some() && tree.as_ref().is_some_and(|t| t.adoption_available) && !is_busy;
         let adopt_pending = self.adopt_pending.contains(&(target.clone(), name.clone()));
@@ -2394,7 +2385,7 @@ impl PistApp {
                     Some(Box::new(move || ui_api::start(&runner, profile, service))),
                 );
             }));
-        let free = free_who.filter(|_| FREE_PORT_ENABLED).map(|who| {
+        let free = free_who.map(|who| {
             let (free_target, free_name, port) = (target.clone(), name.clone(), service.port);
             pill(p, "Portu boşalt")
                 .id(SharedString::from(format!("fr:{name}")))

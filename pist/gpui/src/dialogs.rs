@@ -159,6 +159,7 @@ impl PistApp {
         }
         self.dialog = Dialog::None;
         self.adopt_req = None;
+        self.free_req = None;
         self.vers.generation += 1;
         self.vers.open = None;
         cx.notify();
@@ -607,7 +608,13 @@ impl PistApp {
                     .map(|r| {
                         r.who
                             .iter()
-                            .map(|(pid, n)| format!("{n} ({pid})"))
+                            .flat_map(|o| {
+                                std::iter::once(format!("{} ({})", o.name, o.pid)).chain(
+                                    o.children.iter().map(|c| {
+                                        format!("    alt süreç, dokunulmaz: {} ({})", c.name, c.pid)
+                                    }),
+                                )
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -617,9 +624,11 @@ impl PistApp {
                 div()
                     .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).child(title))
                     .child(div().my(px(8.)).flex().flex_col().gap(px(3.)).children(lines))
-                    .child(div().text_size(px(12.)).text_color(p.muted).child("Yalnız burada görünen süreçler kapatılır; liste değiştiyse işlem yapılmaz."))
+                    .child(div().text_size(px(12.)).text_color(p.muted).child("Yalnız üstteki süreçler (pid, ad ve başlangıç zamanı aynıysa) kapatılır; alt süreçlere dokunulmaz. Liste değiştiyse işlem yapılmaz ve port gerçekten boşalmazsa servis başlatılmaz."))
                     .child(
                         div().flex().justify_end().gap(px(8.)).mt(px(10.)).child(
+                            pill(p, "Vazgeç").on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                        ).child(
                             pill(p, "Kapat ve başlat").text_color(p.bad).on_click(cx.listener(|this, _, _, cx| {
                                 let Some(r) = this.free_req.take() else { return };
                                 this.dialog = Dialog::None;
