@@ -43,6 +43,7 @@ pub mod pr_gate;
 pub mod pr_ops;
 pub mod pr_policy;
 mod pr_publication;
+pub mod prompt_improvement;
 pub mod prs;
 pub mod radar_bridge;
 pub mod read_cache;

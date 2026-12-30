@@ -1262,6 +1262,11 @@ enum AgentCommand {
         #[arg(long)]
         send: bool,
     },
+    /// Preview or compare a text-only prompt rewrite; no terminal or agent dispatch.
+    Prompt {
+        #[command(subcommand)]
+        action: PromptAction,
+    },
     /// Agent runs, newest first (JSON).
     Runs {
         #[arg(long)]
@@ -1278,6 +1283,24 @@ enum AgentCommand {
         #[arg(long)]
         config: PathBuf,
         run: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PromptAction {
+    /// Strict JSON stdin: {"original":"...","protected":["exact service"]}; shows exact outbound preview.
+    Prepare,
+    /// Strict JSON stdin: draft + expected_revision + proposal; local comparison only.
+    Compare,
+    /// REVIEW ONLY. Strict JSON stdin: draft + expected_revision + expected_outbound_sha256.
+    /// Explicit --send transmits the reviewed preview to the configured HTTPS gateway.
+    Improve {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        send: bool,
     },
 }
 
@@ -2904,6 +2927,44 @@ async fn run(command: Command) -> Result<()> {
             // JSON keeps terminal control characters escaped. No automatic
             // agent dispatch, tool execution or application-state mutation.
             println!("{}", serde_json::to_string(&reply)?);
+        }
+        Command::Agent {
+            command: AgentCommand::Prompt { action },
+        } => {
+            use ted::prompt_improvement as prompt;
+            match action {
+                PromptAction::Prepare => {
+                    let draft: prompt::DraftInput = prompt::read_input(std::io::stdin().lock())?;
+                    let result = prompt::prepare(&draft)?;
+                    println!("{}", serde_json::to_string(&result)?);
+                }
+                PromptAction::Compare => {
+                    let input: prompt::CompareInput = prompt::read_input(std::io::stdin().lock())?;
+                    let result = prompt::compare(input)?;
+                    println!("{}", serde_json::to_string(&result)?);
+                }
+                PromptAction::Improve {
+                    config,
+                    model,
+                    send,
+                } => {
+                    if !send {
+                        bail!(
+                            "Prompt improvement requires explicit --send; review the outbound preview first"
+                        );
+                    }
+                    let input: prompt::ImproveInput = prompt::read_input(std::io::stdin().lock())?;
+                    let (settings, _) = load_config(&config).map_err(|_| {
+                        anyhow::anyhow!("Prompt model configuration could not be loaded")
+                    })?;
+                    let result = tokio::select! {
+                        biased;
+                        _ = tokio::signal::ctrl_c() => bail!("Prompt improvement cancelled; request not retried"),
+                        result = prompt::improve(&settings.agent.ai, model.as_deref(), input, send) => result?,
+                    };
+                    println!("{}", serde_json::to_string(&result)?);
+                }
+            }
         }
         Command::Agent {
             command: AgentCommand::Stop { config, run },

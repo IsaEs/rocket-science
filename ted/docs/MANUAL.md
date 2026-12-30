@@ -356,6 +356,18 @@ yeniden gönderilmez (gateway isteği zaten işlemiş olabilir).
 MCP/HTTP/UI metin gönderimi henüz açılmadı; her gönderim için ayrı kullanıcı
 onayı ve güncel editör bağlamı sonraki dilimde uygulanacaktır.
 
+Yazılı prompt iyileştirme (yalnız taslak/karşılaştırma):
+  ted agent prompt prepare < draft.json
+  ted agent prompt compare < compare.json
+  ted agent prompt improve --config ted.toml --model model-a --send < improve.json
+
+İlk komut yalnız seçilmiş metinden exact model isteği önizlemesi ve taslak/istek
+hash'i üretir. İkinci komut dışarıdan verilen öneriyi internet olmadan karşılaştırır.
+Üçüncü komut iki hash doğrulandıktan ve --send açıkça verildikten sonra ayarlı
+modeli çağırır. Korunan Jira/SHA/branch/komut/negation gözlemleri değişirse
+öneri bloke olur; eşleşse bile kullanıcı incelemesi zorunludur. Terminale otomatik
+gönderim, agent başlatma veya onay yok. JSON giriş sözleşmeleri: PROMPT-IMPROVEMENT.md.
+
 Okuma ve görev hazırlığı (Radar'a bağlanabilir):
   ted issues --config ted.toml
   ted morning --config ted.toml --json
