@@ -14,6 +14,8 @@
 //! - never on first sight when the deployed commit is unknown (no surprise deploys
 //!   right after enabling it); a new push after that is deployed.
 
+pub mod summary;
+
 use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
 use anyhow::{Context, Result, bail};
 use chrono::NaiveTime;

@@ -795,6 +795,15 @@ enum DeployCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Read only the local recorded post-deploy evidence; no live/test/health claim.
+    EvidenceSummary {
+        env: String,
+        key: String,
+        service: String,
+        expected_sha: String,
+        #[arg(long,default_value_t=ted::deploy::summary::DEFAULT_MAX_AGE_SECONDS)]
+        max_age_seconds: u32,
+    },
     /// Start a deploy of a task now through the configured Jira transitions.
     Run {
         /// Environment name from `[[deploy.environments]]`.
@@ -2337,6 +2346,27 @@ async fn run(command: Command) -> Result<()> {
             command,
         } => {
             let (settings, state_dir) = load_config(&config)?;
+            if let Some(DeployCommand::EvidenceSummary {
+                env,
+                key,
+                service,
+                expected_sha,
+                max_age_seconds,
+            }) = command
+            {
+                emit(&serde_json::to_value(ted::deploy::summary::read(
+                    &settings,
+                    &state_dir,
+                    ted::deploy::summary::Request {
+                        env,
+                        key,
+                        service,
+                        expected_sha,
+                        max_age_seconds,
+                    },
+                )?)?)?;
+                return Ok(());
+            }
             let cfg = &settings.deploy;
             if !cfg.enabled {
                 bail!(
@@ -2416,6 +2446,9 @@ async fn run(command: Command) -> Result<()> {
                             }
                         }
                     }
+                }
+                DeployCommand::EvidenceSummary { .. } => {
+                    unreachable!("local read handled before remote adapter")
                 }
                 DeployCommand::Run { env, key, yes } => {
                     if !yes {
