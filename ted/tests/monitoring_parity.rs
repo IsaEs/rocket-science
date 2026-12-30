@@ -192,6 +192,16 @@ notify_recovery=false
 
     let contract: Value =
         serde_json::from_str(include_str!("../docs/contracts/deploy-jenkins-read.json")).unwrap();
+    let local_contract: Value = serde_json::from_str(include_str!(
+        "../docs/contracts/deploy-evidence-summary.json"
+    ))
+    .unwrap();
+    let operations: Vec<_> = contract["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(local_contract["operations"].as_array().unwrap())
+        .collect();
     let tools = rpc(
         &cfg_path,
         root,
@@ -203,9 +213,7 @@ notify_recovery=false
         .filter_map(|t| t["name"].as_str())
         .filter(|s| s.starts_with("ted_deploy_") || s.starts_with("ted_jenkins_"))
         .collect();
-    let expected: BTreeSet<_> = contract["operations"]
-        .as_array()
-        .unwrap()
+    let expected: BTreeSet<_> = operations
         .iter()
         .map(|op| op["mcp"].as_str().unwrap())
         .collect();
@@ -217,12 +225,11 @@ notify_recovery=false
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert_eq!(tool["annotations"]["destructiveHint"], false);
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
-        let op = contract["operations"]
-            .as_array()
-            .unwrap()
+        let op = operations
             .iter()
             .find(|op| op["mcp"] == tool["name"])
             .unwrap();
+        assert_eq!(tool["annotations"]["openWorldHint"], op["remote_read"]);
         assert_eq!(
             tool["inputSchema"]
                 .get("required")

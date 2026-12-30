@@ -349,7 +349,7 @@ fn open_dir(dir: &Dir, name: &Path) -> Result<Dir, SourceState> {
     Ok(opened)
 }
 
-fn issue_dir(state_dir: &Path, key: &str) -> Result<Dir, SourceState> {
+fn state_root(state_dir: &Path) -> Result<Dir, SourceState> {
     // Ancestors belong to the configured state root; verify the root itself and
     // every descendant without following a symlink/junction.
     let abs = std::path::absolute(state_dir).map_err(|_| SourceState::Unavailable)?;
@@ -362,8 +362,14 @@ fn issue_dir(state_dir: &Path, key: &str) -> Result<Dir, SourceState> {
             SourceState::Unavailable
         }
     })?;
-    let root = open_dir(&parent, Path::new(leaf))?;
-    open_dir(&open_dir(&root, Path::new("work"))?, Path::new(key))
+    open_dir(&parent, Path::new(leaf))
+}
+
+fn issue_dir(state_dir: &Path, key: &str) -> Result<Dir, SourceState> {
+    open_dir(
+        &open_dir(&state_root(state_dir)?, Path::new("work"))?,
+        Path::new(key),
+    )
 }
 
 fn regular(dir: &Dir, name: &str) -> Result<(File, Metadata), SourceState> {
@@ -480,25 +486,29 @@ fn read_work_once(
 }
 
 fn read_work_bytes_once(dir: &Dir, after_read: impl FnOnce()) -> Source<Vec<u8>> {
-    let name = "work.json";
+    read_bytes_once(dir, "work.json", MAX_WORK_BYTES, after_read)
+}
+
+fn read_bytes_once(
+    dir: &Dir,
+    name: &'static str,
+    max: u64,
+    after_read: impl FnOnce(),
+) -> Source<Vec<u8>> {
     let (mut file, meta) = match regular(dir, name) {
         Ok(v) => v,
         Err(e) => return Source::absent(name, e),
     };
-    if meta.len() > MAX_WORK_BYTES {
+    if meta.len() > max {
         return Source::absent(name, SourceState::Oversized);
     }
     let mut bytes = Vec::new();
-    if (&mut file)
-        .take(MAX_WORK_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
+    if (&mut file).take(max + 1).read_to_end(&mut bytes).is_err() {
         return Source::absent(name, SourceState::Unavailable);
     }
     after_read();
     let mut state = stability(dir, name, &meta, &file);
-    if bytes.len() as u64 > MAX_WORK_BYTES {
+    if bytes.len() as u64 > max {
         state = SourceState::Oversized;
     } else if state == SourceState::Recorded && bytes.len() as u64 != meta.len() {
         state = SourceState::Changed;
@@ -530,6 +540,48 @@ pub(crate) fn observe_work(state_dir: &Path, key: &str) -> WorkObservation {
     } else {
         retry_changed(|| observe_work_once(state_dir, key, || {}))
     };
+    WorkObservation {
+        state: raw.state,
+        file: raw.file,
+        bytes_read: raw.bytes_read,
+        data: raw.data,
+    }
+}
+
+/// Fixed local cache filenames only; use the same no-follow and replacement
+/// checks as Work observation. No arbitrary paths or caller-selected file reads.
+#[derive(Clone, Copy)]
+pub(crate) enum CacheFile {
+    Deploy,
+    Jenkins,
+}
+
+pub(crate) fn observe_cache(state_dir: &Path, which: CacheFile) -> WorkObservation {
+    let name = match which {
+        CacheFile::Deploy => "deploy.json",
+        CacheFile::Jenkins => "jenkins.json",
+    };
+    const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+    let raw = retry_changed(|| {
+        let root = match state_root(state_dir) {
+            Ok(d) => d,
+            Err(e) => return Source::absent(name, e),
+        };
+        let raw = read_bytes_once(&root, name, MAX_CACHE_BYTES, || {});
+        if raw.state != SourceState::Recorded {
+            return raw;
+        }
+        let current = match state_root(state_dir) {
+            Ok(d) => d,
+            Err(SourceState::Missing) => return Source::absent(name, SourceState::Changed),
+            Err(e) => return Source::absent(name, e),
+        };
+        match (root.dir_metadata(), current.dir_metadata()) {
+            (Ok(a), Ok(b)) if same_identity(&a, &b) => raw,
+            (Ok(_), Ok(_)) => Source::absent(name, SourceState::Changed),
+            _ => Source::absent(name, SourceState::Unavailable),
+        }
+    });
     WorkObservation {
         state: raw.state,
         file: raw.file,

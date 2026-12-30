@@ -642,6 +642,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/support/bundle", post(support_bundle))
         .route("/deploy", get(deploy_state))
         .route("/deploy/refresh", post(deploy_refresh))
+        .route("/deploy/evidence-summary", post(deploy_evidence_summary))
         .route("/deploy/{env}/{key}/check", post(deploy_check))
         .route("/deploy/{env}/{key}", post(deploy_now))
         .route("/jenkins", get(jenkins_state))
@@ -3026,6 +3027,24 @@ async fn deploy_view(app: &App, state: &deploy::State) -> Value {
 async fn deploy_state(State(app): State<Arc<App>>) -> Response {
     let state = app.deploy_store.load();
     Json(deploy_view(&app, &state).await).into_response()
+}
+
+async fn deploy_evidence_summary(
+    State(app): State<Arc<App>>,
+    Json(req): Json<deploy::summary::Request>,
+) -> Response {
+    let result = tokio::task::spawn_blocking(move || {
+        deploy::summary::read(&app.config, &app.state_dir, req)
+    })
+    .await;
+    match result {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(err)) => error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Local deploy evidence unavailable",
+        ),
+    }
 }
 
 async fn deploy_refresh(State(app): State<Arc<App>>) -> Response {
