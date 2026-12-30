@@ -227,7 +227,7 @@ def scenario_serial_par(root, repos, refs, reps, cap=4):
 
 
 def scenario_cancel(root, refs, delay):
-    repo = root / "cancel"
+    repo = root / f"cancel-{int(delay*1000)}"
     make_repo(repo, refs)
     res = {"refs": refs, "kill_after_s": delay}
     r = Run(list_cmd(repo)).start()
@@ -309,22 +309,30 @@ def main():
            "commit_limit_note": "Windows commit limit not read by this harness"}
     want = lambda n: not a.only or n in a.only.split(",")
     rep = {"env": env}
+    def save(name):
+        Path(a.out).write_text(json.dumps(rep, indent=1))
+        print("SCENARIO_DONE", name, json.dumps(rep.get(name)), flush=True)
     try:
         if want("ladder"):
             rep["ladder"] = scenario_ladder(root, [int(x) for x in a.scales.split(",")], a.name_len)
+            save("ladder")
         if want("serial_par"):
             rep["serial_par"] = scenario_serial_par(root, a.repos, a.refs_per_repo, a.reps)
+            save("serial_par")
         if want("cancel"):
             rep["cancel"] = [scenario_cancel(root, a.cancel_refs, d) for d in (0.02, 0.1)]
+            save("cancel")
         if want("coldwarm"):
             rep["coldwarm"] = scenario_coldwarm(root, a.refs_per_repo, a.warm)
+            save("coldwarm")
         if want("pist_wt") and a.pist:
             rep["pist_wt"] = scenario_pist_wt(root, Path(a.pist), 6, 2000)
+            save("pist_wt")
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    Path(a.out).write_text(json.dumps(rep, indent=1))
-    if a.md:
-        Path(a.md).write_text(to_md(rep))
+        Path(a.out).write_text(json.dumps(rep, indent=1))
+        if a.md:
+            Path(a.md).write_text(to_md(rep))
     print(json.dumps(rep, indent=1))
 
 

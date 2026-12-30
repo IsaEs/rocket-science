@@ -48,7 +48,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force $env:RUNNER_TEMP\gs | Out-Null
           python pist/benchmarks/git_scale.py --temp-root $env:RUNNER_TEMP\gs `
-            --scales 1000,10000,50000,100000,200000,400000 `
+            --scales 1000,10000,50000,100000,200000 `
+            --cancel-refs 200000 --repos 8 --refs-per-repo 10000 `
             --pist pist/target/release/pist.exe `
             --out git-scale.json --md git-scale.md
           Get-Content git-scale.md | Add-Content $env:GITHUB_STEP_SUMMARY
