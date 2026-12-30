@@ -1290,7 +1290,8 @@ const PACKAGE_STATUSES: [string, string][] = [["todo", "Yapılacak"], ["doing", 
 async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement, summary: HTMLElement, discardAnalysisDraft=false): Promise<void> {
   const reload=(discardDraft=false)=>drawWork(key,box,analysisBox,summary,discardDraft);
   try {
-    const { work, plan, events, draft_digest:draftDigest, package_binding_digest:bindingDigest, package_bindings_need_review:bindingPending, development_ready, development_error, same_session_candidate } = await api<WorkState>(`/work/${encodeURIComponent(key)}`);
+    const state = await api<WorkState>(`/work/${encodeURIComponent(key)}`);
+    const { work, plan, events, draft_digest:draftDigest, package_binding_digest:bindingDigest, package_bindings_need_review:bindingPending, development_ready, development_error, same_session_candidate } = state;
     if(!box.isConnected)return;
     // A session refresh must not replace edits in the other visible section.
     if(discardAnalysisDraft||!analysisBox.querySelector("[data-dirty=true]")){
@@ -1352,6 +1353,7 @@ async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement,
     const advanced = h("details", { class: "adv", open: work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }),
       sessions,localSessionAuditPanel(key,work.sessions),
       h("h3", { textContent: "İş planı ve paketler" }),
+      workflowReadinessPanel(key,state,()=>!analysisBox.querySelector("[data-dirty=true]")),
       h("p", { class: "small" }, filesLink(`work/${key}`)),
       ...(bindingPending&&bindingDigest?[(()=>{
         const review=h("button",{type:"button",textContent:"Paket bağlarını onayla",disabled:!work.analysis||!analysisReady(work.analysis)});
