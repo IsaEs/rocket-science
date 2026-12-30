@@ -240,6 +240,8 @@ def run_summary(run, name):
     return {
         "file": name,
         "binary_sha256": run["identity"],
+        "started_epoch_ms": run["started"],
+        "finished_epoch_ms": run["finished"],
         "issue_count": run["issue_count"],
         "logical_processors": run["environment"][2],
         # Equal environment strings are useful as a comparison key, but do
