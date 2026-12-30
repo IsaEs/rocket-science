@@ -4220,10 +4220,12 @@ async function api(path, init = {}) {
     if (tracked)
         shellBusy(1);
     try {
-        // A busy approval queue or drafts lock answers 503 + Retry-After and did nothing, so a
-        // short bounded retry is safe; every other failure is shown at once.
+        // A busy approval queue or drafts lock answers 503 + Retry-After. Only read requests are
+        // repeated automatically; a POST/PUT/DELETE is never resent (a repeated approval or send
+        // must be impossible), the message is shown and the user retries on purpose.
         let response = await fetch(`/api${path}`, { ...init, headers });
-        for (let attempt = 0; attempt < 3 && response.status === 503 && response.headers.has("Retry-After"); attempt++) {
+        const readOnly = (init.method ?? "GET").toUpperCase() === "GET";
+        for (let attempt = 0; readOnly && attempt < 3 && response.status === 503 && response.headers.has("Retry-After"); attempt++) {
             await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
             response = await fetch(`/api${path}`, { ...init, headers });
         }
