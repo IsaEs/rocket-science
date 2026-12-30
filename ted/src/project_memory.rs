@@ -38,12 +38,12 @@ pub(crate) enum SourceState {
 }
 
 #[derive(Debug, Serialize)]
-struct Source<T> {
-    state: SourceState,
+pub(crate) struct Source<T> {
+    pub(crate) state: SourceState,
     // Expose only issue-scoped relative source labels, never filesystem paths.
-    file: &'static str,
-    bytes_read: usize,
-    data: Option<T>,
+    pub(crate) file: &'static str,
+    pub(crate) bytes_read: usize,
+    pub(crate) data: Option<T>,
 }
 impl<T> Source<T> {
     fn absent(file: &'static str, state: SourceState) -> Self {
@@ -114,24 +114,24 @@ struct EventMetadata {
 }
 
 #[derive(Debug, Serialize)]
-struct Event {
-    at: String,
-    kind: &'static str,
+pub(crate) struct Event {
+    pub(crate) at: String,
+    pub(crate) kind: &'static str,
     /// Offset of the complete observed JSONL record inside events.jsonl.
-    byte_offset: u64,
+    pub(crate) byte_offset: u64,
 }
 
 #[derive(Debug, Serialize)]
-struct History {
-    file_bytes: u64,
-    window_start: u64,
-    window_sha256: String,
-    older_bytes_omitted: bool,
-    incomplete_last_line: bool,
-    invalid_rows: usize,
-    unknown_kinds: usize,
-    omitted_rows: usize,
-    events: Vec<Event>,
+pub(crate) struct History {
+    pub(crate) file_bytes: u64,
+    pub(crate) window_start: u64,
+    pub(crate) window_sha256: String,
+    pub(crate) older_bytes_omitted: bool,
+    pub(crate) incomplete_last_line: bool,
+    pub(crate) invalid_rows: usize,
+    pub(crate) unknown_kinds: usize,
+    pub(crate) omitted_rows: usize,
+    pub(crate) events: Vec<Event>,
 }
 
 #[derive(Debug, Serialize)]
@@ -486,25 +486,26 @@ fn read_work_once(
 }
 
 fn read_work_bytes_once(dir: &Dir, after_read: impl FnOnce()) -> Source<Vec<u8>> {
-    read_bytes_once(dir, "work.json", MAX_WORK_BYTES, after_read)
+    read_metadata_bytes_once(dir, "work.json", "work.json", MAX_WORK_BYTES, after_read)
 }
 
-fn read_bytes_once(
+fn read_metadata_bytes_once(
     dir: &Dir,
-    name: &'static str,
+    name: &str,
+    label: &'static str,
     max: u64,
     after_read: impl FnOnce(),
 ) -> Source<Vec<u8>> {
     let (mut file, meta) = match regular(dir, name) {
         Ok(v) => v,
-        Err(e) => return Source::absent(name, e),
+        Err(e) => return Source::absent(label, e),
     };
     if meta.len() > max {
-        return Source::absent(name, SourceState::Oversized);
+        return Source::absent(label, SourceState::Oversized);
     }
     let mut bytes = Vec::new();
     if (&mut file).take(max + 1).read_to_end(&mut bytes).is_err() {
-        return Source::absent(name, SourceState::Unavailable);
+        return Source::absent(label, SourceState::Unavailable);
     }
     after_read();
     let mut state = stability(dir, name, &meta, &file);
@@ -515,7 +516,7 @@ fn read_bytes_once(
     }
     Source {
         state,
-        file: name,
+        file: label,
         bytes_read: bytes.len(),
         data: (state == SourceState::Recorded).then_some(bytes),
     }
@@ -567,7 +568,7 @@ pub(crate) fn observe_cache(state_dir: &Path, which: CacheFile) -> WorkObservati
             Ok(d) => d,
             Err(e) => return Source::absent(name, e),
         };
-        let raw = read_bytes_once(&root, name, MAX_CACHE_BYTES, || {});
+        let raw = read_metadata_bytes_once(&root, name, name, MAX_CACHE_BYTES, || {});
         if raw.state != SourceState::Recorded {
             return raw;
         }
@@ -610,6 +611,101 @@ fn observe_work_once(state_dir: &Path, key: &str, after_read: impl FnOnce()) -> 
         (Ok(_), Ok(_)) => Source::absent("work.json", SourceState::Changed),
         _ => Source::absent("work.json", SourceState::Unavailable),
     }
+}
+
+/// Read metadata for a single already bound TED record; never take an arbitrary
+/// filename from a tool caller or disclose the native UUID / legacy run path.
+pub(crate) enum AgentRecord {
+    NativeRegistration,
+    LegacyRun,
+}
+pub(crate) fn observe_agent_record(
+    state_dir: &Path,
+    kind: AgentRecord,
+    id: &str,
+) -> WorkObservation {
+    let (folder, label, valid, max) = match kind {
+        AgentRecord::NativeRegistration => (
+            "agent-live",
+            "agent-live record",
+            crate::workspace::valid_claude_id(id),
+            16 * 1024,
+        ),
+        AgentRecord::LegacyRun => (
+            "agent-runs",
+            "agent-runs record",
+            valid_legacy_run_id(id),
+            MAX_WORK_BYTES,
+        ),
+    };
+    let raw = if valid {
+        let name = if folder == "agent-live" {
+            format!("{}.json", id.to_ascii_lowercase())
+        } else {
+            format!("{id}.json")
+        };
+        retry_changed(|| {
+            let resolve = || open_dir(&state_root(state_dir)?, Path::new(folder));
+            let dir = match resolve() {
+                Ok(dir) => dir,
+                Err(state) => return Source::absent(label, state),
+            };
+            let raw = read_metadata_bytes_once(&dir, &name, label, max, || {});
+            recheck_directory(raw, &dir, resolve)
+        })
+    } else {
+        Source::absent(label, SourceState::Invalid)
+    };
+    WorkObservation {
+        state: raw.state,
+        file: raw.file,
+        bytes_read: raw.bytes_read,
+        data: raw.data,
+    }
+}
+pub(crate) fn valid_legacy_run_id(id: &str) -> bool {
+    if id.len() > 26 {
+        return false;
+    }
+    let parts: Vec<_> = id.splitn(4, '-').collect();
+    matches!(parts.as_slice(), [date, time, n]
+        if date.len() == 8 && time.len() == 6 && !n.is_empty() && n.len() <= 10
+        && !n.starts_with('0') && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())))
+}
+fn recheck_directory<T>(
+    raw: Source<T>,
+    dir: &Dir,
+    resolve: impl FnOnce() -> Result<Dir, SourceState>,
+) -> Source<T> {
+    if raw.state != SourceState::Recorded {
+        return raw;
+    }
+    let current = match resolve() {
+        Ok(dir) => dir,
+        Err(SourceState::Missing) => return Source::absent(raw.file, SourceState::Changed),
+        Err(state) => return Source::absent(raw.file, state),
+    };
+    match (dir.dir_metadata(), current.dir_metadata()) {
+        (Ok(a), Ok(b)) if same_identity(&a, &b) => raw,
+        (Ok(_), Ok(_)) => Source::absent(raw.file, SourceState::Changed),
+        _ => Source::absent(raw.file, SourceState::Unavailable),
+    }
+}
+/// Issue-level event metadata only; the legacy JSONL format has no typed
+/// session identity. This exposes no event text and does not imply attribution.
+pub(crate) fn observe_history(state_dir: &Path, key: &str, limit: usize) -> Source<History> {
+    if key.len() > 80 || !valid_issue_key(key) || !(1..=MAX_LIMIT).contains(&limit) {
+        return Source::absent("events.jsonl", SourceState::Invalid);
+    }
+    retry_changed(|| {
+        let resolve = || issue_dir(state_dir, key);
+        let dir = match resolve() {
+            Ok(dir) => dir,
+            Err(state) => return Source::absent("events.jsonl", state),
+        };
+        let raw = read_history_once(&dir, limit, || {});
+        recheck_directory(raw, &dir, resolve)
+    })
 }
 
 fn read_history(dir: &Dir, limit: usize) -> Source<History> {

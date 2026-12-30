@@ -41,6 +41,7 @@ pub fn request(path: &Path, yes: bool) -> Result<Request> {
         | Request::Morning
         | Request::WorkGet { .. }
         | Request::ReadModel { .. }
+        | Request::AgentAuditTimeline { .. }
         | Request::TodayQueue { .. }
         | Request::AgentOverlap { .. }
         | Request::ProjectMemory { .. }

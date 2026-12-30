@@ -302,6 +302,13 @@ fn workspace_tools() -> Vec<Value> {
         true,
     );
     tool(
+        "agent_audit_timeline",
+        "Historical local metadata for exactly one story and local sN session. Recorded session timestamps and matching native/legacy registration receipts only, with a separate bounded issue-only event tail; no live process/owner proof, raw text, write or replay.",
+        json!({"key":{"type":"string","minLength":1,"maxLength":80,"pattern":"^[A-Z][A-Z0-9]*-[1-9][0-9]*$"},"session":{"type":"string","pattern":"^s[1-9][0-9]{0,9}$"},"limit":{"type":"integer","minimum":1,"maximum":crate::agent_audit_timeline::MAX_LIMIT}}),
+        &["key", "session"],
+        true,
+    );
+    tool(
         "today_queue",
         "Advisory top-five deterministic local Today queue for explicit story keys only. Source SHA/draft and binding digests from WorkReadModelV1; no remote, writes, authority or dispatch.",
         json!({"keys":{"type":"array","items":{"type":"string","minLength":1,"maxLength":80,"pattern":"^[A-Z][A-Z0-9]*-[1-9][0-9]*$"},"minItems":1,"maxItems":crate::work_read_model::today::MAX_STORIES}}),
@@ -1247,7 +1254,7 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 118);
+        assert_eq!(names.len(), 121);
         let doctor = tools()
             .into_iter()
             .find(|t| t["name"] == "ted_doctor_local")

@@ -1394,7 +1394,7 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
     assert_eq!(unique.len(), names.len(), "tool names are unique");
     assert!(names.contains(&"ted_epic_pr_check"));
     assert!(names.contains(&"ted_epic_integration_check"));
-    assert_eq!(names.len(), 118);
+    assert_eq!(names.len(), 121);
     let inventory = tools
         .iter()
         .find(|tool| tool["name"] == "ted_worklog_inventory")
