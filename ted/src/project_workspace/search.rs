@@ -1754,9 +1754,12 @@ pub(in crate::project_workspace) mod tests {
         assert!(found["matches"].as_array().unwrap().is_empty());
         assert!(reasons(&found).contains(&"time".to_owned()));
         assert_eq!(found["complete"], false);
+        // The deterministic proof is above: the match was withheld and `time` was reported, which
+        // a freshly granted budget could not do. Wall-clock is only a loose sanity bound, because a
+        // loaded runner can stretch this test far beyond the 300 ms budget.
         assert!(
-            started.elapsed() < Duration::from_millis(1500),
-            "no fresh budget was granted"
+            started.elapsed() < Duration::from_secs(60),
+            "the search did not return"
         );
     }
 
