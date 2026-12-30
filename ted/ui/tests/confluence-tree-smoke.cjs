@@ -16,7 +16,7 @@ const path = require("node:path");
     page.on("pageerror", e => errors.push(e.message));
     const calls = [];
     const requests = [];
-    let mode = "normal";
+    let mode = "normal", findGate = null;
     const row = (id, title, anc, extra = {}) => ({ id, title, path: id, version: 3, dirty: false, space: "DOC", parent_id: anc.length ? anc[anc.length - 1].id : null, ancestors: anc, ...extra });
     const root = { id: "1", title: "Home" };
     const pages = [
@@ -42,10 +42,14 @@ const path = require("node:path");
         const evidence = { source: "local_mirror", remote_checked: false, complete: true, issue_count: 0 };
         if (body.action === "status") {
           if (mode === "error") return route.fulfill({ status: 400, json: { error: "Mirror unreadable" } });
-          const visible = mode === "empty" ? [] : pages;
+          const visible = mode === "empty" ? [] : mode === "ops-only" ? pages.filter(p=>p.space==="OPS") : pages;
           return route.fulfill({ json: { ...evidence, complete: mode === "empty", issue_count: mode === "empty" ? 0 : 1, total: visible.length, dirty: 1, dirty_unknown: 1, remote_ahead: 0, stale: 0, pages: visible } });
         }
-        if (body.action === "find") return route.fulfill({ json: { ...evidence, complete: false, hits: [{ id: "3", title: "Deep page", text: "local body", line: 3, text_truncated: true }] } });
+        if (body.action === "find") {
+          const gate = findGate;
+          if (gate) { gate.entered(); await gate.release; }
+          return route.fulfill({ json: { ...evidence, complete: false, hits: [{ id: "3", title: "Deep page", text: "local body", line: 3, text_truncated: true }] } });
+        }
         if (body.action === "show") {
           if (mode === "slow") await new Promise(r => setTimeout(r, 300));
           const match = pages.find(p => p.id === body.id);
@@ -104,11 +108,42 @@ const path = require("node:path");
     assert.equal(await tree.getByText("Deep page", { exact: true }).count(), 1);
     await page.getByLabel("Belge adı veya içeriği").fill("");
     await page.getByLabel("Yerel space").selectOption("OPS");
+    assert.equal(await page.locator(".cf-local-document").count(),0,"scope change clears reader");
+    assert.equal(await context.getByText("DOC-42",{exact:true}).count(),0,"scope change clears context");
     await page.getByRole("button",{name:"Liste",exact:true}).click();
     await page.locator(".cf-tree").getByText("Another space root",{exact:true}).waitFor();
     assert.equal(await page.locator(".cf-tree").getByText("Guides",{exact:true}).count(),0);
-    await page.getByLabel("Yerel space").selectOption("");
+    await page.locator(".cf-tree").getByRole("button",{name:"Another space root",exact:true}).click();
+    await page.locator(".cf-local-document").getByText("Another space root",{exact:true}).waitFor();
+    await context.getByRole("button",{name:"Guides",exact:true}).click();
+    await page.locator(".cf-local-document").getByText("Guides",{exact:true}).waitFor();
+    assert.equal(await page.getByLabel("Yerel space").inputValue(),"","cross-scope local link widens scope");
+    assert.equal(await page.getByLabel("Yerel kök proje").inputValue(),"");
     await page.getByRole("button",{name:"Ağaç",exact:true}).click();
+    // Delayed content search freezes controls and suppresses even forced
+    // programmatic changes of scope/search before the old result returns.
+    let unblock, entered;
+    const pending = new Promise(resolve=>entered=resolve);
+    findGate = {entered, release:new Promise(resolve=>unblock=resolve)};
+    await page.getByLabel("Belge adı veya içeriği").fill("old search");
+    await page.getByRole("button",{name:"İçerikte ara",exact:true}).click();
+    await pending;
+    assert.equal(await page.getByLabel("Belge adı veya içeriği").isDisabled(),true);
+    assert.equal(await page.getByLabel("Yerel space").isDisabled(),true);
+    assert.equal(await page.getByLabel("Yerel kök proje").isDisabled(),true);
+    await page.evaluate(()=>{
+      const input=document.querySelector('[aria-label="Belge adı veya içeriği"]');
+      const space=document.querySelector('[aria-label="Yerel space"]');
+      input.value="Another"; space.value="OPS";
+      input.dispatchEvent(new Event("input"));space.dispatchEvent(new Event("change"));
+    });
+    unblock();findGate=null;
+    await page.getByText(/eski arama sonucu gösterilmedi/).waitFor();
+    assert.equal(await page.getByText("Yerel eşleşmeler",{exact:true}).count(),0);
+    await tree.getByText("Another space root",{exact:true}).waitFor();
+    assert.equal(await page.locator(".cf-local-document").count(),0);
+    assert.equal(await page.getByLabel("Belge adı veya içeriği").isEnabled(),true);
+    await page.getByLabel("Yerel space").selectOption("");
     // Tree search and mirror result buttons stay on local show; no fallback.
     await page.getByLabel("Belge adı veya içeriği").fill("local");
     await page.getByRole("button", { name: "İçerikte ara", exact: true }).click();
@@ -119,6 +154,14 @@ const path = require("node:path");
     await page.getByLabel("Sınırlı ajan alıntısı").waitFor();
     assert.match(await page.getByLabel("Sınırlı ajan alıntısı").inputValue(), /SHA256 a{64}\n1: local bounded/);
     assert.equal(requests.find(r => r.action === "local_page").line_count, 40);
+    await page.getByLabel("Belge adı veya içeriği").fill("");
+    await page.getByLabel("Yerel space").selectOption("DOC");
+    mode = "ops-only";
+    await page.getByRole("button",{name:"Yerel listeyi yenile",exact:true}).click();
+    await tree.getByText("Another space root",{exact:true}).waitFor();
+    assert.equal(await page.getByLabel("Yerel space").inputValue(),"","obsolete space resets to all");
+    assert.equal(await page.getByLabel("Yerel kök proje").locator('option[value="4"]').count(),1,"root filters use reset space");
+    mode = "normal";
     await page.getByRole("button", { name: "Ayna / güncelleme", exact: true }).click();
     await page.getByRole("button", { name: "Yerel durum", exact: true }).click();
     await page.getByRole("button", { name: "Yerelde oku", exact: true }).first().waitFor();

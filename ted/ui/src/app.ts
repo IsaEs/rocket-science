@@ -7578,8 +7578,11 @@ async function renderConfluence(): Promise<void> {
     if (busy || !document.contains(area)) return;
     busy = true; const request = ++latest;
     const active = () => document.contains(area) && latest === request;
-    const buttons = Array.from(area.querySelectorAll<HTMLButtonElement>("button")).map(b => ({ b, disabled: b.disabled }));
-    buttons.forEach(({ b }) => b.disabled = true);
+    // Keep the request scope stable (including the search text and selectors),
+    // and restore pre-existing disabled controls rather than enabling everything.
+    const fields = Array.from(area.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>("button,input,select,textarea"))
+      .map(el => ({ el, disabled: el.disabled }));
+    fields.forEach(({ el }) => el.disabled = true);
     target.replaceChildren(h("p", { class: "muted", role: "status", textContent: "Radar çalışıyor…" }));
     try {
       const data = await api<CfRecord>("/confluence", { method: "POST", body: JSON.stringify(body) });
@@ -7590,7 +7593,7 @@ async function renderConfluence(): Promise<void> {
         if (body.action === "show" && cfTab === "tree") context.replaceChildren(h("p", { class: "warn", textContent: "Yerel belge okunamadı; bağlam gösterilemiyor." }));
       }
     }
-    finally { busy = false; if (active()) buttons.forEach(({ b, disabled }) => b.disabled = disabled); }
+    finally { busy = false; if (active()) fields.forEach(({ el, disabled }) => el.disabled = disabled); }
   }
   function listResult(title: string, list: CfRecord[], render: (r: CfRecord) => HTMLElement, data: CfRecord): void {
     results.replaceChildren(heading(title, list.length + " kayıt"), items(list, render), raw(data));
@@ -7641,9 +7644,10 @@ async function renderConfluence(): Promise<void> {
     function fillFilters(): void {
       const oldSpace = space.value, oldRoot = rootFilter.value;
       const spaces = [...new Set(rows.map(r => cfText(r.space)).filter(Boolean))].sort();
-      const projects = [...new Set(rows.filter(r => !oldSpace || cfText(r.space) === oldSpace).map(rootOf).filter(Boolean))].sort();
       space.replaceChildren(option("", "Tüm space'ler"), ...spaces.map(x => option(x, x)));
-      if (spaces.includes(oldSpace)) space.value = oldSpace;
+      space.value = spaces.includes(oldSpace) ? oldSpace : "";
+      const effectiveSpace = space.value;
+      const projects = [...new Set(rows.filter(r => !effectiveSpace || cfText(r.space) === effectiveSpace).map(rootOf).filter(Boolean))].sort();
       rootFilter.replaceChildren(option("", "Tüm kökler"), ...projects.map(x => option(x, x)));
       if (projects.includes(oldRoot)) rootFilter.value = oldRoot;
     }
@@ -7701,13 +7705,27 @@ async function renderConfluence(): Promise<void> {
       if (limited) treeBox.append(maxVisible < 2000 ? button("Daha fazla göster", () => { maxVisible += 200; draw(); }, false) : h("p", { class: "muted small", textContent: "Görünüm sınırı: 2.000. Space, kök veya arama ile daraltın." }));
       count.textContent = matching.length + " belge" + (limited ? " · görünüm sınırlı" : "") + (localStatus.complete === false ? " · liste kısmi" : "");
     }
+    function clearSelection(message = "Belge kapsamı değişti; tekrar belge seçin."): void {
+      selected = ""; contextSelection = "";
+      detail.replaceChildren(h("p", { class: "muted", textContent: message }));
+      context.replaceChildren(h("p", { class: "muted", textContent: "Bağlantıları görmek için belge seçin." }));
+    }
     function showPage(id: string): void {
-      if (busy || !localCatalog.has(id)) return;
+      const r = localCatalog.get(id);
+      if (busy || !r) return;
+      // A local cross-scope link explicitly widens navigation before selecting.
+      const widened = !inScope(r);
+      if (widened) {
+        space.value = ""; rootFilter.value = ""; filter.value = "";
+        fillFilters();
+        clearSelection();
+        restoreTree();
+      }
       selected = id;
       if (!showingHits) {
-        const r = localCatalog.get(id)!;
         cfRows(r.ancestors).forEach(a => { cfTreeOpen.add(cfText(a.id)); cfTreeClosedRoots.delete(cfText(a.id)); });
         draw();
+        if (widened) count.textContent += " · bağlantı için kapsam genişletildi";
       }
       openLocalPage(id, showPage);
     }
@@ -7719,9 +7737,8 @@ async function renderConfluence(): Promise<void> {
     async function reload(): Promise<void> {
       if (busy) return;
       showingHits = false;
-      selected = ""; contextSelection = ""; rows = []; localStatus = {}; localCatalog.clear();
-      detail.replaceChildren(h("p", { class: "muted", textContent: "Yerel liste yenileniyor; tekrar belge seçin." }));
-      context.replaceChildren(h("p", { class: "muted", textContent: "Bağlantıları görmek için belge seçin." }));
+      clearSelection("Yerel liste yenileniyor; tekrar belge seçin.");
+      rows = []; localStatus = {}; localCatalog.clear();
       results.replaceChildren(treeBox);
       await run({ action: "status", remote: false }, treeBox, data => {
         // Invalid or duplicate ID is not a selectable local identity.
@@ -7739,8 +7756,17 @@ async function renderConfluence(): Promise<void> {
     const searchLocal = (): void => {
       const term = filter.value.trim();
       if (!term || busy) return;
+      const requestedSpace = space.value, requestedRoot = rootFilter.value;
       showingHits = true;
       void run({ action: "find", term, limit: 100 }, results, data => {
+        const scopedChanged = space.value !== requestedSpace || rootFilter.value !== requestedRoot;
+        if (scopedChanged || filter.value.trim() !== term) {
+          // Even programmatic scope changes cannot reinterpret a delayed result.
+          if (scopedChanged) { clearSelection(); fillFilters(); }
+          restoreTree();
+          count.textContent += " · eski arama sonucu gösterilmedi";
+          return;
+        }
         const hits = cfRows(data.hits);
         const scopedHits = hits.filter(r => localCatalog.has(cfText(r.id)) && inScope(localCatalog.get(cfText(r.id))!));
         results.replaceChildren(heading("Yerel eşleşmeler", scopedHits.length + " kayıt"), evidence(data),
@@ -7751,8 +7777,8 @@ async function renderConfluence(): Promise<void> {
     };
     filter.addEventListener("input", () => { if (!busy) { maxVisible = 200; restoreTree(); } });
     filter.addEventListener("keydown", e => { if (e.key === "Enter") searchLocal(); });
-    space.addEventListener("change", () => { if (!busy) { rootFilter.value = ""; fillFilters(); restoreTree(); } });
-    rootFilter.addEventListener("change", () => { if (!busy) restoreTree(); });
+    space.addEventListener("change", () => { if (!busy) { clearSelection(); rootFilter.value = ""; fillFilters(); restoreTree(); } });
+    rootFilter.addEventListener("change", () => { if (!busy) { clearSelection(); restoreTree(); } });
     controls.append(row(filter, button("İçerikte ara", searchLocal), button("Yerel listeyi yenile", () => void reload(), true)),
       row(space, rootFilter, button("Ağaç", () => { mode = "tree"; restoreTree(); }), button("Liste", () => { mode = "list"; restoreTree(); })));
     // The config summary may lack Radar's own selected profile/environment root.
