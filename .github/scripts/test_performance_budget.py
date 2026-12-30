@@ -139,6 +139,30 @@ class Budget(unittest.TestCase):
         self.assertIsNone(c["metrics"])
         self.assertIsNone(r["runs"][0]["idle"]["sampled"])
 
+    def test_missing_or_replaced_phase_membership_unknown(self):
+        name = budget.RUNS[0]
+        # Stable clock but missing TED root in one soak sample.
+        original = fixture(1, "A")
+        def remove_root(d):
+            row = d["samples"][-2]
+            row["processes"] = [p for p in row["processes"] if p["identity"] != "1:root"]
+        self.mutate(name, remove_root)
+        result = budget.normalize(self.root)
+        self.assertIsNone(result["runs"][0]["soak"]["sampled"])
+        self.assertIsNone(result["comparison"]["500"]["metrics"])
+        self.write(name, original)
+        def replace_root(d):
+            t = next(s["epoch_ms"] for s in d["ui"]["stages"] if s["name"] == "soak")
+            for sample in d["samples"]:
+                if sample["epoch_ms"] >= t:
+                    for proc in sample["processes"]:
+                        if proc["identity"] == "1:root":
+                            proc["identity"] = "1:replacement"
+        self.mutate(name, replace_root)
+        result = budget.normalize(self.root)
+        self.assertIsNone(result["runs"][0]["idle"]["sampled"])
+        self.assertIsNone(result["runs"][0]["soak"]["sampled"])
+
     def test_extended_candidate_only_and_AA(self):
         self.write(budget.EXTENDED, fixture(9, "B", count=2000, extended=True))
         d = budget.normalize(self.root)["extended_soak"]

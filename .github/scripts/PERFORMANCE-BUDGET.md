@@ -67,7 +67,8 @@ No filesystem discovery based on content is performed.
   and counters. Read fixed regular files only (16 MiB each, no symlinks or
   hardlinks), bounded rows/counters/metric arrays. Missing runs produce
   null comparison metrics, and sparse process samples (less than 75% phase
-  coverage, gaps above 5s, missing WebView2/fixture terminal) are null; this is
+  coverage, gaps above 5s, missing or replaced TED root, missing
+  WebView2/fixture terminal in phase samples) are null; this is
   a **sampling completeness** policy, not a resource or latency goal.
   CLI errors exit nonzero with no JSON, and do not echo arbitrary input
   paths/values. On Windows, symlink/reparse guards and file-handle identity

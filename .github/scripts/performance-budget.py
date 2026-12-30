@@ -199,6 +199,7 @@ def validate_run(raw, expected_sha, expected_count, idle, soak):
     require(any(name.startswith("ted-smoke-") for name in observed), "native TED fixture process not observed")
 
     phases = {}
+    phase_roots = {}
     for phase, end in (("idle", "interactive"), ("soak", "settle_terminal")):
         start, stop = boundaries[phase], boundaries[end]
         rows = [s for s in samples if start <= s["epoch_ms"] < stop]
@@ -206,14 +207,28 @@ def validate_run(raw, expected_sha, expected_count, idle, soak):
         # Sparse samples remain unknown; no substituting zero or extrapolation.
         coverage = (rows[-1]["epoch_ms"] - rows[0]["epoch_ms"]) / (stop - start) if len(rows) > 1 else 0
         gap = max((b["epoch_ms"] - a["epoch_ms"] for a, b in zip(rows, rows[1:])), default=0)
+        # A disappearing/replaced root, WebView2 or fixture agent makes
+        # the phase's sampled resources incomplete even if its clock looks
+        # well covered. This is observed membership, not native PID proof.
+        root_ids = set()
+        membership_complete = True
+        for row in rows:
+            names = {p["name"].lower() for p in row["processes"]}
+            roots = [p["identity"] for p in row["processes"] if p["name"].lower().startswith("ted-smoke-")]
+            root_ids.update(roots)
+            membership_complete &= (len(roots) == 1 and "msedgewebview2.exe" in names
+                                    and (phase != "soak" or "claude.exe" in names))
+        phase_roots[phase] = root_ids
         available = (len(rows) >= 2 and coverage >= .75 and gap <= 5000
-                     and any(p["name"].lower() == "msedgewebview2.exe" for s in rows for p in s["processes"])
-                     and (phase != "soak" or any(p["name"].lower() == "claude.exe" for s in rows for p in s["processes"])))
+                     and membership_complete and len(root_ids) == 1)
         stats = native_report.phase_samples(samples, start, stop, raw["logical_processors"]) if available else None
         phases[phase] = {"sample_count": len(rows), "coverage_fraction": round(coverage, 4),
                          "maximum_sample_gap_ms": gap if len(rows) > 1 else None,
                          "actual_seconds": round((stop - start) / 1000, 3),
                          "sampled": stats}
+    if phase_roots["idle"] != phase_roots["soak"]:
+        for phase in phases.values():
+            phase["sampled"] = None
     env = (raw["windows_version"], ui["webview_user_agent"], raw["logical_processors"])
     return {"identity": expected_sha, "environment": env, "started": raw["started_epoch_ms"],
             "finished": times[-1], "issue_count": expected_count, "requested_idle_seconds": idle,
