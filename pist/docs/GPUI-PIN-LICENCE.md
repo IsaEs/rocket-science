@@ -13,3 +13,8 @@
   field are pist and pist-gpui themselves. Re-check with `cargo metadata` after any lock change.
 - `text_input.rs` is adapted from the GPUI `input` example (Apache-2.0); the licence notice is kept
   in the file header.
+- `embed-resource` 3.0.12 (build-dependency of `pist-gpui`, embeds `pist/icons/icon.ico` into the exe):
+  MIT. It runs only at build time and is not linked into `pist.exe`. Its own Windows build tree
+  (cc, cfg-if, find-msvc-tools, foldhash (Zlib), getrandom, hashbrown, indexmap, jobserver, libc,
+  memchr, rand_core, rustc_version, semver, serde_core, serde_spanned, shlex, toml*, vswhom,
+  vswhom-sys, windows-link, windows-sys, winnow, winreg) is all MIT, Apache-2.0, Zlib or Unlicense OR MIT.

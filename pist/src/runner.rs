@@ -306,11 +306,10 @@ mod listening {
     #[cfg(windows)]
     pub(super) fn ports() -> Option<BTreeSet<u16>> {
         let mut out = BTreeSet::new();
+        // Her iki tablo da okunamazsa `None`: çağıran eski yoklamaya döner (IPv6 dinleyicisini
+        // sessizce "kapalı" saymak yanlış sonuç verirdi).
         parse_v4(&table(2)?, &mut out)?;
-        // IPv6 kapalı olabilir: tablo okunamazsa yalnız IPv4 sonuçları geçerli sayılır.
-        if let Some(v6) = table(23) {
-            parse_v6(&v6, &mut out)?;
-        }
+        parse_v6(&table(23)?, &mut out)?;
         Some(out)
     }
 }
@@ -1207,6 +1206,31 @@ mod tests {
         assert!(!got.contains(&closed));
         assert_eq!(got.contains(&open), super::port_open(open));
         assert_eq!(got.contains(&closed), super::port_open(closed));
+    }
+
+    /// Gerçek IPv6 dinleyiciler: `::1` ve `::` (Windows'ta varsayılan olarak yalnız IPv6). IPv6 yoksa atlanır.
+    #[test]
+    fn open_ports_sees_real_ipv6_listeners() {
+        let Ok(loopback) = TcpListener::bind("[::1]:0") else {
+            eprintln!("IPv6 loopback yok; test atlandı");
+            return;
+        };
+        let any = TcpListener::bind("[::]:0").unwrap();
+        let (a, b) = (
+            loopback.local_addr().unwrap().port(),
+            any.local_addr().unwrap().port(),
+        );
+        let closed = {
+            let l = TcpListener::bind("[::1]:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let got = super::open_ports(&[a, b, closed]);
+        assert!(got.contains(&a), "::1 dinleyicisi görülmedi");
+        assert!(got.contains(&b), ":: dinleyicisi görülmedi");
+        assert!(!got.contains(&closed));
+        for port in [a, b, closed] {
+            assert_eq!(got.contains(&port), super::port_open(port), "port {port}");
+        }
     }
 
     /// Ölçüm (CI günlüğünde `--nocapture` ile okunur): "başlıyor" durumundaki N servis için `statuses()`.
