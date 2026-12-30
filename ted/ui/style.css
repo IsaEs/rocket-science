@@ -1084,3 +1084,19 @@ p.error[role="alert"] { padding: 10px 14px; border: 1px solid color-mix(in srgb,
 .live-performance{margin-bottom:14px;min-width:0}
 .live-performance .bar{flex-wrap:wrap;gap:6px}
 .live-performance table td{font-variant-numeric:tabular-nums}
+/* Confluence local workspace: responsive document explorer, reader, context. */
+.cf-workspace .cf-local-layout{display:grid;grid-template-columns:minmax(210px,26fr) minmax(300px,50fr) minmax(190px,24fr);gap:8px;align-items:start}
+.cf-workspace .cf-results,.cf-workspace .cf-detail,.cf-workspace .cf-context{min-width:0;min-height:240px;max-height:74vh;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:12px;overflow-wrap:anywhere}
+.cf-workspace .cf-results .cf-tree{max-height:none;overflow:visible}
+.cf-workspace .cf-context h3{margin:0 0 8px;font-size:15px}
+.cf-workspace .cf-context h4{margin:8px 0 4px;font-size:13px}
+.cf-workspace .cf-context-group{border-top:1px solid var(--line);padding:7px 0}
+.cf-workspace .cf-context-links{display:grid;gap:5px;align-items:start;justify-items:start}
+.cf-workspace .cf-context-links button,.cf-workspace .cf-doc-row button{max-width:100%;text-align:left;white-space:normal}
+.cf-workspace .cf-context-ref{border:1px solid var(--line);border-radius:4px;padding:2px 5px;font-size:12px}
+.cf-workspace .cf-doc-row{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;padding:7px 0;border-bottom:1px solid var(--line)}
+.cf-workspace .cf-local-document{max-width:75ch;margin:0 auto;line-height:1.6}
+.cf-workspace .cf-local-document pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.cf-workspace .cf-children button{white-space:normal}
+@media(max-width:1150px){.cf-workspace .cf-local-layout{grid-template-columns:minmax(200px,28fr) minmax(0,72fr)}.cf-workspace .cf-context{grid-column:2;max-height:none;min-height:0}}
+@media(max-width:760px){.cf-workspace .cf-local-layout{grid-template-columns:minmax(0,1fr)}.cf-workspace .cf-context{grid-column:auto}.cf-workspace .cf-results{max-height:36vh}.cf-workspace .cf-detail{max-height:none}}
