@@ -453,6 +453,12 @@ const LANGUAGES: [&str; 3] = ["java", "typescript", "tsx"];
 const SCOPE: &str = "declarations outside function bodies; no references, no type resolution";
 /// Concurrent symbol scans (each parses on a blocking thread).
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// How long a search waits for a parse slot before answering "busy". Tests run many
+/// searches in parallel on two slots, so they wait much longer than production.
+#[cfg(not(test))]
+pub(super) const SLOT_WAIT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+pub(super) const SLOT_WAIT: Duration = Duration::from_secs(120);
 
 const MATCHES: [&str; 4] = ["exact", "exact_ignore_case", "prefix", "substring"];
 
@@ -728,7 +734,7 @@ pub(super) async fn search_symbols(
     };
     // Parsing is CPU work: only a few searches may run at once, and a request
     // that is dropped (client gone, aborted) stops its scan at the next file.
-    let permit = tokio::time::timeout(Duration::from_secs(2), SLOTS.acquire())
+    let permit = tokio::time::timeout(SLOT_WAIT, SLOTS.acquire())
         .await
         .ok()
         .and_then(Result::ok)
