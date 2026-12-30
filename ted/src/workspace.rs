@@ -345,8 +345,18 @@ pub enum Request {
     ReadModel {
         key: String,
     },
+    AgentAuditTimeline {
+        key: String,
+        session: String,
+        #[serde(default = "default_audit_limit")]
+        limit: usize,
+    },
     TodayQueue {
         keys: Vec<String>,
+    },
+    AgentOverlap {
+        left: crate::agent_overlap::Selection,
+        right: crate::agent_overlap::Selection,
     },
     DevelopmentPreflight {
         key: String,
@@ -517,6 +527,9 @@ pub enum Request {
         confirm_binding: bool,
     },
 }
+fn default_audit_limit() -> usize {
+    crate::agent_audit_timeline::DEFAULT_LIMIT
+}
 fn default_memory_limit() -> usize {
     crate::project_memory::DEFAULT_LIMIT
 }
@@ -541,7 +554,12 @@ pub async fn execute(
     let store = Store::new(state_dir).with_session_root(&config.agent.session_root);
     let store = if matches!(
         &req,
-        PackageLiveProof { .. } | WorkflowReadiness { .. } | ReadModel { .. } | TodayQueue { .. }
+        PackageLiveProof { .. }
+            | WorkflowReadiness { .. }
+            | ReadModel { .. }
+            | TodayQueue { .. }
+            | AgentOverlap { .. }
+            | AgentAuditTimeline { .. }
     ) {
         store
     } else {
@@ -587,9 +605,19 @@ pub async fn execute(
         ReadModel { key } => Ok(serde_json::to_value(crate::work_read_model::read(
             config, state_dir, &key,
         )?)?),
+        AgentAuditTimeline {
+            key,
+            session,
+            limit,
+        } => Ok(serde_json::to_value(crate::agent_audit_timeline::read(
+            state_dir, &key, &session, limit,
+        )?)?),
         TodayQueue { keys } => Ok(serde_json::to_value(crate::work_read_model::today::read(
             config, state_dir, &keys,
         )?)?),
+        AgentOverlap { left, right } => Ok(serde_json::to_value(
+            crate::agent_overlap::read(config, state_dir, left, right).await?,
+        )?),
         DevelopmentPreflight {
             key,
             services,

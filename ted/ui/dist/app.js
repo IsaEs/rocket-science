@@ -1,4 +1,195 @@
 "use strict";
+const AI_UI_MAX_BYTES = 4096;
+const AI_UI_ACTIONS = {
+    open_output: { title: "Output panelini aç", description: "Yalnız yerel işlem geçmişini göster. Terminal, Trace veya Pod logları açıksa değişiklik yapma." },
+    close_output: { title: "Output panelini kapat", description: "Yalnız Output panelini kapat. Başka bir paneli veya terminali kapatma." },
+    open_agent_manager: { title: "Agent Manager ekranını aç", description: "Yalnız yerel kayıtlı oturum ve süreç kanıtı görünümünü aç. Ajan başlatma, durdurma, devam ettirme veya çıktı paylaşma yok." },
+};
+const AI_UI_EXAMPLE = JSON.stringify({ schema_version: 1, actions: [{ action: "open_output" }, { action: "open_agent_manager" }] }, null, 2);
+function aiUiBounded(raw) {
+    return raw.length <= AI_UI_MAX_BYTES && new TextEncoder().encode(raw).byteLength <= AI_UI_MAX_BYTES
+        && raw.trim().length > 0;
+}
+function aiUiIsAction(value) {
+    return typeof value === "string" && Object.prototype.hasOwnProperty.call(AI_UI_ACTIONS, value);
+}
+function aiUiObject(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function aiUiKeys(value, keys) {
+    const actual = Object.keys(value).sort(), expected = keys.slice().sort();
+    return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
+}
+function aiUiDecode(value) {
+    if (!aiUiObject(value) || !aiUiKeys(value, ["schema_version", "revision", "steps", "effect", "preview_only", "human_review_required", "automatic_execution"])
+        || value.schema_version !== 1 || typeof value.revision !== "string" || !/^[0-9a-f]{64}$/.test(value.revision)
+        || value.effect !== "local_presentation" || value.preview_only !== true || value.human_review_required !== true
+        || value.automatic_execution !== false || !Array.isArray(value.steps) || value.steps.length < 1 || value.steps.length > 3)
+        throw new Error("Invalid preview");
+    const actions = [];
+    for (const step of value.steps) {
+        if (!aiUiObject(step) || !aiUiKeys(step, ["action", "title", "description"]) || !aiUiIsAction(step.action)
+            || actions.includes(step.action) || step.title !== AI_UI_ACTIONS[step.action].title
+            || step.description !== AI_UI_ACTIONS[step.action].description)
+            throw new Error("Invalid preview step");
+        actions.push(step.action);
+    }
+    return { revision: value.revision, actions };
+}
+function aiUiSamePlan(a, b) {
+    return a.revision === b.revision && a.actions.length === b.actions.length
+        && a.actions.every((action, index) => action === b.actions[index]);
+}
+async function renderAiUiActions() {
+    const mount = view;
+    const raw = h("textarea", { rows: 9, ariaLabel: "AI arayüz önerisi JSON", spellcheck: false, autocomplete: "off", placeholder: AI_UI_EXAMPLE });
+    const previewBtn = h("button", { type: "button", textContent: "Yerel eylem önizle" });
+    const example = h("button", { type: "button", textContent: "Örnek JSON" });
+    const clear = h("button", { type: "button", textContent: "Temizle" });
+    const cancel = h("button", { type: "button", textContent: "İptal" });
+    const reviewed = h("input", { type: "checkbox" });
+    const status = h("p", { class: "muted small", role: "status" });
+    const steps = h("div", { class: "ai-ui-steps" });
+    let epoch = 0, pending = false;
+    let plan = null;
+    let snapshot = "";
+    const applied = new Set();
+    const clickButtons = new Map();
+    /** No generic navigation, arbitrary selector, dynamic dispatch or PTY call.
+     * Every admitted action is a fixed local presentation operation. */
+    function aiUiApplyOne(action) {
+        switch (action) {
+            case "open_output": return utilityDock.presentOutputOnly(true);
+            case "close_output": return utilityDock.presentOutputOnly(false);
+            case "open_agent_manager":
+                show("agents");
+                return true;
+        }
+    }
+    function alive(ticket) { return epoch === ticket && mount.isConnected; }
+    function controls() {
+        previewBtn.disabled = pending || !aiUiBounded(raw.value);
+        cancel.disabled = !pending;
+        reviewed.disabled = pending || !plan || !isDesktop;
+        for (const [action, btn] of clickButtons)
+            btn.disabled = pending || !plan || !isDesktop || !reviewed.checked || applied.has(action);
+    }
+    function reset() {
+        plan = null;
+        snapshot = "";
+        reviewed.checked = false;
+        applied.clear();
+        clickButtons.clear();
+        steps.replaceChildren();
+    }
+    function changed(message) {
+        ++epoch;
+        pending = false;
+        reset();
+        status.textContent = message;
+        controls();
+    }
+    raw.addEventListener("input", () => changed(raw.value.length > AI_UI_MAX_BYTES || new TextEncoder().encode(raw.value).byteLength > AI_UI_MAX_BYTES
+        ? "JSON 4096 UTF-8 bayt sınırını aştı. Metin kesilmedi." : "Öneri değişti. Yeniden önizle."));
+    example.addEventListener("click", () => { raw.value = AI_UI_EXAMPLE; changed("Örnek yerleştirildi. Henüz doğrulanmadı veya uygulanmadı."); });
+    clear.addEventListener("click", () => { raw.value = ""; changed("Öneri temizlendi."); });
+    cancel.addEventListener("click", () => changed("Yerel önizleme iptal edildi. Hiçbir eylem uygulanmadı."));
+    reviewed.addEventListener("change", controls);
+    async function preview(input) {
+        if (!aiUiBounded(input))
+            throw new Error("Proposal too large");
+        // Preserve raw JSON, especially duplicate keys. Never JSON.parse model
+        // output and re-serialize it before the Rust validator sees it.
+        return aiUiDecode(await api("/ai-ui/preview", { method: "POST", body: JSON.stringify({ proposal: input }) }));
+    }
+    async function handle(action) {
+        if (pending || !plan || !reviewed.checked || !isDesktop || applied.has(action) || !plan.actions.includes(action) || raw.value !== snapshot)
+            return;
+        const ticket = ++epoch, saved = plan, input = snapshot;
+        pending = true;
+        status.textContent = "Öneri yeniden doğrulanıyor…";
+        controls();
+        try {
+            const fresh = await preview(input);
+            if (!alive(ticket))
+                return;
+            if (!aiUiSamePlan(saved, fresh) || raw.value !== input || !reviewed.checked || plan !== saved) {
+                reset();
+                status.textContent = "Öneri değişti. Yeniden önizle ve incele.";
+                return;
+            }
+            // Local adapter consumes only the individually clicked action. The
+            // preview is not permission to apply other steps or replay later.
+            reviewed.checked = false;
+            if (!aiUiApplyOne(action)) {
+                status.textContent = "Değişiklik yapılmadı. Bu panel işlemi Terminal, Trace veya Pod loglarına dokunmaz.";
+                return;
+            }
+            applied.add(action);
+            const btn = clickButtons.get(action);
+            if (btn)
+                btn.textContent = "Uygulandı";
+            if (mount.isConnected)
+                status.textContent = "Yalnız seçilen yerel eylem uygulandı. Diğer adımlar çalıştırılmadı.";
+        }
+        catch {
+            if (alive(ticket)) {
+                reset();
+                status.textContent = "Öneri yeniden doğrulanamadı. Hiçbir eylem uygulanmadı.";
+            }
+        }
+        finally {
+            if (alive(ticket)) {
+                pending = false;
+                controls();
+            }
+        }
+    }
+    function draw(p) {
+        clickButtons.clear();
+        const list = h("ol", { class: "ai-ui-list" });
+        for (const action of p.actions) {
+            const label = AI_UI_ACTIONS[action], button = h("button", { type: "button", textContent: "Yalnız bu adımı uygula", ariaLabel: "Uygula: " + label.title });
+            button.addEventListener("click", () => void handle(action));
+            clickButtons.set(action, button);
+            list.append(h("li", { class: "card" }, h("strong", { textContent: label.title }), h("p", { class: "muted small", textContent: label.description }), h("code", { textContent: action }), button));
+        }
+        steps.replaceChildren(h("h3", { textContent: "Tam eylem önizlemesi · henüz uygulanmadı" }), h("p", { class: "small", textContent: "Revizyon SHA256: " + p.revision }), list, h("p", { class: "muted small", textContent: "Yalnız tek tek, yeniden onaylayarak uygulayabilirsin. Başka ekrana geçersen kalan öneri uygulanmaz." }));
+        controls();
+    }
+    previewBtn.addEventListener("click", () => void (async () => {
+        if (pending || !aiUiBounded(raw.value))
+            return;
+        const ticket = ++epoch, input = raw.value;
+        reset();
+        pending = true;
+        status.textContent = "Yerel öneri doğrulanıyor…";
+        controls();
+        try {
+            const result = await preview(input);
+            if (!alive(ticket) || raw.value !== input)
+                return;
+            snapshot = input;
+            plan = result;
+            draw(result);
+            status.textContent = "Öneri hazır. Yalnız yerel sunum eylemleri; hiçbir adım uygulanmadı.";
+        }
+        catch {
+            if (alive(ticket)) {
+                reset();
+                status.textContent = "Öneri reddedildi. Yalnız tanımlı eylemler ve birebir JSON şeması geçerli; bilinmeyen/tekrar alan ve eylemlere izin yok.";
+            }
+        }
+        finally {
+            if (alive(ticket)) {
+                pending = false;
+                controls();
+            }
+        }
+    })());
+    mount.replaceChildren(h("h2", { textContent: "AI · Arayüz eylemleri" }), h("p", { class: "muted", textContent: "Modelden aldığın öneri JSON'unu elle yapıştır. TED modeli çağırmaz veya öneriyi otomatik çalıştırmaz. Yalnız yerel görünüm değişiklikleri, dış sistem, terminal, dosya ve onay işlemleri yok." }), h("section", { class: "card ai-ui-card" }, h("h3", { textContent: "İzinli yerel eylemler" }), ...Object.entries(AI_UI_ACTIONS).map(([id, label]) => h("p", { class: "small" }, h("code", { textContent: id }), " · ", label.description)), h("p", { class: "small", textContent: "JSON biçimi: schema_version 1, actions dizisi (en çok 3 benzersiz öğe); ek alan yok. Öneri en çok 4096 UTF-8 bayt." }), raw, h("div", { class: "bar" }, example, previewBtn, cancel, clear), status), h("section", { class: "card ai-ui-card" }, h("h3", { textContent: "İnsan incelemesi" }), h("label", { class: "ai-ui-consent" }, reviewed, "Tüm öneriyi inceledim. Yalnız tıklayacağım tek yerel görünüm eylemine izin veriyorum."), h("p", { class: "muted small", textContent: isDesktop ? "Yerel görünüm değişikliği dışında işlem yok." : "Tarayıcıda yalnız önizleme kullanılabilir. Uygulama için TED masaüstünü aç." }), steps));
+    controls();
+}
 const CONFIG_GUIDE = [
     {
         id: "genel", title: "Genel · ilk kurulum",
@@ -652,6 +843,23 @@ class UtilityDock {
             this.callbacks.showPods(true);
         if (next === "trace")
             this.callbacks.showTrace();
+    }
+    /** Manual AI proposal adapter. Only Output can change; never park/hide a
+     * terminal or alter a different active panel, even if UI state drifted
+     * since the proposal preview. No hideTerminal callback is invoked. */
+    presentOutputOnly(open) {
+        if (this.parkingTerminal || (this.active !== null && this.active !== "output"))
+            return false;
+        const next = open ? "output" : null;
+        if (this.active === next)
+            return true;
+        this.stopPolling(this.active);
+        this.active = next;
+        this.maximized = false;
+        this.apply();
+        if (open)
+            this.callbacks.showOutput(true);
+        return true;
     }
     // Live panels (Output, Pod logs) poll only while they are the visible tab.
     stopPolling(panel) {
@@ -2488,6 +2696,1132 @@ class ProjectExplorer {
         }
     }
 }
+// Local advisory projections. These UI panels consume the same Rust read
+// models as CLI/MCP; they do not derive authority, request remote evidence,
+// or launch an operation. All data is rendered as text, never HTML.
+const LOCAL_UNKNOWN = "Bilinmiyor";
+function localRecord(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        throw new Error("Yerel kayıt biçimi doğrulanamadı.");
+    return value;
+}
+function localRows(value, limit) {
+    if (!Array.isArray(value) || value.length > limit)
+        throw new Error("Yerel kayıt kapsamı doğrulanamadı.");
+    return value.map(localRecord);
+}
+function localCount(value) {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+        throw new Error("Yerel kayıt sayısı doğrulanamadı.");
+    return value;
+}
+function localText(value) {
+    return typeof value === "string" && value.length > 0 && value.length <= 512 ? value : LOCAL_UNKNOWN;
+}
+function localRevision(value) {
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? String(value) : LOCAL_UNKNOWN;
+}
+function localDigest(value) {
+    return typeof value === "string" && /^[a-f0-9]{64}$/.test(value) ? value : LOCAL_UNKNOWN;
+}
+function localKey(value) {
+    return typeof value === "string" && value.length <= 80 && /^[A-Z][A-Z0-9]*-[1-9][0-9]*$/.test(value);
+}
+function localLabel(value, labels) {
+    return typeof value === "string" && Object.prototype.hasOwnProperty.call(labels, value) ? labels[value] : LOCAL_UNKNOWN;
+}
+const LOCAL_SOURCE_LABELS = {
+    recorded: "Kayıt okundu · canlı doğrulanmadı", missing: "Yerel kayıt yok",
+    unavailable: "Kayıt erişilemiyor", oversized: "Kayıt sınırı aşıldı",
+    changed: "Okuma sırasında değişti", invalid: "Kayıt geçersiz",
+};
+const LOCAL_COVERAGE_LABELS = {
+    recorded_scope: "Kayıt kapsamı", partial: "Eksik / belirsiz kapsam", oversized: "Sınır aşıldı · satırlar gösterilmedi",
+};
+const LOCAL_ANALYSIS_LABELS = {
+    current_recorded: "Yerel onay revizyonu eşleşiyor", missing: "Yerel analiz/onay yok",
+    draft: "Yerel taslak", unapproved: "Onay kaydı yok", incomplete: "Eksik taslak / soru çözümü", stale: "Onay revizyonu eski",
+    ambiguous: "Belirsiz kayıt", invalid: "Geçersiz kayıt",
+};
+const LOCAL_BINDING_LABELS = {
+    current_recorded: "Yerel bağ eşleşiyor", planning_only: "Sadece plan", incomplete: "Kimlik eksik",
+    mismatch: "Kimlik uyuşmuyor", needs_review: "Bağ incelemesi gerekli", ambiguous: "Belirsiz bağ", invalid: "Geçersiz bağ",
+};
+const LOCAL_STATUS_LABELS = { todo: "Yapılacak (kayıt)", doing: "Sürüyor (kayıt)", done: "Bitti (kayıt)", blocked: "Engelli (kayıt)" };
+const LOCAL_SESSION_LABELS = { open_recorded: "Açık kayıt", ended_recorded: "Kapalı kayıt", prepared_recorded: "Hazırlanmış kayıt", unknown: LOCAL_UNKNOWN };
+const LOCAL_SCOPE_LABELS = {
+    recorded_match_only: "Yerel bağ eşleşiyor", unbound: "Bağ yok", mismatch: "Bağ uyuşmuyor", ambiguous_or_invalid_record: "Belirsiz/geçersiz kayıt", unknown: LOCAL_UNKNOWN,
+};
+const LOCAL_QUEUE_CATEGORIES = {
+    safety_hold: "Önce engeli incele", approval: "Refinement / onay", package_identity_review: "Paket kimliği",
+    recorded_progress: "İlerleme doğrulaması", next_action: "Sıradaki inceleme",
+};
+const LOCAL_QUEUE_ACTIONS = {
+    inspect_local_refinement: "Yerel refinement kaydını incele",
+    inspect_local_record: "Okunamayan yerel kaydı incele",
+    inspect_recorded_blockers: "Kayıtlı engelleri incele",
+    inspect_refinement_record: "Refinement kaydını incele",
+    inspect_refinement_approval: "Refinement onayını incele",
+    verify_approved_session_scope: "Onaylı oturumun kapsamını doğrula",
+    inspect_package_binding: "Paket bağını incele",
+    inspect_approved_scope_for_packages: "Paketler için onaylı kapsamı incele",
+    inspect_development_preflight_requirements: "Development ön koşullarını incele",
+    verify_progress_from_authoritative_sources: "İlerlemeyi yetkili kaynaklardan doğrula",
+};
+const LOCAL_REASON_LABELS = {
+    no_local_work_record: "Yerel iş kaydı bulunamadı", local_source_unavailable_or_invalid: "Yerel kaynak doğrulanamadı",
+    local_package_blocked: "Yerel pakette engel kayıtlı", same_session_scope_not_observed: "Aynı oturum kapsamı gözlenmedi",
+    local_package_scope_not_exact: "Yerel paket kapsamı kesin değil", no_recorded_packages: "Kayıtlı paket yok",
+    local_packages_recorded_todo: "Yerel paketler yapılacak olarak kayıtlı",
+    local_session_activity_record_at_least_24h_old: "En son yerel oturum kaydı en az 24 saat eski",
+    current_progress_not_observed: "Güncel ilerleme gözlenmedi",
+    no_local_analysis_record: "Yerel analiz kaydı yok", conflicting_approval_records: "Çelişkili onay kayıtları",
+    no_approval_record: "Onay kaydı yok", invalid_recorded_timestamp: "Geçersiz kayıt zamanı",
+    approval_revision_or_draft_changed: "Onay revizyonu veya taslak değişti", approval_precedes_draft_update: "Onay, taslak güncellemesinden önce",
+    exact_recorded_approval_only: "Yalnızca yerel onay eşleşmesi", incomplete_draft_or_question_resolution: "Taslak / soru çözümü eksik",
+    invalid_package_id: "Paket kimliği geçersiz", duplicate_package_id: "Paket kimliği tekrar ediyor",
+    execution_identity_empty: "İşlem kimliği yok", duplicate_service_repository_or_child: "Servis/repo/alt iş çakışıyor",
+    missing_execution_identity: "İşlem kimliği eksik", no_exact_configured_service_repo: "Ayarda kesin servis/repo eşleşmesi yok",
+    invalid_child_or_branch: "Alt iş/branch geçersiz", local_package_binding_review_required: "Yerel paket bağı incelemeye açık",
+    exact_local_binding_only: "Yalnızca kesin yerel bağ",
+};
+function localReason(value) {
+    // Unknown vocabulary remains unknown; never surface an unexpected payload
+    // as a diagnostic or a success badge.
+    return localLabel(value, LOCAL_REASON_LABELS);
+}
+function localFact(label, value) {
+    return h("div", { class: "local-work-fact" }, h("dt", { textContent: label }), h("dd", { textContent: value }));
+}
+function localFacts(...rows) {
+    return h("dl", { class: "local-work-facts" }, ...rows);
+}
+function localDetails(label, body) {
+    return h("details", { class: "local-work-details" }, h("summary", { textContent: label }), body);
+}
+function localProjectionHeader(value, schema, scope) {
+    const r = localRecord(value);
+    if (r.schema !== schema || r.schema_version !== 1 || r.scope !== scope || r.authority !== "none")
+        throw new Error("Yerel veri sözleşmesi doğrulanamadı.");
+    return r;
+}
+function renderLocalWorkEvidence(value, key) {
+    const r = localProjectionHeader(value, "ted.work-read-model", "exact_local_recorded_story");
+    if (r.story !== key)
+        throw new Error("Yerel kayıt anahtarı eşleşmedi.");
+    const source = localRecord(r.source);
+    const sourceLabel = localLabel(source.state, LOCAL_SOURCE_LABELS);
+    if (sourceLabel === LOCAL_UNKNOWN)
+        throw new Error("Yerel kaynak durumu doğrulanamadı.");
+    // This contract has no external authority. If a future server returns
+    // something else, do not present it as a live result through this panel.
+    const external = localRecord(r.external_facts);
+    const externalLabels = [["jira", "Jira"], ["git_checkout_and_worktree", "Git / worktree"], ["pr_review", "PR review"], ["build", "Build"], ["deployed_commit", "Deploy commit"], ["health", "Sağlık"], ["test", "Test"], ["agent_ownership", "Agent sahipliği"]];
+    if (externalLabels.some(([name]) => localRecord(external[name]).state !== "unknown"))
+        throw new Error("Uzak kanıt sözleşmesi değişti.");
+    const panel = h("div", { class: "local-work-evidence" }, h("p", { class: "muted small", textContent: "Yalnızca yerel kayıt gözlemi · canlı doğrulama veya işlem yetkisi değildir." }), localFacts(localFact("Kaynak", sourceLabel), localFact("Gözlem zamanı", localText(r.observed_at))), localDetails("Kaynak kanıtı", localFacts(localFact("Kayıt SHA256", localDigest(source.record_sha256)), localFact("Kaynak güncelliği", source.freshness === "recorded_not_live_verified" ? "Kayıtlı · canlı doğrulanmadı" : LOCAL_UNKNOWN), localFact("Yapılandırma", source.configuration_basis === "loaded_ted_config_not_live_file_proof" ? "Yüklü TED ayarı · canlı dosya kanıtı değil" : LOCAL_UNKNOWN))), localDetails("Uzak kanıtlar (bilinmiyor)", localFacts(...externalLabels.map(([, label]) => localFact(label, LOCAL_UNKNOWN)))));
+    if (source.state !== "recorded") {
+        if (r.data !== null)
+            throw new Error("Yerel kaynak ve kayıt kapsamı çelişiyor.");
+        panel.append(h("p", { class: "muted", textContent: "Yerel analiz, paket ve oturum durumu doğrulanamadı." }));
+        return panel;
+    }
+    const d = localRecord(r.data), analysis = localRecord(d.analysis);
+    const packages = localRows(d.packages, 128), sessions = localRows(d.sessions, 128);
+    const packageCount = localCount(d.package_count), sessionCount = localCount(d.session_count);
+    if (packages.length > packageCount || sessions.length > sessionCount)
+        throw new Error("Yerel kayıt kapsamı çelişiyor.");
+    panel.append(localFacts(localFact("Analiz", localLabel(analysis.state, LOCAL_ANALYSIS_LABELS)), localFact("Onay revizyonu", localRevision(analysis.approval_revision)), localFact("Paket bağı", d.binding_review_required === true ? "İnceleme gerekli" : d.binding_review_required === false ? "Yerel inceleme işareti yok" : LOCAL_UNKNOWN), localFact("Oturum kapsamı", localLabel(d.session_coverage, LOCAL_COVERAGE_LABELS))), localDetails("Analiz ve paket revizyonları", localFacts(localFact("Analiz revizyonu", localRevision(analysis.revision)), localFact("Analiz kayıt gerekçesi", localReason(analysis.reason)), localFact("Taslak SHA256", localDigest(analysis.draft_digest)), localFact("Onay taslağı SHA256", localDigest(analysis.approval_draft_digest)), localFact("Paket bağ revizyonu", localRevision(d.package_binding_revision)), localFact("Paket bağ SHA256", localDigest(d.package_binding_digest)), localFact("Aynı oturum", localLabel(analysis.same_session_scope, { not_observed: "Kapsam gözlenmedi", not_applicable: "Uygulanamaz", unknown: LOCAL_UNKNOWN })))));
+    const packageBody = h("div", {}, h("p", { class: "muted small", textContent: localLabel(d.package_coverage, LOCAL_COVERAGE_LABELS) + " · " + packages.length + " / " + packageCount + " satır" }));
+    for (const p of packages) {
+        const pr = localRecord(p.pr);
+        const address = pr.state === "recorded_address_only" && typeof pr.project === "string" && typeof pr.repo === "string" && typeof pr.number === "number" ? localText(pr.project) + "/" + localText(pr.repo) + " #" + localRevision(pr.number) : LOCAL_UNKNOWN;
+        packageBody.append(h("article", { class: "local-work-row" }, h("strong", { textContent: p.id ? localText(p.id) : "Kayıt satırı " + localRevision(p.record_row) }), localFacts(localFact("Yerel bağ", localLabel(p.binding, LOCAL_BINDING_LABELS)), localFact("Yerel durum", localLabel(p.status_recorded, LOCAL_STATUS_LABELS)), localFact("Gerekçe", localReason(p.reason)), localFact("Servis", localText(p.service)), localFact("Repo", localText(p.repository)), localFact("Alt iş", localText(p.child)), localFact("Branch", localText(p.branch)), localFact("PR adres kaydı (doğrulanmadı)", address))));
+    }
+    if (!packages.length)
+        packageBody.append(h("p", { class: "muted small", textContent: packageCount === 0 && d.package_coverage === "recorded_scope" ? "Yerel kayıtta paket yok." : "Doğrulanabilir paket satırı yok." }));
+    const sessionBody = h("div", {}, h("p", { class: "muted small", textContent: localLabel(d.session_coverage, LOCAL_COVERAGE_LABELS) + " · " + sessions.length + " / " + sessionCount + " satır · Canlı süreç durumu değil." }));
+    for (const s of sessions)
+        sessionBody.append(h("article", { class: "local-work-row" }, h("strong", { textContent: s.record_id ? localText(s.record_id) : "Kayıt satırı " + localRevision(s.record_row) }), localFacts(localFact("Oturum kaydı", localLabel(s.record_state, LOCAL_SESSION_LABELS)), localFact("Kapsam", localLabel(s.scope_state, LOCAL_SCOPE_LABELS)), localFact("Sağlayıcı", localText(s.provider)), localFact("Aşama", localText(s.stage)), localFact("Paket", localText(s.package)), localFact("Son kayıt zamanı", localText(s.last_recorded_at)), localFact("Zaman tutarlılığı", localLabel(s.time_state, { recorded: "Kayıtlı", invalid_timestamp: "Geçersiz zaman", contradictory_chronology: "Çelişkili sıra" })))));
+    if (!sessions.length)
+        sessionBody.append(h("p", { class: "muted small", textContent: sessionCount === 0 && d.session_coverage === "recorded_scope" ? "Yerel kayıtta oturum yok." : "Doğrulanabilir oturum satırı yok." }));
+    panel.append(localDetails("Yerel paket bağları (" + packageCount + ")", packageBody), localDetails("Yerel oturum kayıtları (" + sessionCount + ")", sessionBody));
+    return panel;
+}
+/** Explicit inspection, not another automatic request for every issue navigation. */
+function localWorkEvidencePanel(key) {
+    const body = h("div", { class: "local-work-body", role: "status" }, h("p", { class: "muted small", textContent: localKey(key) ? "Yerel kanıtı isteğe bağlı getir. Jira / Git / Deploy sorgulanmaz." : "Bu Jira anahtarı yerel modelin kesin kapsam kuralına uymuyor." }));
+    const button = h("button", { type: "button", textContent: "Yerel kanıtı getir", disabled: !localKey(key) });
+    button.addEventListener("click", async () => {
+        button.disabled = true;
+        body.replaceChildren(h("p", { class: "muted", textContent: "Yerel kayıt okunuyor…" }));
+        try {
+            const data = await workspaceRequest({ action: "read_model", key });
+            if (!body.isConnected)
+                return;
+            body.replaceChildren(renderLocalWorkEvidence(data, key));
+            button.textContent = "Yerel kanıtı yenile";
+        }
+        catch {
+            if (body.isConnected)
+                body.replaceChildren(h("p", { class: "error", textContent: "Yerel kanıt okunamadı veya veri sözleşmesi doğrulanamadı." }));
+        }
+        finally {
+            button.disabled = false;
+        }
+    });
+    return h("section", { class: "local-work-panel", ariaLabel: "Yerel iş kanıtı" }, h("div", { class: "local-work-heading" }, h("h3", { textContent: "Yerel iş kanıtı" }), button), body);
+}
+function localTodayTitle() {
+    return h("div", { class: "day-title" }, h("h2", { textContent: "Önerilen sıradaki işler" }), pill("Yerel öneri"));
+}
+function localTodayLoading(container, queued = false) {
+    container.replaceChildren(localTodayTitle(), h("p", { class: "muted small", role: "status", textContent: queued ? "Yerel iş kapsamı yeniden hazırlanıyor…" : "Yerel iş kapsamı hazırlanıyor…" }));
+}
+function localTodayFailure(container) {
+    container.replaceChildren(localTodayTitle(), h("p", { class: "error", role: "status", textContent: "Yerel iş kapsamı okunamadı. Öneri doğrulanamadı." }));
+}
+function renderLocalToday(value, keys, open) {
+    const r = localProjectionHeader(value, "ted.today-local-queue", "explicit_local_story_keys_only_non_atomic_observations");
+    const storyCount = localCount(r.story_count), candidateCount = localCount(r.candidate_count), omittedCount = localCount(r.omitted_count);
+    const rows = localRows(r.rows, 5);
+    if (storyCount !== keys.length || candidateCount !== storyCount || rows.length !== Math.min(5, storyCount) || omittedCount !== candidateCount - rows.length)
+        throw new Error("Öneri kapsamı doğrulanamadı.");
+    const seen = new Set();
+    let lastPriority = 0, lastKey = "";
+    const cards = rows.map(row => {
+        const link = localRecord(row.link), evidence = localRecord(row.evidence);
+        const key = link.story, priority = localCount(row.priority);
+        if (link.kind !== "local_story" || !localKey(key) || !keys.includes(key) || seen.has(key) || priority < 1 || priority > 5 || priority < lastPriority || (priority === lastPriority && key < lastKey) || evidence.remote_progress !== "unknown")
+            throw new Error("Öneri kanıtı doğrulanamadı.");
+        seen.add(key);
+        lastPriority = priority;
+        lastKey = key;
+        const action = localLabel(row.next_action, LOCAL_QUEUE_ACTIONS), category = localLabel(row.category, LOCAL_QUEUE_CATEGORIES);
+        if (action === LOCAL_UNKNOWN || category === LOCAL_UNKNOWN)
+            throw new Error("Öneri eylemi tanınmadı.");
+        return h("article", { class: "local-work-row" }, h("div", { class: "local-work-heading" }, h("strong", { textContent: key }), pill("Öncelik " + priority + " · " + category)), h("p", { textContent: action }), h("p", { class: "muted small", textContent: localReason(row.reason) + " · Uzak ilerleme: bilinmiyor" }), localDetails("Yerel kanıt", localFacts(localFact("Yerel kaynak", localLabel(evidence.source_state, LOCAL_SOURCE_LABELS)), localFact("Gözlem zamanı", localText(evidence.observed_at)), localFact("Kayıt SHA256", localDigest(evidence.source_sha256)), localFact("Analiz revizyonu", localRevision(evidence.analysis_revision)), localFact("Taslak SHA256", localDigest(evidence.draft_digest)), localFact("Onay revizyonu", localRevision(evidence.approval_revision)), localFact("Onay taslağı SHA256", localDigest(evidence.approval_draft_digest)), localFact("Paket bağı revizyonu", localRevision(evidence.package_binding_revision)), localFact("Paket bağ SHA256", localDigest(evidence.package_binding_digest)), localFact("Paket sayısı", localRevision(evidence.package_count)), localFact("Kayıtlı engel sayısı", localRevision(evidence.blocked_count)), localFact("Son yerel oturum kaydı", localText(evidence.local_session_last_recorded_at)))), open(key, "İşi incele: " + key));
+    });
+    return h("div", {}, h("p", { class: "muted small", textContent: "Yerel gözlem: " + localText(r.observed_at) + " · " + rows.length + " / " + candidateCount + " öneri" + (omittedCount ? " · " + omittedCount + " kapsam içi iş listede yok" : "") }), ...cards);
+}
+/** Scope is only the already displayed pin and recent-session keys. */
+async function drawLocalToday(container, pins, recent, open) {
+    const candidates = [...pins.slice(0, 3), ...recent.slice(0, 5)];
+    const keys = [...new Set(candidates.filter(localKey))].sort();
+    const invalid = candidates.filter(x => !localKey(x)).length;
+    const body = h("div", { role: "status" });
+    container.replaceChildren(localTodayTitle(), h("p", { class: "muted small", textContent: "Kapsam: sabitlenen en fazla 3 iş ve ekrandaki en son 5 oturumun benzersiz Jira anahtarları. Otomatik işlem yapılmaz; uzak ilerleme bilinmiyor." }), h("p", { class: "muted small local-today-scope", textContent: keys.length ? keys.join(", ") + (invalid ? " · " + invalid + " geçersiz anahtar kapsam dışı" : "") : invalid ? "Geçerli anahtar yok · " + invalid + " geçersiz kayıt kapsam dışı" : "Henüz kapsamda iş yok." }), body);
+    if (!keys.length) {
+        body.textContent = "Öneri için bir işi sabitle veya yerel oturum bağla.";
+        return;
+    }
+    body.textContent = "Yerel öneriler okunuyor…";
+    try {
+        const data = await workspaceRequest({ action: "today_queue", keys });
+        if (!body.isConnected)
+            return;
+        body.replaceChildren(renderLocalToday(data, keys, open));
+    }
+    catch {
+        if (body.isConnected)
+            body.replaceChildren(h("p", { class: "error", textContent: "Yerel öneri alınamadı veya kapsam doğrulanamadı." }));
+    }
+}
+function evidenceSessionId(value) {
+    return typeof value === "string" && /^s[1-9][0-9]{0,9}$/.test(value);
+}
+function evidenceDistinct(values, key) {
+    const counts = new Map();
+    for (const value of values) {
+        const id = key(value);
+        counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    return values.filter(value => counts.get(key(value)) === 1);
+}
+function evidenceSessionSelections(values) {
+    return evidenceDistinct(values.filter(v => localKey(v.key) && evidenceSessionId(v.session)), v => v.key + "|" + v.session);
+}
+function evidenceSelect(values, label, placeholder, describe) {
+    return h("select", { ariaLabel: label, disabled: !values.length }, h("option", { value: "", textContent: placeholder }), ...values.map((v, i) => h("option", { value: String(i), textContent: describe(v) })));
+}
+function evidenceChoice(select, values) {
+    const v = select.value;
+    return /^\d+$/.test(v) ? values[Number(v)] : undefined;
+}
+function evidenceHeader(value, schema, authority) {
+    const result = localRecord(value);
+    if (result.schema !== schema || result.schema_version !== 1 || result.authority !== authority)
+        throw new Error("Kanıt veri sözleşmesi doğrulanamadı.");
+    return result;
+}
+function evidenceSessionMatches(value, expected) {
+    const selection = localRecord(value);
+    return selection.key === expected.key && selection.session === expected.session;
+}
+function evidenceAt(value) {
+    if (typeof value !== "string" || value.length > 50 || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) || !Number.isFinite(Date.parse(value)))
+        return LOCAL_UNKNOWN;
+    return value;
+}
+function evidenceEpoch(value) {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0)
+        return LOCAL_UNKNOWN;
+    const t = new Date(value * 1000);
+    return Number.isFinite(t.getTime()) ? t.toISOString() : LOCAL_UNKNOWN;
+}
+function evidenceSha(value) {
+    return typeof value === "string" && /^[a-f0-9]{40}$/.test(value) ? value : LOCAL_UNKNOWN;
+}
+function evidenceBool(value) {
+    return value === true ? "Evet (yerel gözlem)" : value === false ? "Hayır (yerel gözlem)" : LOCAL_UNKNOWN;
+}
+function evidenceCard(title, content) {
+    return h("section", { class: "local-work-panel local-evidence-inspection", ariaLabel: title }, h("h3", { textContent: title }), content);
+}
+/** A manual read has a per-panel generation; new selection aborts the old
+ * browser request, and no detached panel or older generation can render. */
+function evidenceReader(button, body, ready) {
+    let generation = 0, controller = null;
+    const reset = (text = "Kapsamı seçip yerel kanıtı oku.") => {
+        generation++;
+        controller?.abort();
+        controller = null;
+        button.disabled = !ready();
+        body.replaceChildren(h("p", { class: "muted small", role: "status", textContent: text }));
+    };
+    const read = async (path, data, render) => {
+        if (!ready() || controller)
+            return;
+        const seq = ++generation, request = new AbortController();
+        controller = request;
+        button.disabled = true;
+        body.replaceChildren(h("p", { class: "muted", role: "status", textContent: "Yerel kanıt okunuyor…" }));
+        try {
+            const v = await api(path, { method: "POST", body: JSON.stringify(data), signal: request.signal });
+            if (seq !== generation || !body.isConnected)
+                return;
+            body.replaceChildren(render(v));
+        }
+        catch {
+            if (seq === generation && body.isConnected)
+                body.replaceChildren(h("p", { class: "error", role: "status", textContent: "Yerel kanıt okunamadı veya kapsam doğrulanamadı." }));
+        }
+        finally {
+            if (seq === generation) {
+                controller = null;
+                button.disabled = !ready();
+            }
+        }
+    };
+    reset();
+    return { reset, read };
+}
+const AUDIT_SELECTION = {
+    exact_local_record: "Kesin yerel oturum kaydı", session_missing: "Oturum kaydı bulunamadı", session_ambiguous: "Oturum kimliği belirsiz",
+    invalid_work: "İş kaydı geçersiz", work_key_mismatch: "İş kaydı uyuşmuyor", oversized_session_scope: "Oturum sınırı aşıldı",
+    work_changed_during_observation: "Gözlem sırasında iş kaydı değişti", ...LOCAL_SOURCE_LABELS,
+};
+const AUDIT_SOURCE = {
+    ...LOCAL_SOURCE_LABELS, not_read: "Okunmadı", recorded_exact_binding: "Yerel kayıt bağı eşleşiyor", binding_mismatch: "Kayıt bağı uyuşmuyor",
+    no_link_recorded: "Bağ kayıtlı değil", unknown_legacy_or_unbound: "Eski / bağsız kayıt", ambiguous: "Belirsiz bağ",
+    ambiguous_or_invalid_link: "Belirsiz veya geçersiz bağ", invalid_timestamp: "Geçersiz zaman", future_timestamp: "Gelecek tarih · kanıt değil",
+    contradictory_timestamps: "Çelişkili zamanlar", contradictory_record: "Çelişkili kayıt", partial_recorded: "Kısmi yerel kayıt",
+};
+const AUDIT_EVENT_KINDS = {
+    session_created_recorded: "Oturum kaydı oluşturuldu", session_activity_recorded: "Oturum etkinliği kaydedildi", session_closed_recorded: "Oturum kaydı kapatıldı",
+    native_registration_recorded: "Native kayıt oluşturuldu", native_registration_ended_recorded: "Native kayda bitiş yazıldı",
+    legacy_run_started_recorded: "Eski çalıştırıcı başlangıcı kaydedildi", legacy_run_done_recorded: "Eski çalıştırıcıya tamam yazıldı",
+    legacy_run_failed_recorded: "Eski çalıştırıcıya hata yazıldı", legacy_run_stopped_recorded: "Eski çalıştırıcıya durduruldu yazıldı", legacy_launcher_returned_recorded: "Eski açıcıya dönüş yazıldı",
+};
+const AUDIT_EVENT_SOURCES = { "work.json": "İş kaydı", "agent-live record": "Native kayıt kanıtı", "agent-runs record": "Eski çalıştırıcı kaydı" };
+const AUDIT_EVIDENCE = {
+    session_recorded_metadata: "Kayıt metadata", native_registration_record_not_current_process_proof: "Native kayıt · canlı süreç kanıtı değil",
+    legacy_launcher_record_not_current_process_proof: "Açıcı kaydı · canlı süreç kanıtı değil",
+};
+const ISSUE_EVENT_KINDS = { note: "Not", plan: "Plan", package: "Paket", session: "Oturum", checkpoint: "Checkpoint", analysis: "Analiz", unknown: "Bilinmeyen tür" };
+function auditRows(value, cutoff, issue) {
+    const rows = localRows(value, issue ? 30 : 7);
+    let last = -Infinity;
+    return rows.map(row => {
+        const at = evidenceAt(row.at), time = Date.parse(at);
+        if (at === LOCAL_UNKNOWN || time > Date.parse(cutoff) || time < last)
+            throw new Error("Denetim zamanı doğrulanamadı.");
+        last = time;
+        const kind = localLabel(row.kind, issue ? ISSUE_EVENT_KINDS : AUDIT_EVENT_KINDS);
+        const evidence = issue ? "İşe ait eski JSONL metadata · oturum bilinmiyor" : localLabel(row.evidence_kind, AUDIT_EVIDENCE);
+        if (issue ? (row.attribution !== "issue_only_session_unknown" || row.evidence_kind !== "legacy_issue_jsonl_metadata" || !Number.isSafeInteger(row.byte_offset) || Number(row.byte_offset) < 0) :
+            (kind === LOCAL_UNKNOWN || evidence === LOCAL_UNKNOWN || localLabel(row.source, AUDIT_EVENT_SOURCES) === LOCAL_UNKNOWN))
+            throw new Error("Denetim kanıtı doğrulanamadı.");
+        return h("li", { class: "local-work-row" }, h("time", { dateTime: at, textContent: at }), h("p", { textContent: kind }), h("p", { class: "muted small", textContent: issue ? evidence + " · byte " + localRevision(row.byte_offset) : localLabel(row.source, AUDIT_EVENT_SOURCES) + " · " + evidence }));
+    });
+}
+function renderSessionAudit(value, selection) {
+    const r = evidenceHeader(value, "ted.agent-audit-timeline", "none");
+    if (r.issue !== selection.key || r.session !== selection.session || r.scope !== "exact_local_work_session_with_separate_issue_context" ||
+        r.live_process !== "unknown_not_probed" || r.ownership !== "unknown_not_verified" ||
+        r.owner_transaction_receipt !== "unavailable_runtime_owner_transaction_not_supported" || r.issue_context_limit !== 30)
+        throw new Error("Denetim kapsamı uyuşmuyor.");
+    const cutoff = evidenceAt(r.observed_at);
+    if (cutoff === LOCAL_UNKNOWN)
+        throw new Error("Denetim zamanı yok.");
+    const source = (name, raw) => {
+        const s = localRecord(raw);
+        return localFacts(localFact(name, localLabel(s.state, AUDIT_SOURCE)), localFact("Kayıt SHA256", localDigest(s.sha256)));
+    };
+    const sessionRows = auditRows(r.session_events, cutoff, false);
+    const context = localRecord(r.issue_context);
+    if (context.attribution !== "issue_only_session_unknown")
+        throw new Error("İş bağlamı oturuma atfedilemez.");
+    const issueRows = auditRows(context.events, cutoff, true);
+    if (r.selection_state !== "exact_local_record" && (sessionRows.length || issueRows.length || r.session_facts !== null))
+        throw new Error("Belirsiz oturumda olay kanıtı yok.");
+    const node = h("div", {}, localFacts(localFact("Seçilen kayıt", selection.key + " · " + selection.session), localFact("Seçim", localLabel(r.selection_state, AUDIT_SELECTION)), localFact("Gözlem", cutoff), localFact("Canlı süreç / sahiplik", "Bilinmiyor · süreç sorgulanmadı")), h("p", { class: "muted small", textContent: "Kalıcı owner işlem kaydı kullanılamıyor. Yerel kayıt zamanları canlı süreç, çıkış veya yazıcı sahipliği kanıtı değildir." }));
+    if (r.session_facts !== null) {
+        const f = localRecord(r.session_facts);
+        node.append(localFacts(localFact("Kayıtlı sağlayıcı", localLabel(f.provider_recorded, { claude: "Claude", copilot: "Copilot" })), localFact("Yerel oturum kaydı", localLabel(f.record_state, { open_recorded: "Açık kayıt", closed_recorded: "Kapalı kayıt", prepared_recorded: "Hazırlanmış kayıt", unknown: LOCAL_UNKNOWN })), localFact("Zaman tutarlılığı", localLabel(f.chronology, { recorded_order_only: "Yalnız kayıt sırası", unknown_future_timestamps: "Gelecek tarih · bilinmiyor", unknown_invalid_or_contradictory_timestamps: "Geçersiz / çelişkili zamanlar" }))));
+    }
+    node.append(localDetails("Yerel kaynak kanıtları", h("div", {}, source("İş kaydı", r.work_source), source("Native kayıt", r.native_registration), source("Eski çalıştırıcı", r.legacy_run_receipt))), h("h4", { textContent: "Seçilen oturumun kayıtlı olayları" }), sessionRows.length ? h("ol", { class: "local-evidence-timeline" }, ...sessionRows) : h("p", { class: "muted", textContent: "Doğrulanabilir kayıtlı oturum olayı yok." }), localDetails("İşe ait bağlanmamış olaylar (oturum bilinmiyor)", h("div", {}, h("p", { class: "muted small", textContent: "Eski issue JSONL kayıtları hiçbir oturuma atfedilmez; olay metni gösterilmez." }), localFacts(localFact("Issue kaynak durumu", localLabel(context.state, AUDIT_SOURCE)), localFact("Pencere SHA256", localDigest(context.window_sha256)), localFact("Eski byte'lar kapsam dışı", evidenceBool(context.older_bytes_omitted)), localFact("Eksik son satır", evidenceBool(context.incomplete_last_line)), localFact("Geçersiz satır", localRevision(context.invalid_rows)), localFact("Gelecek tarihli satır", localRevision(context.future_rows)), localFact("Bilinmeyen tür", localRevision(context.unknown_kinds)), localFact("Kapsam dışı kayıt", localRevision(context.omitted_rows))), issueRows.length ? h("ol", { class: "local-evidence-timeline" }, ...issueRows) : h("p", { class: "muted", textContent: "Görüntülenebilir issue olayı yok." }))));
+    return node;
+}
+function localSessionAuditPanel(key, sessions) {
+    const selections = evidenceSessionSelections(sessions.map(s => ({ key, session: s.id })));
+    const select = evidenceSelect(selections, "Denetlenecek yerel oturum", "Oturum seç", s => s.key + " · " + s.session);
+    const button = h("button", { type: "button", textContent: "Yerel denetim kaydını oku" });
+    const body = h("div", { class: "local-evidence-result" });
+    const reader = evidenceReader(button, body, () => !!evidenceChoice(select, selections));
+    select.addEventListener("change", () => reader.reset());
+    button.addEventListener("click", () => {
+        const selection = evidenceChoice(select, selections);
+        if (!selection)
+            return;
+        void reader.read("/workspace", { action: "agent_audit_timeline", ...selection, limit: 30 }, v => renderSessionAudit(v, selection));
+    });
+    return evidenceCard("Yerel oturum denetimi", h("div", {}, h("p", { class: "muted small", textContent: "Seçilen işin kayıtlı oturumunu incele. Canlı süreç veya owner doğrulanmaz; kayıt metni gösterilmez." }), h("div", { class: "bar" }, select, button), !selections.length ? h("p", { class: "muted small", textContent: "Benzersiz ve geçerli yerel oturum kimliği yok." }) : null, body));
+}
+const OVERLAP_STATES = { possible_overlap: "Olası çakışma", disjoint_observed: "Gözlenen staged adlar ayrık", unknown: "Bilinmiyor / doğrulanamadı" };
+const OVERLAP_REASONS = {
+    incomplete_observation: "Eksik gözlem", different_local_repositories_remote_identity_unknown: "Farklı yerel depolar · uzak kimlik bilinmiyor",
+    same_verified_worktree: "Aynı doğrulanmış yerel worktree", same_branch_separate_worktrees: "Aynı branch · ayrı worktree",
+    record_changed_between_observations: "İş kaydı gözlemler arasında değişti", staged_name_intersection: "Staged dosya adları kesişiyor",
+    staged_names_only_no_writer_exclusivity: "Yalnız staged adlar · yazıcı sahipliği bilinmiyor",
+    record_unavailable: "Yerel kayıt yok", invalid_record: "Yerel kayıt geçersiz", unverified_session_package_binding: "Oturum/paket bağı doğrulanamadı",
+    unverified_configured_worktree: "Ayarlı worktree doğrulanamadı", git_observation_unavailable_or_changed: "Git gözlemi alınamadı veya değişti",
+    verified_configured_linked_worktree_staged_names: "Ayarlı bağlı worktree · staged adlar", staged_names_unavailable_or_partial: "Staged adlar eksik veya bilinmiyor",
+};
+function renderAgentOverlap(value, left, right) {
+    const r = evidenceHeader(value, "ted.agent-overlap", "advisory_only_no_takeover_or_writer_authority");
+    const a = localRecord(r.left), b = localRecord(r.right);
+    if (!evidenceSessionMatches(a.selection, left) || !evidenceSessionMatches(b.selection, right) || r.coverage !== "two_explicit_sessions_staged_index_vs_head_only_sequential_non_atomic" ||
+        r.unstaged_untracked_and_committed_changes !== "not_observed" || r.live_process_and_writer_exclusivity !== "unknown")
+        throw new Error("Çakışma kapsamı uyuşmuyor.");
+    const label = localLabel(r.state, OVERLAP_STATES);
+    if (label === LOCAL_UNKNOWN)
+        throw new Error("Bilinmeyen çakışma durumu.");
+    if (r.state === "disjoint_observed" && (a.state !== "observed" || b.state !== "observed" || r.staged_overlap_count !== 0 || r.same_verified_local_repository !== true || r.same_verified_worktree !== false || r.same_branch_separate_worktrees !== false))
+        throw new Error("Eksik staged ayrıklık kanıtı.");
+    if (!Array.isArray(r.staged_overlap_path_sha256) || r.staged_overlap_path_sha256.length > 32 || r.staged_overlap_path_sha256.some(x => localDigest(x) === LOCAL_UNKNOWN))
+        throw new Error("Çakışma örnek kapsamı doğrulanamadı.");
+    const perSide = (label, o, selection) => localFacts(localFact(label, selection.key + " · " + selection.session), localFact("Yerel kanıt", localLabel(o.state, { observed: "Gözlenen staged adlar", identity_only: "Yalnız kimlik · staged eksik", unknown: "Bilinmiyor" })), localFact("Gerekçe", localLabel(o.reason, OVERLAP_REASONS)), localFact("Kayıtlı iş SHA256", localDigest(o.record_sha256)), localFact("Paket bağı revizyonu", localRevision(o.package_binding_revision)), localFact("Paket bağı SHA256", localDigest(o.package_binding_digest)), localFact("Gözlenen HEAD", evidenceSha(o.head)), localFact("Staged index SHA256", localDigest(o.staged_index_sha256)), localFact("Staged ad sayısı", localRevision(o.staged_path_count)));
+    return h("div", {}, h("div", { class: "local-work-heading" }, h("strong", { textContent: label }), pill("Yerel öneri", r.state === "possible_overlap" ? "indeterminate" : "")), h("p", { class: "muted small", textContent: localLabel(r.reason, OVERLAP_REASONS) }), h("p", { class: "warn small", textContent: "Yalnız iki seçilen worktree'nin HEAD'e göre staged adları sıralı gözlenir; atomik değildir. Unstaged, untracked, commit ve uzak durum gözlenmez. Canlı süreç / münhasır yazıcı sahipliği bilinmiyor. Ayrık adlar güvenli devir veya kilit değildir." }), localFacts(localFact("Aynı yerel worktree", evidenceBool(r.same_verified_worktree)), localFact("Aynı yerel repo", evidenceBool(r.same_verified_local_repository)), localFact("Aynı branch · ayrı worktree", evidenceBool(r.same_branch_separate_worktrees)), localFact("Staged ad kesişimi", localRevision(r.staged_overlap_count))), localDetails("İki gözlemin kanıtları", h("div", {}, perSide("Birinci", a, left), perSide("İkinci", b, right))), localDetails("Kesişen adların SHA256 örnekleri", h("div", {}, h("p", { class: "muted small", textContent: "Ham dosya adları gösterilmez · kapsam dışı örnek: " + localRevision(r.staged_overlap_examples_omitted) }), ...r.staged_overlap_path_sha256.map(x => h("p", { class: "mono small", textContent: localDigest(x) })))));
+}
+function localAgentOverlapPanel(rows) {
+    const selections = evidenceSessionSelections(rows.filter(row => row.kind === "workspace_session" && typeof row.issue === "string").map(row => ({ key: row.issue, session: row.id })));
+    const describe = (s) => s.key + " · " + s.session;
+    const left = evidenceSelect(selections, "Birinci yerel oturum", "Birinci oturumu seç", describe);
+    const right = evidenceSelect(selections, "İkinci yerel oturum", "İkinci oturumu seç", describe);
+    const button = h("button", { type: "button", textContent: "Staged çakışmayı incele" });
+    const body = h("div", { class: "local-evidence-result" });
+    const pair = () => { const a = evidenceChoice(left, selections), b = evidenceChoice(right, selections); return a && b && (a.key !== b.key || a.session !== b.session) ? [a, b] : null; };
+    const reader = evidenceReader(button, body, () => !!pair());
+    for (const select of [left, right])
+        select.addEventListener("change", () => reader.reset("İki farklı yerel oturumu seç."));
+    button.addEventListener("click", () => { const selected = pair(); if (selected)
+        void reader.read("/workspace", { action: "agent_overlap", left: selected[0], right: selected[1] }, v => renderAgentOverlap(v, selected[0], selected[1])); });
+    return evidenceCard("Yerel staged çakışma uyarısı", h("div", {}, h("p", { class: "muted small", textContent: "Yalnız bu listede gözlenen benzersiz Jira oturumlarını seç. İki yerel staged gözlemidir, sahiplik veya dosya kilidi değildir." }), h("div", { class: "bar" }, left, right, button), selections.length < 2 ? h("p", { class: "muted small", textContent: "Bu kapsamda iki farklı geçerli oturum yok." }) : null, body));
+}
+const DEPLOY_EVIDENCE_STATES = { verified: "Yerel kayıt bağı doğrulandı", partial: "Kısmi", mismatch: "Uyuşmuyor", unknown: "Bilinmiyor" };
+const DEPLOY_EVIDENCE_REASONS = {
+    recorded_deployment_matches_but_tests_and_runtime_unknown: "Kayıtlı deploy SHA eşleşiyor; test ve canlı sağlık bilinmiyor",
+    recorded_deployment_mismatch_tests_and_runtime_unknown: "Kayıtlı deploy SHA farklı; test ve canlı sağlık bilinmiyor",
+    verified_recorded_deployed_sha_differs_from_expected: "Doğrulanmış kayıtlı deploy SHA beklenenden farklı",
+    expected_sha_matches_recorded_exact_build_tag_commit_only: "Yalnız kayıtlı exact build/tag/commit beklenen SHA ile eşleşiyor",
+    deployment_record_unavailable: "Deploy yerel kaydı yok", recorded_commit_comparison_incomplete_or_inconsistent: "Commit kıyas eksik veya tutarsız",
+    recorded_exact_numbered_build_observation_only: "Yalnız kayıtlı exact numaralı build gözlemi",
+    exact_tag_evidence_unavailable: "Exact tag kanıtı yok", linked_build_not_observed: "Bağlı build gözlenmedi", exact_link_not_observed: "Exact bağlantı gözlenmedi",
+    linked_build_stale_or_identity_mismatch: "Build kaydı eski veya kimlik uyuşmuyor", linked_build_result_unavailable: "Build sonucu yok",
+    exact_job_not_in_configured_watch_scope_or_capped: "Exact job izleme kapsamı dışında veya sınır aşıldı",
+    exact_job_not_recorded: "Exact job kaydı yok", exact_job_identity_stale_or_ambiguous: "Job kimliği eski veya belirsiz",
+    exact_numbered_build_not_recorded: "Exact numaralı build kayıtlı değil", job_timestamp_unavailable: "Job zamanı yok", exact_build_identity_or_time_invalid: "Build kimliği veya zamanı geçersiz",
+    legacy_or_unbound_commit_source: "Eski veya bağsız commit kaynağı", recorded_tag_identity_or_commit_inconsistent: "Tag kimliği veya commit tutarsız",
+};
+function deployFact(value) { return localRecord(value); }
+function deployFactLabel(value) {
+    const f = deployFact(value), state = localLabel(f.state, DEPLOY_EVIDENCE_STATES), reason = localLabel(f.reason, DEPLOY_EVIDENCE_REASONS);
+    return state + (reason === LOCAL_UNKNOWN ? "" : " · " + reason);
+}
+function evidenceDeployName(v, spaces = false) {
+    return typeof v === "string" && v.length > 0 && v.length <= 100 && v.trim() === v && (spaces ? /^[A-Za-z0-9._ -]+$/ : /^[A-Za-z0-9._-]+$/).test(v);
+}
+function renderDeployEvidence(value, expected) {
+    const r = evidenceHeader(value, "ted.deploy-evidence-summary", "local_recorded_advisory_only_no_deploy_test_or_release_authority"), scope = localRecord(r.scope);
+    if (scope.env !== expected.env || scope.key !== expected.key || scope.service !== expected.service || scope.expected_sha !== expected.expected_sha || scope.max_age_seconds !== expected.max_age_seconds ||
+        r.coverage !== "selected_task_and_exact_numbered_build_local_snapshots_not_live_or_atomic" || r.release_readiness !== "not_assessed")
+        throw new Error("Deploy kapsamı uyuşmuyor.");
+    const summary = deployFact(r.summary), d = localRecord(r.deployment), fact = deployFact(d.evidence), tests = localRecord(r.tests), runtime = deployFact(r.runtime_health);
+    if (!["partial", "mismatch", "unknown"].includes(String(summary.state)) || d.expected_sha !== expected.expected_sha || deployFact(tests.evidence).state !== "unknown" || runtime.state !== "unknown" ||
+        ["run_id", "total", "passed", "failed", "skipped"].some(k => tests[k] !== null))
+        throw new Error("Canlı test/sağlık kanıtı bu sözleşmede yok.");
+    if (fact.state === "verified" && (d.recorded_deployed_sha !== expected.expected_sha || d.deployed_relation !== "matches_expected" || summary.state !== "partial"))
+        throw new Error("Kayıtlı SHA kanıtı çelişkili.");
+    if (fact.state === "mismatch" && (evidenceSha(d.recorded_deployed_sha) === LOCAL_UNKNOWN || d.recorded_deployed_sha === expected.expected_sha || d.deployed_relation !== "differs_from_expected" || summary.state !== "mismatch"))
+        throw new Error("Kayıtlı SHA uyuşmazlığı çelişkili.");
+    const tag = localRecord(r.recorded_tag), linked = localRecord(r.recorded_linked_build), watcher = localRecord(r.exact_jenkins_watcher_build);
+    const build = (label, b) => localFacts(localFact(label, deployFactLabel(b.evidence)), localFact("Build numarası", localRevision(b.build_number)), localFact("Kayıtlı sonuç", localLabel(b.outcome, { building: "Build sürüyordu", success: "Başarılı (kayıt)", unstable: "Kararsız (kayıt)", failure: "Başarısız (kayıt)", aborted: "İptal (kayıt)", not_built: "Build olmadı (kayıt)", unknown: LOCAL_UNKNOWN })), localFact("Kontrol zamanı", evidenceEpoch(b.checked_at)));
+    const source = (label, raw) => { if (raw === null)
+        return localFacts(localFact(label, LOCAL_UNKNOWN)); const s = localRecord(raw); return localFacts(localFact(label, localLabel(s.state, LOCAL_SOURCE_LABELS)), localFact("Kayıt SHA256", localDigest(s.record_sha256)), localFact("Kontrol zamanı", evidenceEpoch(s.checked_at))); };
+    return h("div", {}, h("div", { class: "local-work-heading" }, h("strong", { textContent: localLabel(summary.state, DEPLOY_EVIDENCE_STATES) }), pill("Yerel kanıt", summary.state === "mismatch" ? "indeterminate" : "")), h("p", { textContent: deployFactLabel(summary) }), localFacts(localFact("Seçilen görev / ortam / servis", expected.key + " · " + expected.env + " · " + expected.service), localFact("Gözlem", evidenceEpoch(r.evaluated_at)), localFact("Görev kaydı zamanı", evidenceEpoch(r.task_checked_at)), localFact("Yerel kayıt güncelliği", localLabel(r.task_freshness, { within_requested_window: "İstenen 60 dakikalık pencere içinde", stale: "Eski", unknown: LOCAL_UNKNOWN })), localFact("Beklenen tam SHA", expected.expected_sha), localFact("Kaydedilen deploy SHA", evidenceSha(d.recorded_deployed_sha)), localFact("Kaydedilen HEAD", evidenceSha(d.recorded_head_sha)), localFact("Kayıtlı commit karşılaştırma kanıtı", deployFactLabel(fact)), localFact("Bekleyen commit sayısı", localRevision(d.pending_commit_count)), localFact("Test koşusu / sayıları", "Bilinmiyor"), localFact("Canlı sağlık", "Bilinmiyor"), localFact("Release hazır olma", "Değerlendirilmedi")), h("p", { class: "warn small", textContent: "Bu geçmiş yerel kayıt; yeni Jenkins/Jira sorgusu, deploy, test, sağlık veya release onayı değildir." }), localDetails("Kayıtlı tag ve build kanıtları", h("div", {}, localFacts(localFact("Tag kanıtı", deployFactLabel(tag.evidence)), localFact("Build numarası", localRevision(tag.build_number)), localFact("Tag kimliği SHA256", localDigest(tag.observed_tag_sha256)), localFact("Çözümlenen commit SHA256 özeti", localDigest(tag.resolved_tag_sha256)), localFact("Kayıt zamanı", evidenceEpoch(tag.captured_at))), build("Bağlı build", linked), build("Exact izlenen build", watcher))), localDetails("Yerel önbellek kaynakları", h("div", {}, source("Deploy kaydı", r.deploy_source), source("Jenkins kaydı", r.jenkins_source))));
+}
+function localDeployEvidencePanel(items) {
+    const choices = evidenceDistinct(items.filter(i => localKey(i.key) && evidenceDeployName(i.env) && evidenceDeployName(i.service, true)).map(i => ({ env: i.env, key: i.key, service: i.service })), i => i.env + "|" + i.key + "|" + i.service);
+    const select = evidenceSelect(choices, "Yerel kanıt için deploy görevi", "Görev / ortam / servis seç", s => s.key + " · " + s.env + " · " + s.service);
+    const sha = h("input", { type: "text", ariaLabel: "Beklenen tam commit SHA", placeholder: "Beklenen commit SHA (40 hex)", autocomplete: "off", spellcheck: false });
+    const confirmed = h("input", { type: "checkbox", ariaLabel: "Beklenen SHA doğrulandı" });
+    const button = h("button", { type: "button", textContent: "Yerel deploy kanıtını oku" });
+    const body = h("div", { class: "local-evidence-result" });
+    const request = () => {
+        const scope = evidenceChoice(select, choices), expected = sha.value;
+        return scope && confirmed.checked && /^[a-fA-F0-9]{40}$/.test(expected) ? { ...scope, expected_sha: expected.toLowerCase(), max_age_seconds: 3600 } : null;
+    };
+    const reader = evidenceReader(button, body, () => !!request());
+    const changed = () => {
+        const valid = /^[a-fA-F0-9]{40}$/.test(sha.value), invalid = sha.value !== "" && !valid;
+        sha.setAttribute("aria-invalid", String(invalid));
+        confirmed.checked = false;
+        confirmed.disabled = !evidenceChoice(select, choices) || !valid;
+        reader.reset(invalid ? "Geçersiz commit SHA: tam 40 onaltılık karakter gir; değer değiştirilmez." : "Exact görevi, 40 haneli SHA'yı ve doğrulama kutusunu seç.");
+    };
+    select.addEventListener("change", () => { sha.value = ""; changed(); });
+    sha.addEventListener("input", changed);
+    confirmed.addEventListener("change", () => reader.reset("Beklenen SHA'yı doğrula ve yerel kanıtı oku."));
+    button.addEventListener("click", () => { const selected = request(); if (selected)
+        void reader.read("/deploy/evidence-summary", { ...selected }, v => renderDeployEvidence(v, selected)); });
+    changed();
+    return evidenceCard("Yerel deploy kanıt özeti", h("div", {}, h("p", { class: "muted small", textContent: "Yalnız ekrandaki görevlerden birini seç. Tam beklenen SHA'yı kendin doğrula; kayıt penceresi 60 dakika. Uzak kontrol veya deploy yapılmaz." }), h("div", { class: "bar" }, select, sha), h("label", { class: "toggle" }, confirmed, " Beklenen commit SHA'yı doğruladım"), button, !choices.length ? h("p", { class: "muted small", textContent: "Bu kapsamda benzersiz ve geçerli deploy görevi yok." }) : null, body));
+}
+// Explicit local preview of performance-budget.py's normalized v1 artifact.
+// The JSON is evidence supplied by the user, not a trusted or live measurement.
+const performanceReportMaxBytes = 256 * 1024;
+const performanceReportRunNames = ["native-01-A.json", "native-02-B.json", "native-03-B.json", "native-04-A.json",
+    "native-05-A.json", "native-06-B.json", "native-07-B.json", "native-08-A.json"];
+const performanceSoakMetrics = [
+    ["soak_terminal_hide", "Terminal gizle"], ["soak_issue_list", "İş listesi"], ["soak_filter", "Filtre"],
+    ["soak_clear", "Filtre temizle"], ["soak_today", "Günüm"], ["soak_terminal_show", "Terminal göster"],
+    ["soak_terminal_input", "Terminal girdi"],
+];
+const performanceSingleMetrics = [
+    ["startup_first_observed_usable", "İlk kullanılabilir pencere"], ["first_issue_list", "İlk iş listesi"],
+    ["filter", "Filtre"], ["clear_filter", "Filtre temizle"], ["today", "Günüm"],
+    ["cached_issue_list", "Önbellekli iş listesi"], ["terminal_open_and_start", "Terminal aç / başlat"],
+    ["terminal_round_trip", "Terminal gidiş-dönüş"],
+];
+const performanceResources = [
+    ["one_core_cpu_percent_lower_bound", "CPU alt sınırı (% tek çekirdek)"],
+    ["private_peak_sampled_mib", "Örneklenen private bytes tepe (MiB)"],
+    ["private_last_window_median_mib", "Son pencere private bytes medyan (MiB)"],
+    ["working_set_sum_peak_sampled_mib", "Working set toplam tepe (MiB)"],
+];
+const performanceComparisonReasons = {
+    environment_metadata_mismatch: "Ortam meta verileri farklı.",
+    non_sequential_process_blocks: "Bloklar ardışık değil.",
+    insufficient_process_sample_coverage: "Süreç örnek kapsamı yetersiz.",
+};
+function perfRequire(condition) { if (!condition)
+    throw new Error("Invalid normalized report"); }
+function perfRecord(v) { perfRequire(v !== null && typeof v === "object" && !Array.isArray(v)); return v; }
+function perfKeys(v, keys) {
+    const obj = perfRecord(v);
+    perfRequire(Object.keys(obj).length === keys.length && keys.every(k => Object.hasOwnProperty.call(obj, k)));
+    return obj;
+}
+function perfNumber(v, min = 0, max = Number.MAX_SAFE_INTEGER) {
+    perfRequire(typeof v === "number" && Number.isFinite(v) && v >= min && v <= max);
+    return v;
+}
+function perfInt(v, min = 0, max = Number.MAX_SAFE_INTEGER) { const n = perfNumber(v, min, max); perfRequire(Number.isInteger(n)); return n; }
+function perfDigest(v, len = 64) { perfRequire(typeof v === "string" && v.length === len && /^[0-9a-f]+$/.test(v)); return v; }
+function perfEnum(v, allowed) { perfRequire(typeof v === "string" && allowed.includes(v)); return v; }
+function perfList(v, max) { perfRequire(Array.isArray(v) && v.length <= max); return v; }
+function perfNames(v, allowed) {
+    const list = perfList(v, allowed.length).map(x => perfEnum(x, allowed));
+    perfRequire(new Set(list).size === list.length);
+    return list;
+}
+function perfSameMembers(a, b) { return a.length === b.length && a.every(x => b.includes(x)); }
+function perfQuantiles(v) {
+    const o = perfKeys(v, ["sample_count", "p50_ms", "p95_ms"]);
+    const q = { sample_count: perfInt(o.sample_count, 1, 32000), p50_ms: perfNumber(o.p50_ms, 0, 3600000), p95_ms: perfNumber(o.p95_ms, 0, 3600000) };
+    perfRequire(q.p50_ms <= q.p95_ms);
+    return q;
+}
+function perfTwo(v, max = Number.MAX_SAFE_INTEGER) {
+    perfRequire(Array.isArray(v) && v.length === 2);
+    return v.map(x => perfNumber(x, 0, max));
+}
+function perfDelta(v, expected, rounding) {
+    const n = perfNumber(v, -Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
+    perfRequire(Math.abs(n - expected) <= rounding);
+    return n;
+}
+function perfMemory(v) {
+    const m = perfKeys(v, ["first_window_median_mib", "last_window_median_mib", "peak_sampled_mib", "growth_percent"]);
+    const first = perfNumber(m.first_window_median_mib), last = perfNumber(m.last_window_median_mib), peak = perfNumber(m.peak_sampled_mib);
+    perfRequire(first <= peak && last <= peak);
+    if (m.growth_percent !== null)
+        perfNumber(m.growth_percent, -100);
+    return { peak, last };
+}
+function perfPhase(v, requestedSeconds) {
+    const o = perfKeys(v, ["sample_count", "coverage_fraction", "maximum_sample_gap_ms", "actual_seconds", "sampled"]);
+    const sample_count = perfInt(o.sample_count, 0, 4000), coverage_fraction = perfNumber(o.coverage_fraction, 0, 1);
+    const maximum_sample_gap_ms = o.maximum_sample_gap_ms === null ? null : perfInt(o.maximum_sample_gap_ms, 1);
+    const actual_seconds = perfNumber(o.actual_seconds, 0, Number.MAX_SAFE_INTEGER / 1000);
+    perfRequire((sample_count < 2) === (maximum_sample_gap_ms === null) && actual_seconds >= requestedSeconds - .1
+        && (sample_count >= 2 || coverage_fraction === 0));
+    let sampled = null;
+    if (o.sampled !== null) {
+        const s = perfKeys(o.sampled, ["available", "sample_count", "covered_seconds", "sampled_cpu_seconds_lower_bound",
+            "one_core_cpu_percent_lower_bound", "machine_cpu_percent_lower_bound", "working_set_sum", "private_bytes_sum",
+            "peak_sampled_process_count", "observed_process_exits", "observer_p95_ms"]);
+        perfRequire(s.available === true && s.sample_count === sample_count && sample_count >= 2 && coverage_fraction >= .75
+            && maximum_sample_gap_ms !== null && maximum_sample_gap_ms <= 5000);
+        const covered = perfNumber(s.covered_seconds, 0, actual_seconds + .01);
+        // The adapter rounds coverage to 4 decimals and covered seconds to 2.
+        perfRequire(covered > 0 && Math.abs(covered - actual_seconds * coverage_fraction) <= .0051 + actual_seconds * .0000501);
+        perfNumber(s.sampled_cpu_seconds_lower_bound);
+        perfNumber(s.machine_cpu_percent_lower_bound);
+        perfInt(s.peak_sampled_process_count, 1, 128);
+        perfInt(s.observed_process_exits);
+        perfNumber(s.observer_p95_ms, 0, 3600000);
+        const privateBytes = perfMemory(s.private_bytes_sum), workingSet = perfMemory(s.working_set_sum);
+        sampled = { cpu: perfNumber(s.one_core_cpu_percent_lower_bound), privatePeak: privateBytes.peak, privateLast: privateBytes.last, workingSetPeak: workingSet.peak };
+    }
+    return { sample_count, coverage_fraction, maximum_sample_gap_ms, actual_seconds, sampled };
+}
+function perfRun(v, name, sha, count, extended) {
+    const raw = perfRecord(v);
+    let keys = ["file", "binary_sha256", "issue_count", "logical_processors", "environment_metadata_sha256", "requested_idle_seconds", "requested_soak_seconds",
+        "native_window_first_observed_ms", "ui_metrics", "soak_actions", "soak_actions_per_second", "idle", "soak", "settled_private_mib"];
+    const hasTime = Object.hasOwnProperty.call(raw, "started_epoch_ms") || Object.hasOwnProperty.call(raw, "finished_epoch_ms");
+    if (hasTime)
+        keys = [...keys, "started_epoch_ms", "finished_epoch_ms"];
+    const r = perfKeys(raw, keys);
+    perfRequire(r.file === name && r.binary_sha256 === sha && r.issue_count === count && r.requested_idle_seconds === (extended ? 60 : 10)
+        && r.requested_soak_seconds === (extended ? 1800 : 15) && r.settled_private_mib === null);
+    const started_epoch_ms = hasTime ? perfInt(r.started_epoch_ms, 1) : null, finished_epoch_ms = hasTime ? perfInt(r.finished_epoch_ms, 1) : null;
+    perfRequire(started_epoch_ms === null || (finished_epoch_ms !== null && finished_epoch_ms > started_epoch_ms));
+    const ui = perfKeys(r.ui_metrics, [...performanceSoakMetrics, ...performanceSingleMetrics].map(([k]) => k));
+    const soakActions = perfInt(r.soak_actions, 7, 7 * 16000);
+    const blockQuantiles = {}, observations = {};
+    for (const [k] of performanceSoakMetrics) {
+        const q = perfQuantiles(ui[k]);
+        perfRequire(q.sample_count === soakActions / 7);
+        blockQuantiles[k] = q;
+    }
+    for (const [k] of performanceSingleMetrics) {
+        const obs = perfKeys(ui[k], ["sample_count", "observation_ms", "p50_ms", "p95_ms"]);
+        perfRequire(obs.sample_count === 1 && obs.p50_ms === null && obs.p95_ms === null);
+        observations[k] = perfNumber(obs.observation_ms, 0, 3600000);
+    }
+    const idle = perfPhase(r.idle, extended ? 60 : 10), soak = perfPhase(r.soak, extended ? 1800 : 15);
+    const soakRate = perfNumber(r.soak_actions_per_second);
+    perfRequire(Math.abs(soakRate - soakActions / soak.actual_seconds) <= .00051);
+    return { file: name, binary_sha256: sha, issue_count: count, logical_processors: perfInt(r.logical_processors, 1, 4096),
+        environment_metadata_sha256: perfDigest(r.environment_metadata_sha256), started_epoch_ms, finished_epoch_ms,
+        requested_idle_seconds: extended ? 60 : 10, requested_soak_seconds: extended ? 1800 : 15,
+        native_window_first_observed_ms: perfNumber(r.native_window_first_observed_ms, 0, 3600000), soak_actions: soakActions,
+        soak_actions_per_second: soakRate, idle, soak, blockQuantiles, observations };
+}
+function perfComparison(v, runs, missing, identical) {
+    const raw = perfRecord(v);
+    if (raw.state === "incomplete") {
+        const o = perfKeys(raw, ["state", "missing_files", "metrics"]);
+        const absent = perfNames(o.missing_files, performanceReportRunNames);
+        perfRequire(missing.length > 0 && perfSameMembers(absent, missing) && o.metrics === null);
+        return { state: "incomplete", missing: absent };
+    }
+    perfRequire(missing.length === 0 && runs.length === 4);
+    if (raw.state === "incomparable") {
+        const o = perfKeys(raw, ["state", "reasons", "metrics"]);
+        const reasons = perfNames(o.reasons, Object.keys(performanceComparisonReasons));
+        perfRequire(reasons.length > 0 && o.metrics === null);
+        return { state: "incomparable", reasons };
+    }
+    const o = perfKeys(raw, ["state", "reasons", "metrics", "identical_binary_repeatability"]);
+    perfRequire(o.state === "matched_artifact_metadata" && Array.isArray(o.reasons) && o.reasons.length === 0 && o.identical_binary_repeatability === identical);
+    perfRequire(runs.every(r => r.idle.sampled !== null && r.soak.sampled !== null &&
+        r.environment_metadata_sha256 === runs[0].environment_metadata_sha256 && r.logical_processors === runs[0].logical_processors));
+    for (let i = 1; i < runs.length; i++) {
+        const start = runs[i].started_epoch_ms, prev = runs[i - 1].finished_epoch_ms;
+        if (start !== null && prev !== null)
+            perfRequire(prev < start);
+    }
+    const m = perfKeys(o.metrics, ["ui_soak", "single_observations", "native_sampled", "settled_memory_delta_mib"]);
+    perfRequire(m.settled_memory_delta_mib === null);
+    const soak = perfKeys(m.ui_soak, performanceSoakMetrics.map(([k]) => k));
+    const latencies = performanceSoakMetrics.map(([k]) => {
+        const m = perfKeys(soak[k], ["A", "B", "B_minus_A_pooled_p95_ms"]);
+        const a = perfKeys(m.A, ["pooled", "block_p95_ms"]), b = perfKeys(m.B, ["pooled", "block_p95_ms"]);
+        const A = perfQuantiles(a.pooled), B = perfQuantiles(b.pooled);
+        perfRequire(A.sample_count === (runs[0].soak_actions + runs[3].soak_actions) / 7 && B.sample_count === (runs[1].soak_actions + runs[2].soak_actions) / 7);
+        const av = perfTwo(a.block_p95_ms, 3600000), bv = perfTwo(b.block_p95_ms, 3600000);
+        const aq = [runs[0].blockQuantiles[k], runs[3].blockQuantiles[k]], bq = [runs[1].blockQuantiles[k], runs[2].blockQuantiles[k]];
+        perfRequire(av[0] === aq[0].p95_ms && av[1] === aq[1].p95_ms && bv[0] === bq[0].p95_ms && bv[1] === bq[1].p95_ms);
+        // Nearest-rank quantiles of a union lie between the constituent quantiles.
+        for (const key of ["p50_ms", "p95_ms"]) {
+            perfRequire(A[key] >= Math.min(aq[0][key], aq[1][key]) && A[key] <= Math.max(aq[0][key], aq[1][key]));
+            perfRequire(B[key] >= Math.min(bq[0][key], bq[1][key]) && B[key] <= Math.max(bq[0][key], bq[1][key]));
+        }
+        return { A, B, delta: perfDelta(m.B_minus_A_pooled_p95_ms, B.p95_ms - A.p95_ms, .011) };
+    });
+    const single = perfKeys(m.single_observations, performanceSingleMetrics.map(([k]) => k));
+    const singles = performanceSingleMetrics.map(([k]) => {
+        const o = perfKeys(single[k], ["A_observations_ms", "B_observations_ms", "p95_ms"]);
+        perfRequire(o.p95_ms === null);
+        const A = perfTwo(o.A_observations_ms, 3600000), B = perfTwo(o.B_observations_ms, 3600000);
+        perfRequire(A[0] === runs[0].observations[k] && A[1] === runs[3].observations[k] && B[0] === runs[1].observations[k] && B[1] === runs[2].observations[k]);
+        return { A, B, delta: null };
+    });
+    const n = perfKeys(m.native_sampled, ["idle", "soak"]);
+    const resources = (phase) => {
+        const p = perfKeys(n[phase], performanceResources.map(([k]) => k));
+        return performanceResources.map(([k], index) => {
+            const m = perfKeys(p[k], ["A_observations", "B_observations", "B_minus_A_block_median"]);
+            const A = perfTwo(m.A_observations), B = perfTwo(m.B_observations);
+            const metric = (r) => { const s = r[phase].sampled; return [s.cpu, s.privatePeak, s.privateLast, s.workingSetPeak][index]; };
+            perfRequire(A[0] === metric(runs[0]) && A[1] === metric(runs[3]) && B[0] === metric(runs[1]) && B[1] === metric(runs[2]));
+            return { A, B, delta: perfDelta(m.B_minus_A_block_median, (B[0] + B[1] - A[0] - A[1]) / 2, .0011) };
+        });
+    };
+    return { state: "matched_artifact_metadata", identical, latencies, singles, native: { idle: resources("idle"), soak: resources("soak") } };
+}
+// JSON.parse silently takes the last duplicate key. Match the adapter's refusal of ambiguous
+// objects, including escaped spellings of the same key, and bound nesting before parsing.
+function perfUnambiguousJson(text) {
+    const containers = [];
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (c === "{" || c === "[") {
+            containers.push(c === "{" ? new Set() : null);
+            perfRequire(containers.length <= 32);
+        }
+        else if (c === "}" || c === "]") {
+            perfRequire(containers.length > 0);
+            containers.pop();
+        }
+        else if (c === '"') {
+            const start = i++;
+            while (i < text.length && text[i] !== '"') {
+                if (text[i] === "\\")
+                    i++;
+                i++;
+            }
+            perfRequire(i < text.length);
+            let after = i + 1;
+            while (after < text.length && /[ \r\n\t]/.test(text[after]))
+                after++;
+            if (text[after] === ":") {
+                const keys = containers[containers.length - 1];
+                perfRequire(keys instanceof Set);
+                const key = JSON.parse(text.slice(start, i + 1));
+                perfRequire(typeof key === "string" && !keys.has(key));
+                keys.add(key);
+            }
+        }
+    }
+    perfRequire(containers.length === 0);
+    // Full JSON grammar validation (scanner above only bounds shape and key identity).
+    return JSON.parse(text);
+}
+/** Format validation only: raw-file digests and producer claims are not authenticated here. */
+function parsePerformanceReport(text) {
+    perfRequire(text.length > 0 && text.length <= performanceReportMaxBytes);
+    const report = perfKeys(perfUnambiguousJson(text), ["schema_version", "report_only", "timing_gate", "source_context", "artifact_integrity", "comparison", "runs", "extended_soak", "limits"]);
+    perfRequire(report.schema_version === 1 && report.report_only === true && report.timing_gate === null);
+    const c = perfKeys(report.source_context, ["reference_commit", "candidate_commit", "reference_sha256", "candidate_sha256", "os", "architecture"]);
+    perfRequire(c.os === "Windows");
+    const context = { reference_commit: perfDigest(c.reference_commit, 40), candidate_commit: perfDigest(c.candidate_commit, 40),
+        reference_sha256: perfDigest(c.reference_sha256), candidate_sha256: perfDigest(c.candidate_sha256), architecture: perfEnum(c.architecture, ["X64", "ARM64"]) };
+    const provenance = perfKeys(report.artifact_integrity, ["files", "bundle_sha256", "missing_required_runs", "producer_provenance_verified"]);
+    perfRequire(provenance.producer_provenance_verified === false);
+    const allowed = ["native-comparison-context.json", ...performanceReportRunNames, "native-extended.json"];
+    const files = perfList(provenance.files, 10).map(value => {
+        const f = perfKeys(value, ["name", "size_bytes", "sha256"]);
+        return { name: perfEnum(f.name, allowed), sha256: perfDigest(f.sha256), size_bytes: perfInt(f.size_bytes, 1, 16 * 1024 * 1024) };
+    });
+    const names = files.map(f => f.name);
+    perfRequire(new Set(names).size === names.length && names.includes(allowed[0]));
+    const missing = perfNames(provenance.missing_required_runs, performanceReportRunNames);
+    perfRequire(perfSameMembers(missing, performanceReportRunNames.filter(n => !names.includes(n))));
+    const runs = perfList(report.runs, 8).map(value => {
+        const n = perfEnum(perfRecord(value).file, performanceReportRunNames), i = performanceReportRunNames.indexOf(n);
+        return perfRun(value, n, n.endsWith("-A.json") ? context.reference_sha256 : context.candidate_sha256, i < 4 ? 500 : 2000, false);
+    }).sort((a, b) => a.file.localeCompare(b.file));
+    perfRequire(perfSameMembers(runs.map(r => r.file), performanceReportRunNames.filter(n => names.includes(n))) && new Set(runs.map(r => r.file)).size === runs.length);
+    const compare = perfKeys(report.comparison, ["500", "2000"]);
+    const identical = context.reference_sha256 === context.candidate_sha256;
+    const comparisons = [500, 2000].map((count, i) => {
+        const group = performanceReportRunNames.slice(i * 4, i * 4 + 4);
+        return perfComparison(compare[String(count)], runs.filter(r => group.includes(r.file)), missing.filter(n => group.includes(n)), identical);
+    });
+    let extended = null;
+    if (report.extended_soak !== null) {
+        const e = perfKeys(report.extended_soak, ["state", "comparison", "observation"]);
+        perfRequire(names.includes("native-extended.json") && e.state === "candidate_only" && e.comparison === null);
+        extended = perfRun(e.observation, "native-extended.json", context.candidate_sha256, 2000, true);
+    }
+    else
+        perfRequire(!names.includes("native-extended.json"));
+    // Never render producer-supplied freeform claims. Bound the legacy limits field as well.
+    perfRequire(perfList(report.limits, 16).every(x => typeof x === "string" && x.length <= 512));
+    return { context, bundle: perfDigest(provenance.bundle_sha256), files, comparisons, runs, extended };
+}
+function perfValue(n) { return n === null ? "Bilinmiyor" : n.toLocaleString("tr-TR", { maximumFractionDigits: 3 }); }
+function perfDate(n) { return n === null || Number.isNaN(new Date(n).getTime()) ? "Bilinmiyor" : new Date(n).toLocaleString("tr-TR", { timeZone: "UTC" }) + " UTC"; }
+function perfTable(headers, rows) {
+    return h("div", { class: "performance-table-wrap" }, h("table", {}, h("thead", {}, h("tr", {}, ...headers.map(textContent => h("th", { textContent, scope: "col" })))), h("tbody", {}, ...rows.map(row => h("tr", {}, ...row.map((textContent, i) => i === 0 ? h("th", { textContent, scope: "row" }) : h("td", { textContent })))))));
+}
+function perfObserved(values) { return values.map(perfValue).join(" / "); }
+function perfNativeTable(rows) {
+    return perfTable(["Ölçüm", "A (2 blok)", "B (2 blok)", "B − A blok medyanı"], rows.map((x, i) => [performanceResources[i][1], perfObserved(x.A), perfObserved(x.B), perfValue(x.delta)]));
+}
+function perfComparisonCard(count, c) {
+    const card = h("section", { class: "performance-card", ariaLabel: count + " iş karşılaştırması" }, h("h2", { textContent: count + " iş · ABBA (10 sn idle / 15 sn soak)" }));
+    if (c.state === "incomplete") {
+        card.append(h("p", { class: "warn", textContent: "Eksik bloklar · karşılaştırma yok." }), h("p", { textContent: c.missing.join(", ") }));
+        return card;
+    }
+    if (c.state === "incomparable") {
+        card.append(h("p", { class: "warn", textContent: "Karşılaştırılamaz · metrik farkı yok." }), h("ul", {}, ...c.reasons.map(r => h("li", { textContent: performanceComparisonReasons[r] }))));
+        return card;
+    }
+    card.append(h("p", { textContent: c.identical ? "A/A · aynı binary, tekrarlanabilirlik gözlemi" : "A/B · farklı binary, keşif amaçlı karşılaştırma" }), h("p", { class: "muted small", textContent: "Raporun ortam meta verileri eşleşiyor (bağımsız doğrulanmadı). Farklar eşik veya hızlanma kanıtı değildir." }), h("h3", { textContent: "Soak kullanıcı işlemleri (ms)" }), perfTable(["İşlem", "A p50 / p95 (n)", "B p50 / p95 (n)", "B − A p95"], c.latencies.map((x, i) => [
+        performanceSoakMetrics[i][1], perfObserved([x.A.p50_ms, x.A.p95_ms]) + " (" + x.A.sample_count + ")",
+        perfObserved([x.B.p50_ms, x.B.p95_ms]) + " (" + x.B.sample_count + ")", perfValue(x.delta)
+    ])), h("details", {}, h("summary", { textContent: "Tek gözlemler (p95 hesaplanmadı)" }), perfTable(["İşlem (ms)", "A (iki gözlem)", "B (iki gözlem)"], c.singles.map((x, i) => [performanceSingleMetrics[i][1], perfObserved(x.A), perfObserved(x.B)]))), h("details", {}, h("summary", { textContent: "Idle örneklenen kaynaklar" }), perfNativeTable(c.native.idle)), h("details", { open: true }, h("summary", { textContent: "Soak örneklenen kaynaklar" }), perfNativeTable(c.native.soak)));
+    return card;
+}
+function perfRunRow(r) {
+    const phase = (p) => perfValue(p.coverage_fraction * 100) + "% · " + p.sample_count + " örnek · " + perfValue(p.maximum_sample_gap_ms) + " ms aralık · " + (p.sampled ? "raporlandı" : "kaynak bilinmiyor");
+    return [r.file, perfDate(r.started_epoch_ms), perfDate(r.finished_epoch_ms), phase(r.idle), phase(r.soak)];
+}
+function perfRender(report) {
+    const c = report.context;
+    const section = h("div", { class: "performance-report" }, h("section", { class: "performance-card" }, h("h2", { textContent: "Kaynak · Windows " + c.architecture }), h("p", { class: "warn", textContent: "Yerel içe aktarım · üretici ve ham dosya kanıtı bağımsız doğrulanmadı. Sentetik fixture; gerçek VDI/üretim ölçümü değil." }), h("dl", { class: "performance-source" }, ...[
+        ["A (referans) commit", c.reference_commit], ["A SHA256", c.reference_sha256],
+        ["B (aday) commit", c.candidate_commit], ["B SHA256", c.candidate_sha256],
+        ["Rapordaki bundle SHA256", report.bundle], ["Ham dosya kayıtları", String(report.files.length)]
+    ].flatMap(([k, v]) => [h("dt", { textContent: k }), h("dd", { textContent: v, class: "mono" })])), h("details", {}, h("summary", { textContent: "Rapordaki ham dosya manifesti" }), perfTable(["Dosya", "Bayt", "Bildirilen SHA256"], report.files.map(f => [f.name, String(f.size_bytes), f.sha256])))), perfComparisonCard(500, report.comparisons[0]), perfComparisonCard(2000, report.comparisons[1]), h("section", { class: "performance-card" }, h("h2", { textContent: "Blok kapsamı ve ölçüm zamanı" }), report.runs.length ? perfTable(["Blok", "Başlangıç", "Bitiş", "Idle kapsamı", "Soak kapsamı"], report.runs.map(perfRunRow)) : h("p", { class: "muted", textContent: "ABBA blok gözlemi yok." })), h("section", { class: "performance-card" }, h("h2", { textContent: "Uzun soak · 2.000 iş / 30 dk" }), report.extended ? perfExtended(report.extended) : h("p", { class: "muted", textContent: "Uzun soak raporu yok. Bilinmiyor." })), h("section", { class: "performance-card" }, h("h2", { textContent: "Yorum sınırları" }), h("ul", {}, ...["Zamanlama başarı/başarısızlık kapısı yok. İki blok küçük ve keşif amaçlıdır.",
+        "Private bytes fiziksel RAM değildir; Working set toplamında ortak sayfalar birden fazla sayılabilir.",
+        "CPU örneklerinden hesaplanan alt sınırdır; kısa ömürlü süreçler ve çıkış CPU’su tam gözlenmez.",
+        "Soak son pencere medyanı, yerleşmiş bellek değildir. Soak sonrası settle ölçümü yok; bellek kaçağı sonucu çıkarılmaz.",
+        "Ölçüm zamanı eski v1 raporlarında bulunmayabilir. İçe aktarım zamanı ölçümün zamanı değildir."].map(textContent => h("li", { textContent })))));
+    return section;
+}
+function perfExtended(r) {
+    const p = r.soak.sampled;
+    return h("div", {}, h("p", { textContent: "Sadece aday · A/B karşılaştırması ve fark yok." }), perfTable(["Blok", "Başlangıç", "Bitiş", "Idle kapsamı", "Soak kapsamı"], [perfRunRow(r)]), h("p", { class: "muted", textContent: "Soak süresi: " + perfValue(r.soak.actual_seconds) + " sn · " + r.soak_actions + " işlem · " + perfValue(r.soak_actions_per_second) + " işlem/sn" }), p ? perfTable(["Örneklenen kaynak", "B gözlemi"], performanceResources.map(([, label], i) => [label, perfValue([p.cpu, p.privatePeak, p.privateLast, p.workingSetPeak][i])])) :
+        h("p", { class: "warn", textContent: "Kaynak ölçümü bilinmiyor · yetersiz örnek kapsamı." }));
+}
+async function renderPerformance() {
+    const mount = view;
+    const input = h("input", { type: "file", accept: ".json,application/json", ariaLabel: "Normalize performans raporu seç" });
+    const clear = h("button", { type: "button", textContent: "Raporu temizle", disabled: true });
+    const status = h("p", { class: "muted", role: "status", textContent: "Rapor seçilmedi. Canlı ölçüm yapılmıyor." });
+    const body = h("div");
+    let generation = 0;
+    clear.addEventListener("click", () => {
+        generation++;
+        input.value = "";
+        clear.disabled = true;
+        status.className = "muted";
+        status.textContent = "Rapor temizlendi. Canlı ölçüm yapılmıyor.";
+        body.replaceChildren();
+    });
+    input.addEventListener("change", () => {
+        const file = input.files?.[0];
+        const version = ++generation;
+        body.replaceChildren();
+        clear.disabled = false;
+        status.className = "muted";
+        status.textContent = "Rapor okunuyor…";
+        void (async () => {
+            try {
+                if (!file || file.size === 0 || file.size > performanceReportMaxBytes)
+                    throw new Error("size");
+                const bytes = await file.arrayBuffer();
+                if (bytes.byteLength !== file.size || bytes.byteLength > performanceReportMaxBytes)
+                    throw new Error("size");
+                const report = parsePerformanceReport(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+                if (version !== generation || !mount.isConnected)
+                    return;
+                body.replaceChildren(perfRender(report));
+                status.textContent = "Rapor biçimi okundu · kaynak doğrulanmadı. İçe aktarım: " + perfDate(Date.now());
+            }
+            catch {
+                if (version !== generation || !mount.isConnected)
+                    return;
+                status.className = "error";
+                status.textContent = "Rapor okunamadı. Normalize v1 JSON seçin (en çok 256 KiB). Hiçbir ölçüm gösterilmiyor.";
+            }
+            finally {
+                if (version === generation && mount.isConnected)
+                    input.value = "";
+            }
+        })();
+    });
+    mount.append(h("section", { class: "performance-panel", ariaLabel: "Performans raporu" }, h("h1", { textContent: "Performans raporu" }), h("p", { class: "muted", textContent: "Açıkça seçilen yerel normalize JSON'u yalnız bu ekranda önizler. Dosya yüklenmez, saklanmaz; ağ isteği veya benchmark başlatılmaz." }), h("p", {}, h("code", { textContent: "python3 .github/scripts/performance-budget.py <artifact-directory> > report.json" })), h("div", { class: "bar" }, input, clear), status, body));
+}
+function aiReviewInvoke() {
+    return window.__TAURI__?.core?.invoke;
+}
+const aiReviewDigest = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+// UTF-8 always uses at least one byte per UTF-16 code unit. Refuse large
+// pasted data before allocating an encoded buffer; never silently truncate.
+const aiReviewBytes = (value, limit) => value.length > limit ? limit + 1 : new TextEncoder().encode(value).byteLength;
+const AI_REVIEW_TEXT_LIMIT = 16 * 1024;
+const AI_REVIEW_JSON_LIMIT = 192 * 1024;
+const AI_REVIEW_ANCHOR_LIMIT = 32;
+const AI_REVIEW_ANCHOR_BYTES = 256;
+function aiReviewTargetMatches(p, t, choice) {
+    return t.schema_version === 1 && t.text_chat_enabled === true && aiReviewDigest(t.config_identity)
+        && aiReviewDigest(t.target_sha256) && t.draft_revision === p.revision && t.outbound_sha256 === p.outbound_sha256
+        && typeof t.canonical_endpoint === "string" && t.canonical_endpoint.startsWith("https://")
+        && typeof t.requested_model === "string" && /^[A-Za-z0-9_.:/-]{1,512}$/.test(t.requested_model)
+        && (choice === null || t.requested_model === choice)
+        && typeof t.token_env === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(t.token_env);
+}
+function aiReviewSameTarget(a, b) {
+    return a.target_sha256 === b.target_sha256 && a.config_identity === b.config_identity
+        && a.requested_model === b.requested_model && a.canonical_endpoint === b.canonical_endpoint
+        && a.token_env === b.token_env && a.draft_revision === b.draft_revision
+        && a.outbound_sha256 === b.outbound_sha256;
+}
+async function renderPromptReview() {
+    const mount = view;
+    const invoke = aiReviewInvoke();
+    const title = h("h2", { textContent: "AI · Yazılı prompt çalışma alanı" });
+    const intro = h("p", { class: "muted", textContent: "Yalnız elle girilen metni incele. Jira, dosyalar, terminal geçmişi veya seçili oturum okunmaz. Model sonucu bir öneridir, onay veya komut değildir." });
+    const availability = h("p", { class: "muted small", textContent: invoke
+            ? "Hazırlık, hedef önizleme ve karşılaştırma yerel çalışır. Bu ekrandan AI ağına gönderim yok; yalnız açık CLI adımı."
+            : "Yerel önizleme için TED masaüstünü aç. Tarayıcıda bu işlemler ve ağ gönderimi kapalı." });
+    const original = h("textarea", { rows: 8, spellcheck: false, autocomplete: "off", ariaLabel: "Orijinal prompt", placeholder: "İyileştirmek istediğin metni buraya gir." });
+    const anchors = h("textarea", { rows: 3, spellcheck: false, autocomplete: "off", ariaLabel: "Korunacak ifadeler", placeholder: "Her satıra bir birebir korunacak ifade" });
+    const model = h("input", { type: "text", spellcheck: false, autocomplete: "off", ariaLabel: "Model adı", placeholder: "Boş: yapılandırılmış varsayılan model" });
+    const proposal = h("textarea", { rows: 8, spellcheck: false, autocomplete: "off", ariaLabel: "Önerilen prompt", placeholder: "Herhangi bir kaynaktan aldığın öneriyi elle yapıştır." });
+    const status = h("p", { role: "status", class: "muted small" });
+    const draftOut = h("div", { class: "ai-review-result" });
+    const targetOut = h("div", { class: "ai-review-result" });
+    const compareOut = h("div", { class: "ai-review-result" });
+    const exportOut = h("div", { class: "ai-review-result" });
+    const prepare = h("button", { type: "button", textContent: "Yerel önizle" });
+    const targetBtn = h("button", { type: "button", textContent: "Model hedefini önizle" });
+    const compareBtn = h("button", { type: "button", textContent: "Yerel karşılaştır" });
+    const exportBtn = h("button", { type: "button", textContent: "CLI istek JSON'unu hazırla" });
+    const cancel = h("button", { type: "button", textContent: "Önizlemeyi iptal et" });
+    const clear = h("button", { type: "button", textContent: "Temizle" });
+    const reviewed = h("input", { type: "checkbox" });
+    const reviewLabel = h("label", { class: "ai-review-consent" }, reviewed, "Tam gönderilecek metni ve bu model hedefini inceledim. CLI'de ayrıca kendim gönderirim.");
+    let epoch = 0;
+    let pending = false;
+    let prepared = null;
+    let target = null;
+    let draft = null;
+    function currentDraft() {
+        return { original: original.value, protected: anchors.value.split(/\r?\n/).filter(line => line.length > 0) };
+    }
+    function choice() { return model.value === "" ? null : model.value; }
+    function statusText(message) { status.textContent = message; }
+    function alive(ticket) { return ticket === epoch && mount.isConnected; }
+    function textLimit(text) {
+        return aiReviewBytes(text, AI_REVIEW_TEXT_LIMIT) <= AI_REVIEW_TEXT_LIMIT
+            && text.split(/\r?\n/).length - (text.endsWith("\n") ? 1 : 0) <= 512;
+    }
+    function anchorsLimit() {
+        // Cheap whole-field bound precedes even splitting a huge pasted value.
+        if (anchors.value.length > AI_REVIEW_ANCHOR_LIMIT * (AI_REVIEW_ANCHOR_BYTES + 2))
+            return false;
+        const lines = anchors.value.split(/\r?\n/).filter(line => line.length > 0);
+        return lines.length <= AI_REVIEW_ANCHOR_LIMIT
+            && lines.every(line => aiReviewBytes(line, AI_REVIEW_ANCHOR_BYTES) <= AI_REVIEW_ANCHOR_BYTES);
+    }
+    function controls() {
+        const valid = textLimit(original.value) && anchorsLimit() && original.value.trim() !== "";
+        prepare.disabled = !invoke || pending || !valid;
+        targetBtn.disabled = !invoke || pending || !prepared || prepared.possible_credential || aiReviewBytes(model.value, 512) > 512;
+        compareBtn.disabled = !invoke || pending || !prepared || !textLimit(proposal.value) || !proposal.value.trim();
+        reviewed.disabled = pending || !prepared || !target || prepared.possible_credential;
+        exportBtn.disabled = reviewed.disabled || !reviewed.checked;
+        cancel.disabled = !pending;
+    }
+    function resetExport() { reviewed.checked = false; exportOut.replaceChildren(); }
+    function resetTarget() { target = null; targetOut.replaceChildren(); resetExport(); }
+    function resetDraft() {
+        prepared = null;
+        draft = null;
+        draftOut.replaceChildren();
+        compareOut.replaceChildren();
+        resetTarget();
+    }
+    function invalidate(message) { ++epoch; pending = false; statusText(message); controls(); }
+    function textBlock(text) { return h("pre", { class: "ai-review-text", textContent: text }); }
+    function detailText(label, value) {
+        return h("p", { class: "small" }, h("strong", { textContent: label + " · " }), h("span", { textContent: value }));
+    }
+    function occurrenceList(rows) {
+        const list = h("ul", { class: "ai-review-anchors" });
+        for (const item of rows)
+            list.append(h("li", {}, h("span", { class: "muted small", textContent: item.kind }), textBlock(item.exact)));
+        return h("details", {}, h("summary", { textContent: `Korunan gözlemler (${rows.length})` }), list);
+    }
+    function drawPrepared(p) {
+        draftOut.replaceChildren(h("h3", { textContent: "Tam gönderim önizlemesi (yerel)" }), detailText("Taslak revizyonu", p.revision), detailText("Gönderim SHA256", p.outbound_sha256), p.possible_credential
+            ? h("p", { class: "warn", textContent: "Olası kimlik bilgisi tespit edildi. Model hedefi ve CLI gönderim isteği kapalı. Metinden çıkar." })
+            : h("p", { class: "muted small", textContent: "Bu tam içerik yalnız CLI'de açık --send ile gönderilebilir. Bilinmeyen hassas içerikleri de kendin kontrol et." }), textBlock(p.outbound_text), occurrenceList(p.protected_occurrences), h("p", { class: "muted small", textContent: "Korunan sözdizimi anlam eşitliğini kanıtlamaz. Düz servis adlarını ayrıca belirt." }));
+    }
+    function drawTarget(t) {
+        targetOut.replaceChildren(h("h3", { textContent: "Yerel model hedefi · ağa gidilmedi" }), detailText("Model", t.requested_model), detailText("HTTPS hedefi", t.canonical_endpoint), detailText("Ortam değişkeni adı (değer değil)", t.token_env), detailText("Yapılandırma yolu kimliği", t.config_identity), detailText("Hedef SHA256", t.target_sha256), h("p", { class: "muted small", textContent: "Model, hedef, yapılandırma yolu veya taslak değişirse CLI eski isteği reddeder. Gerçek bağlantı bu önizlemede doğrulanmaz." }));
+    }
+    function drawComparison(c) {
+        const blocked = c.decision === "blocked";
+        compareOut.replaceChildren(h("h3", { textContent: blocked ? "Bloke · korunan içerik değişti" : "İnsan incelemesi gerekli" }), h("p", { class: blocked ? "warn" : "muted small", textContent: blocked
+                ? "Bu öneriyi kabul etme: korunan içerik veya güvenlik gözlemi değişti."
+                : c.unchanged ? "Metin aynı. Yine de bu otomatik onay değildir." : "Tanınan korunan içerikler eşleşiyor; anlam ve niyeti ayrıca kontrol et." }), ...c.blocked_reasons.map(reason => h("p", { class: "small", textContent: reason })), h("div", { class: "ai-review-pair" }, h("section", {}, h("strong", { textContent: "Orijinal" }), textBlock(c.original)), h("section", {}, h("strong", { textContent: "Öneri · henüz onaylanmadı" }), textBlock(c.proposal))), detailText("Korunan sıra", c.protected_sequence_changed === null ? "Bilinmiyor" : c.protected_sequence_changed ? "Değişti" : "Aynı"), ...c.count_changes.map(change => h("p", { class: "small" }, textBlock(change.anchor.exact), h("span", { textContent: `Orijinal ${change.original_count} → öneri ${change.proposal_count}` }))), h("p", { class: "muted small", textContent: "Bu ekrandan öneri otomatik gönderilmez, kopyalanmaz veya terminale uygulanmaz." }));
+    }
+    async function local(action, value, selected = null) {
+        if (!invoke)
+            throw new Error("Yerel masaüstü gerekli");
+        const input = JSON.stringify(value);
+        if (aiReviewBytes(input, AI_REVIEW_JSON_LIMIT) > AI_REVIEW_JSON_LIMIT)
+            throw new Error("Girdi sınırı aşıldı");
+        return await invoke("prompt_review_native", { action, input, model: selected });
+    }
+    async function run(work) {
+        const ticket = ++epoch;
+        pending = true;
+        statusText("Yerel inceleme sürüyor…");
+        controls();
+        try {
+            await work(ticket);
+        }
+        catch {
+            if (alive(ticket))
+                statusText("Yerel inceleme yapılamadı. Metin sınırlarını, birebir korunan ifadeleri ve kayıtlı AI ayarını kontrol et.");
+        }
+        finally {
+            if (alive(ticket)) {
+                pending = false;
+                controls();
+            }
+        }
+    }
+    original.addEventListener("input", () => { resetDraft(); invalidate(textLimit(original.value) ? "Taslak değişti. Yeniden önizle." : "Orijinal prompt sınırı aşıldı (16 KiB / 512 satır). Metin kesilmedi."); });
+    anchors.addEventListener("input", () => { resetDraft(); invalidate(anchorsLimit() ? "Korunan ifadeler değişti. Yeniden önizle." : "Korunan ifadeler sınırı aşıldı (32 satır, her biri 256 UTF-8 bayt). Metin kesilmedi."); });
+    model.addEventListener("input", () => { resetTarget(); invalidate(aiReviewBytes(model.value, 512) <= 512 ? "Model değişti. Hedefi yeniden önizle." : "Model adı 512 UTF-8 bayt sınırını aştı. Metin kesilmedi."); });
+    proposal.addEventListener("input", () => { compareOut.replaceChildren(); invalidate(textLimit(proposal.value) ? "Öneri değişti. Yeniden karşılaştır." : "Öneri sınırı aşıldı (16 KiB / 512 satır). Metin kesilmedi."); });
+    reviewed.addEventListener("change", () => { exportOut.replaceChildren(); controls(); });
+    cancel.addEventListener("click", () => { resetDraft(); invalidate("Önizleme iptal edildi. Geç sonuçlar gösterilmeyecek."); });
+    clear.addEventListener("click", () => {
+        original.value = anchors.value = model.value = proposal.value = "";
+        resetDraft();
+        invalidate("Metinler temizlendi.");
+    });
+    prepare.addEventListener("click", () => void run(async (ticket) => {
+        resetDraft();
+        const snapshot = currentDraft();
+        const p = await local("prepare", snapshot);
+        if (!alive(ticket))
+            return;
+        if (p.schema_version !== 1 || p.human_review_required !== true || !aiReviewDigest(p.revision)
+            || !aiReviewDigest(p.outbound_sha256) || p.original !== snapshot.original
+            || JSON.stringify(p.explicit_protected) !== JSON.stringify(snapshot.protected)
+            || typeof p.outbound_text !== "string" || aiReviewBytes(p.outbound_text, 64 * 1024) > 64 * 1024
+            || typeof p.possible_credential !== "boolean" || !Array.isArray(p.protected_occurrences))
+            throw new Error("Invalid local preview");
+        draft = snapshot;
+        prepared = p;
+        drawPrepared(p);
+        statusText("Yerel önizleme hazır.");
+    }));
+    targetBtn.addEventListener("click", () => void run(async (ticket) => {
+        const p = prepared, d = draft, selected = choice();
+        resetTarget();
+        if (!p || !d || p.possible_credential)
+            return;
+        const t = await local("target", d, selected);
+        if (!alive(ticket))
+            return;
+        if (!aiReviewTargetMatches(p, t, selected))
+            throw new Error("Invalid target preview");
+        target = t;
+        drawTarget(t);
+        statusText("Model hedefi hazır. Her iki önizlemeyi incele.");
+    }));
+    compareBtn.addEventListener("click", () => void run(async (ticket) => {
+        const p = prepared, d = draft, value = proposal.value;
+        compareOut.replaceChildren();
+        if (!p || !d)
+            return;
+        const c = await local("compare", { draft: d, expected_revision: p.revision, proposal: value });
+        if (!alive(ticket))
+            return;
+        if (c.schema_version !== 1 || c.human_review_required !== true || c.revision !== p.revision || c.original !== d.original
+            || c.proposal !== value || !["blocked", "review_required"].includes(c.decision)
+            || !Array.isArray(c.blocked_reasons) || !Array.isArray(c.count_changes))
+            throw new Error("Invalid comparison");
+        drawComparison(c);
+        statusText(c.decision === "blocked" ? "Öneri bloke." : "Karşılaştırma hazır. İnsan incelemesi gerekli.");
+    }));
+    exportBtn.addEventListener("click", () => void run(async (ticket) => {
+        const p = prepared, d = draft, t = target, selected = choice();
+        exportOut.replaceChildren();
+        if (!p || !d || !t || !reviewed.checked || p.possible_credential)
+            return;
+        // Read the current configured destination again. The eventual CLI also
+        // reconstructs all three digests from its own immutable config snapshot.
+        const fresh = await local("target", d, selected);
+        if (!alive(ticket))
+            return;
+        if (!aiReviewTargetMatches(p, fresh, selected) || !aiReviewSameTarget(t, fresh)) {
+            resetTarget();
+            statusText("Model hedefi değişti. Hedefi yeniden önizle ve incele.");
+            return;
+        }
+        const body = JSON.stringify({ draft: d, expected_revision: p.revision, expected_outbound_sha256: p.outbound_sha256, expected_target_sha256: t.target_sha256 }, null, 2);
+        const json = h("textarea", { rows: 7, readOnly: true, spellcheck: false, autocomplete: "off", value: body, ariaLabel: "CLI istek JSON" });
+        const copy = h("button", { type: "button", textContent: "JSON'u kopyala" });
+        copy.addEventListener("click", async () => {
+            const copiedAt = epoch;
+            try {
+                if (!navigator.clipboard)
+                    throw new Error("Clipboard unavailable");
+                await navigator.clipboard.writeText(json.value);
+                if (alive(copiedAt))
+                    statusText("JSON kopyalandı. Yalnız kendin dosyaya kaydet ve komutu çalıştır.");
+            }
+            catch {
+                if (alive(copiedAt)) {
+                    json.focus();
+                    json.select();
+                    statusText("JSON seçildi. Ctrl+C ile kopyala.");
+                }
+            }
+        });
+        exportOut.append(h("h3", { textContent: "Elle CLI adımı · gönderilmedi" }), h("p", { class: "muted small", textContent: "JSON'u UTF-8 improve.json olarak kaydet. Ayarlar ekranındaki aynı TED ayar dosyasının tam yolunu kullan. Bu dosya hassas olabilir; saklama/silme sana ait. Açık --send olmadan gönderim yok." }), json, copy, textBlock(`ted agent prompt improve --config "<aynı TED ayar dosyası>" --model=${t.requested_model} --send < improve.json`), h("p", { class: "small", textContent: "PowerShell'de UTF-8 dosya yönlendirmesi için cmd /d /c kullan veya cmd terminalinde çalıştır. Çıktıdaki comparison.proposal metnini elle yukarıya yapıştırıp karşılaştır. Hedef değişirse komut reddedilir; yeniden önizle." }));
+        statusText("CLI JSON hazır. Hiçbir veri modele gönderilmedi.");
+    }));
+    mount.replaceChildren(title, intro, availability, h("section", { class: "card ai-review-card" }, h("h3", { textContent: "1 · Taslak" }), h("label", {}, h("strong", { textContent: "Orijinal prompt" }), original), h("label", {}, h("span", { textContent: "Korunacak ifadeler (isteğe bağlı; en çok 32 satır, 256 UTF-8 bayt/satır)" }), anchors), h("div", { class: "bar" }, prepare, cancel, clear), status, draftOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "2 · İsteğe bağlı model hedefi" }), h("label", {}, h("span", { textContent: "Yapılandırılmış model adı (birebir)" }), model), targetBtn, targetOut, reviewLabel, exportBtn, exportOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "3 · Öneriyi karşılaştır (model gerekmez)" }), h("label", {}, h("span", { textContent: "Önerilen prompt (16 KiB / 512 satır)" }), proposal), compareBtn, compareOut), h("details", { class: "card" }, h("summary", { textContent: "Serbest metin sohbeti · mevcut CLI" }), h("p", { textContent: "Yalnız kayıtlı HTTPS kurumsal model; varsayılan kapalı. Ağ çağrısı bu ekranda yok. Metnini kendin gözden geçirip UTF-8 dosyaya kaydet; aynı ayarı ve model adını seç." }), textBlock('ted agent chat --config "<TED ayar dosyası>" --model <model> --send < reviewed-prompt.txt'), h("p", { class: "muted small", textContent: "Yanıt yalnız metin. Araç, terminal, Jira veya başka işlem otomatik çalışmaz." })));
+    controls();
+}
 /// <reference path="config-guide.ts" />
 /// <reference path="split-layout.ts" />
 /// <reference path="workspace-shell.ts" />
@@ -2495,6 +3829,11 @@ class ProjectExplorer {
 /// <reference path="trace-panel.ts" />
 /// <reference path="output-panel.ts" />
 /// <reference path="project-explorer.ts" />
+/// <reference path="local-work-panel.ts" />
+/// <reference path="local-evidence-panels.ts" />
+/// <reference path="performance-panel.ts" />
+/// <reference path="prompt-review.ts" />
+/// <reference path="ai-ui-actions.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
 class ApiError extends Error {
@@ -2969,7 +4308,7 @@ async function showDetail(panel, task, back) {
         focus.disabled = false;
     } });
     const body = h("div", {}, h("p", { class: "muted", textContent: `${task.key} ayrıntıları yükleniyor…` }));
-    overview.append(workSummary, body);
+    overview.append(workSummary, localWorkEvidencePanel(task.key), body);
     const tabs = h("div", { class: "issue-section-tabs", role: "tablist", ariaLabel: "İş ayrıntıları" });
     const sections = [
         ["Özet", overview], ["Analiz / Development", analysisBox], ["PR'lar", prSection], ["Deploy", deploySection], ["Oturumlar", workBox],
@@ -4007,7 +5346,7 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
             }
         });
         const sessions = h("section", { class: "session-section" }, h("div", { class: "session-head" }, h("h3", { textContent: "Claude ve Copilot oturumları" }), pill(String(work.sessions.filter(s => !s.analysis_session).length) + " kayıt")), h("p", { class: "muted small", textContent: "Sohbet geçmişleri kendi sağlayıcılarında kalır. TED oturum bağlantılarını ve yalnız onayladığın aktarım metnini saklar." }), h("div", { class: "bar" }, sessionProvider, prepareSession), h("details", { class: "session-attach" }, h("summary", { textContent: "Farklı çalışma dizini (isteğe bağlı)" }), newCwd), ...[...work.sessions].reverse().filter(s => !s.analysis_session).map(s => sessionCard(key, s, () => void reload())), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Claude oturumu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, sid, cwd, attach)), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Copilot oturumunu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, copilotId, copilotCwd, copilotAttach)));
-        const advanced = h("details", { class: "adv", open: work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }), sessions, h("h3", { textContent: "İş planı ve paketler" }), h("p", { class: "small" }, filesLink(`work/${key}`)), ...(bindingPending && bindingDigest ? [(() => {
+        const advanced = h("details", { class: "adv", open: work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }), sessions, localSessionAuditPanel(key, work.sessions), h("h3", { textContent: "İş planı ve paketler" }), h("p", { class: "small" }, filesLink(`work/${key}`)), ...(bindingPending && bindingDigest ? [(() => {
                 const review = h("button", { type: "button", textContent: "Paket bağlarını onayla", disabled: !work.analysis || !analysisReady(work.analysis) });
                 review.addEventListener("click", async () => {
                     const list = work.packages.map(p => `${p.id} · ${!p.repo && !p.branch && !p.subtask ? "Yalnız planlama (çalıştırılmaz)" : `${p.subtask || "?"} · ${p.repo || "?"} · ${p.branch || "?"}`}`).join("\n");
@@ -6500,8 +7839,9 @@ async function renderAgents() {
     const info = h("p", { class: "muted small", textContent: "TED’de kaydedilmiş oturum ve iş kanıtları. “Canlı” yalnız TED’in başlattığı native oturumun işletim sisteminde şu an doğrulanmış süreci demektir (PID + süreç başlangıç zamanı); eski PID/UUID veya başka işe ait kanıt canlı sayılmaz. Yalnız doğrulanmış tek PID için anlık RAM ve birikimli CPU zamanı okunabilir; çocuk süreçler, CPU yüzdesi ve token maliyeti ölçülmez. UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır." });
     const filterNote = h("p", { class: "muted small" });
     const warning = h("div", { role: "status" });
+    const overlapSlot = h("div");
     const list = h("div", { class: "list" });
-    body.append(h("div", { class: "bar" }, h("strong", { textContent: "Agent Manager" }), h("span", { class: "grow" }), old), info, h("div", { class: "bar" }, filter, kind, live, refresh), filterNote, warning, list);
+    body.append(h("div", { class: "bar" }, h("strong", { textContent: "Agent Manager" }), h("span", { class: "grow" }), old), info, h("div", { class: "bar" }, filter, kind, live, refresh), filterNote, warning, overlapSlot, list);
     target.replaceChildren(body);
     let generation = 0;
     const load = async () => {
@@ -6515,13 +7855,15 @@ async function renderAgents() {
             q.set("state", live.value);
         filterNote.textContent = q.has("issue") ? "Tam Jira filtresi yalnız kayıtlı Jira bağı olan oturum/çalıştırıcı kayıtlarını kapsar; inceleme ve workflow bağları tahmin edilmez." : "";
         warning.replaceChildren();
+        overlapSlot.replaceChildren();
         list.replaceChildren(h("p", { class: "muted", textContent: "Kayıtlar okunuyor…" }));
         try {
             const data = await api("/agent/inventory" + (q.size ? "?" + q.toString() : ""));
-            if (seq !== generation)
+            if (seq !== generation || !body.isConnected)
                 return;
             const capped = (data.coverage ?? []).filter(c => c.enumeration_capped || c.record_cap_reached || c.byte_cap_reached || c.row_cap_reached);
             warning.replaceChildren(h("p", { class: "muted small", textContent: data.rows.length + " kayıt gösteriliyor" + (data.partial ? " · Kısmi sonuç" : "") }), ...(data.latest_records_complete === false ? [h("p", { class: "warn", textContent: "En yeni kayıtların tümü doğrulanamadı; yalnız gözlemlenebilen kayıtlar sıralanır." })] : []), ...capped.map(c => h("p", { class: "warn small", textContent: inventoryKinds[c.kind] + " · " + c.enumerated + " dizin girdisi, " + c.selected_records + " kayıt seçildi · kaynak tarama sınırı" })), ...data.warnings.map(textContent => h("p", { class: "warn small", textContent })));
+            overlapSlot.replaceChildren(localAgentOverlapPanel(data.rows));
             list.replaceChildren(...(data.rows.length ? data.rows.map(inventoryCard) : [h("p", { class: "muted", textContent: "Bu kapsamda TED kayıtlı oturum veya görev yok." })]));
         }
         catch (error) {
@@ -6655,6 +7997,8 @@ async function renderDeploy() {
             return;
         }
         const out = data.state.errors.map((e) => h("p", { class: "error", textContent: e }));
+        const envNames = new Set(data.environments.map(e => e.name));
+        out.push(localDeployEvidencePanel(data.state.items.filter(i => envNames.has(i.env) && (!deployOnlyAction || i.phase !== "up_to_date"))));
         for (const env of data.environments) {
             const items = data.state.items
                 .filter((i) => i.env === env.name && (!deployOnlyAction || i.phase !== "up_to_date"))
@@ -7048,9 +8392,10 @@ async function renderDay() {
     const focus = h("section", { class: "day-card" });
     const sessions = h("section", { class: "day-card" });
     const signals = h("section", { class: "day-card", ariaLabel: "Bekleyen kararlar" });
+    const localQueue = h("section", { class: "day-card local-today-queue", ariaLabel: "Yerel öneri kuyruğu" });
     const msg = h("p", { class: "muted small", role: "status" });
     const refresh = h("button", { type: "button", textContent: "Yerel durumu yenile" });
-    day.append(h("div", { class: "day-hero" }, h("div", {}, h("p", { class: "muted small", textContent: new Date().toLocaleDateString("tr-TR", { weekday: "long", day: "numeric", month: "long", year: "numeric" }) }), h("h1", { textContent: "Günüm" }), h("p", { class: "muted", textContent: "Üç odak işi. Bekleyen kararlar. Kaldığın yerden devam." })), refresh), h("div", { class: "day-grid" }, focus, h("div", { class: "day-side" }, signals, sessions)), morningPanel(), msg);
+    day.append(h("div", { class: "day-hero" }, h("div", {}, h("p", { class: "muted small", textContent: new Date().toLocaleDateString("tr-TR", { weekday: "long", day: "numeric", month: "long", year: "numeric" }) }), h("h1", { textContent: "Günüm" }), h("p", { class: "muted", textContent: "Üç odak işi. Bekleyen kararlar. Kaldığın yerden devam." })), refresh), h("div", { class: "day-grid" }, h("div", { class: "day-side" }, focus, localQueue), h("div", { class: "day-side" }, signals, sessions)), morningPanel(), msg);
     target.replaceChildren(day);
     const pin = h("input", { placeholder: "Jira anahtarı (örn. PROJ-123)", ariaLabel: "Odak Jira anahtarı", type: "text" });
     const add = h("button", { type: "button", textContent: "Sabitle", class: "primary" });
@@ -7089,15 +8434,21 @@ async function renderDay() {
     }
     const title = (key) => cached.find(t => t.key === key)?.summary || "Jira başlığı henüz okunmadı";
     const open = (key, label = "İşi aç") => { const b = h("button", { type: "button", class: "linkish", textContent: label }); b.addEventListener("click", () => openWorkspaceIssue(key)); return b; };
-    let refreshing = false;
+    let refreshing = false, redrawPending = false;
     const draw = async () => {
-        if (refreshing)
+        // A focus mutation can complete while an older overview is in flight.
+        // Coalesce successful edits, but never render/enqueue the superseded scope.
+        if (refreshing) {
+            redrawPending = true;
+            localTodayLoading(localQueue, true);
             return;
+        }
         refreshing = true;
         refresh.disabled = true;
+        localTodayLoading(localQueue);
         try {
             const data = await workspaceRequest({ action: "overview" });
-            if (!document.contains(day))
+            if (!day.isConnected || redrawPending)
                 return;
             focus.replaceChildren(h("div", { class: "day-title" }, h("h2", { textContent: "Odak işlerim" }), pill(data.focus.length + "/3")), h("p", { class: "muted small", textContent: "Sıralamayı sen belirlersin. TED başka bir işi sessizce öne almaz." }), ...data.focus.map((key, index) => {
                 const info = data.focus_sessions.find(s => s.key === key);
@@ -7121,13 +8472,22 @@ async function renderDay() {
                 return daySignal(r.env + " · " + r.service, dayDeployBadge(r.phase), action, r.detail, r.key);
             }) : []), ...(dep.enabled && dep.fresh && !dep.items.length ? [h("p", { class: "muted small", textContent: "Son önbellekte aksiyon gerektiren deploy yok." })] : []), h("h3", { textContent: "Review / Build" }), fetchSignals, signalMsg, result);
             msg.textContent = data.warnings.join(" · ");
+            void drawLocalToday(localQueue, data.focus, data.sessions.slice(0, 5).map(s => s.key), open);
         }
         catch (e) {
-            showError(msg, e);
+            if (day.isConnected && !redrawPending) {
+                localTodayFailure(localQueue);
+                showError(msg, e);
+            }
         }
         finally {
             refreshing = false;
             refresh.disabled = false;
+            if (redrawPending) {
+                redrawPending = false;
+                if (day.isConnected)
+                    void draw();
+            }
         }
     };
     add.addEventListener("click", async () => { if (!pin.value.trim())
@@ -7146,7 +8506,7 @@ async function renderDay() {
 const navGroups = {
     today: [], issues: [], project: [], prs: [], worklog: [], approvals: [], confluence: [], files: [],
     services: [["deploy", "Deploy"], ["jenkins", "Jenkins"], ["compare", "Karşılaştır"], ["errors", "Hata Takibi · Analiz"]],
-    config: [["config", "Ayarlar"], ["live", "Canlı sürümler"], ["agents", "Agent Manager"]],
+    config: [["config", "Ayarlar"], ["live", "Canlı sürümler"], ["agents", "Agent Manager"], ["performance", "Performans"], ["prompt-review", "AI · Prompt"], ["ai-ui-actions", "AI · Arayüz eylemleri"]],
 };
 let activeScreen = "today";
 let projectIssueKey = "";
@@ -7226,7 +8586,7 @@ function show(name, leaveConfirmed = false) {
     }));
     secondary.hidden = navGroups[group].length === 0;
     renderIssueTabs();
-    const views = { project: async () => projectExplorer.mount(view, projectIssueKey || issueTabs.current()), today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
+    const views = { project: async () => projectExplorer.mount(view, projectIssueKey || issueTabs.current()), today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig, performance: renderPerformance, "prompt-review": renderPromptReview, "ai-ui-actions": renderAiUiActions };
     view = h("div", { class: "screen-view" });
     root.replaceChildren(view);
     root.scrollTop = 0;
@@ -7295,7 +8655,7 @@ function setupCommandPalette() {
         ["Günüm", "today", "Alt+1"], ["İşler", "issues", "Alt+2"], ["Proje / Explorer", "project", "Alt+3"], ["PR'lar", "prs", "Alt+4"],
         ["Deploy / Servisler", "deploy", "Alt+5"], ["Jenkins", "jenkins"], ["Hata Takibi · Analiz", "errors"], ["Karşılaştır", "compare"],
         ["Worklog", "worklog", "Alt+6"], ["Onaylar", "approvals", "Alt+7"], ["Dokümanlar", "confluence", "Alt+8"], ["Dosyalar", "files", "Alt+9"],
-        ["Ayarlar", "config", "Ctrl+,"], ["Canlı sürümler", "live"],
+        ["Ayarlar", "config", "Ctrl+,"], ["Canlı sürümler", "live"], ["AI · Prompt", "prompt-review"], ["AI · Arayüz eylemleri", "ai-ui-actions"],
     ];
     const screenItems = screens.map(([label, id, key]) => ({ label, group: "Ekranlar", hint: key, run: () => show(id) }));
     const panelItems = [

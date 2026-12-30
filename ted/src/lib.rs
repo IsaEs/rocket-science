@@ -1,5 +1,7 @@
+pub mod agent_audit_timeline;
 pub mod agent_inventory;
 pub mod agent_live;
+pub mod agent_overlap;
 mod agent_resource;
 pub mod agent_run;
 pub mod analysis_work;
@@ -61,6 +63,7 @@ pub mod terminal_host;
 mod terminal_host_transport;
 pub mod trace;
 pub mod triage;
+pub mod ui_action_plan;
 pub mod update;
 pub mod work;
 pub mod work_read_model;

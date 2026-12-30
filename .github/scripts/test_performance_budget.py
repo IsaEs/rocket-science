@@ -89,6 +89,8 @@ class Budget(unittest.TestCase):
         m = c["metrics"]["ui_soak"]["soak_terminal_input"]
         self.assertEqual(m["A"]["pooled"], dict(sample_count=4, p50_ms=10, p95_ms=15))
         self.assertEqual(m["B_minus_A_pooled_p95_ms"], -5)
+        self.assertEqual(r["runs"][0]["started_epoch_ms"], fixture(1, "A")["started_epoch_ms"])
+        self.assertEqual(r["runs"][0]["finished_epoch_ms"], fixture(1, "A")["ui"]["stages"][-1]["epoch_ms"])
         self.assertEqual(r["runs"][0]["ui_metrics"]["startup_first_observed_usable"],
                          dict(sample_count=1, observation_ms=10, p50_ms=None, p95_ms=None))
         native = c["metrics"]["native_sampled"]["soak"]

@@ -27,7 +27,10 @@ deliberate and reviewed.
   --send`, distinct from native human consent. Reserved held MCP/HTTP prefixes
   are checked against current registration, not asserted to detect arbitrary
   new names. The actual explicit-send, opt-in, destination and digest checks
-  remain in the existing domain fixtures; no UI or remote authority is added.
+  remain in the existing domain fixtures. The native dashboard prompt review
+  UI reuses the local prepare/compare/target implementation via exact-dashboard
+  IPC. It adds no HTTP/MCP route or disclosure authority; actual sends still
+  require explicit CLI input and `--send`.
 - `http_auth: daemon_token` identifies the existing authenticated loopback
   boundary. CLI and MCP use their existing local process/stdio and configured
   credentials; neither authenticates a human or authorizes a new action by
@@ -55,7 +58,7 @@ route/method and typed action recognition, and fixture registration. The
 normal TED Windows CI already runs it via `cargo test --locked`, along with
 the actual HTTP/CLI/MCP behavioral fixtures and UI smoke scripts. The new test
 is metadata drift detection, not a substitute for those actual fixtures or a
-new authority source. Local WorkReadModel and Today queue are explicit read
+new authority source. Local WorkReadModel, Today queue and Agent Audit Timeline are explicit read
 contracts; their advisory observations never authorize a mutation. It starts
 no corporate client; only local subprocesses
 using a disposable, credential-free profile.

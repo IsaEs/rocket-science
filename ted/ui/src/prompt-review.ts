@@ -1,0 +1,271 @@
+// A local-only review workspace. No provider call, terminal dispatch, issue
+// context or persistence. The native host uses the same Rust preview core as CLI.
+type AiReviewDraft = { original: string; protected: string[] };
+type AiReviewOccurrence = { kind: string; exact: string };
+type AiReviewPrepared = {
+  schema_version: number; revision: string; original: string; explicit_protected: string[];
+  outbound_text: string; outbound_sha256: string; possible_credential: boolean;
+  human_review_required: boolean; protected_occurrences: AiReviewOccurrence[]; limitations: string[];
+};
+type AiReviewTarget = {
+  schema_version: number; config_identity: string; requested_model: string;
+  canonical_endpoint: string; token_env: string; text_chat_enabled: boolean;
+  draft_revision: string; outbound_sha256: string; target_sha256: string;
+};
+type AiReviewComparison = {
+  schema_version: number; revision: string; original: string; proposal: string;
+  decision: "review_required" | "blocked"; human_review_required: boolean; unchanged: boolean;
+  diff: { original_changed: {start: number; end: number}; proposal_changed: {start: number; end: number} };
+  original_protected: AiReviewOccurrence[]; proposal_protected: AiReviewOccurrence[] | null;
+  count_changes: {anchor: AiReviewOccurrence; original_count: number; proposal_count: number}[];
+  protected_sequence_changed: boolean | null; blocked_reasons: string[]; limitations: string[];
+};
+type AiReviewAction = "prepare" | "compare" | "target";
+type AiReviewInvoke = (command: string, args: Record<string, unknown>) => Promise<unknown>;
+
+function aiReviewInvoke(): AiReviewInvoke | undefined {
+  return (window as Window & { __TAURI__?: { core?: { invoke?: AiReviewInvoke } } }).__TAURI__?.core?.invoke;
+}
+
+const aiReviewDigest = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+// UTF-8 always uses at least one byte per UTF-16 code unit. Refuse large
+// pasted data before allocating an encoded buffer; never silently truncate.
+const aiReviewBytes = (value: string, limit: number): number =>
+  value.length > limit ? limit + 1 : new TextEncoder().encode(value).byteLength;
+const AI_REVIEW_TEXT_LIMIT = 16 * 1024;
+const AI_REVIEW_JSON_LIMIT = 192 * 1024;
+const AI_REVIEW_ANCHOR_LIMIT = 32;
+const AI_REVIEW_ANCHOR_BYTES = 256;
+
+function aiReviewTargetMatches(p: AiReviewPrepared, t: AiReviewTarget, choice: string | null): boolean {
+  return t.schema_version === 1 && t.text_chat_enabled === true && aiReviewDigest(t.config_identity)
+    && aiReviewDigest(t.target_sha256) && t.draft_revision === p.revision && t.outbound_sha256 === p.outbound_sha256
+    && typeof t.canonical_endpoint === "string" && t.canonical_endpoint.startsWith("https://")
+    && typeof t.requested_model === "string" && /^[A-Za-z0-9_.:/-]{1,512}$/.test(t.requested_model)
+    && (choice === null || t.requested_model === choice)
+    && typeof t.token_env === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(t.token_env);
+}
+
+function aiReviewSameTarget(a: AiReviewTarget, b: AiReviewTarget): boolean {
+  return a.target_sha256 === b.target_sha256 && a.config_identity === b.config_identity
+    && a.requested_model === b.requested_model && a.canonical_endpoint === b.canonical_endpoint
+    && a.token_env === b.token_env && a.draft_revision === b.draft_revision
+    && a.outbound_sha256 === b.outbound_sha256;
+}
+
+async function renderPromptReview(): Promise<void> {
+  const mount = view;
+  const invoke = aiReviewInvoke();
+  const title = h("h2", {textContent:"AI · Yazılı prompt çalışma alanı"});
+  const intro = h("p",{class:"muted",textContent:"Yalnız elle girilen metni incele. Jira, dosyalar, terminal geçmişi veya seçili oturum okunmaz. Model sonucu bir öneridir, onay veya komut değildir."});
+  const availability = h("p", {class:"muted small",textContent:invoke
+    ? "Hazırlık, hedef önizleme ve karşılaştırma yerel çalışır. Bu ekrandan AI ağına gönderim yok; yalnız açık CLI adımı."
+    : "Yerel önizleme için TED masaüstünü aç. Tarayıcıda bu işlemler ve ağ gönderimi kapalı."});
+  const original = h("textarea", {rows:8, spellcheck:false, autocomplete:"off", ariaLabel:"Orijinal prompt", placeholder:"İyileştirmek istediğin metni buraya gir."});
+  const anchors = h("textarea", {rows:3, spellcheck:false, autocomplete:"off", ariaLabel:"Korunacak ifadeler", placeholder:"Her satıra bir birebir korunacak ifade"});
+  const model = h("input", {type:"text", spellcheck:false, autocomplete:"off", ariaLabel:"Model adı", placeholder:"Boş: yapılandırılmış varsayılan model"});
+  const proposal = h("textarea", {rows:8, spellcheck:false, autocomplete:"off", ariaLabel:"Önerilen prompt", placeholder:"Herhangi bir kaynaktan aldığın öneriyi elle yapıştır."});
+  const status = h("p", {role:"status", class:"muted small"});
+  const draftOut = h("div", {class:"ai-review-result"});
+  const targetOut = h("div", {class:"ai-review-result"});
+  const compareOut = h("div", {class:"ai-review-result"});
+  const exportOut = h("div", {class:"ai-review-result"});
+  const prepare = h("button", {type:"button",textContent:"Yerel önizle"});
+  const targetBtn = h("button", {type:"button",textContent:"Model hedefini önizle"});
+  const compareBtn = h("button", {type:"button",textContent:"Yerel karşılaştır"});
+  const exportBtn = h("button", {type:"button",textContent:"CLI istek JSON'unu hazırla"});
+  const cancel = h("button", {type:"button",textContent:"Önizlemeyi iptal et"});
+  const clear = h("button", {type:"button",textContent:"Temizle"});
+  const reviewed = h("input", {type:"checkbox"});
+  const reviewLabel = h("label", {class:"ai-review-consent"}, reviewed,
+    "Tam gönderilecek metni ve bu model hedefini inceledim. CLI'de ayrıca kendim gönderirim.");
+  let epoch = 0;
+  let pending = false;
+  let prepared: AiReviewPrepared | null = null;
+  let target: AiReviewTarget | null = null;
+  let draft: AiReviewDraft | null = null;
+
+  function currentDraft(): AiReviewDraft {
+    return {original:original.value, protected:anchors.value.split(/\r?\n/).filter(line=>line.length>0)};
+  }
+  function choice(): string | null { return model.value === "" ? null : model.value; }
+  function statusText(message: string): void { status.textContent = message; }
+  function alive(ticket: number): boolean { return ticket === epoch && mount.isConnected; }
+  function textLimit(text: string): boolean {
+    return aiReviewBytes(text,AI_REVIEW_TEXT_LIMIT)<=AI_REVIEW_TEXT_LIMIT
+      && text.split(/\r?\n/).length-(text.endsWith("\n")?1:0)<=512;
+  }
+  function anchorsLimit(): boolean {
+    // Cheap whole-field bound precedes even splitting a huge pasted value.
+    if(anchors.value.length>AI_REVIEW_ANCHOR_LIMIT*(AI_REVIEW_ANCHOR_BYTES+2))return false;
+    const lines=anchors.value.split(/\r?\n/).filter(line=>line.length>0);
+    return lines.length<=AI_REVIEW_ANCHOR_LIMIT
+      && lines.every(line=>aiReviewBytes(line,AI_REVIEW_ANCHOR_BYTES)<=AI_REVIEW_ANCHOR_BYTES);
+  }
+  function controls(): void {
+    const valid = textLimit(original.value) && anchorsLimit() && original.value.trim() !== "";
+    prepare.disabled = !invoke || pending || !valid;
+    targetBtn.disabled = !invoke || pending || !prepared || prepared.possible_credential || aiReviewBytes(model.value,512)>512;
+    compareBtn.disabled = !invoke || pending || !prepared || !textLimit(proposal.value) || !proposal.value.trim();
+    reviewed.disabled = pending || !prepared || !target || prepared.possible_credential;
+    exportBtn.disabled = reviewed.disabled || !reviewed.checked;
+    cancel.disabled = !pending;
+  }
+  function resetExport(): void { reviewed.checked=false; exportOut.replaceChildren(); }
+  function resetTarget(): void { target=null; targetOut.replaceChildren(); resetExport(); }
+  function resetDraft(): void {
+    prepared=null; draft=null; draftOut.replaceChildren(); compareOut.replaceChildren(); resetTarget();
+  }
+  function invalidate(message: string): void { ++epoch; pending=false; statusText(message); controls(); }
+  function textBlock(text: string): HTMLElement { return h("pre",{class:"ai-review-text",textContent:text}); }
+  function detailText(label: string, value: string): HTMLElement {
+    return h("p",{class:"small"},h("strong",{textContent:label+" · "}),h("span",{textContent:value}));
+  }
+  function occurrenceList(rows: AiReviewOccurrence[]): HTMLElement {
+    const list = h("ul",{class:"ai-review-anchors"});
+    for (const item of rows) list.append(h("li",{},h("span",{class:"muted small",textContent:item.kind}),textBlock(item.exact)));
+    return h("details",{},h("summary",{textContent:`Korunan gözlemler (${rows.length})`}),list);
+  }
+  function drawPrepared(p: AiReviewPrepared): void {
+    draftOut.replaceChildren(
+      h("h3",{textContent:"Tam gönderim önizlemesi (yerel)"}),
+      detailText("Taslak revizyonu",p.revision),
+      detailText("Gönderim SHA256",p.outbound_sha256),
+      p.possible_credential
+        ? h("p",{class:"warn",textContent:"Olası kimlik bilgisi tespit edildi. Model hedefi ve CLI gönderim isteği kapalı. Metinden çıkar."})
+        : h("p",{class:"muted small",textContent:"Bu tam içerik yalnız CLI'de açık --send ile gönderilebilir. Bilinmeyen hassas içerikleri de kendin kontrol et."}),
+      textBlock(p.outbound_text), occurrenceList(p.protected_occurrences),
+      h("p",{class:"muted small",textContent:"Korunan sözdizimi anlam eşitliğini kanıtlamaz. Düz servis adlarını ayrıca belirt."}),
+    );
+  }
+  function drawTarget(t: AiReviewTarget): void {
+    targetOut.replaceChildren(
+      h("h3",{textContent:"Yerel model hedefi · ağa gidilmedi"}),
+      detailText("Model",t.requested_model),detailText("HTTPS hedefi",t.canonical_endpoint),
+      detailText("Ortam değişkeni adı (değer değil)",t.token_env),
+      detailText("Yapılandırma yolu kimliği",t.config_identity),
+      detailText("Hedef SHA256",t.target_sha256),
+      h("p",{class:"muted small",textContent:"Model, hedef, yapılandırma yolu veya taslak değişirse CLI eski isteği reddeder. Gerçek bağlantı bu önizlemede doğrulanmaz."}),
+    );
+  }
+  function drawComparison(c: AiReviewComparison): void {
+    const blocked = c.decision==="blocked";
+    compareOut.replaceChildren(
+      h("h3",{textContent:blocked?"Bloke · korunan içerik değişti":"İnsan incelemesi gerekli"}),
+      h("p",{class:blocked?"warn":"muted small",textContent:blocked
+        ? "Bu öneriyi kabul etme: korunan içerik veya güvenlik gözlemi değişti."
+        : c.unchanged?"Metin aynı. Yine de bu otomatik onay değildir.":"Tanınan korunan içerikler eşleşiyor; anlam ve niyeti ayrıca kontrol et."}),
+      ...c.blocked_reasons.map(reason=>h("p",{class:"small",textContent:reason})),
+      h("div",{class:"ai-review-pair"},
+        h("section",{},h("strong",{textContent:"Orijinal"}),textBlock(c.original)),
+        h("section",{},h("strong",{textContent:"Öneri · henüz onaylanmadı"}),textBlock(c.proposal))),
+      detailText("Korunan sıra",c.protected_sequence_changed===null?"Bilinmiyor":c.protected_sequence_changed?"Değişti":"Aynı"),
+      ...c.count_changes.map(change=>h("p",{class:"small"},textBlock(change.anchor.exact),
+        h("span",{textContent:`Orijinal ${change.original_count} → öneri ${change.proposal_count}` }))),
+      h("p",{class:"muted small",textContent:"Bu ekrandan öneri otomatik gönderilmez, kopyalanmaz veya terminale uygulanmaz."}),
+    );
+  }
+  async function local<T>(action: AiReviewAction, value: unknown, selected: string | null = null): Promise<T> {
+    if(!invoke) throw new Error("Yerel masaüstü gerekli");
+    const input = JSON.stringify(value);
+    if(aiReviewBytes(input,AI_REVIEW_JSON_LIMIT)>AI_REVIEW_JSON_LIMIT) throw new Error("Girdi sınırı aşıldı");
+    return await invoke("prompt_review_native", {action,input,model:selected}) as T;
+  }
+  async function run(work: (ticket: number)=>Promise<void>): Promise<void> {
+    const ticket=++epoch;
+    pending=true; statusText("Yerel inceleme sürüyor…"); controls();
+    try { await work(ticket); }
+    catch { if(alive(ticket)) statusText("Yerel inceleme yapılamadı. Metin sınırlarını, birebir korunan ifadeleri ve kayıtlı AI ayarını kontrol et."); }
+    finally { if(alive(ticket)){pending=false;controls();} }
+  }
+  original.addEventListener("input",()=>{resetDraft();invalidate(textLimit(original.value)?"Taslak değişti. Yeniden önizle.":"Orijinal prompt sınırı aşıldı (16 KiB / 512 satır). Metin kesilmedi.");});
+  anchors.addEventListener("input",()=>{resetDraft();invalidate(anchorsLimit()?"Korunan ifadeler değişti. Yeniden önizle.":"Korunan ifadeler sınırı aşıldı (32 satır, her biri 256 UTF-8 bayt). Metin kesilmedi.");});
+  model.addEventListener("input",()=>{resetTarget();invalidate(aiReviewBytes(model.value,512)<=512?"Model değişti. Hedefi yeniden önizle.":"Model adı 512 UTF-8 bayt sınırını aştı. Metin kesilmedi.");});
+  proposal.addEventListener("input",()=>{compareOut.replaceChildren();invalidate(textLimit(proposal.value)?"Öneri değişti. Yeniden karşılaştır.":"Öneri sınırı aşıldı (16 KiB / 512 satır). Metin kesilmedi.");});
+  reviewed.addEventListener("change",()=>{exportOut.replaceChildren();controls();});
+  cancel.addEventListener("click",()=>{resetDraft();invalidate("Önizleme iptal edildi. Geç sonuçlar gösterilmeyecek.");});
+  clear.addEventListener("click",()=>{
+    original.value=anchors.value=model.value=proposal.value="";
+    resetDraft();invalidate("Metinler temizlendi.");
+  });
+  prepare.addEventListener("click",()=>void run(async ticket=>{
+    resetDraft();
+    const snapshot=currentDraft();
+    const p=await local<AiReviewPrepared>("prepare",snapshot);
+    if(!alive(ticket))return;
+    if(p.schema_version!==1 || p.human_review_required!==true || !aiReviewDigest(p.revision)
+      || !aiReviewDigest(p.outbound_sha256) || p.original!==snapshot.original
+      || JSON.stringify(p.explicit_protected)!==JSON.stringify(snapshot.protected)
+      || typeof p.outbound_text!=="string" || aiReviewBytes(p.outbound_text,64*1024)>64*1024
+      || typeof p.possible_credential!=="boolean" || !Array.isArray(p.protected_occurrences)) throw new Error("Invalid local preview");
+    draft=snapshot;prepared=p;drawPrepared(p);statusText("Yerel önizleme hazır.");
+  }));
+  targetBtn.addEventListener("click",()=>void run(async ticket=>{
+    const p=prepared,d=draft,selected=choice();
+    resetTarget();
+    if(!p||!d||p.possible_credential)return;
+    const t=await local<AiReviewTarget>("target",d,selected);
+    if(!alive(ticket))return;
+    if(!aiReviewTargetMatches(p,t,selected))throw new Error("Invalid target preview");
+    target=t;drawTarget(t);statusText("Model hedefi hazır. Her iki önizlemeyi incele.");
+  }));
+  compareBtn.addEventListener("click",()=>void run(async ticket=>{
+    const p=prepared,d=draft,value=proposal.value;
+    compareOut.replaceChildren();
+    if(!p||!d)return;
+    const c=await local<AiReviewComparison>("compare",{draft:d,expected_revision:p.revision,proposal:value});
+    if(!alive(ticket))return;
+    if(c.schema_version!==1||c.human_review_required!==true||c.revision!==p.revision||c.original!==d.original
+      ||c.proposal!==value||!["blocked","review_required"].includes(c.decision)
+      ||!Array.isArray(c.blocked_reasons)||!Array.isArray(c.count_changes))throw new Error("Invalid comparison");
+    drawComparison(c);statusText(c.decision==="blocked"?"Öneri bloke.":"Karşılaştırma hazır. İnsan incelemesi gerekli.");
+  }));
+  exportBtn.addEventListener("click",()=>void run(async ticket=>{
+    const p=prepared,d=draft,t=target,selected=choice();
+    exportOut.replaceChildren();
+    if(!p||!d||!t||!reviewed.checked||p.possible_credential)return;
+    // Read the current configured destination again. The eventual CLI also
+    // reconstructs all three digests from its own immutable config snapshot.
+    const fresh=await local<AiReviewTarget>("target",d,selected);
+    if(!alive(ticket))return;
+    if(!aiReviewTargetMatches(p,fresh,selected)||!aiReviewSameTarget(t,fresh)){
+      resetTarget();statusText("Model hedefi değişti. Hedefi yeniden önizle ve incele.");return;
+    }
+    const body=JSON.stringify({draft:d,expected_revision:p.revision,expected_outbound_sha256:p.outbound_sha256,expected_target_sha256:t.target_sha256},null,2);
+    const json=h("textarea",{rows:7,readOnly:true,spellcheck:false,autocomplete:"off",value:body,ariaLabel:"CLI istek JSON"});
+    const copy=h("button",{type:"button",textContent:"JSON'u kopyala"});
+    copy.addEventListener("click",async()=>{
+      const copiedAt=epoch;
+      try{
+        if(!navigator.clipboard)throw new Error("Clipboard unavailable");
+        await navigator.clipboard.writeText(json.value);
+        if(alive(copiedAt))statusText("JSON kopyalandı. Yalnız kendin dosyaya kaydet ve komutu çalıştır.");
+      }catch{
+        if(alive(copiedAt)){json.focus();json.select();statusText("JSON seçildi. Ctrl+C ile kopyala.");}
+      }
+    });
+    exportOut.append(
+      h("h3",{textContent:"Elle CLI adımı · gönderilmedi"}),
+      h("p",{class:"muted small",textContent:"JSON'u UTF-8 improve.json olarak kaydet. Ayarlar ekranındaki aynı TED ayar dosyasının tam yolunu kullan. Bu dosya hassas olabilir; saklama/silme sana ait. Açık --send olmadan gönderim yok."}),
+      json,copy,
+      textBlock(`ted agent prompt improve --config "<aynı TED ayar dosyası>" --model=${t.requested_model} --send < improve.json`),
+      h("p",{class:"small",textContent:"PowerShell'de UTF-8 dosya yönlendirmesi için cmd /d /c kullan veya cmd terminalinde çalıştır. Çıktıdaki comparison.proposal metnini elle yukarıya yapıştırıp karşılaştır. Hedef değişirse komut reddedilir; yeniden önizle."}),
+    );
+    statusText("CLI JSON hazır. Hiçbir veri modele gönderilmedi.");
+  }));
+  mount.replaceChildren(title,intro,availability,
+    h("section",{class:"card ai-review-card"},h("h3",{textContent:"1 · Taslak"}),
+      h("label",{},h("strong",{textContent:"Orijinal prompt"}),original),
+      h("label",{},h("span",{textContent:"Korunacak ifadeler (isteğe bağlı; en çok 32 satır, 256 UTF-8 bayt/satır)"}),anchors),
+      h("div",{class:"bar"},prepare,cancel,clear),status,draftOut),
+    h("section",{class:"card ai-review-card"},h("h3",{textContent:"2 · İsteğe bağlı model hedefi"}),
+      h("label",{},h("span",{textContent:"Yapılandırılmış model adı (birebir)"}),model),
+      targetBtn,targetOut,reviewLabel,exportBtn,exportOut),
+    h("section",{class:"card ai-review-card"},h("h3",{textContent:"3 · Öneriyi karşılaştır (model gerekmez)"}),
+      h("label",{},h("span",{textContent:"Önerilen prompt (16 KiB / 512 satır)"}),proposal),compareBtn,compareOut),
+    h("details",{class:"card"},h("summary",{textContent:"Serbest metin sohbeti · mevcut CLI"}),
+      h("p",{textContent:"Yalnız kayıtlı HTTPS kurumsal model; varsayılan kapalı. Ağ çağrısı bu ekranda yok. Metnini kendin gözden geçirip UTF-8 dosyaya kaydet; aynı ayarı ve model adını seç."}),
+      textBlock('ted agent chat --config "<TED ayar dosyası>" --model <model> --send < reviewed-prompt.txt'),
+      h("p",{class:"muted small",textContent:"Yanıt yalnız metin. Araç, terminal, Jira veya başka işlem otomatik çalışmaz."})));
+  controls();
+}

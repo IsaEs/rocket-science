@@ -1,0 +1,20 @@
+{
+  "schema": "ted.operation-contract",
+  "schema_version": 1,
+  "group": "deploy_evidence_summary",
+  "http_auth": "daemon_token",
+  "ui_tests": ["local-evidence-panels-smoke.cjs"],
+  "fixture_tests": ["deploy_evidence_summary_parity"],
+  "operations": [{
+    "id": "deploy.evidence_summary",
+    "http": "POST /api/deploy/evidence-summary",
+    "cli": "deploy evidence-summary",
+    "mcp": "ted_deploy_evidence_summary",
+    "mcp_required": ["env","key","service","expected_sha"],
+    "effect": "read",
+    "remote_read": false,
+    "availability": "available",
+    "confirmation": null
+  }],
+  "boundary": "Only bounded local recorded deploy/Jenkins snapshots. Exact configured environment, task, service, repo, branch, numbered Jenkins build and tag/commit linkage. Current live/runtime health/test/release readiness never proved; absent test/count evidence null. Historical matching recorded deployment only is verified; overall partial until test/health evidence. Stale/future/ambiguous/conflicting evidence unknown. No raw console, path, URL, author/note, remote calls, writes, triggers or authority."
+}

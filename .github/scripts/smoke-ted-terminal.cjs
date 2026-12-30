@@ -284,6 +284,16 @@ async function connect(target) {
     }
   }
 
+  async function nativeUiPlan(){
+    const raw=JSON.stringify({schema_version:1,actions:[{action:"open_output"},{action:"close_output"}]});
+    await main.eval("document.querySelector('header button[data-view=config]').click();true");
+    await main.eval("[...document.querySelectorAll('#workspace-nav button')].find(b=>b.textContent==='AI · Arayüz eylemleri').click();true");
+    await main.eval(`(()=>{const input=document.querySelector('[aria-label="AI arayüz önerisi JSON"]');input.value=${JSON.stringify(raw)};input.dispatchEvent(new Event('input'));[...document.querySelectorAll('button')].find(b=>b.textContent==='Yerel eylem önizle').click();return true;})()`);
+    await wait(()=>main.eval("document.body.innerText.includes('Öneri hazır. Yalnız yerel sunum eylemleri; hiçbir adım uygulanmadı.')"),"native AI UI proposal preview");
+  }
+  async function applyNativeUiStep(label){
+    await main.eval(`document.querySelector('.ai-ui-consent input').click();document.querySelector('[aria-label="'+${JSON.stringify(label)}+'"]').click();true`);
+  }
   try {
     await wait(()=>main.eval("window.__TED_DESKTOP__ === true"),"native marker");
     statusView=await wait(async()=>{const t=(await targets()).find(x=>x.url.endsWith("/statusbar.html"));return t&&connect(t);},"status-only native WebView2");
@@ -300,6 +310,14 @@ async function connect(target) {
     await footer(true,"output");
     await wait(()=>main.eval("!document.getElementById('output-panel').hidden"),"native status Output hit target");
     await main.eval("document.getElementById('utility-collapse').click();true");
+    // Actual native UI only: reviewed local panel actions, no PTY or external effect.
+    await nativeUiPlan();
+    assert.equal(await main.eval("document.querySelector('[aria-label=\"Uygula: Output panelini aç\"]').disabled"),true,"presentation needs human review");
+    await applyNativeUiStep("Uygula: Output panelini aç");
+    await wait(()=>main.eval("!document.getElementById('output-panel').hidden && document.body.innerText.includes('Yalnız seçilen yerel eylem uygulandı.')"),"native one-step output presentation");
+    assert.equal(await main.eval("document.querySelector('[aria-label=\"Uygula: Output panelini kapat\"]').disabled"),true,"remaining steps need review again");
+    await applyNativeUiStep("Uygula: Output panelini kapat");
+    await wait(()=>main.eval("document.getElementById('output-panel').hidden"),"native Output close only");
     const approvalsDir=path.join(root,"state","approvals");
     fs.mkdirSync(approvalsDir,{recursive:true});
     const fixtureApproval=path.join(approvalsDir,"footer-fixture.json");
@@ -319,6 +337,40 @@ async function connect(target) {
       const blocked=await main.eval("(async()=>{try{await window.__TAURI__.core.invoke("+JSON.stringify(command)+","+JSON.stringify(args)+");return false;}catch{return true;}})()");
       assert.equal(blocked,true,"loopback webview must have no terminal IPC");
     }
+    // Actual packaged dashboard IPC: same bounded native Rust preview, never
+    // a real model call. The only config edit is this disposable fixture file.
+    const reviewDraft={original:"Clarify DEMO-42.\nNever deploy.",protected:["DEMO-42"]};
+    const reviewArgs={action:"prepare",input:JSON.stringify(reviewDraft),model:null};
+    assert.equal(await statusView.eval("(async()=>{try{await window.__TAURI__.core.invoke('prompt_review_native',"+JSON.stringify(reviewArgs)+");return false;}catch{return true;}})()"),true,"native status view must not have prompt IPC");
+    await main.eval("document.querySelector('header button[data-view=config]').click();true");
+    await main.eval("[...document.querySelectorAll('#workspace-nav button')].find(b=>b.textContent==='AI · Prompt').click();true");
+    await wait(()=>main.eval("!!document.querySelector('[aria-label=\"Orijinal prompt\"]')"),"native prompt review view");
+    await main.eval(`(()=>{const set=(label,value)=>{const field=document.querySelector('[aria-label="'+label+'"]');field.value=value;field.dispatchEvent(new Event('input'));};set('Orijinal prompt',${JSON.stringify(reviewDraft.original)});set('Korunacak ifadeler','DEMO-42');[...document.querySelectorAll('button')].find(b=>b.textContent==='Yerel önizle').click();return true;})()`);
+    await wait(()=>main.eval("document.body.innerText.includes('Yerel önizleme hazır.')"),"actual native prompt preview");
+    const nativePrepared=await main.eval("window.__TAURI__.core.invoke('prompt_review_native',"+JSON.stringify(reviewArgs)+")");
+    assert.equal(nativePrepared.original,reviewDraft.original);
+    assert.match(nativePrepared.revision,/^[0-9a-f]{64}$/);
+    assert.match(nativePrepared.outbound_sha256,/^[0-9a-f]{64}$/);
+    const targetArgs={...reviewArgs,action:"target"};
+    assert.equal(await main.eval("(async()=>{try{await window.__TAURI__.core.invoke('prompt_review_native',"+JSON.stringify(targetArgs)+");return false;}catch{return true;}})()"),true,"default-off native target refusal");
+    const reviewConfig=path.join(root,"ted.toml"),reviewConfigBefore=fs.readFileSync(reviewConfig);
+    try{
+      fs.appendFileSync(reviewConfig,'\n[agent.ai]\ntext_chat_enabled=true\nbase_url="https://fixture.invalid/v1"\nmodel="fixture-model"\n[[agent.ai.models]]\nname="fixture-model"\ntoken_env="SYNTHETIC_TOKEN_NAME"\n');
+      await main.eval("[...document.querySelectorAll('button')].find(b=>b.textContent==='Model hedefini önizle').click();true");
+      await wait(()=>main.eval("document.body.innerText.includes('Model hedefi hazır. Her iki önizlemeyi incele.')"),"actual native configured target preview");
+      await main.eval("document.querySelector('.ai-review-consent input').click();[...document.querySelectorAll('button')].find(b=>b.textContent===\"CLI istek JSON'unu hazırla\").click();true");
+      await wait(()=>main.eval("!!document.querySelector('[aria-label=\"CLI istek JSON\"]')"),"native exact CLI export");
+      const exported=JSON.parse(await main.eval("document.querySelector('[aria-label=\"CLI istek JSON\"]').value"));
+      assert.deepEqual(exported.draft,reviewDraft);
+      assert.equal(exported.expected_revision,nativePrepared.revision);
+      assert.equal(exported.expected_outbound_sha256,nativePrepared.outbound_sha256);
+      assert.match(exported.expected_target_sha256,/^[0-9a-f]{64}$/);
+      await main.eval("(()=>{const p=document.querySelector('[aria-label=\"Önerilen prompt\"]');p.value='Never deploy.';p.dispatchEvent(new Event('input'));[...document.querySelectorAll('button')].find(b=>b.textContent==='Yerel karşılaştır').click();return true;})()");
+      await wait(()=>main.eval("document.body.innerText.includes('Bloke · korunan içerik değişti')"),"actual native compare refusal");
+      assert.equal(await main.eval("(async()=>{try{await window.__TAURI__.core.invoke('prompt_review_native',"+JSON.stringify({...reviewArgs,action:"improve"})+");return false;}catch{return true;}})()"),true,"native send action unrepresentable");
+      await main.eval("[...document.querySelectorAll('button')].find(b=>b.textContent==='Temizle').click();true");
+    }finally{fs.writeFileSync(reviewConfig,reviewConfigBefore);}
+    console.log("Actual WebView2 local prompt preview, configured target, reviewed CLI export, compare and default-off/no-send gates PASS");
     const fullHeight=await main.eval("innerHeight");
     assert.ok(fullHeight>=500,"full dashboard height");
     fs.writeFileSync(path.join(root,"claude-fixture-root"),"fixture");
@@ -331,11 +383,19 @@ async function connect(target) {
       return connect(t);
     },"packaged Claude terminal");
     assert.equal(await main.eval("window.__TED_DESKTOP__ === true"),true,"main survives opening terminal");
+    assert.equal(await terminal.eval("(async()=>{try{await window.__TAURI__.core.invoke('prompt_review_native',"+JSON.stringify(reviewArgs)+");return false;}catch{return true;}})()"),true,"terminal webview must not have prompt IPC");
     await wait(()=>terminal.eval("document.getElementById('issue')?.textContent.includes('DEMO-1')"),"Jira session shown");
     const dockHeight=await wait(async()=>{const h=await terminal.eval("innerHeight");return h>=200&&h;},"terminal attached below dashboard");
     const reduced=await wait(async()=>{const h=await main.eval("innerHeight");return h<fullHeight-100&&h;},"dashboard shrinks when dock opens");
     assert.ok(Math.abs(dockHeight+reduced-fullHeight)<=4,"dashboard and terminal share client content above permanent footer");
     await footer(false);
+    // Even a human-confirmed, valid proposal may not park/close the existing terminal.
+    await nativeUiPlan();await applyNativeUiStep("Uygula: Output panelini aç");
+    await wait(()=>main.eval("document.body.innerText.includes('Değişiklik yapılmadı. Bu panel işlemi')"),"AI UI active terminal refusal");
+    assert.equal(await main.eval("document.getElementById('desktop-terminal').getAttribute('aria-expanded')"),"true");
+    assert.ok(await terminal.eval("innerHeight")>=200,"native terminal remains attached");
+    assert.ok(Math.abs(await main.eval("innerHeight")-reduced)<=4,"native terminal layout not changed");
+    console.log("Actual native WebView2 manually reviewed Output actions and active terminal refusal PASS");
     await terminal.eval("document.getElementById('start').click();true");
     await wait(()=>terminal.eval("document.querySelector('.xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"actual ConPTY stdout");
     // A second session creates a new tab without stopping the first child.

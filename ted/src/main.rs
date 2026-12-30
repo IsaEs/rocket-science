@@ -795,6 +795,15 @@ enum DeployCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Read only the local recorded post-deploy evidence; no live/test/health claim.
+    EvidenceSummary {
+        env: String,
+        key: String,
+        service: String,
+        expected_sha: String,
+        #[arg(long,default_value_t=ted::deploy::summary::DEFAULT_MAX_AGE_SECONDS)]
+        max_age_seconds: u32,
+    },
     /// Start a deploy of a task now through the configured Jira transitions.
     Run {
         /// Environment name from `[[deploy.environments]]`.
@@ -1267,6 +1276,11 @@ enum AgentCommand {
         #[command(subcommand)]
         action: PromptAction,
     },
+    /// Validate manually supplied UI presentation JSON; preview only, no execution.
+    UiPlan {
+        #[command(subcommand)]
+        action: UiPlanAction,
+    },
     /// Agent runs, newest first (JSON).
     Runs {
         #[arg(long)]
@@ -1284,6 +1298,12 @@ enum AgentCommand {
         config: PathBuf,
         run: String,
     },
+}
+
+#[derive(Subcommand)]
+enum UiPlanAction {
+    /// Strict raw JSON stdin, bounded 4096 bytes; no execution.
+    Preview,
 }
 
 #[derive(Subcommand)]
@@ -1324,10 +1344,24 @@ enum WorkCommand {
     Show { key: String },
     /// Canonical bounded local story/package facts; no remote, Git or process query.
     ReadModel { key: String },
+    /// Historical local metadata for one exact session; issue event context remains unbound.
+    AgentAuditTimeline {
+        key: String,
+        session: String,
+        #[arg(long, default_value_t = ted::agent_audit_timeline::DEFAULT_LIMIT)]
+        limit: usize,
+    },
     /// Advisory top-five local Today queue, explicit story keys only.
     TodayQueue {
         #[arg(required=true,num_args=1..)]
         keys: Vec<String>,
+    },
+    /// Compare two exact recorded sessions: staged names and worktree/branch evidence only.
+    Overlap {
+        left_key: String,
+        left_session: String,
+        right_key: String,
+        right_session: String,
     },
     /// Bounded, redacted local project-memory evidence for exactly one Jira issue (JSON).
     Memory {
@@ -2337,6 +2371,27 @@ async fn run(command: Command) -> Result<()> {
             command,
         } => {
             let (settings, state_dir) = load_config(&config)?;
+            if let Some(DeployCommand::EvidenceSummary {
+                env,
+                key,
+                service,
+                expected_sha,
+                max_age_seconds,
+            }) = command
+            {
+                emit(&serde_json::to_value(ted::deploy::summary::read(
+                    &settings,
+                    &state_dir,
+                    ted::deploy::summary::Request {
+                        env,
+                        key,
+                        service,
+                        expected_sha,
+                        max_age_seconds,
+                    },
+                )?)?)?;
+                return Ok(());
+            }
             let cfg = &settings.deploy;
             if !cfg.enabled {
                 bail!(
@@ -2416,6 +2471,9 @@ async fn run(command: Command) -> Result<()> {
                             }
                         }
                     }
+                }
+                DeployCommand::EvidenceSummary { .. } => {
+                    unreachable!("local read handled before remote adapter")
                 }
                 DeployCommand::Run { env, key, yes } => {
                     if !yes {
@@ -2985,6 +3043,15 @@ async fn run(command: Command) -> Result<()> {
             }
         }
         Command::Agent {
+            command:
+                AgentCommand::UiPlan {
+                    action: UiPlanAction::Preview,
+                },
+        } => {
+            let result = ted::ui_action_plan::read_preview(std::io::stdin().lock())?;
+            println!("{}", serde_json::to_string(&result)?);
+        }
+        Command::Agent {
             command: AgentCommand::Stop { config, run },
         } => {
             let (_, state_dir) = load_config(&config)?;
@@ -3065,9 +3132,49 @@ async fn run(command: Command) -> Result<()> {
                     )
                     .await?,
                 )?,
+                WorkCommand::AgentAuditTimeline {
+                    key,
+                    session,
+                    limit,
+                } => emit(
+                    &ted::workspace::execute(
+                        ted::workspace::Request::AgentAuditTimeline {
+                            key,
+                            session,
+                            limit,
+                        },
+                        &settings,
+                        &cwd,
+                        &state_dir,
+                    )
+                    .await?,
+                )?,
                 WorkCommand::TodayQueue { keys } => emit(
                     &ted::workspace::execute(
                         ted::workspace::Request::TodayQueue { keys },
+                        &settings,
+                        &cwd,
+                        &state_dir,
+                    )
+                    .await?,
+                )?,
+                WorkCommand::Overlap {
+                    left_key,
+                    left_session,
+                    right_key,
+                    right_session,
+                } => emit(
+                    &ted::workspace::execute(
+                        ted::workspace::Request::AgentOverlap {
+                            left: ted::agent_overlap::Selection {
+                                key: left_key,
+                                session: left_session,
+                            },
+                            right: ted::agent_overlap::Selection {
+                                key: right_key,
+                                session: right_session,
+                            },
+                        },
                         &settings,
                         &cwd,
                         &state_dir,

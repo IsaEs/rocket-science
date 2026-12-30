@@ -433,8 +433,12 @@ fn manifest_registry_matches_real_cli_mcp_and_routes() {
         "worklog_inventory",
         "worklog_recovery_evidence",
         "work_read_model",
+        "agent_audit_timeline",
         "today_local_queue",
+        "agent_overlap",
+        "deploy_evidence_summary",
         "internal_ai_cli",
+        "ai_ui_plan",
     ] {
         assert!(
             groups.contains(required),

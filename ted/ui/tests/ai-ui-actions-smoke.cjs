@@ -1,0 +1,146 @@
+// Synthetic native marker and local preview responses; actual dashboard JS.
+// No corporate endpoint, provider, terminal or write operation.
+const {chromium}=require(process.env.TED_PLAYWRIGHT_MODULE||"playwright");
+const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path"),crypto=require("node:crypto");
+const actions={
+ open_output:{title:"Output panelini aç",description:"Yalnız yerel işlem geçmişini göster. Terminal, Trace veya Pod logları açıksa değişiklik yapma."},
+ close_output:{title:"Output panelini kapat",description:"Yalnız Output panelini kapat. Başka bir paneli veya terminali kapatma."},
+ open_agent_manager:{title:"Agent Manager ekranını aç",description:"Yalnız yerel kayıtlı oturum ve süreç kanıtı görünümünü aç. Ajan başlatma, durdurma, devam ettirme veya çıktı paylaşma yok."},
+};
+const example=JSON.stringify({schema_version:1,actions:[{action:"open_output"},{action:"close_output"},{action:"open_agent_manager"}]});
+const badDuplicate='{"schema_version":1,"actions":[{"action":"open_output","action":"open_agent_manager"}]}';
+const bodyFor=raw=>{
+  const parsed=JSON.parse(raw);
+  return {schema_version:1,revision:crypto.createHash("sha256").update("ted-ui-action-proposal-v1\0").update(raw).digest("hex"),
+    steps:parsed.actions.map(({action})=>({action,...actions[action]})),effect:"local_presentation",preview_only:true,human_review_required:true,automatic_execution:false};
+};
+(async()=>{
+ const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
+ try{
+  const page=await browser.newPage({viewport:{width:1230,height:820}});
+  const shell=path.join(__dirname,".."),errors=[],calls=[],unexpected=[],reads=[];
+  page.on("pageerror",e=>errors.push(e.message));
+  let stale=false,delay=false,released=null,forceMismatch=false;
+  await page.addInitScript(()=>{window.__TED_DESKTOP__=true;});
+  async function route(route){
+    const req=route.request(),u=new URL(req.url());if(u.hostname!=="ted.test"){unexpected.push(u.href);return route.abort();}
+    const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
+    if(files[u.pathname]){const [f,mime]=files[u.pathname];return route.fulfill({contentType:mime,body:fs.readFileSync(path.join(shell,f))});}
+    const send=(json,status=200)=>route.fulfill({json,status});
+    if(u.pathname==="/api/ai-ui/preview"){
+      assert.equal(req.method(),"POST");const body=req.postDataJSON();
+      assert.deepEqual(Object.keys(body),["proposal"]);assert.equal(typeof body.proposal,"string");
+      calls.push(body.proposal);
+      if(delay){await new Promise(resolve=>{released=resolve;});}
+      if(body.proposal===badDuplicate || body.proposal.includes('"shell"'))return send({error:"Invalid proposal"},400);
+      const result=bodyFor(body.proposal);
+      if(stale)result.revision="9".repeat(64);
+      if(forceMismatch)result.automatic_execution=true;
+      return send(result);
+    }
+    if(req.method()!=="GET"){
+      const body=req.postDataJSON();
+      const readOverview=u.pathname==="/api/workspace"&&JSON.stringify(body)==='{"action":"overview"}';
+      const readFields=u.pathname==="/api/config/fields"&&body.text==="version=1"&&body.restart===false&&Object.keys(body).length===2;
+      if(!readOverview&&!readFields)unexpected.push(req.method()+" "+u.pathname);
+    }
+    switch(u.pathname){
+      case "/api/status":return send({today:"2026-12-30",backend:"tempo",run_at:"16:50",auto_send:false,notify:false});
+      case "/api/workspace":return send({focus:[],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}});
+      case "/api/doctor":return send({tools:[],radar_services:[]});
+      case "/api/config":return send({path:"C:/fixture/ted.toml",text:"version=1",sections:[],runtime_id:"fixture"});
+      case "/api/config/fields":return send({fields:[]});
+      case "/api/activity":return send({active:[]});
+      case "/api/output":reads.push("output");return send({active:[],history:[]});
+      case "/api/agent/inventory":
+        reads.push("inventory");return send({schema_version:2,live_process_state:"verified_per_row",resource_usage:"verified_native_process_snapshot",native_uuid_uniqueness:"not_globally_verified",terminal_controls:"unavailable_in_inventory",latest_records_complete:true,coverage:[],rows:[],partial:false,warnings:[]});
+      case "/api/update":return send({});
+      default:
+        if(u.pathname.startsWith("/__ted_")||u.pathname.startsWith("/api/ai-ui")||u.pathname.startsWith("/api/agent/"))unexpected.push(req.method()+" "+u.pathname);
+        return send({},404);
+    }
+  }
+  await page.route("**/*",route);
+  await page.goto("http://ted.test/#token=fixture");
+  async function show(page){
+    await page.locator("header button[data-view=config]").click();
+    await page.getByRole("button",{name:"AI · Arayüz eylemleri",exact:true}).click();
+    await page.getByRole("heading",{name:"AI · Arayüz eylemleri"}).waitFor();
+  }
+  await show(page);
+  const raw=page.getByRole("textbox",{name:"AI arayüz önerisi JSON"});
+  const preview=page.getByRole("button",{name:"Yerel eylem önizle",exact:true});
+  const check=page.getByRole("checkbox",{name:/Tüm öneriyi inceledim/});
+  const step=name=>page.getByRole("button",{name:"Uygula: "+name});
+  async function reviewedPreview(value=example){
+    await raw.fill(value);await preview.click();
+    await page.getByText("Öneri hazır. Yalnız yerel sunum eylemleri; hiçbir adım uygulanmadı.",{exact:true}).waitFor();
+  }
+  assert(await preview.isDisabled());
+  await raw.fill("x".repeat(200000));assert(await preview.isDisabled());assert.equal((await raw.inputValue()).length,200000);
+  assert.equal(calls.length,0);await raw.fill("ş".repeat(2100));assert(await preview.isDisabled());assert.equal(calls.length,0);
+  await raw.fill(badDuplicate);await preview.click();await page.getByText(/Öneri reddedildi/).waitFor();
+  assert.equal(calls.at(-1),badDuplicate,"duplicate raw keys preserved before server validation");
+  assert.equal(await page.getByRole("button",{name:/Uygula:/}).count(),0);
+  await raw.fill('{"schema_version":1,"actions":[{"action":"shell","command":"PRIVATE"}]}');await preview.click();await page.getByText(/Öneri reddedildi/).waitFor();
+  await reviewedPreview();
+  assert.equal(await page.getByRole("button",{name:/Uygula:/}).count(),3);
+  assert(await step("Output panelini aç").isDisabled());
+  assert.equal(reads.length,0,"preview has no implicit read or execution");
+  await check.check();stale=true;await step("Output panelini aç").click();
+  await page.getByText(/Öneri değişti. Yeniden önizle ve incele./).waitFor();stale=false;
+  assert.equal(await page.locator("#output-panel").isVisible(),false);
+  assert.equal(await page.getByRole("button",{name:/Uygula:/}).count(),0);
+  await reviewedPreview();
+  await check.check();await step("Output panelini aç").click();
+  await page.getByText(/Yalnız seçilen yerel eylem uygulandı/).waitFor();
+  assert(await page.locator("#output-panel").isVisible());
+  await page.waitForFunction(()=>document.querySelector("#output-panel")?.innerText.includes("Henüz kayıt yok"));
+  assert(reads.includes("output"));
+  assert(await step("Output panelini kapat").isDisabled(),"each step needs fresh explicit consent");
+  await check.check();assert(await step("Output panelini aç").isDisabled(),"replay disabled within reviewed proposal");
+  await step("Output panelini kapat").click();
+  await page.getByText(/Yalnız seçilen yerel eylem uygulandı/).waitFor();
+  assert.equal(await page.locator("#output-panel").isVisible(),false);
+  assert(await step("Agent Manager ekranını aç").isDisabled(),"no automatic sequence");
+  // Explicitly re-preview and consent to a new presentation before navigating.
+  await reviewedPreview();await check.check();await step("Output panelini aç").click();
+  await page.getByText(/Yalnız seçilen yerel eylem uygulandı/).waitFor();
+  await check.check();await step("Agent Manager ekranını aç").click();
+  await page.getByText("Bu kapsamda TED kayıtlı oturum veya görev yok.",{exact:true}).waitFor();
+  assert(reads.includes("inventory"));assert(await page.locator("#output-panel").isVisible(),"unselected close step not applied");
+  await page.getByRole("button",{name:"Output kapat",exact:true}).click();
+  await show(page);
+  // A currently selected native terminal is not parked or closed.
+  await page.evaluate(()=>{window.__TED_NATIVE_DOCK__={visible:true,collapsed:false,maximized:false,detached:false,height:340};window.dispatchEvent(new Event("ted:native-dock-layout"));});
+  assert.equal(await page.locator("#desktop-terminal").getAttribute("aria-expanded"),"true");
+  await reviewedPreview();await check.check();await step("Output panelini aç").click();
+  await page.getByText(/Değişiklik yapılmadı. Bu panel işlemi/).waitFor();
+  assert.equal(await page.locator("#desktop-terminal").getAttribute("aria-expanded"),"true");
+  assert.equal(await page.locator("#output-panel").isVisible(),false);
+  await check.check();await step("Output panelini kapat").click();
+  await page.getByText(/Değişiklik yapılmadı. Bu panel işlemi/).waitFor();
+  assert.equal(await page.locator("#desktop-terminal").getAttribute("aria-expanded"),"true");
+  await page.evaluate(()=>{window.__TED_NATIVE_DOCK__={visible:false,collapsed:true,maximized:false,detached:false,height:340};window.dispatchEvent(new Event("ted:native-dock-layout"));});
+  // Cancel an admitted preliminary request; no late results may revive it.
+  delay=true;await raw.fill(example);await preview.click();
+  for(let i=0;i<50&&!released;i++)await new Promise(r=>setTimeout(r,20));assert(released);
+  await page.getByRole("button",{name:"İptal",exact:true}).click();released();released=null;delay=false;
+  await page.waitForTimeout(100);assert.equal(await page.getByRole("button",{name:/Uygula:/}).count(),0);
+  await reviewedPreview();await check.check();delay=true;
+  await step("Output panelini aç").click();
+  for(let i=0;i<50&&!released;i++)await new Promise(r=>setTimeout(r,20));assert(released);
+  await raw.fill(example+" ");released();released=null;delay=false;
+  await page.waitForTimeout(100);assert.equal(await page.getByRole("button",{name:/Uygula:/}).count(),0);
+  assert.equal(await page.locator("#output-panel").isVisible(),false);
+  forceMismatch=true;await raw.fill(example);await preview.click();await page.getByText(/Öneri reddedildi/).waitFor();forceMismatch=false;
+  assert.equal(await page.getByRole("button",{name:/Uygula:/}).count(),0);
+  assert.equal(unexpected.length,0,JSON.stringify(unexpected));assert.equal(errors.length,0,JSON.stringify(errors));
+  const plain=await browser.newPage();await plain.route("**/*",route);await plain.goto("http://ted.test/#token=fixture");await show(plain);
+  await plain.getByRole("button",{name:"Örnek JSON",exact:true}).click();await plain.getByRole("button",{name:"Yerel eylem önizle",exact:true}).click();
+  await plain.getByRole("heading",{name:"Tam eylem önizlemesi · henüz uygulanmadı"}).waitFor();
+  assert(await plain.getByRole("checkbox",{name:/Tüm öneriyi inceledim/}).isDisabled());
+  assert(await plain.getByRole("button",{name:"Uygula: Output panelini aç"}).isDisabled());
+  console.log("AI UI actions: bounded raw proposal, exact reviewed one-step presentation, stale/replay/cancel refusal, terminal refusal, no network/apply and browser preview-only PASS");
+ }finally{await browser.close();}
+})().catch(e=>{console.error(e);process.exitCode=1;});

@@ -356,11 +356,15 @@ yeniden gönderilmez (gateway isteği zaten işlemiş olabilir).
 MCP/HTTP/UI metin gönderimi henüz açılmadı; her gönderim için ayrı kullanıcı
 onayı ve güncel editör bağlamı sonraki dilimde uygulanacaktır.
 
-Yazılı prompt iyileştirme (yalnız taslak/karşılaştırma):
+Yazılı prompt iyileştirme (Ayarlar → AI · Prompt: masaüstünde yerel önizleme, hedef ve karşılaştırma; gönderim yalnız CLI):
   ted agent prompt prepare < draft.json
   ted agent prompt compare < compare.json
   ted agent prompt target --config ted.toml --model model-a < draft.json
   ted agent prompt improve --config ted.toml --model model-a --send < improve.json
+AI arayüz eylem önerisi (yalnız yerel önizleme):
+  ted agent ui-plan preview < proposal.json
+  MCP: ted_ai_ui_preview (proposal = ham JSON metni)
+  Ayarlar → AI · Arayüz eylemleri: açık insan incelemesinden sonra seçilen tek yerel görünümü uygula; otomatik araç/terminal/remote işlem yok.
 
 İlk komut yalnız seçilmiş metinden exact model isteği önizlemesi ve taslak/istek
 hash'i üretir. İkinci komut dışarıdan verilen öneriyi internet olmadan karşılaştırır.
