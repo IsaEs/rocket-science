@@ -55,10 +55,12 @@ fn synthetic_home(tag: &str) -> PathBuf {
 #[test]
 fn version_matches_the_default_build() {
     let out = pist(&std::env::temp_dir(), &["--version"]);
-    assert_eq!(
-        text(&out).trim(),
-        format!("pist {}", env!("CARGO_PKG_VERSION"))
-    );
+    // CI sürüm gidiş-dönüş testi için RELEASE_TAG ile derler; o zaman "(etiket)" eklenir.
+    let expected = match option_env!("RELEASE_TAG").filter(|t| !t.is_empty()) {
+        Some(tag) => format!("pist {} ({tag})", env!("CARGO_PKG_VERSION")),
+        None => format!("pist {}", env!("CARGO_PKG_VERSION")),
+    };
+    assert_eq!(text(&out).trim(), expected);
 }
 
 #[test]
@@ -69,6 +71,38 @@ fn binary_declares_its_interface() {
 }
 
 #[test]
+#[cfg(not(feature = "beta"))]
+fn release_uses_the_normal_home_and_leaves_update_open() {
+    let user = synthetic_home("rel");
+    let normal = user.join(".pist");
+    std::fs::create_dir_all(&normal).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pist"))
+            .env("USERPROFILE", &user)
+            .env("HOME", &user)
+            .env_remove("PIST_HOME")
+            .env_remove("LIVE_VERSIONS_FILE")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // `update` beta engeli taşımaz (etiketsiz derlemede kaynak yoktur ama "kapalı" değildir).
+    let upd = run(&["update", "--check"]);
+    assert!(!text(&upd).contains("kapalı"), "{}", text(&upd));
+    // Başka bir ev klasörü açılmaz; ayarlar normal .pist altında aranır.
+    let _ = run(&["status"]);
+    assert!(
+        !user.join(".pist-gpui-beta").exists(),
+        "sürüm derlemesi beta klasörü açmamalı"
+    );
+    let bytes = std::fs::read(env!("CARGO_BIN_EXE_pist")).unwrap();
+    let needle = b"PIST_CHANNEL=release";
+    assert!(bytes.windows(needle.len()).any(|w| w == needle));
+    let _ = std::fs::remove_dir_all(&user);
+}
+
+#[test]
+#[cfg(feature = "beta")]
 fn update_is_blocked_in_the_beta() {
     let home = synthetic_home("upd");
     let out = pist(&home, &["update", "--check"]);
@@ -78,6 +112,7 @@ fn update_is_blocked_in_the_beta() {
 }
 
 #[test]
+#[cfg(feature = "beta")]
 fn beta_refuses_the_normal_pist_paths() {
     let user = synthetic_home("real");
     let normal = user.join(".pist");
@@ -109,6 +144,7 @@ fn beta_refuses_the_normal_pist_paths() {
     let _ = std::fs::remove_dir_all(&user);
 }
 
+#[cfg(feature = "beta")]
 fn listing(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
@@ -122,6 +158,7 @@ fn listing(dir: &Path) -> Vec<String> {
 }
 
 #[test]
+#[cfg(feature = "beta")]
 fn beta_writes_nothing_when_its_home_is_an_alias_of_the_real_one() {
     let user = synthetic_home("alias");
     let normal = user.join(".pist");
@@ -158,6 +195,7 @@ fn beta_writes_nothing_when_its_home_is_an_alias_of_the_real_one() {
 }
 
 #[test]
+#[cfg(feature = "beta")]
 fn beta_stops_when_the_user_home_is_missing() {
     let out = Command::new(env!("CARGO_BIN_EXE_pist"))
         .env_remove("USERPROFILE")

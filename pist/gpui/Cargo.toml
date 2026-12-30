@@ -10,6 +10,10 @@ publish = false
 name = "pist"
 path = "src/main.rs"
 
+[features]
+# Beta derlemesi: kendi ev klasörünü kullanır ve `update` kapalıdır. Sürüm derlemesinde kapalıdır.
+beta = []
+
 [dependencies]
 pist = { path = "..", default-features = false }
 gpui = { version = "=0.3.0", default-features = false }

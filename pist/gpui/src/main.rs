@@ -13,9 +13,18 @@ mod vm;
 #[used]
 static PIST_UI_BACKEND: &str = "PIST_UI_BACKEND=gpui";
 
+/// Derleme kanalı işareti: `findstr PIST_CHANNEL= pist.exe`.
+#[used]
+#[cfg(feature = "beta")]
+static PIST_CHANNEL: &str = "PIST_CHANNEL=beta";
+#[used]
+#[cfg(not(feature = "beta"))]
+static PIST_CHANNEL: &str = "PIST_CHANNEL=release";
+
 /// Beta: kendi ev klasörünü kullanır, böylece mevcut (Tauri) Pist'in ayar ve durum dosyalarına
 /// ve komut sunucusuna karışmaz. Önce hedefler çözülüp normal Pist yollarıyla karşılaştırılır;
 /// doğrulanamazsa ya da aynıysa hiçbir şey oluşturulmadan, kopyalanmadan ya da yazılmadan durur.
+#[cfg(feature = "beta")]
 fn use_beta_home() -> Result<(), String> {
     use std::path::PathBuf;
     let user = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -68,6 +77,7 @@ fn use_beta_home() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "beta")]
 fn copy_if_absent(from: &std::path::Path, to: &std::path::Path) {
     if from.is_file() && !to.exists() {
         let _ = std::fs::copy(from, to);
@@ -76,6 +86,7 @@ fn copy_if_absent(from: &std::path::Path, to: &std::path::Path) {
 
 /// Yolu çözülmüş (birleşme noktası ve sembolik bağlar dahil) hâliyle verir; yol yoksa var olan en
 /// derin üst klasörü çözüp kalanı ekler. Var olan bir yol çözülemezse hata döner.
+#[cfg(feature = "beta")]
 fn resolve(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
     let mut rest = Vec::new();
     let mut at = path;
@@ -98,12 +109,18 @@ fn resolve(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
 
 fn main() -> std::process::ExitCode {
     std::hint::black_box(PIST_UI_BACKEND);
-    if let Err(e) = use_beta_home() {
-        eprintln!("pist: {e}");
-        return std::process::ExitCode::FAILURE;
+    std::hint::black_box(PIST_CHANNEL);
+    // Sürüm derlemesi normal Pist ile aynı ev klasörünü, ayar dosyasını ve canlı sürüm dosyasını
+    // kullanır (eski Pist'e dönüşte aynı dosyalar okunur) ve `pist update` çalışır. Yalnız beta ayrılır.
+    #[cfg(feature = "beta")]
+    {
+        if let Err(e) = use_beta_home() {
+            eprintln!("pist: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+        pist::block_update(
+            "bu beta sürümde `pist update` kapalı: normal sürümle değiştirmez. Betadan çıkmak için normal pist.exe'yi kullanın.",
+        );
     }
-    pist::block_update(
-        "bu beta sürümde `pist update` kapalı: normal sürümle değiştirmez. Betadan çıkmak için normal pist.exe'yi kullanın.",
-    );
     pist::cli_main(ui::run)
 }

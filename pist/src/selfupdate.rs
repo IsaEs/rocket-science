@@ -1387,3 +1387,82 @@ mod tests {
         }
     }
 }
+
+/// Gerçek exe'lerle gidiş-dönüş: yeni (GPUI) pist.exe eski (Tauri) pist.exe'nin yerine kurulur, önceki
+/// kopya saklanır, sonra eski yayına geri dönülür. Windows'ta CI'da, ortam değişkenleri verilince koşar:
+/// `PIST_TEST_OLD_EXE`, `PIST_TEST_NEW_EXE` (ikisi de `--version` çıktısında `(etiket)` taşır).
+#[cfg(all(test, windows))]
+mod real_exe_roundtrip {
+    use super::*;
+
+    fn tree(dir: &Path, exe: &Path, tag: &str) -> Source {
+        let release = dir.join("o/r/releases/download").join(tag);
+        std::fs::create_dir_all(&release).unwrap();
+        let bytes = std::fs::read(exe).unwrap();
+        std::fs::write(release.join("pist.exe"), &bytes).unwrap();
+        std::fs::write(
+            release.join("SHA256SUMS"),
+            format!("{}  pist.exe\n", sha256_hex(&bytes)),
+        )
+        .unwrap();
+        Source {
+            base: format!("file:///{}", dir.display().to_string().replace('\\', "/")),
+            repo: "o/r".into(),
+            proxy: None,
+        }
+    }
+
+    fn tag_of(exe: &Path) -> String {
+        let text = version_output(exe).expect("--version çalışmalı");
+        let open = text.find('(').expect("sürüm etiketi yok");
+        let close = text.find(')').unwrap();
+        text[open + 1..close].to_string()
+    }
+
+    #[test]
+    #[ignore = "needs PIST_TEST_OLD_EXE and PIST_TEST_NEW_EXE (set in CI)"]
+    fn new_exe_replaces_the_old_one_and_the_old_one_comes_back() {
+        let old = PathBuf::from(std::env::var_os("PIST_TEST_OLD_EXE").expect("PIST_TEST_OLD_EXE"));
+        let new = PathBuf::from(std::env::var_os("PIST_TEST_NEW_EXE").expect("PIST_TEST_NEW_EXE"));
+        let (old_tag, new_tag) = (tag_of(&old), tag_of(&new));
+        assert_ne!(old_tag, new_tag);
+        let dir = std::env::temp_dir().join(format!("pist-roundtrip-{}", random_suffix()));
+        let installed = dir.join("installed");
+        std::fs::create_dir_all(&installed).unwrap();
+        let target = installed.join("pist.exe");
+        std::fs::copy(&old, &target).unwrap();
+        let old_bytes = std::fs::read(&old).unwrap();
+        let new_bytes = std::fs::read(&new).unwrap();
+
+        // İleri: eski Pist -> yeni GPUI Pist.
+        let forward = tree(&dir.join("forward"), &new, &new_tag);
+        assert_eq!(
+            install(&forward, "pist", &new_tag, &target),
+            Ok(Outcome::Installed)
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), new_bytes);
+        assert!(has_tag(&target, &new_tag));
+        let kept = std::fs::read_dir(&installed)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().contains(".update-") && e.path().is_dir())
+            .expect("güncelleme klasörü")
+            .path()
+            .join("previous");
+        assert_eq!(
+            std::fs::read(&kept).unwrap(),
+            old_bytes,
+            "önceki exe geri dönüş için saklanmalı"
+        );
+
+        // Geri: yeni -> eski yayın (eski exe yayın dosyası olarak).
+        let back = tree(&dir.join("back"), &old, &old_tag);
+        assert_eq!(
+            install(&back, "pist", &old_tag, &target),
+            Ok(Outcome::Installed)
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), old_bytes);
+        assert!(has_tag(&target, &old_tag));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
