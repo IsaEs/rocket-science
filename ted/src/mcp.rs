@@ -152,6 +152,7 @@ fn tools() -> Vec<Value> {
     entries.extend(crate::mcp_monitoring::tools());
     entries.extend(crate::mcp_log_inspection::tools());
     entries.push(crate::agent_inventory::tool());
+    entries.push(crate::ui_action_plan::tool());
     entries.push(json!({"name":"ted_doctor_local","description":"Read-only local TED/Radar/Pist installation summary, fixed version checks and Radar doctor (no daemon/network probe). Bounded service/status counts, instance labels and arbitrary version details redacted; no paths, config contents, credentials, writes or remote connection checks.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
     entries.push(json!({"name":"ted_worklog_inventory","description":"Read saved local worklog receipt classifications for an exact date; no remote calls, writes, approvals, retry permission, or raw diagnostics.",
         "inputSchema":{"type":"object","properties":{"date":string()},"required":["date"],"additionalProperties":false},
@@ -802,6 +803,13 @@ async fn handle_with_cache(
                     }
                     return Ok(serde_json::to_value(crate::doctor::summary(config, config_path, cwd).await)?);
                 }
+                if name == "ted_ai_ui_preview" {
+                    let request: crate::ui_action_plan::PreviewRequest = serde_json::from_value(args)
+                        .map_err(|_| anyhow::anyhow!("Invalid AI UI preview arguments"))?;
+                    return Ok(serde_json::to_value(crate::ui_action_plan::preview(
+                        request.proposal.as_bytes(),
+                    )?)?);
+                }
                 if name == "ted_agent_inventory" {
                     if !args.is_object() {
                         bail!("arguments must be an object");
@@ -1231,7 +1239,7 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 117);
+        assert_eq!(names.len(), 118);
         let doctor = tools()
             .into_iter()
             .find(|t| t["name"] == "ted_doctor_local")

@@ -1017,3 +1017,11 @@ p.error[role="alert"] { padding: 10px 14px; border: 1px solid color-mix(in srgb,
 .cf-local-document pre {white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);padding:8px;border:1px solid var(--line)}
 .cf-local-document h1,.cf-local-document h2,.cf-local-document h3 {margin:12px 0 6px}
 .cf-excerpt {width:100%;min-height:12em;box-sizing:border-box;resize:vertical;font:inherit}
+
+/* Reviewed AI presentation proposal: no executable rich text. */
+.ai-ui-card { margin-bottom:12px; display:grid; gap:8px; }
+.ai-ui-card textarea { width:100%; min-width:0; resize:vertical; font-family:ui-monospace,monospace; }
+.ai-ui-card code { overflow-wrap:anywhere; }
+.ai-ui-consent { display:flex; align-items:flex-start; gap:8px; }
+.ai-ui-list { padding-inline-start:20px; display:grid; gap:8px; }
+.ai-ui-list li > button { display:block; margin-top:8px; }

@@ -435,6 +435,7 @@ fn manifest_registry_matches_real_cli_mcp_and_routes() {
         "work_read_model",
         "today_local_queue",
         "internal_ai_cli",
+        "ai_ui_plan",
     ] {
         assert!(
             groups.contains(required),
