@@ -22,7 +22,8 @@ function queue(keys){
   page.on("pageerror",e=>errors.push(e.message));
   const shell=path.join(__dirname,"..");
   let focus=["DEMO-3","DEMO-1","DEMO-2"],recent=["DEMO-3","DEMO-4","DEMO-5","DEMO-6","DEMO-7"];
-  let queueMode="normal", modelMode="normal", heldResolve,heldStart;
+  let queueMode="normal", modelMode="normal", heldResolve,heldStart,overviewHold;
+  function holdOverview(){let ready,release;const started=new Promise(r=>ready=r),gate=new Promise(r=>release=r);overviewHold={ready,gate};return {started,release};}
   const held=new Promise(resolve=>heldStart=resolve);
   const release=new Promise(resolve=>heldResolve=resolve);
   let workStart,workRelease;const workHeld=new Promise(resolve=>workStart=resolve),workGate=new Promise(resolve=>workRelease=resolve);
@@ -35,7 +36,13 @@ function queue(keys){
    if(u.pathname==="/api/workspace"){
     assert.equal(route.request().headers()["x-ted-token"],"abcdef");
     const req=route.request().postDataJSON();actions.push(req);
-    if(req.action==="overview")return reply({focus,focus_sessions:[],sessions:recent.map((key,i)=>({key,id:"s"+i,agent:"Claude",external_id:"synthetic",last_seen_at:at,ended_at:null})),session_count:recent.length,warnings:[],deploy:{enabled:false,fresh:false,items:[]}});
+    if(req.action==="overview"){
+      const snapshot={focus:[...focus],focus_sessions:[],sessions:recent.map((key,i)=>({key,id:"s"+i,agent:"Claude",external_id:"synthetic",last_seen_at:at,ended_at:null})),session_count:recent.length,warnings:[],deploy:{enabled:false,fresh:false,items:[]}};
+      if(overviewHold){const hold=overviewHold;overviewHold=null;hold.ready();await hold.gate;}
+      return reply(snapshot);
+    }
+    if(req.action==="focus_remove"){focus=focus.filter(k=>k!==req.key);return reply({keys:focus});}
+    if(req.action==="focus_add"){focus=[...new Set([...focus,req.key])];return reply({keys:focus});}
     if(req.action==="today_queue"){
       const value=queue(req.keys);
       if(queueMode==="held"){queueMode="normal";heldStart();await release;}
@@ -93,6 +100,24 @@ function queue(keys){
    await region.getByText("Yerel öneri alınamadı veya kapsam doğrulanamadı.").waitFor();
    assert.equal(await region.locator(".local-work-row").count(),0);
   }
+  // Successful focus mutations while an older overview is held must re-read;
+  // the old scope must not produce a new queue request, even transiently.
+  focus=["DEMO-1","DEMO-2","DEMO-3"];recent=[];queueMode="normal";
+  await refresh.click();await region.getByRole("button",{name:"İşi incele: DEMO-1"}).waitFor();
+  for(const [operation,key,expected] of [["focus_remove","DEMO-1",["DEMO-2","DEMO-3"]],["focus_add","DEMO-4",["DEMO-2","DEMO-3","DEMO-4"]]]){
+   const marker=actions.length,heldOverview=holdOverview();
+   await refresh.click();await heldOverview.started;
+   if(operation==="focus_remove")await page.getByRole("button",{name:key+" odaktan kaldır"}).click();
+   else {await page.getByRole("textbox",{name:"Odak Jira anahtarı"}).fill(key);await page.getByRole("button",{name:"Sabitle",exact:true}).click();}
+   await region.getByText("Yerel iş kapsamı yeniden hazırlanıyor…").waitFor();
+   assert.equal(await region.locator(".local-work-row").count(),0);
+   const fresh=page.waitForResponse(r=>r.url().endsWith("/api/workspace")&&r.request().postDataJSON()?.action==="today_queue");
+   heldOverview.release();await fresh;
+   await region.getByRole("button",{name:"İşi incele: "+expected.at(-1)}).waitFor();
+   assert.equal(await region.locator(".local-work-row").count(),expected.length);
+   assert.deepEqual(actions.slice(marker).filter(a=>a.action==="today_queue"),[{action:"today_queue",keys:expected}],"superseded overview never enqueues old scope");
+   assert.equal(actions.slice(marker).filter(a=>a.action==="overview").length,2,"exactly one coalesced fresh overview");
+  }
   // Empty/invalid keys do not cause a further queue request or fallback scan.
   focus=["DEMO-01"];recent=[];queueMode="normal";const count=actions.filter(x=>x.action==="today_queue").length;
   await refresh.click();await region.getByText("Öneri için bir işi sabitle veya yerel oturum bağla.").waitFor();
@@ -135,7 +160,8 @@ function queue(keys){
   const late=page.waitForResponse(r=>r.url().endsWith("/api/workspace")&&r.request().postDataJSON()?.action==="read_model");
   workRelease();await late;
   assert.equal(await page.getByRole("region",{name:"Yerel iş kanıtı"}).getByText("Yerel paket bağları (1)").count(),0);
-  assert.ok(actions.every(a=>["overview","today_queue","read_model"].includes(a.action)),"no write/remote workspace effect");
+  assert.deepEqual(actions.filter(a=>a.action==="focus_remove"||a.action==="focus_add"),[{action:"focus_remove",key:"DEMO-1"},{action:"focus_add",key:"DEMO-4"}],"only the two explicit legacy focus edits");
+  assert.ok(actions.every(a=>["overview","today_queue","read_model","focus_remove","focus_add"].includes(a.action)),"no automatic write/remote workspace effect");
   assert.deepEqual(external,[]);assert.deepEqual(errors,[]);
   console.log("Local WorkReadModel/Today UI: authenticated typed reads, exact scoped top-five, stale/error/empty/unknown, local bindings and navigation PASS");
  }finally{await browser.close();}

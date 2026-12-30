@@ -4899,13 +4899,16 @@ async function renderDay():Promise<void>{
   if(!cached.length){try{cached=(JSON.parse(localStorage.getItem(ISSUES_CACHE)||"{}").tasks??[]) as MainTask[];}catch{cached=[];}}
   const title=(key:string)=>cached.find(t=>t.key===key)?.summary||"Jira başlığı henüz okunmadı";
   const open=(key:string,label="İşi aç")=>{const b=h("button",{type:"button",class:"linkish",textContent:label});b.addEventListener("click",()=>openWorkspaceIssue(key));return b;};
-  let refreshing=false;
+  let refreshing=false,redrawPending=false;
   const draw=async()=>{
-    if(refreshing)return;refreshing=true;refresh.disabled=true;
+    // A focus mutation can complete while an older overview is in flight.
+    // Coalesce successful edits, but never render/enqueue the superseded scope.
+    if(refreshing){redrawPending=true;localTodayLoading(localQueue,true);return;}
+    refreshing=true;refresh.disabled=true;
     localTodayLoading(localQueue);
     try{
       const data=await workspaceRequest<DayState>({action:"overview"});
-      if(!document.contains(day))return;
+      if(!day.isConnected||redrawPending)return;
       focus.replaceChildren(h("div",{class:"day-title"},h("h2",{textContent:"Odak işlerim"}),pill(data.focus.length+"/3")),
        h("p",{class:"muted small",textContent:"Sıralamayı sen belirlersin. TED başka bir işi sessizce öne almaz."}),
        ...data.focus.map((key,index)=>{
@@ -4934,7 +4937,11 @@ async function renderDay():Promise<void>{
        h("h3",{textContent:"Review / Build"}), fetchSignals,signalMsg,result);
       msg.textContent=data.warnings.join(" · ");
       void drawLocalToday(localQueue,data.focus,data.sessions.slice(0,5).map(s=>s.key),open);
-    }catch(e){if(day.isConnected)localTodayFailure(localQueue);showError(msg,e);}finally{refreshing=false;refresh.disabled=false;}
+    }catch(e){if(day.isConnected&&!redrawPending){localTodayFailure(localQueue);showError(msg,e);}}
+    finally{
+      refreshing=false;refresh.disabled=false;
+      if(redrawPending){redrawPending=false;if(day.isConnected)void draw();}
+    }
   };
   add.addEventListener("click",async()=>{if(!pin.value.trim())return;try{await workspaceRequest({action:"focus_add",key:pin.value.trim().toUpperCase()});pin.value="";await draw();}catch(e){showError(msg,e);}});
   refresh.addEventListener("click",()=>void draw());await draw();

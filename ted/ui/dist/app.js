@@ -2667,8 +2667,8 @@ function localWorkEvidencePanel(key) {
 function localTodayTitle() {
     return h("div", { class: "day-title" }, h("h2", { textContent: "Önerilen sıradaki işler" }), pill("Yerel öneri"));
 }
-function localTodayLoading(container) {
-    container.replaceChildren(localTodayTitle(), h("p", { class: "muted small", role: "status", textContent: "Yerel iş kapsamı hazırlanıyor…" }));
+function localTodayLoading(container, queued = false) {
+    container.replaceChildren(localTodayTitle(), h("p", { class: "muted small", role: "status", textContent: queued ? "Yerel iş kapsamı yeniden hazırlanıyor…" : "Yerel iş kapsamı hazırlanıyor…" }));
 }
 function localTodayFailure(container) {
     container.replaceChildren(localTodayTitle(), h("p", { class: "error", role: "status", textContent: "Yerel iş kapsamı okunamadı. Öneri doğrulanamadı." }));
@@ -7322,16 +7322,21 @@ async function renderDay() {
     }
     const title = (key) => cached.find(t => t.key === key)?.summary || "Jira başlığı henüz okunmadı";
     const open = (key, label = "İşi aç") => { const b = h("button", { type: "button", class: "linkish", textContent: label }); b.addEventListener("click", () => openWorkspaceIssue(key)); return b; };
-    let refreshing = false;
+    let refreshing = false, redrawPending = false;
     const draw = async () => {
-        if (refreshing)
+        // A focus mutation can complete while an older overview is in flight.
+        // Coalesce successful edits, but never render/enqueue the superseded scope.
+        if (refreshing) {
+            redrawPending = true;
+            localTodayLoading(localQueue, true);
             return;
+        }
         refreshing = true;
         refresh.disabled = true;
         localTodayLoading(localQueue);
         try {
             const data = await workspaceRequest({ action: "overview" });
-            if (!document.contains(day))
+            if (!day.isConnected || redrawPending)
                 return;
             focus.replaceChildren(h("div", { class: "day-title" }, h("h2", { textContent: "Odak işlerim" }), pill(data.focus.length + "/3")), h("p", { class: "muted small", textContent: "Sıralamayı sen belirlersin. TED başka bir işi sessizce öne almaz." }), ...data.focus.map((key, index) => {
                 const info = data.focus_sessions.find(s => s.key === key);
@@ -7358,13 +7363,19 @@ async function renderDay() {
             void drawLocalToday(localQueue, data.focus, data.sessions.slice(0, 5).map(s => s.key), open);
         }
         catch (e) {
-            if (day.isConnected)
+            if (day.isConnected && !redrawPending) {
                 localTodayFailure(localQueue);
-            showError(msg, e);
+                showError(msg, e);
+            }
         }
         finally {
             refreshing = false;
             refresh.disabled = false;
+            if (redrawPending) {
+                redrawPending = false;
+                if (day.isConnected)
+                    void draw();
+            }
         }
     };
     add.addEventListener("click", async () => { if (!pin.value.trim())

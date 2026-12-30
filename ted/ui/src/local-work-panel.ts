@@ -183,8 +183,8 @@ function localWorkEvidencePanel(key:string):HTMLElement {
 function localTodayTitle():HTMLElement {
   return h("div",{class:"day-title"},h("h2",{textContent:"Önerilen sıradaki işler"}),pill("Yerel öneri"));
 }
-function localTodayLoading(container:HTMLElement):void {
-  container.replaceChildren(localTodayTitle(),h("p",{class:"muted small",role:"status",textContent:"Yerel iş kapsamı hazırlanıyor…"}));
+function localTodayLoading(container:HTMLElement,queued=false):void {
+  container.replaceChildren(localTodayTitle(),h("p",{class:"muted small",role:"status",textContent:queued?"Yerel iş kapsamı yeniden hazırlanıyor…":"Yerel iş kapsamı hazırlanıyor…"}));
 }
 function localTodayFailure(container:HTMLElement):void {
   container.replaceChildren(localTodayTitle(),h("p",{class:"error",role:"status",textContent:"Yerel iş kapsamı okunamadı. Öneri doğrulanamadı."}));
