@@ -351,7 +351,7 @@ fn unbound_error(profile: &str, id: &str, adoptable: bool) -> io::Error {
         // The conventional folder is absent, so selected adoption has nothing
         // to inspect. Untyped on purpose: the UI must not offer a dead-end button.
         return err(format!(
-            "{profile}/{id}: worktree branch kaydı yok ve geleneksel klasör yok; başka bir worktree bu profili anıyor ama otomatik seçilmedi. Katı doğrulama için `pist worktree --from <SHA> --origin-url <URL> --branch <branch>` kullanın."
+            "{profile}/{id}: worktree branch kaydı yok ve geleneksel klasör yok; başka bir worktree otomatik seçilmedi. Katı doğrulama için `pist worktree --from <SHA> --origin-url <URL> --branch <branch>` kullanın."
         ));
     }
     io::Error::other(UnboundWorktree(format!(

@@ -18,7 +18,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    if(url.pathname==="/api/workspace")return json({focus:[],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}});
    if(url.pathname==="/api/issues")return json({tasks:[]});
    if(url.pathname==="/api/performance/sample"){
-    assert.equal(req.method(),"GET");assert.equal(req.headers()["x-ted-token"],"fixture");count++;
+    assert.equal(req.method(),"GET");assert.equal(req.headers()["x-ted-token"],"abcdef");count++;
     if(fail)return json({error:"synthetic"},500);
     const unavailable=count===3,changed=count===4;
     return json({schema_version:1,scope:"ted_daemon_process_only",instance:unavailable?null:(changed?"b":"a").repeat(64),
@@ -27,7 +27,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    }
    return json({},404);
   });
-  await page.goto("http://ted.test/#token=fixture");
+  await page.goto("http://ted.test/#token=abcdef");
   await page.locator('button[data-view="config"]').click();
   await page.getByRole("button",{name:"Performans",exact:true}).click();
   const panel=page.getByRole("region",{name:"Gerçek yerel gözlem",exact:true});
