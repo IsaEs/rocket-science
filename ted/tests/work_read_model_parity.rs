@@ -620,16 +620,20 @@ fn exact_issue_directory_link_rejected() {
         serde_json::to_vec(&fixture()).unwrap(),
     )
     .unwrap();
-    let link = state.join("work/DEMO-1");
+    let link = state.join("work").join("DEMO-1");
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside, &link).unwrap();
     #[cfg(windows)]
     {
+        use std::os::windows::fs::MetadataExt;
+        // cmd treats a forward slash as a switch even when it occurs inside
+        // a path. Use native separators, as the existing Windows search
+        // junction fixture does. This is test-only, with no caller input.
         let result = Command::new("cmd.exe")
             .args(["/D", "/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(&outside)
+            .arg(link.to_string_lossy().replace('/', "\\"))
+            .arg(outside.to_string_lossy().replace('/', "\\"))
             .output()
             .unwrap();
         assert!(
@@ -637,7 +641,19 @@ fn exact_issue_directory_link_rejected() {
             "junction fixture: {}",
             String::from_utf8_lossy(&result.stderr)
         );
+        assert_ne!(
+            std::fs::symlink_metadata(&link).unwrap().file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+            0,
+            "fixture must be a real native reparse point"
+        );
     }
+    // Prove the fixture really aliases the external work record before the
+    // guarded reader refuses it. A nonexistent/misconstructed link must fail.
+    assert_eq!(
+        std::fs::read(link.join("work.json")).unwrap(),
+        std::fs::read(outside.join("work.json")).unwrap()
+    );
     let model = snapshot(&state, &cfg);
     assert_eq!(model["source"]["state"], "unavailable");
     assert_eq!(model["source"]["bytes_read"], 0);
