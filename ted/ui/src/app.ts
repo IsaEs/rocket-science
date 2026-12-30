@@ -6,6 +6,7 @@
 /// <reference path="output-panel.ts" />
 /// <reference path="project-explorer.ts" />
 /// <reference path="local-work-panel.ts" />
+/// <reference path="performance-panel.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
 
@@ -4951,7 +4952,7 @@ async function renderDay():Promise<void>{
 const navGroups: Record<string,[string,string][]> = {
   today: [], issues: [], project: [], prs: [], worklog: [], approvals: [], confluence: [], files: [],
   services: [["deploy","Deploy"],["jenkins","Jenkins"],["compare","Karşılaştır"],["errors","Hata Takibi · Analiz"]],
-  config: [["config","Ayarlar"],["live","Canlı sürümler"],["agents","Agent Manager"]],
+  config: [["config","Ayarlar"],["live","Canlı sürümler"],["agents","Agent Manager"],["performance","Performans"]],
 };
 let activeScreen = "today";
 let projectIssueKey="";
@@ -5000,7 +5001,7 @@ function show(name: string, leaveConfirmed = false): void {
   }));
   secondary.hidden=navGroups[group].length===0;
   renderIssueTabs();
-  const views: Record<string, () => Promise<void>> = { project:async()=>projectExplorer.mount(view,projectIssueKey||issueTabs.current()), today:renderDay,deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors:renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
+  const views: Record<string, () => Promise<void>> = { project:async()=>projectExplorer.mount(view,projectIssueKey||issueTabs.current()), today:renderDay,deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors:renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig, performance: renderPerformance };
   view=h("div",{class:"screen-view"});
   root.replaceChildren(view);
   root.scrollTop=0;

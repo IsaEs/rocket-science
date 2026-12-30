@@ -1033,3 +1033,22 @@ p.error[role="alert"] { padding: 10px 14px; border: 1px solid color-mix(in srgb,
 .local-today-queue .local-work-heading .pill{white-space:normal;max-width:100%;overflow-wrap:anywhere}
 .local-today-scope{overflow-wrap:anywhere}
 @media(max-width:750px){.local-work-facts{grid-template-columns:minmax(0,1fr)}}
+/* Local performance evidence preview. Reuses shell/theme tokens; no live charts or polling. */
+.performance-panel{max-width:1100px;margin:0 auto;min-width:0}
+.performance-panel h1{font-size:22px;margin:0 0 8px}
+.performance-panel input[type=file]{max-width:100%;min-width:0}
+.performance-panel code{overflow-wrap:anywhere}
+.performance-report{display:grid;gap:12px;min-width:0}
+.performance-card{border:1px solid var(--line);border-radius:var(--r-card);padding:12px;min-width:0}
+.performance-card h2{font-size:16px;margin:0 0 6px}
+.performance-card h3{font-size:14px;margin:12px 0 6px}
+.performance-card p{margin:6px 0;overflow-wrap:anywhere}
+.performance-card details{margin-top:10px}
+.performance-card summary{cursor:pointer;font-weight:600;color:var(--fg)}
+.performance-table-wrap{max-width:100%;overflow-x:auto}
+.performance-table-wrap th,.performance-table-wrap td{overflow-wrap:anywhere}
+.performance-table-wrap td{font-variant-numeric:tabular-nums}
+.performance-source{display:grid;grid-template-columns:minmax(0,auto) minmax(0,1fr);gap:4px 12px}
+.performance-source dt{color:var(--muted)}
+.performance-source dd{margin:0;overflow-wrap:anywhere;min-width:0}
+@media(max-width:560px){.performance-source{grid-template-columns:minmax(0,1fr);gap:0}.performance-source dd{margin:0 0 5px}}
