@@ -634,6 +634,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/doctor/summary", get(local_doctor_summary))
         .route("/update", get(update_status))
         .route("/update/check", post(update_check))
+        .route("/update/prepare", post(update_prepare))
         .route("/update/install", post(update_install))
         .route("/doctor/connections", post(doctor_connections))
         .route("/config/validate", post(validate_config))
@@ -914,6 +915,33 @@ async fn update_status(State(app): State<Arc<App>>) -> Response {
 /// Read-only check against the published releases; installs and restarts nothing.
 async fn update_check(State(app): State<Arc<App>>) -> Response {
     update_action(app, true, None).await
+}
+
+/// Explicit download only for the currently reviewed exact release. This route
+/// cannot acquire the install gate, execute the candidate or restart TED.
+async fn update_prepare(
+    State(app): State<Arc<App>>,
+    Json(request): Json<crate::update::ExpectedRelease>,
+) -> Response {
+    if !request.valid()
+        || crate::update::status(&app.state_dir)
+            .expected_release()
+            .as_ref()
+            != Some(&request)
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "Onaylanan paket son denetimle eşleşmiyor; önce güncellemeleri tekrar denetleyin",
+        );
+    }
+    let (config, state_dir) = (app.config.clone(), app.state_dir.clone());
+    match tokio::task::spawn_blocking(move || crate::update::prepare(&config, &state_dir, &request))
+        .await
+    {
+        Ok(Ok(_)) => Json(crate::update::status(&app.state_dir)).into_response(),
+        Ok(Err(e)) => failure(e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
 }
 
 /// Installs only the exact source/tag/manifest/targets shown by the last successful

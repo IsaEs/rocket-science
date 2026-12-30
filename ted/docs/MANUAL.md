@@ -37,7 +37,16 @@ Config dosyasının tamamı: ted manual ayarlar.
   ted daemon --config ted.toml --cwd "." eski tarayıcı modunu korur;
   --no-open sadece sunucuyu çalıştırır. Bu mod açıkken desktop'a
   geçmeden önce eski daemon'u durdurun.
-- ted update --check yeni release'i kontrol eder. Kurulum için açık terminal
+- ted update --check yeni release'i kontrol eder. İsterseniz açık terminal
+  varken `ted update --prepare` (Ayarlar > Paketi önceden indir) ile yalnız
+  son denetlenmiş yayının eksik araçlarını indirebilir ve SHA256 kontrolünden
+  geçirebilirsiniz. Bu tek yuvalı, boyutu sınırlı, çalıştırılmayan yerel
+  önbellek bir kurulum onayı değildir; kurulum, yeniden başlatma veya terminal
+  kapatma yapmaz. Normal kurulumda kaynak, manifest, hedef kimliği, önbellek
+  byte'ları ve aday sürümü yeniden doğrulanır ve mevcut masaüstü/host kilidi
+  uygulanır. Bozuk ya da eksik önbellek kurulumu yetkilendirmez; normal indirme
+  yolu kullanılabilir. Beklenmeyen/kesintili hazırlık dosyası üzerine yazılmaz.
+  Kurulum için açık terminal
   oturumlarını kapatın ve TED'i tepsiden tamamen kapatın; aynı yapılandırmayla
   ted update çalıştırın. Açık veya durumu bilinmeyen masaüstü/hostta kurulum
   ertelenir; hiçbir süreç otomatik kapatılmaz. Aynı yapılandırma için

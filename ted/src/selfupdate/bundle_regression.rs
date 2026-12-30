@@ -152,6 +152,64 @@ fn approved_install(
 }
 
 #[test]
+fn download_only_preparation_preserves_desktop_guard_and_later_guarded_install() {
+    let f = Fixture::build();
+    let manifest = fetch_manifest(&f.source, N1).unwrap();
+    let expected = crate::update::ExpectedRelease {
+        tag: N1.into(),
+        manifest_sha256: manifest.digest.clone(),
+        source_id: source_id(&f.source),
+        target_digest: bundle::target_digest(&f.targets, &manifest).unwrap(),
+    };
+    let desktop = crate::file_lock::FileLock::try_acquire_desktop(&f.state)
+        .unwrap()
+        .unwrap();
+    // A real lock equivalent to a running native desktop refuses install. The
+    // prep path has no gate/execute/rename call and doesn't acquire this lock.
+    assert!(crate::terminal_host::UpdateGuard::acquire(&f.state).is_err());
+    let receipt = bundle::prepare_downloads(
+        &f.source,
+        &manifest,
+        &expected,
+        &f.targets,
+        &f.state,
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(receipt.tools, TOOLS);
+    assert_eq!(
+        bundle::prepared_status(&f.state, &expected).unwrap().bytes,
+        receipt.bytes
+    );
+    assert!(bundle::intent_clear(&f.state).is_ok());
+    assert!(crate::terminal_host::UpdateGuard::acquire(&f.state).is_err());
+    f.assert_prior();
+    f.assert_no_owned_staging();
+    let denied = approved_install(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
+        Err("fixture desktop open".into())
+    })
+    .unwrap_err();
+    assert_eq!(denied.kind, bundle::FailureKind::Refused);
+    f.assert_prior();
+    // No downloads are possible now; a fresh ordinary guarded install may use
+    // only the verified bytes from the same reviewed release/cache.
+    for tool in TOOLS {
+        fs::remove_file(f.release_dir.join(asset_names(tool).remove(0))).unwrap();
+    }
+    drop(desktop);
+    let guard = crate::terminal_host::UpdateGuard::acquire(&f.state).unwrap();
+    let applied = approved_install(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
+        guard.check()
+    })
+    .unwrap();
+    assert!(applied.iter().all(|r| r.outcome == Outcome::Installed));
+    for ((_, path), digest) in f.targets.iter().zip(&f.next) {
+        assert!(installed_checksum_matches(path, digest));
+    }
+    assert!(bundle::intent_clear(&f.state).is_ok());
+}
+
+#[test]
 fn corrupt_late_asset_never_partially_installs_bundle() {
     let f = Fixture::build();
     let manifest = fetch_manifest(&f.source, N1).unwrap();

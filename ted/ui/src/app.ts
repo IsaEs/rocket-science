@@ -6043,6 +6043,7 @@ type UpdateStatus = {
   state: "unknown" | "up_to_date" | "available" | "deferred" | "installed_restart_needed" | "partial" | "failed";
   detail: string | null; notes_url: string | null; checked_at: string | null;
   tools: UpdateToolStatus[]; terminal_host: UpdateHostStatus | null;
+  prepared_cache?: {tag:string;tools:string[];bytes:number}|null;
 };
 const UPDATE_STATE: Record<UpdateStatus["state"], [string, string]> = {
   unknown: ["Henüz kontrol edilmedi", ""],
@@ -6063,6 +6064,7 @@ function updatesPanel(): HTMLElement {
   const body = h("div", { ariaLive: "polite" });
   const check = h("button", { type: "button", textContent: "Güncellemeleri kontrol et" });
   const install = h("button", { type: "button", class: "primary", textContent: "İndir ve kur", hidden: true });
+  const prepare = h("button", { type: "button", textContent: "Paketi önceden indir", hidden: true });
   let armed: number | undefined;
   // The release the person was shown; installing names exactly this tag.
   let shownRelease: {tag:string;manifest_sha256:string;source_id:string;target_digest:string} | null = null;
@@ -6097,6 +6099,9 @@ function updatesPanel(): HTMLElement {
     // Conservative first migration: an open native desktop cannot prove
     // that legacy terminals survive. The backend also enforces the lock.
     install.hidden = shownRelease === null || isDesktop;
+    prepare.hidden = shownRelease === null;
+    if (status.prepared_cache) prepare.textContent = "İndirilen paketi doğrula";
+    else prepare.textContent = "Paketi önceden indir";
     body.replaceChildren(...compact([
       h("div", { class: "srow" },
         h("div", { class: "grow" },
@@ -6119,6 +6124,7 @@ function updatesPanel(): HTMLElement {
         h("li", {textContent: `${TOOL_NAMES[tool] ?? tool}: ${path}`}))) : null,
       status.checked_at ? h("p", { class: "muted small", textContent: "Son kontrol: " + new Date(status.checked_at).toLocaleString("tr-TR") }) : null,
       status.detail ? h("p", { class: "small", textContent: status.detail }) : null,
+      status.prepared_cache ? h("p", { class: "small", textContent: `Önceden indirilen paket kaydı: ${status.prepared_cache.tag} · ${status.prepared_cache.tools.join(", ")} · ${(status.prepared_cache.bytes / 1048576).toFixed(1)} MiB. Kurulumdan önce dosyalar yeniden doğrulanır.` }) : null,
       status.tools.length
         ? h("ul", { class: "small" }, ...status.tools.map((t) =>
           h("li", {}, h("span", {textContent: `${TOOL_NAMES[t.tool] ?? t.tool}: ${TOOL_RESULTS[t.result] ?? t.result.replace(/^failed: /, "Başarısız: ")}` }),
@@ -6129,12 +6135,13 @@ function updatesPanel(): HTMLElement {
         : null,
       h("p", { class: "muted small", textContent: hostText }),
       isDesktop ? h("p", { class: "small", textContent: "Masaüstü açıkken kurulum ertelenir. Açık terminalleri kapatın, tepsiden TED'den tamamen çıkın; aynı yapılandırmayla ted update --check ve ted update çalıştırın." }) : null,
-      h("p", { class: "muted small", textContent: "Kurulum yalnızca yayımlanmış sürümü ve SHA256SUMS özetini doğruladıktan sonra yapılır; kendiliğinden kurulmaz ve yeniden başlatılmaz. Çevrimdışıysanız kontrol başarısız olur ve mevcut sürüm çalışmaya devam eder." }),
+      h("p", { class: "muted small", textContent: "Önceden indirme açık terminalleri etkilemez; kurulum veya yeniden başlatma yapmaz. Kurulum yalnızca yayımlanmış sürümü ve SHA256SUMS özetini doğruladıktan sonra yapılır; kendiliğinden kurulmaz ve yeniden başlatılmaz. Çevrimdışıysanız kontrol başarısız olur ve mevcut sürüm çalışmaya devam eder." }),
     ]));
   };
   const load = async (path: string, method: "GET" | "POST", payload?: unknown) => {
     check.disabled = true;
     install.disabled = true;
+    prepare.disabled = true;
     try {
       draw(await api<UpdateStatus>(path, method === "POST"
         ? { method, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) }
@@ -6143,16 +6150,25 @@ function updatesPanel(): HTMLElement {
       disarm();
       shownRelease = null;
       install.hidden = true;
+      prepare.hidden = true;
       showError(body, error);
     } finally {
       check.disabled = false;
       install.disabled = false;
+      prepare.disabled = false;
     }
   };
   check.addEventListener("click", () => {
     disarm();
     body.replaceChildren(h("p", { class: "muted", textContent: "Yayınlar kontrol ediliyor…" }));
     void load("/update/check", "POST");
+  });
+  prepare.addEventListener("click", () => {
+    disarm();
+    if (!shownRelease) return;
+    const selected = shownRelease;
+    body.replaceChildren(h("p", { class: "muted", textContent: "Paket indiriliyor; kurulum yapılmıyor…" }));
+    void load("/update/prepare", "POST", selected);
   });
   // Installing replaces ted.exe: a second click within a few seconds confirms.
   install.addEventListener("click", () => {
@@ -6169,7 +6185,7 @@ function updatesPanel(): HTMLElement {
   });
   const section = h("section", { class: "card" },
     h("h2", { textContent: "Güncellemeler" }),
-    h("div", { class: "bar" }, check, install),
+    h("div", { class: "bar" }, check, prepare, install),
     body,
   );
   void load("/update", "GET");

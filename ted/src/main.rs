@@ -344,6 +344,9 @@ enum Command {
         /// Only report whether a new release exists.
         #[arg(long)]
         check: bool,
+        /// Download/checksum only for the last checked release; terminals stay untouched.
+        #[arg(long, conflicts_with_all = ["check", "status", "force"])]
+        prepare: bool,
         /// Also replace a local (untagged) build.
         #[arg(long)]
         force: bool,
@@ -2305,6 +2308,7 @@ async fn run(command: Command) -> Result<()> {
         Command::Update {
             config,
             check,
+            prepare,
             force,
             status,
             target_digest,
@@ -2316,6 +2320,28 @@ async fn run(command: Command) -> Result<()> {
             let (settings, state_dir) = load_config(&config)?;
             if status {
                 emit(&serde_json::to_value(ted::update::status(&state_dir))?)?;
+                return Ok(());
+            }
+            if prepare {
+                let expected = ted::update::status(&state_dir)
+                    .expected_release()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Önce ted update --check ile paketi denetleyin")
+                    })?;
+                if target_digest
+                    .as_deref()
+                    .is_some_and(|d| d != expected.target_digest)
+                {
+                    anyhow::bail!("Onaylanan hedef özeti son denetimle eşleşmiyor");
+                }
+                let report = tokio::task::spawn_blocking(move || {
+                    ted::update::prepare(&settings, &state_dir, &expected)
+                })
+                .await??;
+                emit(&serde_json::to_value(report)?)?;
+                eprintln!(
+                    "Paket yalnız indirildi ve özeti denetlendi; kurulum veya yeniden başlatma yapılmadı."
+                );
                 return Ok(());
             }
             let report = tokio::task::spawn_blocking(move || {
