@@ -456,13 +456,14 @@ fn run_gui(
             crate::desktop_terminal::terminal_close,
             crate::desktop_terminal::terminal_dock,
             crate::desktop_terminal::analysis_approve_native,
+            crate::desktop_terminal::prompt_review_native,
         ])
         .build(tauri::generate_context!())?;
     crate::desktop_terminal::set_dashboard_port(port);
     app.add_capability(
         serde_json::json!({
             "identifier": "dashboard",
-            "description": "Native human analysis approval from this exact dashboard.",
+            "description": "Native human analysis approval and local prompt review from this exact dashboard.",
             "webviews": [crate::desktop_terminal::MAIN],
             "remote": {"urls": [format!("http://127.0.0.1:{port}/")]},
             "permissions": crate::desktop_terminal::DASHBOARD_PERMISSIONS,

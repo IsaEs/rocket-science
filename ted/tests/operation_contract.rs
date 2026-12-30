@@ -434,6 +434,7 @@ fn manifest_registry_matches_real_cli_mcp_and_routes() {
         "worklog_recovery_evidence",
         "work_read_model",
         "today_local_queue",
+        "agent_overlap",
         "internal_ai_cli",
     ] {
         assert!(
