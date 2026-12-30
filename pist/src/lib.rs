@@ -908,7 +908,17 @@ fn update_source(settings: &config::Update) -> io::Result<selfupdate::Source> {
 }
 
 /// `pist update`: en son yayını bulur, gerekirse indirip çalışan dosyanın yerine koyar.
+static UPDATE_BLOCK: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Bir ön sürüm derlemesi kendini normal sürümle değiştirmesin diye `update` komutunu kapatır.
+pub fn block_update(message: &'static str) {
+    let _ = UPDATE_BLOCK.set(message);
+}
+
 fn update(check_only: bool, force: bool) -> io::Result<u8> {
+    if let Some(message) = UPDATE_BLOCK.get() {
+        return Err(config::err(*message));
+    }
     let source = update_source(&update_settings())?;
     let exe = std::env::current_exe()?;
     selfupdate::cleanup(&exe);
@@ -936,6 +946,9 @@ fn update(check_only: bool, force: bool) -> io::Result<u8> {
 /// Pencere açılınca arka planda: eski dosyaları temizler, yeni yayın varsa kurar.
 /// Etiketsiz (yerel) derlemeler ve `[update] auto = false` dokunulmaz.
 pub fn background_update() {
+    if UPDATE_BLOCK.get().is_some() {
+        return;
+    }
     std::thread::spawn(|| {
         let Ok(exe) = std::env::current_exe() else {
             return;

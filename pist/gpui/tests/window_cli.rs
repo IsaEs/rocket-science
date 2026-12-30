@@ -69,6 +69,15 @@ fn binary_declares_its_interface() {
 }
 
 #[test]
+fn update_is_blocked_in_the_beta() {
+    let home = synthetic_home("upd");
+    let out = pist(&home, &["update", "--check"]);
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("kapalı"), "{}", text(&out));
+}
+
+#[test]
 #[ignore = "needs an interactive desktop session"]
 fn cli_and_mcp_work_while_the_window_is_open() {
     let home = synthetic_home("win");

@@ -118,10 +118,14 @@ pub fn forget() {
 }
 
 fn answer(runner: &Arc<Runner>, key: &str, stream: TcpStream) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    // Okuma süresi, kapanışta beklenen süre (`forget`, 3 sn) içinde kalmalı.
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut line = String::new();
     BufReader::new((&stream).take(MAX_REQUEST)).read_line(&mut line)?;
     let reply = match serde_json::from_str::<Value>(&line) {
+        Ok(_) if STOPPING.load(Ordering::SeqCst) => {
+            json!({ "pist": true, "error": "pist kapanıyor" })
+        }
         Ok(request) if request["token"].as_str() == Some(key) => match apply(runner, &request) {
             Ok(result) => json!({ "pist": true, "result": result }),
             Err(e) => json!({ "pist": true, "error": e.to_string() }),
