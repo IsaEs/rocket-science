@@ -76,11 +76,26 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
   const proposal=page.getByRole("textbox",{name:"Önerilen prompt"});
   const model=page.getByRole("textbox",{name:"Model adı"});
   assert(await prepare.isDisabled());assert(await target.isDisabled());assert(await exportBtn.isDisabled());
+  // A huge UTF-8 paste must not become a silently shortened draft or invoke IPC.
+  await original.fill("z".repeat(200000));assert(await prepare.isDisabled());
+  assert.equal((await original.inputValue()).length,200000);assert.equal(calls.length,0);
+  await original.fill("é".repeat(9000));assert(await prepare.isDisabled());
+  assert.equal((await original.inputValue()).length,9000);
+  await page.getByText(/Orijinal prompt sınırı aşıldı/).waitFor();
+  assert.equal(calls.length,0);
+  await original.fill("DEMO-42");
+  await protectedText.fill("ş".repeat(129));assert(await prepare.isDisabled());
+  assert.equal((await protectedText.inputValue()).length,129);
+  await page.getByText(/Korunan ifadeler sınırı aşıldı/).waitFor();
+  assert.equal(calls.length,0);
   await original.fill("DEMO-42\n<img src=x onerror=alert(1)>");await protectedText.fill("DEMO-42");
   await prepare.click();
   await page.getByText("Yerel önizleme hazır.",{exact:true}).waitFor();
   assert.equal(await page.locator(".ai-review-result img").count(),0);
   assert(await exportBtn.isDisabled());
+  await model.fill("m".repeat(513));assert(await target.isDisabled());
+  assert.equal((await model.inputValue()).length,513);
+  await page.getByText(/Model adı 512 UTF-8 bayt sınırını aştı/).waitFor();
   await model.fill("fixture-model");
   await target.click();await page.getByText("Model hedefi hazır. Her iki önizlemeyi incele.",{exact:true}).waitFor();
   assert(await exportBtn.isDisabled());await check.check();
@@ -93,6 +108,9 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
   const request=JSON.parse(await page.getByRole("textbox",{name:"CLI istek JSON"}).inputValue());
   assert.deepEqual(request,{draft:{original:await original.inputValue(),protected:["DEMO-42"]},expected_revision:rev,expected_outbound_sha256:out,expected_target_sha256:"5".repeat(64)});
   assert.equal(await page.getByText(/--model=fixture-model --send/).count(),1);
+  await proposal.fill("ü".repeat(9000));assert(await compare.isDisabled());
+  assert.equal((await proposal.inputValue()).length,9000);
+  await page.getByText(/Öneri sınırı aşıldı/).waitFor();
   await proposal.fill("DEMO-99");await compare.click();
   await page.getByText("Bloke · korunan içerik değişti",{exact:true}).waitFor();
   await proposal.fill("DEMO-42 plain suggestion");await compare.click();
