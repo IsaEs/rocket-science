@@ -3804,6 +3804,7 @@ dependencies = [
 name = "pist-gpui"
 version = "0.3.3"
 dependencies = [
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "pist",

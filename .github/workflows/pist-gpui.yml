@@ -47,6 +47,18 @@ jobs:
         run: |
           grep -c "PIST_UI_BACKEND=gpui" target/release/pist.exe
           ./target/release/pist.exe --version
+      - name: Icon is embedded in the exe
+        shell: bash
+        run: |
+          python - <<'PY'
+          import struct
+          ico = open("../icons/icon.ico", "rb").read()
+          size, offset = struct.unpack_from("<II", ico, 6 + 8)
+          image = ico[offset:offset + size]
+          exe = open("target/release/pist.exe", "rb").read()
+          assert image in exe, "icon image data not found in pist.exe"
+          print("icon embedded:", size, "bytes")
+          PY
       - name: Window CLI and MCP test (real window on the hosted desktop session)
         run: cargo test --locked --release --test window_cli -- --ignored --nocapture
       - name: Stage beta binary
