@@ -1,0 +1,38 @@
+# Sesle prompt girişi (terminal paneli)
+
+> **Yeni özellik, gerçek mikrofonla denenmedi.** Sentetik konuşmayla Linux ve Windows CI'da model kurulumu ve tanıma doğrulandı; mikrofon izni (WebView2), VDI ses yönlendirmesi, Türkçe karakterlerin terminale yazılması ve düğme/kısayol akışı henüz gerçek kullanımda görülmedi.
+
+Terminal panelinin altındaki **🎙 Konuş** düğmesi (veya `Ctrl+Shift+Boşluk`) basılı tutulur,
+konuşulur, bırakılınca yerel Duyu-small modeli (cipetpet-native 0.1.0, Türkçe + İngilizce) metne çevirir.
+
+- Ses bu bilgisayardan çıkmaz. Mikrofonu terminal paneli okur; tanıma TED'in içinde, çevrimdışı çalışır.
+- Kayıt en fazla 30 sn. Metin önce düzenleme kutusunda gösterilir; **Terminale yaz** yalnızca kaydın
+  başladığı oturuma yazar (oturum kimliği birebir eşleşmeli) ve **Enter göndermez**. Kontrol karakterleri
+  (satır sonu, Esc, Tab…) metinden atılır. İptal her an mümkündür.
+- Model ilk kullanımda, yalnızca "Modeli indir" düğmesine basılırsa iner (~70 MB: model 55,8 MB + ONNX Runtime 14,3 MB).
+  Adresler: `github.com`, `release-assets.githubusercontent.com`, `files.pythonhosted.org`. Önbellek: TED durum klasörü altında `voice/`.
+- Model RAM'e ilk tanımada yüklenir, 2 dk kullanılmazsa bırakılır.
+- Derleme: `voice` özelliği varsayılan açıktır (~+2 MB: indirme için HTTP istemcisi). Çıkarmak için
+  `cargo build --no-default-features`; düğme gizlenir, tüm komutlar "ses yok" döner.
+
+Elle deneme (gerçek model, sentetik konuşma): `TED_VOICE_TEST_WAV=konusma16k.wav cargo test --lib real_model -- --ignored --nocapture`
+(16 kHz mono WAV gerekir).
+
+## Lisanslar (2026-12-30 kontrolü)
+- Yeni bağımlılıklar (cipetpet-core/-native 0.1.0, ort 2.0.0-rc.14, reqwest, rustls, ring, zip, rustfft, hound, vb.; `cargo metadata` ile 51 yeni paket): hepsi izin verici lisans
+  (MIT, Apache-2.0, ISC, BSD-3-Clause, Unicode-3.0, Zlib). Yeni copyleft yok. `ring`: Apache-2.0 AND ISC.
+  Not: `ort` hâlâ sürüm adayı (rc.14); cipetpet-native sürümü `=0.1.0` ve `ort =2.0.0-rc.14` sabitler.
+- ONNX Runtime 1.30.0 (Microsoft, MIT): TED'e gömülmez; indirme anında PyPI tekerinden alınıp SHA-256 ile doğrulanır.
+- Model Duyu-small INT8: paket başlığı Apache-2.0 diyor (kaynak: Hugging Face KaanAydinli/Duyu-small). Üst kaynağın lisansını bu ortamdan
+  doğrulayamadım (huggingface.co kapalı); modeli TED'le birlikte dağıtmıyoruz, yalnızca kullanıcı isteyince indiriliyor.
+
+## Bozuk veya yarım indirme
+İndirme önce `.duyu-install-*` hazırlık klasörüne yapılır, boyut ve SHA-256 doğrulandıktan sonra tek hamlede yerine taşınır. Öldürülmüş indirmenin 10 dk'dan eski
+hazırlık klasörleri sonraki indirmede silinir. Dosyalar bozuksa veya kurulum yarımsa TED bir kez siler ve yeniden indirir; tanıma sırasında bozukluk görülürse
+`corrupt_digest` hatası çıkar ve panel "Modeli sil" ile temizlenebilir. Çöken bir indirme görevi `running` durumunu takılı bırakmaz.
+
+Bilinen sınır (Windows CI'da bulundu): ONNX Runtime bir süreçte bir kez yüklenir ve bırakılmaz; tanıma yapıldıysa `onnxruntime.dll` TED kapanana kadar kilitli kalır,
+"Modeli sil" bu durumda "TED'i kapatıp yeniden açın" der. Hiç tanıma yapılmadıysa silme çalışır.
+
+Test sesinin kaynağı: `tests/fixtures/voice-tr-16k.wav`, espeak-ng (`-v tr -s 130`, "merhaba dünya, bugün hava çok güzel") ile üretilip 16 kHz mono 16-bit'e çevrilmiş
+sentetik konuşmadır; gerçek kişi sesi içermez.

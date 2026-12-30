@@ -450,6 +450,7 @@ fn run_gui(
     );
     let app = tauri::Builder::default()
         .manage(terminal_host.clone())
+        .manage(crate::desktop_voice::VoiceHost::new())
         .manage(crate::desktop_terminal::WorklogEvidenceContext {
             state_dir: state_dir.to_path_buf(),
             radar_cwd: radar_cwd.to_path_buf(),
@@ -465,6 +466,15 @@ fn run_gui(
             crate::desktop_terminal::terminal_resize,
             crate::desktop_terminal::terminal_close,
             crate::desktop_terminal::terminal_dock,
+            crate::desktop_voice::voice_status,
+            crate::desktop_voice::voice_install,
+            crate::desktop_voice::voice_install_cancel,
+            crate::desktop_voice::voice_remove,
+            crate::desktop_voice::voice_begin,
+            crate::desktop_voice::voice_push,
+            crate::desktop_voice::voice_stop,
+            crate::desktop_voice::voice_cancel,
+            crate::desktop_voice::voice_commit,
             crate::desktop_terminal::analysis_approve_native,
             crate::desktop_terminal::prompt_review_native,
             crate::desktop_terminal::prompt_improve_native,
