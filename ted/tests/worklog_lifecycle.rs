@@ -700,6 +700,25 @@ async fn local_inventory_actual_cli_mcp_http_redacts_and_never_dispatches() {
     let f = Fixture::new("jira").await;
     let path = f.state.join("worklog").join(format!("{DATE}.json"));
     let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // Canonically hashed but over the shared 32 KiB preview boundary:
+    // the inventory must not advertise it as a usable proof candidate.
+    let mut oversized = inventory_entry(
+        "DEMO-8",
+        "jira",
+        "uncertain",
+        "attempted",
+        Value::Null,
+        Value::Null,
+    );
+    oversized["comment"] = json!("SECRET_秘密".repeat(4000));
+    oversized["receipt"]["payload"]["comment"] = oversized["comment"].clone();
+    let payload: ted::worklog::Payload =
+        serde_json::from_value(oversized["receipt"]["payload"].clone()).unwrap();
+    use sha2::{Digest, Sha256};
+    oversized["receipt"]["token"] = json!(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&payload).unwrap())
+    ));
     raw["entries"] = json!([
         inventory_entry("DEMO-1","jira","uncertain","SECRET_OUTCOME",json!("SECRET_ID"),json!("SECRET_BLOCKER")),
         inventory_entry("DEMO-2","tempo","blocked","blocked",Value::Null,json!("ambiguous_search")),
@@ -707,7 +726,10 @@ async fn local_inventory_actual_cli_mcp_http_redacts_and_never_dispatches() {
         inventory_entry("DEMO-4","jira","failed","not_dispatched",Value::Null,Value::Null),
         inventory_entry("DEMO-5","SECRET_BACKEND","uncertain","confirmed",json!("00042"),Value::Null),
         {"key":"DEMO-6","minutes":30,"status":"failed","error":"SECRET_LEGACY"},
-        {"key":"DEMO-7","minutes":30,"status":"sent","comment":"SECRET_LEGACY"}
+        {"key":"DEMO-7","minutes":30,"status":"sent","comment":"SECRET_LEGACY"},
+        oversized,
+        inventory_entry("DEMO-9","jira","uncertain","attempted",json!("42"),Value::Null),
+        {"key":"DEMO-10","minutes":30,"status":"draft","comment":"SECRET_DRAFT"}
     ]);
     let before = serde_json::to_vec_pretty(&raw).unwrap();
     std::fs::write(&path, &before).unwrap();
@@ -763,7 +785,14 @@ async fn local_inventory_actual_cli_mcp_http_redacts_and_never_dispatches() {
     );
     assert_eq!(http["full_day_blocked"], true);
     let rows = http["entries"].as_array().unwrap();
-    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.len(), 10);
+    assert_eq!(
+        http["summary"],
+        json!({
+            "draft":1,"sent":2,"failed":1,"blocked":1,"uncertain":5,
+            "held_jira_id_review":1,"held_tempo_marker_review":1,"held_no_usable_receipt":4
+        })
+    );
     assert_eq!(rows[0]["receipt_outcome"], "unknown_legacy");
     assert_eq!(rows[0]["blocked_reason"], "unknown_legacy");
     assert_eq!(rows[0]["receipt_id"], Value::Null);
@@ -784,6 +813,30 @@ async fn local_inventory_actual_cli_mcp_http_redacts_and_never_dispatches() {
     assert_eq!(rows[5]["status"], "uncertain");
     assert_eq!(rows[5]["next_action"], "blocked_no_usable_receipt");
     assert_eq!(rows[6]["next_action"], "legacy_sent_unverified");
+    assert_eq!(rows[7]["next_action"], "blocked_no_usable_receipt");
+    assert_eq!(rows[8]["next_action"], "verify_exact_jira_id_separately");
+    assert_eq!(rows[9]["next_action"], "review_saved_draft");
+    let request = json!({"date":DATE,"issue":"DEMO-8","revision":http["revision"],"jira_id":"42"});
+    let (status, denied) = f.http("POST", "/reconcile/preview", request.clone()).await;
+    assert!(!status.contains("200"));
+    assert!(!denied.to_string().contains("SECRET"));
+    let preview = f.cli(&[
+        "reconcile-preview",
+        "--issue",
+        "DEMO-8",
+        "--revision",
+        http["revision"].as_str().unwrap(),
+        "--jira-id",
+        "42",
+    ]);
+    assert!(!preview.status.success());
+    assert!(!String::from_utf8_lossy(&preview.stderr).contains("SECRET"));
+    let mcp_preview = f.rpc(
+        "tools/call",
+        json!({"name":"ted_worklog_reconcile_preview","arguments":request}),
+    );
+    assert_eq!(mcp_preview["isError"], true);
+    assert!(!mcp_preview.to_string().contains("SECRET"));
     assert!(!http.to_string().contains("SECRET"));
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(f.attempts(), 0);

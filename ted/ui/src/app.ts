@@ -7,6 +7,7 @@
 /// <reference path="project-explorer.ts" />
 /// <reference path="local-work-panel.ts" />
 /// <reference path="local-evidence-panels.ts" />
+/// <reference path="worklog-inventory-panel.ts" />
 /// <reference path="performance-panel.ts" />
 /// <reference path="prompt-review.ts" />
 /// <reference path="ai-ui-actions.ts" />
@@ -2101,6 +2102,7 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
         h("p", { class: "muted small", textContent: `Hazırlandı: ${draft.prepared_at.slice(0, 16).replace("T", " ")} · daha önce girilmiş: ${duration(draft.already_logged_minutes)}` })),
       h("div", { class: "bar inline" }, pill(`${draft.entries.filter(e => e.status === "sent").length} gönderildi`, "done"), pill(`${remaining} bekliyor`, remaining ? "indeterminate" : ""))),
     cooldownNote,
+    worklogInventoryPanel(draft),
     ...draft.warnings.map((w) => h("p", { class: "warn", textContent: w })),
     h("div", { class: "wl-table-scroll", tabIndex: 0, ariaLabel: "Worklog kayıtları" },
       h("table", { class: "wl-table" },

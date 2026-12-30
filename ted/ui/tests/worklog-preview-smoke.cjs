@@ -4,9 +4,9 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
 (async()=>{
  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
  try {
-  let observeMode=false, proofDiagnosis="exact_positive_observation", invalidPlan=false;
+  let observeMode=false, proofDiagnosis="exact_positive_observation", invalidPlan=false, inventoryMode="valid";
   const page=await browser.newPage({viewport:{width:1100,height:800}});
-  const root=path.join(__dirname,".."),errors=[],sends=[],proofs=[];
+  const root=path.join(__dirname,".."),errors=[],sends=[],proofs=[],inventories=[];
   page.on("pageerror",e=>errors.push(e.message));
   const date="2026-12-15",token="a".repeat(64),long="long worklog text ".repeat(180);
   let draft={date,revision:"one",prepared_at:"",target_minutes:60,already_logged_minutes:0,warnings:[],entries:[{key:"DEMO-1",summary:"Fixture",minutes:60,comment:long,commits:0,from_jira:false,status:"draft"}]};
@@ -22,6 +22,17 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    if(u.pathname.startsWith("/api/sessions/"))return json({sessions:[]});
    if(u.pathname.endsWith("/logged"))return json({logged:[]});
    if(u.pathname.startsWith("/api/worklog/")){
+    if(u.pathname.endsWith("/inventory")){
+      assert.equal(req.method(),"GET");inventories.push(u.pathname);
+      const e=draft.entries[0],held=e.status==="uncertain"||e.status==="blocked";
+      const next_action=held?(e.receipt.payload.backend==="jira"?"verify_exact_jira_id_separately":"verify_exact_tempo_marker_separately"):"review_saved_draft";
+      const summary={draft:held?0:1,sent:0,failed:0,blocked:e.status==="blocked"?1:0,uncertain:e.status==="uncertain"?1:0,
+        held_jira_id_review:next_action==="verify_exact_jira_id_separately"?1:0,held_tempo_marker_review:next_action==="verify_exact_tempo_marker_separately"?1:0,held_no_usable_receipt:0};
+      if(inventoryMode==="bad-summary")summary.uncertain+=1;
+      return json({date,revision:inventoryMode==="stale"?"stale":draft.revision,full_day_blocked:held,
+        evidence:"saved_local_only_not_remote_proof_or_retry_permission",summary,
+        entries:[{issue:e.key,minutes:e.minutes,status:e.status,next_action}]});
+    }
     if(u.pathname.endsWith("/reconcile/preview")){
       proofs.push(req.postDataJSON());
       const backend=draft.entries[0].receipt.payload.backend;
@@ -59,6 +70,20 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(sends.length,1);
   assert.ok(await open.isDisabled());
   assert.ok(await page.getByRole("button",{name:"Yeniden hazırla",exact:true}).isDisabled());
+  // Read-only inventory is explicit; no request until the user opens it.
+  assert.equal(inventories.length,0);
+  const inventoryButton=page.getByRole("button",{name:"Yerel makbuzları incele",exact:true});
+  await inventoryButton.click();
+  await page.getByText("Günün kayıt engeli: 1 satır. Jira ID incelemesi: 0 · Tempo marker incelemesi: 1 · Kullanılabilir makbuz yok: 0. Engel değişmedi.",{exact:true}).waitFor();
+  assert.equal(inventories.length,1);assert.equal(proofs.length,0);assert.equal(sends.length,1);
+  assert.ok(await open.isDisabled());
+  inventoryMode="stale";await inventoryButton.click();
+  await page.getByText("Yerel envanter mevcut taslakla doğrulanamadı. Sayfayı yenileyin; hiçbir durum değişmedi.",{exact:true}).waitFor();
+  assert.equal(await page.getByText("Günün kayıt engeli:",{exact:false}).count(),0);
+  inventoryMode="bad-summary";await inventoryButton.click();
+  await page.getByText("Yerel envanter mevcut taslakla doğrulanamadı. Sayfayı yenileyin; hiçbir durum değişmedi.",{exact:true}).waitFor();
+  assert.equal(inventories.length,3);assert.equal(proofs.length,0);assert.equal(sends.length,1);
+  inventoryMode="valid";
   await page.getByRole("button",{name:"Kaydı doğrula (salt okuma)",exact:true}).click();
   await page.getByText("Uzak kayıt doğrulandı (ID 42). Yerel durum değişmedi; yeniden gönderme izni yok.",{exact:true}).waitFor();
   assert.equal(proofs.length,1);

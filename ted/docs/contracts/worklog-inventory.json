@@ -6,8 +6,9 @@
   "fixture_tests": [
     "worklog_lifecycle"
   ],
+  "ui_tests": ["worklog-preview-smoke.cjs"],
   "operations": [
     {"id":"worklog.inventory","http":"GET /api/worklog/{date}/inventory","cli":"ted worklog --config ted.toml inventory --date YYYY-MM-DD","mcp":"ted_worklog_inventory","mcp_required":["date"],"effect":"read","confirmation":null,"availability":"available","remote_read":false}
   ],
-  "boundary": "Validated saved local draft metadata only, no remote proof or retry permission. No claim, Radar call, local/remote state write, or approval effect. Bounded single-link state read (16 MiB, 1000 rows, issue key <=128 bytes); raw diagnostics, identity, comments, payload, token and errors withheld. Unknown or malformed evidence cannot authorize dispatch; failure/retry semantics not changed."
+  "boundary": "Validated saved local draft metadata only, including exact per-status and held-review counts; explicit Worklog UI uses same authenticated HTTP view and rejects mismatched date/revision/rows/counts, no remote proof or retry permission. No claim, Radar call, local/remote state write, or approval effect. Bounded single-link state read (16 MiB, 1000 rows, issue key <=128 bytes); raw diagnostics, identity, comments, payload, token and errors withheld. Unknown or malformed evidence cannot authorize dispatch; failure/retry semantics not changed."
 }
