@@ -6,6 +6,7 @@
 /// <reference path="output-panel.ts" />
 /// <reference path="project-explorer.ts" />
 /// <reference path="local-work-panel.ts" />
+/// <reference path="local-evidence-panels.ts" />
 /// <reference path="performance-panel.ts" />
 /// <reference path="prompt-review.ts" />
 /// <reference path="ai-ui-actions.ts" />
@@ -1349,7 +1350,7 @@ async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement,
       h("details",{class:"session-attach"},h("summary",{textContent:"Mevcut Claude oturumu bağla / eski dizini tamamla"}),h("div",{class:"bar"},sid,cwd,attach)),
       h("details",{class:"session-attach"},h("summary",{textContent:"Mevcut Copilot oturumunu bağla / eski dizini tamamla"}),h("div",{class:"bar"},copilotId,copilotCwd,copilotAttach)));
     const advanced = h("details", { class: "adv", open: work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }),
-      sessions,
+      sessions,localSessionAuditPanel(key,work.sessions),
       h("h3", { textContent: "İş planı ve paketler" }),
       h("p", { class: "small" }, filesLink(`work/${key}`)),
       ...(bindingPending&&bindingDigest?[(()=>{
@@ -4276,9 +4277,10 @@ async function renderAgents():Promise<void>{
   const info=h("p",{class:"muted small",textContent:"TED’de kaydedilmiş oturum ve iş kanıtları. “Canlı” yalnız TED’in başlattığı native oturumun işletim sisteminde şu an doğrulanmış süreci demektir (PID + süreç başlangıç zamanı); eski PID/UUID veya başka işe ait kanıt canlı sayılmaz. Yalnız doğrulanmış tek PID için anlık RAM ve birikimli CPU zamanı okunabilir; çocuk süreçler, CPU yüzdesi ve token maliyeti ölçülmez. UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır."});
   const filterNote=h("p",{class:"muted small"});
   const warning=h("div",{role:"status"});
+  const overlapSlot=h("div");
   const list=h("div",{class:"list"});
   body.append(h("div",{class:"bar"},h("strong",{textContent:"Agent Manager"}),h("span",{class:"grow"}),old),
-    info,h("div",{class:"bar"},filter,kind,live,refresh),filterNote,warning,list);
+    info,h("div",{class:"bar"},filter,kind,live,refresh),filterNote,warning,overlapSlot,list);
   target.replaceChildren(body);
   let generation=0;
   const load=async()=>{
@@ -4288,15 +4290,16 @@ async function renderAgents():Promise<void>{
     if(kind.value)q.set("kind",kind.value);
     if(live.value)q.set("state",live.value);
     filterNote.textContent=q.has("issue")?"Tam Jira filtresi yalnız kayıtlı Jira bağı olan oturum/çalıştırıcı kayıtlarını kapsar; inceleme ve workflow bağları tahmin edilmez.":"";
-    warning.replaceChildren();list.replaceChildren(h("p",{class:"muted",textContent:"Kayıtlar okunuyor…"}));
+    warning.replaceChildren();overlapSlot.replaceChildren();list.replaceChildren(h("p",{class:"muted",textContent:"Kayıtlar okunuyor…"}));
     try{
       const data=await api<AgentInventory>("/agent/inventory"+(q.size?"?"+q.toString():""));
-      if(seq!==generation)return;
+      if(seq!==generation||!body.isConnected)return;
       const capped=(data.coverage??[]).filter(c=>c.enumeration_capped||c.record_cap_reached||c.byte_cap_reached||c.row_cap_reached);
       warning.replaceChildren(h("p",{class:"muted small",textContent:data.rows.length+" kayıt gösteriliyor"+(data.partial?" · Kısmi sonuç":"")}),
         ...(data.latest_records_complete===false?[h("p",{class:"warn",textContent:"En yeni kayıtların tümü doğrulanamadı; yalnız gözlemlenebilen kayıtlar sıralanır."})]:[]),
         ...capped.map(c=>h("p",{class:"warn small",textContent:inventoryKinds[c.kind]+" · "+c.enumerated+" dizin girdisi, "+c.selected_records+" kayıt seçildi · kaynak tarama sınırı"})),
         ...data.warnings.map(textContent=>h("p",{class:"warn small",textContent})));
+      overlapSlot.replaceChildren(localAgentOverlapPanel(data.rows));
       list.replaceChildren(...(data.rows.length?data.rows.map(inventoryCard):[h("p",{class:"muted",textContent:"Bu kapsamda TED kayıtlı oturum veya görev yok."})]));
     }catch(error){if(seq===generation)showError(list,error);}
   };
@@ -4458,6 +4461,8 @@ async function renderDeploy(): Promise<void> {
       return;
     }
     const out: (Node | string)[] = data.state.errors.map((e) => h("p", { class: "error", textContent: e }));
+    const envNames=new Set(data.environments.map(e=>e.name));
+    out.push(localDeployEvidencePanel(data.state.items.filter(i=>envNames.has(i.env)&&(!deployOnlyAction||i.phase!=="up_to_date"))));
     for (const env of data.environments) {
       const items = data.state.items
         .filter((i) => i.env === env.name && (!deployOnlyAction || i.phase !== "up_to_date"))

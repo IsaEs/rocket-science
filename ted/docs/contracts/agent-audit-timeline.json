@@ -3,6 +3,7 @@
   "schema_version": 1,
   "group": "agent_audit_timeline",
   "http_auth": "daemon_token",
+  "ui_tests": ["local-evidence-panels-smoke.cjs"],
   "fixture_tests": ["agent_audit_timeline_parity"],
   "operations": [
     {

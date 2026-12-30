@@ -3,6 +3,7 @@
   "schema_version": 1,
   "group": "agent_overlap",
   "http_auth": "daemon_token",
+  "ui_tests": ["local-evidence-panels-smoke.cjs"],
   "fixture_tests": ["agent_overlap_parity"],
   "operations": [{
     "id": "work.agent_overlap",

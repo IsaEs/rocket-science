@@ -3,6 +3,7 @@
   "schema_version": 1,
   "group": "deploy_evidence_summary",
   "http_auth": "daemon_token",
+  "ui_tests": ["local-evidence-panels-smoke.cjs"],
   "fixture_tests": ["deploy_evidence_summary_parity"],
   "operations": [{
     "id": "deploy.evidence_summary",

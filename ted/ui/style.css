@@ -1070,3 +1070,12 @@ p.error[role="alert"] { padding: 10px 14px; border: 1px solid color-mix(in srgb,
 .ai-ui-consent { display:flex; align-items:flex-start; gap:8px; }
 .ai-ui-list { padding-inline-start:20px; display:grid; gap:8px; }
 .ai-ui-list li > button { display:block; margin-top:8px; }
+
+/* Explicit local evidence inspectors, not action controls. */
+.local-evidence-inspection{min-width:0;overflow-wrap:anywhere}
+.local-evidence-inspection>h3{font-size:14px;margin:0 0 8px}
+.local-evidence-inspection .bar{flex-wrap:wrap;gap:6px}
+.local-evidence-inspection select,.local-evidence-inspection input[type=text]{min-width:0;max-width:100%;flex:1 1 180px}
+.local-evidence-inspection .toggle{margin:6px 8px 6px 0}
+.local-evidence-timeline{list-style-position:inside;padding:0;margin:8px 0}
+.local-evidence-timeline time{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
