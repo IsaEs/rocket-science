@@ -39,11 +39,24 @@ Errors and logs use fixed labels, not raw input/response or argv.
    Run `ted agent prompt compare < compare.json`. A mismatch blocks instead of
    silently rebinding old text to a new original.
 
-3. Optional internal model request (not needed for offline comparison). Review both
-   current gateway/model configuration and the exact outbound_text from step 1 first.
-   Input is `{"draft":{"original":"...","protected":["checkout"]},"expected_revision":"<from prepare>","expected_outbound_sha256":"<from prepare>"}`.
+3. Optional internal model request (not needed for offline comparison). First preview
+   the exact destination for the **same** draft:
+   `ted agent prompt target --config ted.toml --model model-a < draft.json`.
+   This is local-only, showing the selected model, canonical configured HTTPS endpoint,
+   token environment reference NAME, stable canonical config path identity hash,
+   exact draft revision/outbound hash and target_sha256. It never reads token values
+   or sends anything. Review both this destination and exact outbound_text.
+   Input is `{"draft":{"original":"...","protected":["checkout"]},"expected_revision":"<from prepare>","expected_outbound_sha256":"<from prepare>","expected_target_sha256":"<from target>"}`.
    Run `ted agent prompt improve --config ted.toml --model model-a --send < improve.json`.
-   Both digests must match the freshly re-derived preview and `--send` is required.
+   All three digests must match the freshly re-derived preview and `--send` is required.
+   Destination digest binds exact enabled selected model, canonical HTTPS endpoint,
+   token_env NAME, config path identity and draft/outbound digest. Config is loaded
+   once from the explicitly selected bounded regular-file handle (final symlink,
+   reparse or oversized file refused), and dispatch uses that same immutable snapshot.
+   Changing config path, selected endpoint/model/reference or draft invalidates consent;
+   unrelated settings at the same path do not. No whole-config or token-value hash is
+   used. Re-preview after a mismatch. Token value rotation does not alter the approved
+   reference. The current token is resolved only at dispatch by the existing adapter.
    The existing text-chat config must be enabled explicitly. Obvious credential
    assignments in the original block the model call. No actual credential is sought
    from anything except the selected existing gateway token_env. The adapter bounds
@@ -83,5 +96,4 @@ Protected extraction is bounded and does not use arbitrary regex from user/model
 Later UI must add a native explicit per-request disclosure preview and verified
 editor/terminal generation fence; this stateless CLI has no selected session.
 
-Tests use synthetic text and a private in-memory mock provider, plus the real CLI
-local preview/refusal paths. No actual company network, prompt or session is used.
+Tests use synthetic text and an in-memory mock provider (including exact A→B target invalidation and successful new B review), plus real CLI local preview/refusal paths with synthetic config and observable loopback listeners (no connection). No actual company network, prompt or session is used.

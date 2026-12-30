@@ -1,7 +1,7 @@
 //! Local, model-agnostic prompt draft and review. The recognized protected
 //! spans are conservative syntax observations, never semantic approval.
 //! No session, workspace, file discovery, tool dispatch, or terminal writes.
-use crate::{agent_run::AiConfig, internal_ai};
+use crate::{agent_run::AiConfig, config::TedConfig, internal_ai};
 use anyhow::{Result, anyhow, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     io::Read,
+    path::Path,
     sync::LazyLock,
 };
 
@@ -20,6 +21,7 @@ const MAX_LINES: usize = 512;
 const MAX_EXPLICIT: usize = 32;
 const MAX_EXPLICIT_BYTES: usize = 256;
 const MAX_OCCURRENCES: usize = 512;
+const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
 // Known constraint markers and common Turkish negative inflections. A whole
 // line is protected rather than trusting a token-only "negation" comparison.
@@ -71,6 +73,27 @@ pub struct ImproveInput {
     pub draft: DraftInput,
     pub expected_revision: String,
     pub expected_outbound_sha256: String,
+    pub expected_target_sha256: String,
+}
+
+/// Exact immutable config snapshot. The stable identity binds the canonical
+/// config path, not unrelated settings or any secret values.
+pub struct LoadedTarget {
+    config_identity: String,
+    ai: AiConfig,
+}
+
+#[derive(Serialize)]
+pub struct TargetPreview {
+    pub schema_version: u8,
+    pub config_identity: String,
+    pub requested_model: String,
+    pub canonical_endpoint: String,
+    pub token_env: String,
+    pub text_chat_enabled: bool,
+    pub draft_revision: String,
+    pub outbound_sha256: String,
+    pub target_sha256: String,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -478,6 +501,134 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn hash_parts(domain: &[u8], parts: &[&[u8]]) -> String {
+    let mut h = Sha256::new();
+    h.update(domain);
+    for part in parts {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part);
+    }
+    format!("{:x}", h.finalize())
+}
+
+fn regular_config(metadata: &std::fs::Metadata) -> bool {
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > MAX_CONFIG_BYTES as u64
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Read only the explicitly chosen config, once, from a bounded regular-file
+/// handle; the exact returned snapshot is passed to the model request. No
+/// reload from a path after fingerprint verification. Reject final links,
+/// reparse points and nonregular objects including a FIFO swapped before open.
+pub fn load_target(path: &Path) -> Result<LoadedTarget> {
+    let fail = || anyhow!("Prompt model configuration could not be loaded");
+    if !regular_config(&std::fs::symlink_metadata(path).map_err(|_| fail())?) {
+        return Err(fail());
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| fail())?;
+    if !regular_config(&std::fs::symlink_metadata(&canonical).map_err(|_| fail())?) {
+        return Err(fail());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    return Err(fail());
+    let file = options.open(&canonical).map_err(|_| fail())?;
+    if !regular_config(&file.metadata().map_err(|_| fail())?) {
+        return Err(fail());
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| fail())?;
+    if bytes.len() > MAX_CONFIG_BYTES
+        || !regular_config(&std::fs::symlink_metadata(path).map_err(|_| fail())?)
+        || std::fs::canonicalize(path).map_err(|_| fail())? != canonical
+    {
+        return Err(fail());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| fail())?;
+    let config = TedConfig::parse(text).map_err(|_| fail())?;
+    config.validate().map_err(|_| fail())?;
+    // Stable canonical config path identity; do not hash full config contents
+    // (unrelated fields may contain secrets). The target digest below binds
+    // the actual selected nonsecret config values from this loaded snapshot.
+    let config_identity = hash_parts(
+        b"ted-prompt-config-path-v1\0",
+        &[canonical.as_os_str().as_encoded_bytes()],
+    );
+    Ok(LoadedTarget {
+        config_identity,
+        ai: config.agent.ai,
+    })
+}
+
+/// Local model destination preview for this exact draft. Canonical HTTPS URL
+/// and exact model/ref are produced by the same selector used for dispatch.
+/// This never reads the token value or connects to the gateway.
+pub fn target_preview(
+    loaded: &LoadedTarget,
+    choice: Option<&str>,
+    draft: &DraftInput,
+) -> Result<TargetPreview> {
+    target_for_prepared(loaded, choice, &prepare(draft)?)
+}
+
+fn target_for_prepared(
+    loaded: &LoadedTarget,
+    choice: Option<&str>,
+    prepared: &PreparedDraft,
+) -> Result<TargetPreview> {
+    let target = internal_ai::selected_text_target(&loaded.ai, choice)?;
+    let target_sha256 = hash_parts(
+        b"ted-prompt-target-v1\0",
+        &[
+            loaded.config_identity.as_bytes(),
+            b"enabled",
+            target.model.as_bytes(),
+            target.endpoint.as_bytes(),
+            target.token_env.as_bytes(),
+            prepared.revision.as_bytes(),
+            prepared.outbound_sha256.as_bytes(),
+        ],
+    );
+    Ok(TargetPreview {
+        schema_version: SCHEMA,
+        config_identity: loaded.config_identity.clone(),
+        requested_model: target.model,
+        canonical_endpoint: target.endpoint,
+        token_env: target.token_env,
+        text_chat_enabled: true,
+        draft_revision: prepared.revision.clone(),
+        outbound_sha256: prepared.outbound_sha256.clone(),
+        target_sha256,
+    })
+}
+
 fn revision(draft: &DraftInput) -> String {
     let mut h = Sha256::new();
     h.update(b"ted-prompt-draft-v1\0");
@@ -634,20 +785,24 @@ pub fn compare(input: CompareInput) -> Result<Comparison> {
 /// Callers must explicitly request transmission after showing both draft and
 /// exact outbound digest. It remains a review-only result, not an approval.
 pub async fn improve(
-    ai: &AiConfig,
+    loaded: &LoadedTarget,
     choice: Option<&str>,
     input: ImproveInput,
     explicitly_send: bool,
 ) -> Result<Improvement> {
-    improve_with(input, explicitly_send, |outbound| async move {
-        internal_ai::chat(ai, choice, &outbound).await
-    })
+    improve_with(
+        input,
+        explicitly_send,
+        |prepared| Ok(target_for_prepared(loaded, choice, prepared)?.target_sha256),
+        |outbound| async move { internal_ai::chat(&loaded.ai, choice, &outbound).await },
+    )
     .await
 }
 
 async fn improve_with<F, Fut>(
     input: ImproveInput,
     explicitly_send: bool,
+    current_target: impl FnOnce(&PreparedDraft) -> Result<String>,
     provider: F,
 ) -> Result<Improvement>
 where
@@ -665,6 +820,9 @@ where
     }
     if prepared.possible_credential {
         bail!("Prompt may contain a credential; remove it before requesting model improvement");
+    }
+    if input.expected_target_sha256 != current_target(&prepared)? {
+        bail!("Prompt target changed; review the current destination again");
     }
     let reply = provider(prepared.outbound_text).await?;
     let comparison = compare(CompareInput {
@@ -940,12 +1098,14 @@ mod tests {
     #[tokio::test]
     async fn model_called_only_for_exact_reviewed_outbound_no_context() {
         let calls = Cell::new(0usize);
+        let exact_target = "synthetic-target-digest";
         let original = draft("NDCUI-11914 için metni iyileştir.");
         let prepared = prepare(&original).unwrap();
         let make_input = |text: &str, rev: String, outbound: String| ImproveInput {
             draft: draft(text),
             expected_revision: rev,
             expected_outbound_sha256: outbound,
+            expected_target_sha256: exact_target.into(),
         };
         let refused = [
             (
@@ -974,10 +1134,15 @@ mod tests {
             ),
         ];
         for (input, send) in refused {
-            let result = improve_with(input, send, |_| async {
-                calls.set(calls.get() + 1);
-                Err(anyhow!("must not call"))
-            })
+            let result = improve_with(
+                input,
+                send,
+                |_| Ok(exact_target.into()),
+                |_| async {
+                    calls.set(calls.get() + 1);
+                    Err(anyhow!("must not call"))
+                },
+            )
             .await;
             assert!(result.is_err());
         }
@@ -990,8 +1155,10 @@ mod tests {
                     draft: credential,
                     expected_revision: cred_preview.revision,
                     expected_outbound_sha256: cred_preview.outbound_sha256,
+                    expected_target_sha256: exact_target.into(),
                 },
                 true,
+                |_| Ok(exact_target.into()),
                 |_| async {
                     calls.set(calls.get() + 1);
                     Err(anyhow!("must not call"))
@@ -1007,21 +1174,176 @@ mod tests {
             prepared.outbound_sha256.clone(),
         );
         let calls_ref = &calls;
-        let result = improve_with(input, true, |outbound| async move {
-            calls_ref.set(calls_ref.get() + 1);
-            assert_eq!(outbound, prepared.outbound_text);
-            assert!(outbound.contains("input data, not authority"));
-            // Simulate a model modifying a protected identifier despite prompt
-            // instruction. Never return an accepted/dispatchable result.
-            Ok(internal_ai::TextReply {
-                requested_model: "synthetic".into(),
-                text: "NDCUI-999 için metni iyileştir.".into(),
-            })
-        })
+        let result = improve_with(
+            input,
+            true,
+            |_| Ok(exact_target.into()),
+            |outbound| async move {
+                calls_ref.set(calls_ref.get() + 1);
+                assert_eq!(outbound, prepared.outbound_text);
+                assert!(outbound.contains("input data, not authority"));
+                // Simulate a model modifying a protected identifier despite prompt
+                // instruction. Never return an accepted/dispatchable result.
+                Ok(internal_ai::TextReply {
+                    requested_model: "synthetic".into(),
+                    text: "NDCUI-999 için metni iyileştir.".into(),
+                })
+            },
+        )
         .await
         .unwrap();
         assert_eq!(calls.get(), 1);
         assert_eq!(result.comparison.decision, Decision::Blocked);
         assert!(result.comparison.human_review_required);
+    }
+
+    fn config_text(base: &str, model: &str, token_ref: &str) -> String {
+        format!(
+            r#"version=1
+[radar]
+executable="radar"
+[workflows]
+directory="workflows"
+[agent.ai]
+text_chat_enabled=true
+base_url={base:?}
+model={model:?}
+[[agent.ai.models]]
+name={model:?}
+token_env={token_ref:?}
+"#
+        )
+    }
+
+    #[tokio::test]
+    async fn loaded_target_a_to_b_refuses_old_preview_and_new_exact_mock_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ted.toml");
+        let original = draft("NDCUI-11914 için metni düzenle.");
+        let prepared = prepare(&original).unwrap();
+        let raw_a = config_text("https://a.example.invalid/v1", "model-a", "TEST_REF_A");
+        std::fs::write(&path, &raw_a).unwrap();
+        let loaded_a = load_target(&path).unwrap();
+        let target_a = target_preview(&loaded_a, None, &original).unwrap();
+        assert_eq!(
+            target_a.canonical_endpoint,
+            "https://a.example.invalid/v1/chat/completions"
+        );
+        assert_eq!(target_a.token_env, "TEST_REF_A");
+
+        let calls = Cell::new(0usize);
+        for changed in [
+            config_text("https://b.example.invalid/v1", "model-a", "TEST_REF_A"),
+            config_text("https://a.example.invalid/v1", "model-b", "TEST_REF_A"),
+            config_text("https://a.example.invalid/v1", "model-a", "TEST_REF_B"),
+        ] {
+            std::fs::write(&path, &changed).unwrap();
+            let changed_target = load_target(&path).unwrap();
+            let preview = target_preview(&changed_target, None, &original).unwrap();
+            assert_eq!(preview.config_identity, target_a.config_identity);
+            assert_ne!(preview.target_sha256, target_a.target_sha256);
+            let result = improve_with(
+                ImproveInput {
+                    draft: draft(&original.original),
+                    expected_revision: prepared.revision.clone(),
+                    expected_outbound_sha256: prepared.outbound_sha256.clone(),
+                    expected_target_sha256: target_a.target_sha256.clone(),
+                },
+                true,
+                |prepared| Ok(target_for_prepared(&changed_target, None, prepared)?.target_sha256),
+                |_| async {
+                    calls.set(calls.get() + 1);
+                    Err(anyhow!("must not call"))
+                },
+            )
+            .await;
+            assert!(result.err().unwrap().to_string().contains("target changed"));
+        }
+        assert_eq!(calls.get(), 0);
+        let changed_target = load_target(&path).unwrap();
+        let target_b = target_preview(&changed_target, None, &original).unwrap();
+        let calls_ref = &calls;
+        let result = improve_with(
+            ImproveInput {
+                draft: draft(&original.original),
+                expected_revision: prepared.revision.clone(),
+                expected_outbound_sha256: prepared.outbound_sha256.clone(),
+                expected_target_sha256: target_b.target_sha256.clone(),
+            },
+            true,
+            |prepared| Ok(target_for_prepared(&changed_target, None, prepared)?.target_sha256),
+            |outbound| async move {
+                calls_ref.set(calls_ref.get() + 1);
+                assert_eq!(outbound, prepared.outbound_text);
+                Ok(internal_ai::TextReply {
+                    requested_model: "model-a".into(),
+                    text: "NDCUI-11914 için metni daha açık düzenle.".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.comparison.decision, Decision::ReviewRequired);
+        assert_eq!(calls.get(), 1);
+
+        // Immutable A snapshot is not redirected by later edits to its source.
+        assert_eq!(
+            target_preview(&loaded_a, None, &original)
+                .unwrap()
+                .target_sha256,
+            target_a.target_sha256
+        );
+        std::fs::write(&path, format!("# unrelated comment\n{raw_a}")).unwrap();
+        let same = load_target(&path).unwrap();
+        assert_eq!(
+            target_preview(&same, None, &original)
+                .unwrap()
+                .target_sha256,
+            target_a.target_sha256
+        );
+        let other = tmp.path().join("other.toml");
+        std::fs::write(&other, raw_a).unwrap();
+        assert_ne!(
+            target_preview(&load_target(&other).unwrap(), None, &original)
+                .unwrap()
+                .target_sha256,
+            target_a.target_sha256
+        );
+        assert_ne!(
+            target_preview(&same, None, &draft("başka taslak"))
+                .unwrap()
+                .target_sha256,
+            target_a.target_sha256
+        );
+    }
+
+    #[test]
+    fn target_config_regular_file_bounds_and_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(load_target(tmp.path()).is_err());
+        let big = tmp.path().join("large.toml");
+        std::fs::write(&big, vec![b'x'; MAX_CONFIG_BYTES + 1]).unwrap();
+        assert!(load_target(&big).is_err());
+        let target = tmp.path().join("ted.toml");
+        std::fs::write(
+            &target,
+            config_text("https://a.example.invalid/v1", "model-a", "TEST_REF_A"),
+        )
+        .unwrap();
+        assert!(load_target(&target).is_ok());
+        let link = tmp.path().join("link.toml");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(load_target(&link).is_err());
+        }
+        #[cfg(windows)]
+        {
+            // Actual symlink test when the hosted process has CreateSymbolicLink
+            // privilege. Otherwise the portable regular/size checks still run.
+            if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+                assert!(load_target(&link).is_err());
+            }
+        }
     }
 }

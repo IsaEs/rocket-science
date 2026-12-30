@@ -117,6 +117,27 @@ fn endpoint(base: &str, synthetic_loopback: bool) -> Result<String> {
     ))
 }
 
+/// The exact target selector used by chat itself. No token value is resolved
+/// or returned. The caller can bind a separately reviewed target to these
+/// immutable config values before calling chat.
+pub(crate) struct SelectedTextTarget {
+    pub model: String,
+    pub endpoint: String,
+    pub token_env: String,
+}
+
+pub(crate) fn selected_text_target(
+    ai: &AiConfig,
+    choice: Option<&str>,
+) -> Result<SelectedTextTarget> {
+    let model = model(ai, choice)?;
+    Ok(SelectedTextTarget {
+        model: model.name.clone(),
+        endpoint: endpoint(&ai.base_url, false)?,
+        token_env: model.token_env.clone(),
+    })
+}
+
 fn token(model: &AiModel) -> Result<String> {
     std::env::var(&model.token_env).map_err(|_| anyhow!("Text chat model token is not available"))
 }

@@ -1292,7 +1292,14 @@ enum PromptAction {
     Prepare,
     /// Strict JSON stdin: draft + expected_revision + proposal; local comparison only.
     Compare,
-    /// REVIEW ONLY. Strict JSON stdin: draft + expected_revision + expected_outbound_sha256.
+    /// Show exact configured model, canonical HTTPS target and fingerprint for draft JSON stdin (local only).
+    Target {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// REVIEW ONLY. Strict JSON stdin: draft + expected_revision + expected_outbound_sha256 + expected_target_sha256.
     /// Explicit --send transmits the reviewed preview to the configured HTTPS gateway.
     Improve {
         #[arg(long)]
@@ -2943,6 +2950,12 @@ async fn run(command: Command) -> Result<()> {
                     let result = prompt::compare(input)?;
                     println!("{}", serde_json::to_string(&result)?);
                 }
+                PromptAction::Target { config, model } => {
+                    let loaded = prompt::load_target(&config)?;
+                    let draft: prompt::DraftInput = prompt::read_input(std::io::stdin().lock())?;
+                    let target = prompt::target_preview(&loaded, model.as_deref(), &draft)?;
+                    println!("{}", serde_json::to_string(&target)?);
+                }
                 PromptAction::Improve {
                     config,
                     model,
@@ -2954,13 +2967,11 @@ async fn run(command: Command) -> Result<()> {
                         );
                     }
                     let input: prompt::ImproveInput = prompt::read_input(std::io::stdin().lock())?;
-                    let (settings, _) = load_config(&config).map_err(|_| {
-                        anyhow::anyhow!("Prompt model configuration could not be loaded")
-                    })?;
+                    let loaded = prompt::load_target(&config)?;
                     let result = tokio::select! {
                         biased;
                         _ = tokio::signal::ctrl_c() => bail!("Prompt improvement cancelled; request not retried"),
-                        result = prompt::improve(&settings.agent.ai, model.as_deref(), input, send) => result?,
+                        result = prompt::improve(&loaded, model.as_deref(), input, send) => result?,
                     };
                     println!("{}", serde_json::to_string(&result)?);
                 }
