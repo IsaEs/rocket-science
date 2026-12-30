@@ -2682,3 +2682,93 @@ mod adoption_tests {
         assert!(!t["c"].adoption_available);
     }
 }
+
+/// Worktree onay penceresi: gerçek masaüstü gerekmeden, GPUI'nin test penceresinde çizilir ve sürülür.
+#[cfg(test)]
+mod adopt_dialog_tests {
+    use super::*;
+    use crate::dialogs::Dialog;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    fn req() -> AdoptReq {
+        AdoptReq {
+            profile: "p".into(),
+            service: "svc".into(),
+            branch: "feature/x".into(),
+            path: "does-not-exist".into(),
+            repository: None,
+        }
+    }
+
+    fn open(cx: &mut TestAppContext) -> (Entity<PistApp>, &mut VisualTestContext) {
+        // Arka plan işi yalnız geçici bir PIST_HOME'a yazabilir.
+        let dir = std::env::temp_dir().join(format!("pist-adopt-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: bu testler yalnız bu modülde env'e dokunur ve tek iş parçacığında koşar.
+        unsafe { std::env::set_var("PIST_HOME", &dir) };
+        let window = cx.add_window(|window, cx| {
+            let mut app = PistApp::new(Arc::new(Runner::default()), window, cx);
+            app
+        });
+        let app = window.root(cx).unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        cx.run_until_parked();
+        // İlk yoklama veriyi değiştirebilir; durumu ondan sonra kur.
+        app.update(cx, |app, cx| {
+            app.profile = "p".into();
+            app.data.profiles.insert(
+                "p".into(),
+                [("svc".to_owned(), "feature".to_owned())].into(),
+            );
+            app.adopt_req = Some(req());
+            app.dialog = Dialog::Adopt;
+            cx.notify();
+        });
+        (app, cx)
+    }
+
+    #[gpui::test]
+    fn dialog_renders_and_cancel_clears_the_request(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        app.read_with(cx, |a, _| {
+            assert!(a.dialog == Dialog::Adopt);
+            assert!(a.adopt_still_valid());
+        });
+        app.update(cx, |a, cx| a.close_dialog(cx));
+        app.read_with(cx, |a, _| {
+            assert!(a.dialog == Dialog::None);
+            assert!(a.adopt_req.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn changed_selection_cancels_without_writing(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update(cx, |a, _| a.profile = "other".into());
+        app.update(cx, |a, cx| {
+            assert!(!a.adopt_still_valid());
+            a.confirm_adoption(cx);
+        });
+        app.read_with(cx, |a, _| {
+            assert!(a.dialog == Dialog::None);
+            assert!(a.adopt_req.is_none());
+            assert_eq!(a.state_busy, 0, "no background save may start");
+        });
+    }
+
+    #[gpui::test]
+    fn approval_takes_the_request_once(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update(cx, |a, cx| a.confirm_adoption(cx));
+        app.read_with(cx, |a, _| {
+            assert!(a.dialog == Dialog::None);
+            assert!(a.adopt_req.is_none());
+        });
+        // İkinci onay kaydı yeniden yazamaz.
+        app.update(cx, |a, cx| a.confirm_adoption(cx));
+        app.read_with(cx, |a, _| assert!(a.adopt_req.is_none()));
+        cx.run_until_parked();
+    }
+}
