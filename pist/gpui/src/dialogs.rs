@@ -568,7 +568,7 @@ impl PistApp {
                                 let Some(r) = this.free_req.take() else { return };
                                 this.dialog = Dialog::None;
                                 let runner = this.runner.clone();
-                                this.run_bg(cx, move || ui_api::free_confirmed_and_start(&runner, r.profile, r.service, r.port, r.who));
+                                this.run_state(cx, || Ok(()), Some(Box::new(move || ui_api::free_confirmed_and_start(&runner, r.profile, r.service, r.port, r.who))));
                                 cx.notify();
                             })),
                         ),

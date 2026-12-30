@@ -648,15 +648,19 @@ impl PistApp {
                 )
             })
             .collect();
-        self.run_bg(cx, move || {
-            let mut failed = None;
-            for name in todo {
-                if let Err(e) = ui_api::start(&runner, profile.clone(), name) {
-                    failed = Some(e);
+        self.run_state(
+            cx,
+            || Ok(()),
+            Some(Box::new(move || {
+                let mut failed = None;
+                for name in todo {
+                    if let Err(e) = ui_api::start(&runner, profile.clone(), name) {
+                        failed = Some(e);
+                    }
                 }
-            }
-            failed.map_or(Ok(()), Err)
-        });
+                failed.map_or(Ok(()), Err)
+            })),
+        );
     }
 
     fn stop_many(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
@@ -2121,7 +2125,11 @@ impl PistApp {
                         Ok(())
                     });
                 } else {
-                    this.run_bg(cx, move || ui_api::start(&runner, profile, service));
+                    this.run_state(
+                        cx,
+                        || Ok(()),
+                        Some(Box::new(move || ui_api::start(&runner, profile, service))),
+                    );
                 }
             }));
         let restart_name = name.clone();
@@ -2131,7 +2139,11 @@ impl PistApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 let runner = this.runner.clone();
                 let (profile, service) = (restart_target.clone(), restart_name.clone());
-                this.run_bg(cx, move || ui_api::start(&runner, profile, service));
+                this.run_state(
+                    cx,
+                    || Ok(()),
+                    Some(Box::new(move || ui_api::start(&runner, profile, service))),
+                );
             }));
         let free = free_who.filter(|_| FREE_PORT_ENABLED).map(|who| {
             let (free_target, free_name, port) = (target.clone(), name.clone(), service.port);
