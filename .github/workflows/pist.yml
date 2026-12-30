@@ -63,7 +63,7 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - name: Status probe timing (informational log)
-        run: cargo test --locked --lib probe_timing_report -- --nocapture
+        run: cargo test --locked probe_timing_report -- --nocapture
       - run: cargo build --release --locked
       - name: Stage binary
         shell: bash
