@@ -200,23 +200,10 @@ fn same(a: &Metadata, b: &Metadata) -> Result<bool> {
         && a.modified().map_err(err)? == b.modified().map_err(err)?)
 }
 
-/// Cleanup only the file this prepare created. A killed prepare can leave a
-/// fixed pending leaf; later prepares refuse it rather than deleting unknown
-/// contents. Ordinary installs ignore that leaf and remain available.
-struct Pending<'a> {
-    root: &'a Root,
-    identity: Id,
-}
-impl Drop for Pending<'_> {
-    fn drop(&mut self) {
-        if self.root.verify().is_ok()
-            && optional_leaf_id(&self.root.dir, OsStr::new(PENDING)).ok()
-                == Some(Some(self.identity))
-        {
-            let _ = self.root.dir.remove_file(PENDING);
-        }
-    }
-}
+// No pathname-based deletion of pending/cache files: even a preceding exact
+// identity check cannot make a later unlink conditional. A synchronous or
+// interrupted prepare can leave the fixed pending slot; subsequent prepares
+// refuse it for manual review. Ordinary installs ignore it.
 
 /// Metadata only, while Settings is open. Never rereads large blobs for display.
 pub(crate) fn status(state: &Path, expect: &ExpectedRelease) -> Option<PreparedStatus> {
@@ -272,13 +259,14 @@ pub(crate) fn prepare(
         return Err("Paket indirme yolu kurulu hedef ile çakışıyor".into());
     }
     let lock = HeldLock::acquire(&root.dir, OsStr::new(CACHE))?;
-    // Existing slot is reusable only after a full content check. Never replace
-    // a malformed, linked, foreign or incomplete slot. No recursive cleanup.
-    let old = match root.dir.symlink_metadata(CACHE) {
+    // Existing slot is reusable only after a full content check. There is no
+    // portable identity-conditional replacement; refuse even a recognized
+    // older generation rather than overwrite a newly substituted foreign file.
+    match root.dir.symlink_metadata(CACHE) {
         Ok(_) => {
-            let mut reader = Reader::open(&root, CACHE)?;
-            reader.verify_all()?;
+            let mut reader = Reader::open(&root, CACHE).map_err(|e| format!("Paket indirme önbelleği doğrulanamadı; üzerine yazılmadı. Elle inceleme gerekli; normal kurulum kullanılabilir: {e}"))?;
             if reader.header.release == *expect && reader.header.matches_targets(&targets) {
+                reader.verify_all()?;
                 recheck()?;
                 intent_clear(state)?;
                 if target_digest(entries, manifest)? != expect.target_digest {
@@ -288,9 +276,9 @@ pub(crate) fn prepare(
                 lock.verify(&root.dir)?;
                 return Ok(reader.header.status());
             }
-            Some(reader.meta)
+            return Err("Önceki paketin indirme önbelleği mevcut; üzerine yazılmadı. Elle inceleme gerekli; normal kurulum kullanılabilir.".into());
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
         Err(e) => return Err(err(e)),
     };
     let mut opts = OpenOptions::new();
@@ -298,15 +286,12 @@ pub(crate) fn prepare(
     let candidate = root
         .dir
         .open_with(PENDING, &opts)
-        .map_err(|e| format!("Paket indirme hazırlığı açılamadı; kurulum yapılmadı: {e}"))?;
+        .map_err(|e| format!("Paket indirme hazırlığı açılamadı; mevcut hazırlık dosyasına dokunulmadı. Elle inceleme gerekli; normal kurulum kullanılabilir: {e}"))?;
     let meta = candidate.metadata().map_err(err)?;
     if !regular(&meta) {
         return Err("Paket indirme hazırlığı geçersiz".into());
     }
-    let pending = Pending {
-        root: &root,
-        identity: id(&meta),
-    };
+    let pending_identity = id(&meta);
     let mut file = candidate;
     // The blob never receives executable permissions or an executable extension.
     #[cfg(unix)]
@@ -344,7 +329,7 @@ pub(crate) fn prepare(
     file.sync_all().map_err(err)?;
     drop(file);
     let mut checked = Reader::open(&root, PENDING)?;
-    if id(&checked.meta) != pending.identity {
+    if id(&checked.meta) != pending_identity {
         return Err("Paket indirme hazırlığı değişti".into());
     }
     checked.verify_all()?;
@@ -359,23 +344,20 @@ pub(crate) fn prepare(
     lock.verify(&root.dir)?;
     checked.verify()?;
     drop(checked);
-    // Only these two fixed cache leaves, never executable targets. Atomic
-    // replacement is permitted solely for the previously verified cache slot.
-    match old {
-        Some(old) if same(&old, &root.dir.symlink_metadata(CACHE).map_err(err)?)? => {
-            root.dir.rename(PENDING, &root.dir, CACHE).map_err(err)?;
-        }
-        Some(_) => return Err("Paket indirme önbelleği değişti".into()),
-        None => native_move_no_replace(
-            &root.dir,
-            OsStr::new(PENDING),
-            pending.identity,
-            &root.dir,
-            OsStr::new(CACHE),
-        )?,
-    }
+    // The destination must still be absent at the actual OS rename, not
+    // merely at the earlier preflight. Never replace or delete any slot.
+    // Windows binds the source handle to its identity; Unix no-replace is
+    // name-based, so a concurrent source substitution fails the postcheck
+    // without overwriting or deleting the competing destination.
+    native_move_no_replace(
+        &root.dir,
+        OsStr::new(PENDING),
+        pending_identity,
+        &root.dir,
+        OsStr::new(CACHE),
+    )?;
     let published = Reader::open(&root, CACHE)?;
-    if id(&published.meta) != pending.identity
+    if id(&published.meta) != pending_identity
         || published.header.release != *expect
         || !published.header.matches_targets(&targets)
     {
@@ -430,8 +412,8 @@ mod tests {
             source_id: source_id(&source),
             target_digest: target_digest(&entries, &manifest).unwrap(),
         };
-        // A late approval change publishes no cache; the exclusively created
-        // pending file is removed, without requiring the native install gate.
+        // A late approval change publishes no cache and retains the pending
+        // file for manual review, without a pathname-based unlink race.
         let calls = std::cell::Cell::new(0);
         assert!(
             prepare(&source, &manifest, &expect, &entries, &state, &|| {
@@ -445,12 +427,36 @@ mod tests {
             .is_err()
         );
         assert!(!state.join(CACHE).exists());
-        assert!(!state.join(PENDING).exists());
+        let retained = fs::read(state.join(PENDING)).unwrap();
+        assert!(prepare(&source, &manifest, &expect, &entries, &state, &|| Ok(())).is_err());
+        assert_eq!(fs::read(state.join(PENDING)).unwrap(), retained);
+        // This is disposable fixture setup, not product cleanup.
+        fs::remove_file(state.join(PENDING)).unwrap();
+        // Competing cache appears after the initial absence check, right at
+        // the second approval check (post-download, before native publish).
+        let calls = std::cell::Cell::new(0);
+        let foreign = b"foreign cache must survive";
+        assert!(
+            prepare(&source, &manifest, &expect, &entries, &state, &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    fs::write(state.join(CACHE), foreign).unwrap();
+                }
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(state.join(CACHE)).unwrap(), foreign);
+        assert!(state.join(PENDING).is_file());
+        assert_eq!(fs::read(&target).unwrap(), b"old-not an executable");
+        // Disposable fixture only: clear the two separate synthetic files.
+        fs::remove_file(state.join(CACHE)).unwrap();
+        fs::remove_file(state.join(PENDING)).unwrap();
         let receipt = prepare(&source, &manifest, &expect, &entries, &state, &|| Ok(())).unwrap();
         assert_eq!(receipt.bytes, bytes.len() as u64);
         // Rechecking the same exact recorded release may reuse the full cache
-        // without a second fetch. A newer release replaces only the known
-        // verified slot, never leaving unbounded generations on disk.
+        // without a second fetch. A newer release cannot overwrite the
+        // known verified slot; no more generations accumulate on disk.
         fs::remove_file(release_dir.join(&name)).unwrap();
         assert_eq!(
             prepare(&source, &manifest, &expect, &entries, &state, &|| Ok(()))
@@ -468,21 +474,15 @@ mod tests {
             manifest_sha256: newer_manifest.digest.clone(),
             ..expect.clone()
         };
-        assert_eq!(
-            prepare(&source, &newer_manifest, &newer, &entries, &state, &|| Ok(
-                ()
-            ))
-            .unwrap()
-            .tag,
-            "v3"
-        );
-        assert!(status(&state, &expect).is_none());
-        assert_eq!(
-            prepare(&source, &manifest, &expect, &entries, &state, &|| Ok(()))
-                .unwrap()
-                .tag,
-            "v2"
-        );
+        let prior_cache = fs::read(state.join(CACHE)).unwrap();
+        let rejected = prepare(&source, &newer_manifest, &newer, &entries, &state, &|| {
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(rejected.contains("üzerine yazılmadı"));
+        assert_eq!(fs::read(state.join(CACHE)).unwrap(), prior_cache);
+        assert!(status(&state, &newer).is_none());
+        assert_eq!(status(&state, &expect).unwrap().tag, "v2");
         assert!(!state.join(PENDING).exists());
         assert_eq!(
             read_asset(&state, &expect, "ted", &digest).as_deref(),

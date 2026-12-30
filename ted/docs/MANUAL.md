@@ -45,7 +45,9 @@ Config dosyasının tamamı: ted manual ayarlar.
   kapatma yapmaz. Normal kurulumda kaynak, manifest, hedef kimliği, önbellek
   byte'ları ve aday sürümü yeniden doğrulanır ve mevcut masaüstü/host kilidi
   uygulanır. Bozuk ya da eksik önbellek kurulumu yetkilendirmez; normal indirme
-  yolu kullanılabilir. Beklenmeyen/kesintili hazırlık dosyası üzerine yazılmaz.
+  yolu kullanılabilir. Eski yayının önbelleği, beklenmeyen veya kesintili
+  hazırlık dosyası üzerine yazılmaz ya da silinmez; yeni bir önceden indirme
+  için bunlar elle incelenmelidir. Normal kurulum bu hazırlık dosyasına bağlı değildir.
   Kurulum için açık terminal
   oturumlarını kapatın ve TED'i tepsiden tamamen kapatın; aynı yapılandırmayla
   ted update çalıştırın. Açık veya durumu bilinmeyen masaüstü/hostta kurulum
