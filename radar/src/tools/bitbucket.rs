@@ -1401,6 +1401,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
     fn tool_specs() -> Vec<McpToolSpec> {
         vec![
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "bitbucket_commits",
                 description: "Bitbucket repository commit listesini sayfalı getirir.",
                 input_schema: json!({
@@ -1413,6 +1414,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "bitbucket_branches",
                 description: "Bitbucket repository branch listesini sayfalı getirir.",
                 input_schema: json!({
@@ -1426,6 +1428,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "bitbucket_prs",
                 description: "Bitbucket Data Center üzerinde proje ve repo bazlı Pull Request listesini getirir.",
                 input_schema: json!({
@@ -1440,6 +1443,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "bitbucket_dashboard_prs",
                 description: "Token sahibinin tüm repolardaki PR'larını getirir (yazar, reviewer veya katılımcı olarak).",
                 input_schema: json!({
@@ -1452,6 +1456,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "bitbucket_diff",
                 description: "Belirli bir Pull Request'in kod diff içeriğini getirir.",
                 input_schema: json!({
@@ -1469,6 +1474,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "bitbucket_builds",
                 description: "Verilen commit hash için Bitbucket Data Center CI/CD build statülerini getirir.",
                 input_schema: json!({
@@ -1480,6 +1486,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "bitbucket_create_pr",
                 description: "Bitbucket Data Center pull request oluşturur; reviewer listesi settings.json'dan veya reviewers girdisinden alınır. Yapılandırılmadıysa reviewers gönderin.",
                 input_schema: json!({
@@ -1499,6 +1506,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "bitbucket_view_pr",
                 description: "Pull request ayrıntılarını ve değişen dosyaları getirir.",
                 input_schema: json!({
@@ -1512,6 +1520,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "bitbucket_pr_comments",
                 description: "Pull request yorumlarını ve review aktivitelerini listeler.",
                 input_schema: json!({
@@ -1525,6 +1534,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "bitbucket_comment_pr",
                 description: "Pull request'e genel, dosya, satır veya yanıt yorumu ekler; dry_run ile önizler.",
                 input_schema: json!({
@@ -1550,6 +1560,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "bitbucket_delete_pr_comment",
                 description: "Pull request yorumunu siler; dry_run ile önizler.",
                 input_schema: json!({
@@ -1566,6 +1577,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "bitbucket_review_status",
                 description: "Kullanıcı PR review durumunu günceller; dry_run ile önizler.",
                 input_schema: json!({
@@ -1582,6 +1594,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "bitbucket_approve_pr",
                 description: "PR'ı ön kontrollerle onaylar: OPEN/draft, kendi PR'ı, merge conflict ve son commit build durumu. Kontrol başarısızsa onay gönderilmez (force ile zorlanır); user_slug boşsa token sahibi kullanılır.",
                 input_schema: json!({
@@ -1598,6 +1611,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "bitbucket_decline_pr",
                 description: "Açık PR'ı reddeder (decline); comment verilirse önce gerekçe yorumu ekler. dry_run ile önizler.",
                 input_schema: json!({

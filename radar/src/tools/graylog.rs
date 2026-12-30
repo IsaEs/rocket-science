@@ -196,6 +196,7 @@ impl<'a> ServiceTool for GraylogClient<'a> {
     fn tool_specs() -> Vec<McpToolSpec> {
         vec![
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "graylog_search",
                 description: "Graylog üzerinde göreli zaman aralığında log araması yapar.",
                 input_schema: json!({
@@ -214,6 +215,7 @@ impl<'a> ServiceTool for GraylogClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "graylog_streams",
                 description: "Seçilen Graylog ortamındaki stream listesini getirir.",
                 input_schema: json!({

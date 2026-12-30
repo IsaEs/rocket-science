@@ -317,6 +317,7 @@ fn graph_limit() -> usize {
 pub fn specs() -> Vec<McpToolSpec> {
     vec![
         McpToolSpec {
+            effect: crate::tools::McpEffect::LocalRead,
             name: SEARCH,
             description: "Only explicitly opted-in, process-pinned local Confluence mirror: bounded search excerpts with page ID, last mirrored version, current content SHA-256 and line. Never remote, raw XHTML or arbitrary paths.",
             input_schema: json!({
@@ -327,6 +328,7 @@ pub fn specs() -> Vec<McpToolSpec> {
             }),
         },
         McpToolSpec {
+            effect: crate::tools::McpEffect::LocalRead,
             name: PAGE,
             description: "Only explicitly opted-in, process-pinned local Confluence mirror: bounded line excerpts for an exact numeric page ID; version is last mirrored, current SHA-256 and dirty status refer to local Markdown. No path or raw/full page parameter.",
             input_schema: json!({
@@ -338,6 +340,7 @@ pub fn specs() -> Vec<McpToolSpec> {
             }),
         },
         McpToolSpec {
+            effect: crate::tools::McpEffect::LocalRead,
             name: CONTEXT,
             description: "Opt-in pinned local Confluence context preview for exact page ID, mirrored version, current local SHA-256 and bounded line range. Revalidates each selected citation; stale/unsafe/credential-shaped content is withheld. Untrusted Markdown only, no remote/wiki/raw paths or external writes.",
             input_schema: json!({
@@ -354,6 +357,7 @@ pub fn specs() -> Vec<McpToolSpec> {
             }),
         },
         McpToolSpec {
+            effect: crate::tools::McpEffect::LocalRead,
             name: GRAPH,
             description: "Opt-in pinned derived local graph candidate neighbors, numeric page IDs and page link kinds only. Bounded, no wiki/content/title/path or live source freshness; unverified legacy graph cache, never authoritative.",
             input_schema: json!({
@@ -365,6 +369,7 @@ pub fn specs() -> Vec<McpToolSpec> {
             }),
         },
         McpToolSpec {
+            effect: crate::tools::McpEffect::LocalRead,
             name: WIKI_PROVENANCE,
             description: "Opt-in pinned derived local wiki source provenance observation. Compare recorded version/hash with uniquely resolved current local page. Legacy missing hash is unknown. Metadata only, no note/body/path/source hashes; never authoritative or remote, no writes.",
             input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),

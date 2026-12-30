@@ -397,7 +397,8 @@ fn classify(
 
 pub(crate) fn spec() -> McpToolSpec {
     McpToolSpec{
-        name:TOOL,
+        effect: crate::tools::McpEffect::RemoteRead,
+        name: TOOL,
         description:"Explicitly opted-in pinned local mirror plus separately confirmed configured HTTPS endpoint: compare one exact active page ID with fresh bounded remote facts. Metadata/hashes only, no content, writes, pull, sync, push, stale retirement, move or approval. Historic origin is unproven.",
         input_schema:json!({"type":"object","properties":{"page_id":{"type":"string","pattern":"^[1-9][0-9]{0,63}$"}},"required":["page_id"],"additionalProperties":false})
     }

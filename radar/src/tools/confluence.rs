@@ -276,6 +276,7 @@ impl<'a> ServiceTool for ConfluenceClient<'a> {
     fn tool_specs() -> Vec<McpToolSpec> {
         vec![
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "confluence_search",
                 description: "Confluence Data Center üzerinde CQL sorgusu ile sayfa ve doküman arar.",
                 input_schema: json!({
@@ -288,6 +289,7 @@ impl<'a> ServiceTool for ConfluenceClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "confluence_read",
                 description: "Confluence sayfa içeriğini ID ile okur ve XHTML storage formatını okunabilir Markdown'a dönüştürür.",
                 input_schema: json!({
@@ -300,6 +302,7 @@ impl<'a> ServiceTool for ConfluenceClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "confluence_spaces",
                 description: "Confluence space listesini getirir.",
                 input_schema: json!({
@@ -310,6 +313,7 @@ impl<'a> ServiceTool for ConfluenceClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "confluence_space",
                 description: "Confluence space ayrıntılarını anahtarla getirir.",
                 input_schema: json!({
@@ -319,6 +323,7 @@ impl<'a> ServiceTool for ConfluenceClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "confluence_create_page",
                 description: "Confluence storage formatında sayfa oluşturur.",
                 input_schema: json!({
@@ -333,6 +338,7 @@ impl<'a> ServiceTool for ConfluenceClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "confluence_update_page",
                 description: "Mevcut Confluence sayfasını yeni bir versiyonla günceller.",
                 input_schema: json!({

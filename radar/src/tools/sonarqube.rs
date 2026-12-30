@@ -70,6 +70,7 @@ impl<'a> SonarQubeClient<'a> {
 impl<'a> ServiceTool for SonarQubeClient<'a> {
     fn tool_specs() -> Vec<McpToolSpec> {
         vec![McpToolSpec {
+            effect: crate::tools::McpEffect::RemoteRead,
             name: "sonar_status",
             description:
                 "SonarQube projesinin Quality Gate durumunu ve kod kalitesi metriklerini getirir.",

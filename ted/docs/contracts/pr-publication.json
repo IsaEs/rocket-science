@@ -2,9 +2,16 @@
   "schema": "ted.operation-contract",
   "schema_version": 1,
   "group": "direct_pr_publication",
+  "http_auth": "daemon_token",
+  "fixture_tests": [
+    "approval_parity"
+  ],
+  "ui_tests": [
+    "pr-publication-smoke.cjs"
+  ],
   "operations": [
-    {"id":"pr.publish-preview","http":"POST /api/prs/{project}/{repo}/{id}/drafts/publish-preview","cli":"pr publish-preview","mcp":"ted_pr_publish_preview","mcp_required":["project","repo","pr","indexes"],"effect":"read"},
-    {"id":"pr.publish","http":"POST /api/prs/{project}/{repo}/{id}/drafts/publish","cli":"pr publish","mcp":"ted_pr_publish","mcp_required":["project","repo","pr","indexes","expected","confirmed"],"effect":"external_write","confirmation":{"http":"expected + confirmed","cli":"--expected + --yes","mcp":"expected + confirmed"}}
+    {"id":"pr.publish-preview","http":"POST /api/prs/{project}/{repo}/{id}/drafts/publish-preview","cli":"pr publish-preview","mcp":"ted_pr_publish_preview","mcp_required":["project","repo","pr","indexes"],"effect":"read","availability":"available","confirmation":null,"remote_read":true},
+    {"id":"pr.publish","http":"POST /api/prs/{project}/{repo}/{id}/drafts/publish","cli":"pr publish","mcp":"ted_pr_publish","mcp_required":["project","repo","pr","indexes","expected","confirmed"],"effect":"external_write","confirmation":{"http":"expected + confirmed","cli":"--expected + --yes","mcp":"expected + confirmed"},"availability":"gated"}
   ],
   "boundary": "Only selected PR comments; no merge, review approval, arbitrary command or provider execution. Direct PR approval and draft-edit contracts are separate."
 }

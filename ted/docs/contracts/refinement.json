@@ -1,0 +1,22 @@
+{
+  "schema": "ted.operation-contract",
+  "schema_version": 1,
+  "group": "refinement",
+  "http_auth": "daemon_token",
+  "fixture_tests": [
+    "analysis_mode_parity",
+    "development_preflight_parity"
+  ],
+  "ui_tests": [
+    "analysis-smoke.cjs",
+    "package-binding-smoke.cjs"
+  ],
+  "mcp_prefixes": ["ted_workspace_development_"],
+  "operations": [
+    {"id":"analysis.get","http":"POST /api/workspace {action:analysis_get,key}","cli":"work analysis get","mcp":"ted_workspace_analysis_get","mcp_required":["key"],"effect":"read","availability":"available","confirmation":null,"remote_read":false},
+    {"id":"analysis.approve","http":"POST /api/workspace {action:analysis_approve}","cli":"work analysis approve","mcp":"ted_workspace_analysis_approve","mcp_required":["key","expected_revision","confirmed"],"effect":"local_write","availability":"native_only","refused_surfaces":["http","cli","mcp"],"exception":"All three compatibility entry points refuse even confirmed=true. Only the native desktop may approve exact human-reviewed analysis."},
+    {"id":"work.development_preflight","http":"POST /api/workspace {action:development_preflight,key}","cli":"work development-preflight","mcp":"ted_workspace_development_preflight","mcp_required":["key","services","expected_revision","expected_draft_digest","expected_binding"],"effect":"read","availability":"available","confirmation":null,"remote_read":true},
+    {"id":"work.development_apply","http":null,"cli":null,"mcp":null,"effect":"external_write","availability":"held","exception":"Read-only development preflight does not authorize applying its exact task plan. Legacy separate explicit task-create commands are outside this contract."}
+  ],
+  "boundary": "Initial bounded refinement slice only: local analysis get, denied direct approval and exact read-only preflight. Analysis preparation/save/retry and other workspace operations are separate and unclassified by this slice. No provider launch or Jira create is exposed by this manifest."
+}

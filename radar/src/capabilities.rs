@@ -134,25 +134,6 @@ const LOCAL: &[&str] = &[
     "daemon stop",
 ];
 
-const MCP_WRITE: &[&str] = &[
-    "jira_comment",
-    "jira_transition",
-    "jira_create",
-    "jira_update",
-    "jira_assign",
-    "jira_worklog_add",
-    "confluence_create_page",
-    "confluence_update_page",
-    "bitbucket_create_pr",
-    "bitbucket_approve_pr",
-    "bitbucket_decline_pr",
-    "bitbucket_comment_pr",
-    "bitbucket_delete_pr_comment",
-    "oc_rollout_restart",
-    "tempo_worklog_add",
-    "db_execute",
-];
-
 pub fn access(path: &str) -> Option<&'static str> {
     if READ.contains(&path) {
         Some("read")
@@ -215,7 +196,8 @@ pub fn document() -> Value {
         .map(|t| {
             json!({
                 "name": t.name,
-                "access": if MCP_WRITE.contains(&t.name) { "write" } else { "read" },
+                "access": t.effect.access(),
+                "effect": t.effect,
             })
         })
         .collect();
@@ -227,7 +209,8 @@ pub fn document() -> Value {
         .map(|spec| {
             json!({
                 "name": spec.name,
-                "access": "read",
+                "access": spec.effect.access(),
+                "effect": spec.effect,
                 "requires": "explicit profile opt-in and mcp --allow-local-mirror ABSOLUTE_ROOT",
                 "scope": "local_mirror",
                 "requires_local_mirror": true,
@@ -238,9 +221,11 @@ pub fn document() -> Value {
             })
         })
         .collect();
+    let preview = crate::mirror_sync_preview::spec();
     optional_tools.push(json!({
-        "name": crate::mirror_sync_preview::spec().name,
-        "access": "read",
+        "name": preview.name,
+        "access": preview.effect.access(),
+        "effect": preview.effect,
         "requires": "explicit profile opt-in, mcp --allow-local-mirror ABSOLUTE_ROOT and separate --allow-mirror-remote-preview CONFIRMED_ENDPOINT",
         "scope": "local_mirror_remote_preview",
         "requires_local_mirror": true,
@@ -289,11 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_write_tools_exist_and_document_is_versioned() {
-        let names: Vec<&str> = all_mcp_tools().iter().map(|t| t.name).collect();
-        for w in MCP_WRITE {
-            assert!(names.contains(w), "{w}");
-        }
+    fn capability_document_is_versioned() {
         let doc = document();
         assert_eq!(doc["schema_version"], SCHEMA_VERSION);
         let search = doc["commands"]
