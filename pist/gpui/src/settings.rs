@@ -752,6 +752,7 @@ impl PistApp {
                     .child(
                         div()
                             .font_weight(FontWeight::NORMAL)
+                            .font_family(crate::ui::MONO)
                             .text_size(px(12.))
                             .text_color(p.muted)
                             .child(shown),
@@ -949,13 +950,21 @@ impl PistApp {
         );
         children.extend(self.entries_view("services", "Servisler", SERVICE, p, cx));
         children.extend(self.entries_view("libs", "Kütüphaneler", LIB, p, cx));
+        let scrolls = f32::from(self.form_scroll.max_offset().y) > 1.0;
         div()
-            .id("settings-form")
+            .relative()
             .h(px(420.))
-            .overflow_y_scroll()
             .mt(px(8.))
-            .pr(px(6.))
-            .children(children)
+            .child(
+                div()
+                    .id("settings-form")
+                    .size_full()
+                    .track_scroll(&self.form_scroll)
+                    .overflow_y_scroll()
+                    .pr(px(if scrolls { 21. } else { 6. }))
+                    .children(children),
+            )
+            .children(self.scrollbar(crate::ui::Sb::Form, p, cx))
             .into_any_element()
     }
 
@@ -1120,13 +1129,21 @@ impl PistApp {
                 )
                 .into_any_element(),
         );
+        let scrolls = f32::from(self.form_scroll.max_offset().y) > 1.0;
         div()
-            .id("settings-vm")
+            .relative()
             .h(px(420.))
-            .overflow_y_scroll()
             .mt(px(8.))
-            .pr(px(6.))
-            .children(rows)
+            .child(
+                div()
+                    .id("settings-vm")
+                    .size_full()
+                    .track_scroll(&self.form_scroll)
+                    .overflow_y_scroll()
+                    .pr(px(if scrolls { 21. } else { 6. }))
+                    .children(rows),
+            )
+            .children(self.scrollbar(crate::ui::Sb::Form, p, cx))
             .into_any_element()
     }
 
@@ -1191,11 +1208,17 @@ impl PistApp {
                 .border_color(if open { p.accent } else { p.line })
                 .rounded(px(8.))
                 .bg(p.panel)
-                .truncate()
+                .pl(px(16.))
+                .pr(px(10.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
                 .cursor_pointer()
                 .tab_index(0)
                 .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
-                .child(label)
+                .child(div().truncate().child(label))
+                .child(div().flex_none().text_size(px(12.)).child("˅"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings.select_open =
                         if this.settings.select_open.as_deref() == Some(id_owned.as_str()) {

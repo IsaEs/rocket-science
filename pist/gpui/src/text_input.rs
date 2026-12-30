@@ -116,6 +116,11 @@ impl TextInput {
     }
 
     #[allow(dead_code)]
+    pub fn focus_handle_clone(&self) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+
+    #[allow(dead_code)]
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus_handle.is_focused(window)
     }
@@ -842,6 +847,25 @@ impl Render for TextInput {
                 palette.line
             })
             .rounded(px(8.))
+            // :focus-visible { outline: 2px solid accent; outline-offset: 1px } karşılığı halka.
+            .when(focused, |d| {
+                d.shadow(vec![
+                    gpui::BoxShadow {
+                        color: palette.accent,
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(3.),
+                        inset: false,
+                    },
+                    gpui::BoxShadow {
+                        color: palette.bg,
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(1.),
+                        inset: false,
+                    },
+                ])
+            })
             .px(px(11.))
             .py(px(5.))
             .line_height(px(20.))

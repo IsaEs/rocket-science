@@ -29,7 +29,16 @@ const FREE_PORT_ENABLED: bool = false;
 
 pub(crate) const ROW_H: f32 = 35.0; // 32 px satır + 3 px boşluk (.row margin-bottom)
 pub(crate) const SANS: &str = "Segoe UI";
-const MONO: &str = "Cascadia Mono";
+pub(crate) const MONO: &str = "Cascadia Mono";
+
+/// Kaydırma çubuğu hangi alanın.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Sb {
+    Svc,
+    Log,
+    Dialog,
+    Form,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Tree {
@@ -112,6 +121,12 @@ pub struct PistApp {
     pub(crate) tip_gen: u64,
     pub(crate) issues: std::collections::HashMap<String, Value>,
     pub(crate) root_focus: gpui::FocusHandle,
+    pub(crate) focus_pending: bool,
+    sb_seen: [bool; 4],
+    sb_key: (crate::dialogs::Dialog, bool, String, bool),
+    sb_settle: u8,
+    pub(crate) dialog_scroll: gpui::ScrollHandle,
+    pub(crate) form_scroll: gpui::ScrollHandle,
     pub(crate) log_focus: gpui::FocusHandle,
     pub(crate) sel: Option<(u64, u64)>,
     pub(crate) members_cache: BTreeMap<String, String>,
@@ -245,6 +260,12 @@ impl PistApp {
             tip_gen: 0,
             issues: Default::default(),
             root_focus: cx.focus_handle(),
+            focus_pending: false,
+            sb_seen: [false; 4],
+            sb_key: (crate::dialogs::Dialog::None, false, String::new(), false),
+            sb_settle: 0,
+            dialog_scroll: gpui::ScrollHandle::new(),
+            form_scroll: gpui::ScrollHandle::new(),
             log_focus: cx.focus_handle(),
             sel: None,
             members_cache: BTreeMap::new(),
@@ -854,24 +875,24 @@ impl PistApp {
         cx.notify();
     }
 
-    /// Sağ kenarda ince kaydırma çubuğu: sürükleme ve tıklayarak atlama. `log`: log listesi, değilse servis listesi.
-    fn scrollbar(
+    /// Listenin kaydırılabilir olup olmadığı (çubuk 15 px genişlik ayırır).
+    fn scrollable(&self, which: Sb) -> bool {
+        match which {
+            Sb::Log => f32::from(self.log_state.max_offset_for_scrollbar().y) > 1.0,
+            Sb::Svc => f32::from(self.svc_scroll.0.borrow().base_handle.max_offset().y) > 1.0,
+            Sb::Dialog => f32::from(self.dialog_scroll.max_offset().y) > 1.0,
+            Sb::Form => f32::from(self.form_scroll.max_offset().y) > 1.0,
+        }
+    }
+
+    /// Sağ kenarda kaydırma çubuğu: sürükleme ve tıklayarak atlama. `log`: log listesi, değilse servis listesi.
+    pub(crate) fn scrollbar(
         &self,
-        log: bool,
+        which: Sb,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let (scrolled, max, view_h, top) = if log {
-            let s = &self.log_state;
-            let b = s.viewport_bounds();
-            (
-                -f32::from(s.scroll_px_offset_for_scrollbar().y),
-                f32::from(s.max_offset_for_scrollbar().y),
-                f32::from(b.size.height),
-                f32::from(b.origin.y),
-            )
-        } else {
-            let h = self.svc_scroll.0.borrow().base_handle.clone();
+        let handle_metrics = |h: &gpui::ScrollHandle| {
             let b = h.bounds();
             (
                 -f32::from(h.offset().y),
@@ -880,37 +901,76 @@ impl PistApp {
                 f32::from(b.origin.y),
             )
         };
+        let (scrolled, max, view_h, top) = match which {
+            Sb::Log => {
+                let s = &self.log_state;
+                let b = s.viewport_bounds();
+                (
+                    -f32::from(s.scroll_px_offset_for_scrollbar().y),
+                    f32::from(s.max_offset_for_scrollbar().y),
+                    f32::from(b.size.height),
+                    f32::from(b.origin.y),
+                )
+            }
+            Sb::Svc => handle_metrics(&self.svc_scroll.0.borrow().base_handle),
+            Sb::Dialog => handle_metrics(&self.dialog_scroll),
+            Sb::Form => handle_metrics(&self.form_scroll),
+        };
         if max <= 1.0 || view_h <= 0.0 {
             return None;
         }
+        // Chromium'un Windows kaydırma çubuğu (15 px, oklu).
+        let dark = p.bg.l < 0.5;
+        let (track, thumb, arrow): (gpui::Hsla, gpui::Hsla, gpui::Hsla) = if dark {
+            (
+                gpui::rgb(0x2C2C2C).into(),
+                gpui::rgb(0x9F9F9F).into(),
+                gpui::rgb(0xA0A0A0).into(),
+            )
+        } else {
+            (
+                gpui::rgb(0xF1F1F1).into(),
+                gpui::rgb(0xC1C1C1).into(),
+                gpui::rgb(0x505050).into(),
+            )
+        };
         let thumb_h = (view_h / (view_h + max)).clamp(0.08, 1.0);
         let thumb_top = (scrolled / max).clamp(0.0, 1.0) * (1.0 - thumb_h);
         let jump = move |this: &mut PistApp, y: f32| {
             let frac = (((y - top) / view_h) - thumb_h / 2.0) / (1.0 - thumb_h).max(0.01);
             let target = frac.clamp(0.0, 1.0) * max;
-            if log {
-                this.log_state
-                    .set_offset_from_scrollbar(gpui::point(px(0.), px(-target)));
-            } else {
-                this.svc_scroll
+            match which {
+                Sb::Log => this
+                    .log_state
+                    .set_offset_from_scrollbar(gpui::point(px(0.), px(-target))),
+                Sb::Svc => this
+                    .svc_scroll
                     .0
                     .borrow()
                     .base_handle
-                    .set_offset(gpui::point(px(0.), px(-target)));
+                    .set_offset(gpui::point(px(0.), px(-target))),
+                Sb::Dialog => this
+                    .dialog_scroll
+                    .set_offset(gpui::point(px(0.), px(-target))),
+                Sb::Form => this
+                    .form_scroll
+                    .set_offset(gpui::point(px(0.), px(-target))),
             }
         };
         Some(
             div()
-                .id(if log {
-                    "log-scrollbar"
-                } else {
-                    "svc-scrollbar"
+                .id(match which {
+                    Sb::Log => "log-scrollbar",
+                    Sb::Svc => "svc-scrollbar",
+                    Sb::Dialog => "dialog-scrollbar",
+                    Sb::Form => "form-scrollbar",
                 })
                 .absolute()
-                .right(px(2.))
-                .top(px(2.))
-                .bottom(px(2.))
-                .w(px(10.))
+                .right_0()
+                .top_0()
+                .bottom_0()
+                .w(px(15.))
+                .bg(track)
                 .cursor_pointer()
                 .tab_index(0)
                 .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
@@ -930,12 +990,44 @@ impl PistApp {
                 .child(
                     div()
                         .absolute()
-                        .right(px(2.))
-                        .w(px(6.))
-                        .top(gpui::relative(thumb_top))
-                        .h(gpui::relative(thumb_h))
-                        .rounded_full()
-                        .bg(p.muted.opacity(0.45)),
+                        .top(px(0.))
+                        .w_full()
+                        .h(px(15.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(7.))
+                        .text_color(arrow)
+                        .child("▲"),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(0.))
+                        .w_full()
+                        .h(px(15.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(7.))
+                        .text_color(arrow)
+                        .child("▼"),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(15.))
+                        .bottom(px(15.))
+                        .left(px(2.))
+                        .w(px(11.))
+                        .child(
+                            div()
+                                .absolute()
+                                .w_full()
+                                .top(gpui::relative(thumb_top))
+                                .h(gpui::relative(thumb_h))
+                                .bg(thumb),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -1148,6 +1240,37 @@ impl PistApp {
 impl Render for PistApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         trace_first_frame(window);
+        // Kaydırma çubuğu ölçüsü ilk çizimden sonra bilinir: değişirse bir kare daha çiz.
+        let seen = [
+            self.scrollable(Sb::Svc),
+            self.scrollable(Sb::Log),
+            self.scrollable(Sb::Dialog),
+            self.scrollable(Sb::Form),
+        ];
+        let key = (
+            self.dialog,
+            self.settings.form_view,
+            self.settings.target.clone(),
+            self.settings.form.is_some(),
+        );
+        if key != self.sb_key {
+            self.sb_key = key;
+            self.sb_settle = 3;
+        }
+        if seen != self.sb_seen {
+            self.sb_seen = seen;
+            cx.notify();
+        }
+        if self.sb_settle > 0 {
+            self.sb_settle -= 1;
+            let this = cx.entity();
+            window.on_next_frame(move |_, cx| this.update(cx, |_, cx| cx.notify()));
+        }
+        if std::mem::take(&mut self.focus_pending) {
+            let input = self.group_name.clone();
+            let handle = input.read(cx).focus_handle_clone();
+            window.focus(&handle, cx);
+        }
         let p = Palette::of(window);
         let profile = self.profile.clone();
         let live = profile == LIVE;
@@ -1201,6 +1324,7 @@ impl Render for PistApp {
                     .text_color(p.muted)
                     .px(px(8.))
                     .py(px(4.))
+                    .mt(px(3.))
                     .child("Profiller"),
             )
             .child(
@@ -1253,7 +1377,7 @@ impl Render for PistApp {
                 div()
                     .flex()
                     .gap(px(4.))
-                    .pt(px(6.))
+                    .pt(px(7.))
                     .child(div().flex_1().min_w(px(0.)).child(self.new_profile.clone()))
                     .child(pill(&p, "+").on_click(cx.listener(|this, _, window, cx| {
                         let input = this.new_profile.clone();
@@ -1264,6 +1388,7 @@ impl Render for PistApp {
             .child(
                 div()
                     .id("open-versions")
+                    .mb(px(2.))
                     .px(px(11.))
                     .py(px(6.))
                     .rounded(px(8.))
@@ -1304,7 +1429,7 @@ impl Render for PistApp {
                         profile.clone()
                     }),
             )
-            .child(div().w(px(200.)).child(self.svc_search.clone()))
+            .child(div().w(px(182.)).child(self.svc_search.clone()))
             .child(
                 div()
                     .id("open-layout")
@@ -1413,6 +1538,7 @@ impl Render for PistApp {
                 }),
             )
             .track_scroll(&self.svc_scroll)
+            .w_full()
             .h_full()
             .into_any_element()
         };
@@ -1440,15 +1566,21 @@ impl Render for PistApp {
             view.update(cx, |this, cx| this.log_row(ix, &p, cx))
         })
         .size_full();
+        let log_scroll = self.scrollable(Sb::Log);
         let logs = div()
             .relative()
             .flex_1()
             .min_h(px(0.))
-            .px(px(16.))
-            .pt(px(4.))
-            .pb(px(12.))
-            .child(logs)
-            .children(self.scrollbar(true, &p, cx));
+            .child(
+                div()
+                    .size_full()
+                    .pl(px(16.))
+                    .pr(px(if log_scroll { 31. } else { 16. }))
+                    .pt(px(4.))
+                    .pb(px(12.))
+                    .child(logs),
+            )
+            .children(self.scrollbar(Sb::Log, &p, cx));
 
         let at_end = self.log_state.is_following_tail();
         let filter_label = if self.service_filter.is_empty() {
@@ -1466,15 +1598,24 @@ impl Render for PistApp {
             .py(px(8.))
             .child(div().font_weight(FontWeight::BOLD).child("Loglar"))
             .child(div().flex_1())
-            .child(div().w(px(200.)).child(self.log_search.clone()))
+            .child(div().w(px(182.)).child(self.log_search.clone()))
             .child(
                 div()
                     .relative()
                     .child(
-                        pill(&p, filter_label).on_click(cx.listener(|this, _, _, cx| {
-                            this.select_open = !this.select_open;
-                            cx.notify();
-                        })),
+                        pill(&p, filter_label)
+                            .pl(px(16.))
+                            .pr(px(8.))
+                            .min_w(px(124.))
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().text_size(px(12.)).child("˅"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.select_open = !this.select_open;
+                                cx.notify();
+                            })),
                     )
                     .when(self.select_open, |d| {
                         let mut items = vec![String::new()];
@@ -1492,7 +1633,9 @@ impl Render for PistApp {
                                 .top(px(36.))
                                 .left_0()
                                 .min_w(px(160.))
-                                .max_h(px(320.))
+                                .max_h(px((f32::from(window.viewport_size().height)
+                                    - (services_h + 128.0))
+                                    .clamp(120.0, 320.0)))
                                 .overflow_y_scroll()
                                 .occlude()
                                 .bg(p.panel)
@@ -1641,27 +1784,30 @@ impl Render for PistApp {
             .children(banner)
             .child(
                 div()
+                    .relative()
                     .h(px(services_h))
                     .flex_none()
-                    .px(px(16.))
-                    .py(px(8.))
                     .child(
                         div()
-                            .relative()
                             .size_full()
-                            .child(services)
-                            .children(self.scrollbar(false, &p, cx)),
-                    ),
+                            .pl(px(16.))
+                            .pr(px(if self.scrollable(Sb::Svc) { 31. } else { 16. }))
+                            .py(px(8.))
+                            .child(services),
+                    )
+                    .children(self.scrollbar(Sb::Svc, &p, cx)),
             )
             .child(split)
             .child(log_panel);
 
-        let overlay = self.dialog_overlay(&p, cx);
+        let vs = window.viewport_size();
+        let overlay = self.dialog_overlay(&p, (f32::from(vs.width), f32::from(vs.height)), cx);
         div()
             .relative()
             .size_full()
             .flex()
             .track_focus(&self.root_focus)
+            .line_height(gpui::relative(1.357))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" && this.dialog != crate::dialogs::Dialog::None {
                     if this.vers.open.is_some() || this.settings.select_open.is_some() {
@@ -1687,6 +1833,20 @@ impl Render for PistApp {
 
 impl PistApp {
     fn service_row(&mut self, ix: usize, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        // CSS'teki .row: 32 px satır + 3 px alt boşluk; liste her öğeyi tam genişlikte ister.
+        div()
+            .w_full()
+            .h(px(ROW_H))
+            .child(self.service_row_inner(ix, p, cx))
+            .into_any_element()
+    }
+
+    fn service_row_inner(
+        &mut self,
+        ix: usize,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let row = self.svc_rows[ix].clone();
         match row {
             SvcRow::HiddenNote(n) => div()
@@ -1816,8 +1976,8 @@ impl PistApp {
 
     fn shell(&self, p: &Palette, opacity: f32) -> Div {
         let d = div()
+            .w_full()
             .h(px(32.))
-            .mb(px(3.))
             .px(px(10.))
             .flex()
             .items_center()
@@ -1944,6 +2104,11 @@ impl PistApp {
         };
         let action_off = blocked.is_some() && !is_busy;
 
+        let check_fill: gpui::Hsla = if p.bg.l < 0.5 {
+            gpui::rgb(0x99C8FF).into()
+        } else {
+            p.accent
+        };
         let check_name = name.clone();
         let check_target = target.clone();
         let check = div()
@@ -1958,19 +2123,33 @@ impl PistApp {
             .w(px(18.))
             .h(px(18.))
             .flex_none()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(if included { p.accent } else { p.muted })
-            .bg(if included { p.accent } else { p.panel })
-            .text_color(p.on_accent)
-            .text_size(px(12.))
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
             .tab_index(0)
             .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
-            .child(if included { "✓" } else { "" })
+            // Chromium'un 13 px yerel onay kutusu (koyu temada açık mavi dolgu, koyu tik).
+            .child(
+                div()
+                    .w(px(12.))
+                    .h(px(12.))
+                    .rounded(px(2.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .border_color(if included { check_fill } else { p.muted })
+                    .bg(if included {
+                        check_fill
+                    } else {
+                        p.bg.opacity(0.0)
+                    })
+                    .text_color(gpui::rgb(0x3B3B3B))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(if included { "✓" } else { "" }),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 let mut next = this.members();
                 let tree = this.trees.get(&check_name);
@@ -1995,9 +2174,11 @@ impl PistApp {
             let n = name.clone();
             div()
                 .id(SharedString::from(format!("nm:{name}")))
-                .w(px(150.))
-                .flex_none()
-                .min_w(px(0.))
+                .w(px(240.))
+                .flex_shrink(1.)
+                .min_w(px(100.))
+                .px(px(11.)) // ghost düğme: 1 px kenarlık + 10 px dolgu
+                .py(px(1.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .truncate()
                 .cursor_pointer()
@@ -2020,8 +2201,7 @@ impl PistApp {
         let pick_src = source.clone();
         let pick = div()
             .id(SharedString::from(format!("pk:{name}")))
-            .flex_1()
-            .min_w(px(90.))
+            .w_full()
             .px(px(10.))
             .py(px(1.))
             .rounded(px(8.))
@@ -2146,7 +2326,14 @@ impl PistApp {
             .child(check)
             .child(div().w(px(9.)).h(px(9.)).flex_none().rounded_full().bg(dot))
             .child(name_btn)
-            .child(pick)
+            // CSS grid `1.6fr`: dolgu/kenarlık dış kutuda olmasın (flex-basis 0 yine de dolguyu sayar).
+            .child(
+                div()
+                    .flex_basis(px(0.))
+                    .flex_grow(1.6)
+                    .min_w(px(90.))
+                    .child(pick),
+            )
             .child(
                 div()
                     .w(px(48.))
@@ -2157,7 +2344,8 @@ impl PistApp {
             )
             .child(
                 div()
-                    .flex_1()
+                    .flex_basis(px(0.))
+                    .flex_grow(1.0)
                     .min_w(px(50.))
                     .flex()
                     .items_center()
@@ -2169,6 +2357,7 @@ impl PistApp {
                                 .flex_none()
                                 .px(px(6.))
                                 .rounded(px(4.))
+                                .text_size(px(12.))
                                 .bg(p.accent_soft)
                                 .text_color(p.accent)
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -2187,6 +2376,7 @@ impl PistApp {
                 div()
                     .flex()
                     .flex_none()
+                    .min_w(px(132.))
                     .justify_end()
                     .gap(px(4.))
                     .children(free)

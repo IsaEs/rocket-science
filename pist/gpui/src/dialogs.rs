@@ -43,6 +43,11 @@ fn toggled(list: &[String], name: &str, on: bool) -> Vec<String> {
 }
 
 fn checkbox(p: &Palette, id: impl Into<SharedString>, on: bool) -> gpui::Stateful<gpui::Div> {
+    let fill: gpui::Hsla = if p.bg.l < 0.5 {
+        gpui::rgb(0x99C8FF).into()
+    } else {
+        p.accent
+    };
     div()
         .id(id.into())
         .role(gpui::Role::CheckBox)
@@ -51,15 +56,16 @@ fn checkbox(p: &Palette, id: impl Into<SharedString>, on: bool) -> gpui::Statefu
         } else {
             gpui::Toggled::False
         })
-        .w(px(18.))
-        .h(px(18.))
+        .w(px(13.))
+        .h(px(13.))
         .flex_none()
-        .rounded(px(4.))
+        .rounded(px(2.))
         .border_1()
-        .border_color(if on { p.accent } else { p.muted })
-        .bg(if on { p.accent } else { p.panel })
-        .text_color(p.on_accent)
-        .text_size(px(12.))
+        .border_color(if on { fill } else { p.muted })
+        .bg(if on { fill } else { p.bg.opacity(0.0) })
+        .text_color(gpui::rgb(0x3B3B3B))
+        .text_size(px(11.))
+        .font_weight(FontWeight::BOLD)
         .flex()
         .items_center()
         .justify_center()
@@ -70,6 +76,10 @@ fn checkbox(p: &Palette, id: impl Into<SharedString>, on: bool) -> gpui::Statefu
 }
 
 impl PistApp {
+    fn scrollable_dialog(&self) -> bool {
+        f32::from(self.dialog_scroll.max_offset().y) > 1.0
+    }
+
     // ---- Canlı sürümler ----
     pub(crate) fn open_versions(&mut self, focus: Option<String>, cx: &mut Context<Self>) {
         self.dialog = Dialog::Versions;
@@ -217,14 +227,20 @@ impl PistApp {
                 )
                 .rounded(px(8.))
                 .bg(p.panel)
-                .truncate()
+                .pl(px(16.))
+                .pr(px(10.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
                 .when(!disabled, |d| {
                     d.cursor_pointer()
                         .tab_index(0)
                         .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
                 })
                 .when(disabled, |d| d.opacity(0.5))
-                .child(label)
+                .child(div().truncate().child(label))
+                .child(div().flex_none().text_size(px(12.)).child("˅"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.vers.fetching
                         || !matches!(this.vers.loaded.get(&toggle_name), Some(Ok(_)))
@@ -292,14 +308,27 @@ impl PistApp {
             .gap(px(8.))
             .items_center()
             .mb(px(6.))
-            .child(div().flex_1().min_w(px(0.)).truncate().child(note))
-            .child(div().flex_1().min_w(px(0.)).child(select))
+            .child(
+                div()
+                    .flex_basis(px(0.))
+                    .flex_grow(1.0)
+                    .min_w(px(0.))
+                    .child(note),
+            )
+            .child(
+                div()
+                    .flex_basis(px(0.))
+                    .flex_grow(1.7)
+                    .min_w(px(0.))
+                    .child(select),
+            )
             .into_any_element()
     }
 
     // ---- Gruplar ve gizlenenler ----
     pub(crate) fn open_layout(&mut self, cx: &mut Context<Self>) {
         self.dialog = Dialog::Layout;
+        self.focus_pending = true; // <dialog> ilk denetimi (yeni grup adı) odaklar
         self.layout_result.clear();
         cx.notify();
     }
@@ -361,14 +390,16 @@ impl PistApp {
     fn layout_body(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let groups: Vec<String> = self.data.groups.keys().cloned().collect();
         let names: Vec<String> = self.data.services.iter().map(|s| s.name.clone()).collect();
-        let cell = |w: f32| {
+        let cell = |grow: f32| {
             div()
-                .w(px(w))
-                .flex_none()
+                .flex_basis(px(0.))
+                .flex_grow(grow)
+                .min_w(px(0.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .py(px(3.))
+                .px(px(8.))
                 .border_b_1()
                 .border_color(p.line)
         };
@@ -376,8 +407,9 @@ impl PistApp {
             .flex()
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(120.))
+                    .flex_basis(px(0.))
+                    .flex_grow(1.0)
+                    .min_w(px(0.))
                     .py(px(3.))
                     .px(px(8.))
                     .border_b_1()
@@ -385,7 +417,7 @@ impl PistApp {
                     .font_weight(FontWeight::BOLD)
                     .child("Servis"),
             )
-            .child(cell(70.).font_weight(FontWeight::BOLD).child("Göster"));
+            .child(cell(0.9).font_weight(FontWeight::BOLD).child("Göster"));
         for group in &groups {
             let armed = self
                 .armed_group
@@ -393,7 +425,7 @@ impl PistApp {
                 .is_some_and(|(g, t)| g == group && t.elapsed() < Duration::from_secs(3));
             let g = group.clone();
             header = header.child(
-                cell(130.)
+                cell(1.3)
                     .font_weight(FontWeight::BOLD)
                     .child(group.clone())
                     .child(
@@ -430,27 +462,28 @@ impl PistApp {
                 .items_center()
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(120.))
+                        .flex_basis(px(0.))
+                        .flex_grow(1.0)
+                        .min_w(px(0.))
                         .px(px(8.))
                         .py(px(3.))
                         .border_b_1()
                         .border_color(p.line)
                         .child(name.clone()),
                 )
-                .child(
-                    cell(70.).child(checkbox(p, format!("show:{name}"), !hidden).on_click(
-                        cx.listener(move |this, _, _, cx| {
+                .child(cell(0.9).min_h(px(28.5)).child(
+                    checkbox(p, format!("show:{name}"), !hidden).on_click(cx.listener(
+                        move |this, _, _, cx| {
                             let hide_now = !this.is_hidden(&n1);
                             let next = toggled(&this.data.hidden, &n1, hide_now);
                             this.save_layout(this.data.groups.clone(), next, cx);
-                        }),
+                        },
                     )),
-                );
+                ));
             for group in &groups {
                 let on = show_groups.get(group).is_some_and(|l| l.contains(&name));
                 let (g, n) = (group.clone(), name.clone());
-                row = row.child(cell(130.).child(
+                row = row.child(cell(1.3).min_h(px(28.5)).child(
                     checkbox(p, format!("in:{group}:{name}"), on).on_click(cx.listener(
                         move |this, _, _, cx| {
                             let mut next = this.data.groups.clone();
@@ -466,8 +499,6 @@ impl PistApp {
         });
         div()
             .id("layout-rows")
-            .max_h(px(380.))
-            .overflow_y_scroll()
             .child(header)
             .children(rows)
             .into_any_element()
@@ -476,6 +507,7 @@ impl PistApp {
     pub(crate) fn dialog_overlay(
         &mut self,
         p: &Palette,
+        view: (f32, f32),
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let kind = self.dialog;
@@ -508,9 +540,9 @@ impl PistApp {
                 let fetching = self.vers.fetching;
                 div()
                     .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).child("Canlı sürümler"))
-                    .child(div().my(px(8.)).text_size(px(12.)).text_color(p.muted).child("Seçmezsen repo diskte nasılsa o çalışır. Canlıdaki tag'i seçersen o commit'ten bir kez build edilir."))
+                    .child(div().mt(px(14.)).mb(px(12.)).text_size(px(12.)).text_color(p.muted).child("Seçmezsen repo diskte nasılsa o çalışır. Canlıdaki tag'i seçersen o commit'ten bir kez build edilir."))
                     .child(
-                        div().id("version-rows").max_h(px(380.)).overflow_y_scroll().children(rows).when(empty, |d| d.child("Henüz servis yok.")),
+                        div().id("version-rows").children(rows).when(empty, |d| d.child("Henüz servis yok.")),
                     )
                     .child(
                         div()
@@ -527,7 +559,7 @@ impl PistApp {
                 let table = self.layout_body(p, cx);
                 div()
                     .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).child("Gruplar ve gizlenenler"))
-                    .child(div().my(px(8.)).text_size(px(12.)).text_color(p.muted).child("Gruplar Canlı listesinde birlikte başlatılır; bir servis birden çok grupta olabilir. \"Göster\" işaretini kaldırdığın servis listede görünmez ve toplu başlatmaya katılmaz."))
+                    .child(div().mt(px(14.)).mb(px(12.)).text_size(px(12.)).text_color(p.muted).child("Gruplar Canlı listesinde birlikte başlatılır; bir servis birden çok grupta olabilir. \"Göster\" işaretini kaldırdığın servis listede görünmez ve toplu başlatmaya katılmaz."))
                     .child(
                         div()
                             .flex()
@@ -588,23 +620,35 @@ impl PistApp {
                 .justify_center()
                 .bg(gpui::hsla(0., 0., 0., 0.45))
                 .occlude()
-                .child(
+                .child({
+                    let scrolls = self.scrollable_dialog();
                     div()
-                        .id("dialog")
-                        .w(px(if kind == Dialog::Settings { 880. } else { 820. }))
-                        .max_w_full()
-                        .max_h_full()
-                        .p(px(18.))
+                        .relative()
+                        .w(px((view.0 * 0.92).min(880.)))
+                        .max_h(px(view.1 * 0.9))
                         .border_1()
                         .border_color(p.line)
                         .rounded(px(14.))
                         .bg(p.bg)
+                        .overflow_hidden()
                         .text_color(p.text)
                         .font_family(SANS)
                         .text_size(px(14.))
-                        .child(body)
-                        .child(div().flex().justify_end().mt(px(10.)).child(close)),
-                )
+                        .child(
+                            div()
+                                .id("dialog")
+                                .track_scroll(&self.dialog_scroll)
+                                .overflow_y_scroll()
+                                .max_h(px(view.1 * 0.9 - 2.))
+                                .pl(px(18.))
+                                .pt(px(18.))
+                                .pb(px(18.))
+                                .pr(px(if scrolls { 33. } else { 18. }))
+                                .child(body)
+                                .child(div().flex().justify_end().mt(px(10.)).child(close)),
+                        )
+                        .children(self.scrollbar(crate::ui::Sb::Dialog, p, cx))
+                })
                 .into_any_element(),
         )
     }
