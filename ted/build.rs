@@ -21,6 +21,7 @@ fn main() {
             "prompt_review_native",
             "prompt_improve_native",
             "worklog_record_evidence_native",
+            "analysis_approve_content_native",
         ]),
     ))
     .expect("TED desktop build metadata");

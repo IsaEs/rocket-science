@@ -469,6 +469,7 @@ fn run_gui(
             crate::desktop_terminal::prompt_review_native,
             crate::desktop_terminal::prompt_improve_native,
             crate::desktop_terminal::worklog_record_evidence_native,
+            crate::desktop_terminal::analysis_approve_content_native,
         ])
         .build(tauri::generate_context!())?;
     crate::desktop_terminal::set_dashboard_port(port);

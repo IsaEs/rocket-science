@@ -133,6 +133,7 @@ impl Fixture {
                     same_session: None,
                 }),
                 same_session_approval: None,
+                content_approvals: vec![],
             }),
             ..Default::default()
         };
