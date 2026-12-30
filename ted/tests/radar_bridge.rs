@@ -2157,14 +2157,18 @@ async fn generic_read_rejects_known_mutators_even_with_stale_radar_read_labels()
             "fixture must actually advertise the old false-read: {argv:?}"
         );
         let definition = format!(
-            "version = 1\nid = \"stale_capability\"\n[[triggers]]\ntype = \"cli\"\ncommand = \"run\"\n[[steps]]\nid = \"unsafe\"\naction = {{ type = \"radar\", argv = {} }}\n",
+            "version = 1\nid = \"stale-capability\"\n[[triggers]]\ntype = \"cli\"\ncommand = \"run\"\n[[steps]]\nid = \"unsafe\"\naction = {{ type = \"radar\", argv = {} }}\n",
             serde_json::to_string(&argv).unwrap()
         );
         let result = Workflow::parse(&definition)
             .unwrap()
             .run("run", &serde_json::json!({}), &bridge)
             .await;
-        assert!(format!("{:#}", result.unwrap_err()).contains("legacy capability false-read"));
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("legacy capability false-read"),
+            "{argv:?}: {error}"
+        );
         // Defense at the resolved raw-read boundary as well; not just a
         // manifest/help test. The fake records every substantive command.
         let error = bridge
