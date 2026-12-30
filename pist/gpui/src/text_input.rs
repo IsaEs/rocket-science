@@ -22,6 +22,10 @@ actions!(
         Right,
         SelectLeft,
         SelectRight,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
         SelectAll,
         Home,
         End,
@@ -41,6 +45,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("right", Right, Some("TextInput")),
         KeyBinding::new("shift-left", SelectLeft, Some("TextInput")),
         KeyBinding::new("shift-right", SelectRight, Some("TextInput")),
+        KeyBinding::new("ctrl-left", WordLeft, Some("TextInput")),
+        KeyBinding::new("ctrl-right", WordRight, Some("TextInput")),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("TextInput")),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("TextInput")),
         KeyBinding::new("ctrl-a", SelectAll, Some("TextInput")),
         KeyBinding::new("ctrl-v", Paste, Some("TextInput")),
         KeyBinding::new("ctrl-c", Copy, Some("TextInput")),
@@ -158,6 +166,50 @@ impl TextInput {
 
     fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
         self.select_to(self.next_boundary(self.cursor_offset()), window, cx);
+    }
+
+    fn word_left(&mut self, _: &WordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        let target = if self.selected_range.is_empty() {
+            word_start_before(&self.content, self.cursor_offset())
+        } else {
+            self.selected_range.start
+        };
+        self.move_to(target, window, cx);
+    }
+
+    fn word_right(&mut self, _: &WordRight, window: &mut Window, cx: &mut Context<Self>) {
+        let target = if self.selected_range.is_empty() {
+            word_start_after(&self.content, self.selected_range.end)
+        } else {
+            self.selected_range.end
+        };
+        self.move_to(target, window, cx);
+    }
+
+    fn select_word_left(
+        &mut self,
+        _: &SelectWordLeft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_to(
+            word_start_before(&self.content, self.cursor_offset()),
+            window,
+            cx,
+        );
+    }
+
+    fn select_word_right(
+        &mut self,
+        _: &SelectWordRight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_to(
+            word_start_after(&self.content, self.cursor_offset()),
+            window,
+            cx,
+        );
     }
 
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
@@ -767,6 +819,10 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
@@ -801,6 +857,23 @@ impl Render for TextInput {
     }
 }
 
+/// Kelime başı: Windows'taki gibi Ctrl+Sol bir önceki kelimenin başına, Ctrl+Sağ bir sonrakinin başına
+/// gider. Kelimeler Unicode kurallarıyla bulunur (Türkçe harfler dahil); noktalama atlanır.
+fn word_start_before(text: &str, offset: usize) -> usize {
+    text.unicode_word_indices()
+        .map(|(start, _)| start)
+        .take_while(|start| *start < offset)
+        .last()
+        .unwrap_or(0)
+}
+
+fn word_start_after(text: &str, offset: usize) -> usize {
+    text.unicode_word_indices()
+        .map(|(start, _)| start)
+        .find(|start| *start > offset)
+        .unwrap_or(text.len())
+}
+
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -832,5 +905,44 @@ mod tests {
         );
         cx.simulate_keystrokes("ctrl-a backspace");
         assert_eq!(input.read_with(cx, |i, _| i.text().to_owned()), "");
+    }
+
+    #[test]
+    fn word_boundaries_handle_turkish_and_punctuation() {
+        let text = "İstanbul, ığüşöç  foo-bar";
+        let starts: Vec<usize> = ["İstanbul", "ığüşöç", "foo", "bar"]
+            .iter()
+            .map(|w| text.find(w).unwrap())
+            .collect();
+        assert_eq!(word_start_after(text, 0), starts[1]);
+        assert_eq!(word_start_after(text, starts[1]), starts[2]);
+        assert_eq!(word_start_after(text, starts[3]), text.len());
+        assert_eq!(word_start_before(text, text.len()), starts[3]);
+        assert_eq!(word_start_before(text, starts[3]), starts[2]);
+        assert_eq!(word_start_before(text, starts[1]), starts[0]);
+        assert_eq!(word_start_before(text, 0), 0);
+        assert_eq!(word_start_before("", 0), 0);
+    }
+
+    #[gpui::test]
+    fn ctrl_arrows_move_and_select_by_word(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let window = cx.add_window(|_, cx| TextInput::new(cx, "", "t"));
+        let input = window.root(cx).unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        cx.update(|window, cx| window.focus(&input.read(cx).focus_handle.clone(), cx));
+        cx.simulate_input("bir İstanbul ığüşöç");
+        cx.simulate_keystrokes("ctrl-left ctrl-left");
+        cx.simulate_input("X");
+        assert_eq!(
+            input.read_with(cx, |i, _| i.text().to_owned()),
+            "bir Xİstanbul ığüşöç"
+        );
+        cx.simulate_keystrokes("home ctrl-right ctrl-shift-right");
+        cx.simulate_input("Y");
+        assert_eq!(
+            input.read_with(cx, |i, _| i.text().to_owned()),
+            "bir Yığüşöç"
+        );
     }
 }
