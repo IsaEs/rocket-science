@@ -313,6 +313,8 @@ pub mod engine {
     use std::time::{Duration, Instant};
 
     /// The loaded model is released after this long without use (RAM).
+    /// Age after which a download staging folder counts as abandoned.
+    pub const STALE_STAGING: Duration = Duration::from_secs(600);
     pub const IDLE_UNLOAD: Duration = Duration::from_secs(120);
 
     #[derive(Debug, Clone, serde::Serialize)]
@@ -358,7 +360,7 @@ pub mod engine {
 
     /// Staging folders of a download that was killed midway. Only old ones go,
     /// so a download running in another TED process is left alone.
-    fn clean_stale_staging(root: &Path) {
+    pub(super) fn clean_stale_staging(root: &Path, min_age: Duration) {
         let Ok(entries) = std::fs::read_dir(root) else {
             return;
         };
@@ -369,7 +371,7 @@ pub mod engine {
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > Duration::from_secs(600));
+                .is_some_and(|age| age >= min_age);
             if old
                 && name.to_string_lossy().starts_with(".duyu-install-")
                 && entry.file_type().is_ok_and(|t| t.is_dir())
@@ -422,7 +424,7 @@ pub mod engine {
             mut progress: impl FnMut(Progress),
         ) -> Result<(), String> {
             let reg = registry(&self.root)?;
-            clean_stale_staging(&self.root);
+            clean_stale_staging(&self.root, STALE_STAGING);
             self.unload();
             install_with_heal(
                 cancel,
@@ -818,18 +820,16 @@ mod broken_downloads {
     fn stale_staging_folders_of_a_killed_download_are_removed_fresh_ones_kept() {
         let (_dir, e) = engine();
         let root = e.root().to_path_buf();
-        let stale = root.join(".duyu-install-old");
-        let fresh = root.join(".duyu-install-new");
-        std::fs::create_dir_all(&stale).unwrap();
-        std::fs::create_dir_all(&fresh).unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        std::fs::File::open(&stale)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-        let cancel = AtomicBool::new(true);
-        let _ = e.install(&cancel, |_| {});
-        assert!(!stale.exists());
-        assert!(fresh.exists());
+        let staged = root.join(".duyu-install-1");
+        let other = root.join("unrelated");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        // a folder younger than the limit (a download in another TED) stays
+        engine::clean_stale_staging(&root, engine::STALE_STAGING);
+        assert!(staged.exists());
+        // once it is old enough it goes; unrelated folders never do
+        engine::clean_stale_staging(&root, Duration::ZERO);
+        assert!(!staged.exists());
+        assert!(other.exists());
     }
 }
