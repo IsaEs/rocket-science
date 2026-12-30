@@ -700,7 +700,9 @@ mod real_model {
         match engine.remove() {
             Ok(()) => assert!(!engine.status().installed),
             Err(e) => {
-                assert!(cfg!(windows), "{e}");
+                if !cfg!(windows) {
+                    panic!("{e}");
+                }
                 assert!(e.contains("TED'i kapatıp"), "{e}");
             }
         }
