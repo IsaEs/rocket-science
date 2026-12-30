@@ -53,8 +53,10 @@ def make_repo(path, refs, name_len=20, worktrees=0):
         ns = ("refs/tags", "refs/heads", "refs/remotes/origin")[i % 3]
         lines.append(f"create {ns}/{pad}{i:08d} {sha}\n")
     if lines:
-        subprocess.run(["git", "-C", str(path), "update-ref", "--stdin"], input="".join(lines),
-                       text=True, check=True, capture_output=True)
+        r = subprocess.run(["git", "-C", str(path), "update-ref", "--stdin"],
+                           input="".join(lines).encode(), capture_output=True)  # bytes: no CRLF
+        if r.returncode:
+            raise RuntimeError("update-ref failed: " + r.stderr.decode("utf-8", "replace")[:300])
         git(path, "pack-refs", "--all")
     for w in range(worktrees):
         git(path, "worktree", "add", "-q", "-b", f"wt{w}", str(path.parent / f"{path.name}-wt{w}"))
