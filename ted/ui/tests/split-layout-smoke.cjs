@@ -139,7 +139,19 @@ const path = require("node:path");
     await clickTab("Gelişmiş Graf & Wiki");
     await shell("confluence").waitFor();
     assert.equal(await handle("confluence").isVisible(), false);
-    assert.ok((await detail("confluence").boundingBox()).y > (await list("confluence").boundingBox()).y);
+    // Sample both boxes together. Windows may adjust the scroll offset of #view
+    // after clicking the tab and painting its long set of advanced controls.
+    // A pair of separate boundingBox RPCs can use different scroll origins.
+    await page.waitForFunction(() => {
+      const grid = document.querySelector('[data-split-scope="confluence"] > .adjustable-split');
+      if (!grid || getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).length !== 1) return false;
+      const list = grid.querySelector(":scope > .split-list-pane");
+      const detail = grid.querySelector(":scope > .split-detail-pane");
+      if (!list || !detail) return false;
+      const a = list.getBoundingClientRect(), b = detail.getBoundingClientRect();
+      return a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0 &&
+        Math.abs(a.left - b.left) <= 1 && b.top >= a.bottom - 1;
+    }, undefined, { timeout: 5000 });
     await page.setViewportSize({ width: 1440, height: 1000 });
     assert.equal(await handle("confluence").isVisible(), true);
     assert.equal(await ratio("confluence"), 40);
