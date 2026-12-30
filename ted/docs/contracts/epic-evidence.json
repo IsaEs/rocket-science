@@ -1,0 +1,21 @@
+{
+  "schema": "ted.operation-contract",
+  "schema_version": 1,
+  "group": "epic_evidence",
+  "http_auth": "daemon_token",
+  "fixture_tests": [
+    "epic_pr",
+    "epic_integration",
+    "package_live_proof",
+    "development_preflight_parity"
+  ],
+  "mcp_prefixes": ["ted_epic_"],
+  "operations": [
+    {"id":"epic.pr_check","http":"POST /api/epic-pr/check","cli":"pr epic-check","mcp":"ted_epic_pr_check","mcp_required":["environment","project","repo","deployment_key","epic_ref","pr"],"effect":"read","availability":"available","confirmation":null,"remote_read":true},
+    {"id":"epic.integration_check","http":"POST /api/epic-integration/check","cli":"epic-integration check","mcp":"ted_epic_integration_check","mcp_required":["repo","environment","project","repo_slug","pr","feature_ref","feature_sha","epic_ref"],"effect":"read","availability":"available","confirmation":null,"remote_read":true},
+    {"id":"work.package_live_proof","http":"POST /api/workspace {action:package_live_proof}","cli":"workspace --request -","cli_action":"package_live_proof","mcp":"ted_workspace_package_live_proof","mcp_required":["key","package","expected_revision","expected_binding","live_key"],"effect":"read","availability":"available","confirmation":null,"remote_read":true},
+    {"id":"work.workflow_readiness","http":"POST /api/workspace {action:workflow_readiness}","cli":"workspace --request -","cli_action":"workflow_readiness","mcp":"ted_workspace_workflow_readiness","mcp_required":["key","package","expected_revision","expected_draft_digest","expected_binding","live_key","environment","epic_ref"],"effect":"read","availability":"available","confirmation":null,"remote_read":true},
+    {"id":"epic.integration_apply","http":null,"cli":null,"mcp":null,"effect":"external_write","availability":"held","exception":"No executable integration proposal; merge_permitted / integration_eligible false."}
+  ],
+  "boundary": "Typed read-only observations and advisory; never grant push, merge, deploy or test authority. Scratch Git work is not a source-worktree write."
+}

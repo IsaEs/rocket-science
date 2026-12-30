@@ -98,6 +98,7 @@ impl ReleaseCheckOptions {
 
 pub fn release_check_tool_spec() -> McpToolSpec {
     McpToolSpec {
+        effect: crate::tools::McpEffect::RemoteRead,
         name: "radar_release_check",
         description: "Bir Bitbucket PR'ının canlıya çıkışa hazır olup olmadığını denetler: Jira statüsü, reviewer onayları, merge conflict, SonarQube Quality Gate ve Fortify Critical/High sayıları. Sonuç `verdict` alanında GO veya NO-GO olarak döner.",
         input_schema: json!({

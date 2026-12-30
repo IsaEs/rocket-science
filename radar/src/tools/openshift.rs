@@ -553,6 +553,7 @@ impl<'a> ServiceTool for OpenShiftClient<'a> {
     fn tool_specs() -> Vec<McpToolSpec> {
         vec![
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "oc_pods",
                 description: "OpenShift namespace içindeki pod listesini, durumlarını ve restart sayılarını getirir.",
                 input_schema: json!({
@@ -564,6 +565,7 @@ impl<'a> ServiceTool for OpenShiftClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "oc_logs",
                 description: "Belirtilen OpenShift pod'unun son log satırlarını getirir (4 MiB sınırı aşılırsa açık hata; tail değerini azaltın).",
                 input_schema: json!({
@@ -579,6 +581,7 @@ impl<'a> ServiceTool for OpenShiftClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "oc_rollout_restart",
                 description: "OpenShift deployment üzerinde sıfır kesintili rollout restart tetikler.",
                 input_schema: json!({

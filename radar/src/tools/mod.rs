@@ -16,9 +16,35 @@ use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::Value;
 
+/// Capability metadata is mandatory at the registration site. New tools cannot
+/// fall through a name-based classifier to "read". RemoteRead can use the normal
+/// HTTP observation cache; a persisted payload handle is a stronger local effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpEffect {
+    LocalRead,
+    RemoteRead,
+    ReadWithLocalStore,
+    ExternalWrite,
+}
+impl McpEffect {
+    pub fn access(self) -> &'static str {
+        // Preserve the v1 read/write vocabulary for existing consumers, but
+        // explicit persistent local storage must not masquerade as pure read.
+        match self {
+            Self::LocalRead | Self::RemoteRead => "read",
+            Self::ReadWithLocalStore | Self::ExternalWrite => "write",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpToolSpec {
+    // Internal classification consumed by radar capabilities. Keep the stdio
+    // tools/list wire schema unchanged.
+    #[serde(skip)]
+    pub effect: McpEffect,
     pub name: &'static str,
     pub description: &'static str,
     pub input_schema: Value,

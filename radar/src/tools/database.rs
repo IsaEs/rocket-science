@@ -587,16 +587,19 @@ impl ServiceTool for DatabaseClient<'_> {
     fn tool_specs() -> Vec<McpToolSpec> {
         vec![
             McpToolSpec {
+                effect: crate::tools::McpEffect::LocalRead,
                 name: "db_list",
                 description: "Yapılandırılmış veritabanı bağlantılarını (Postgres, Couchbase) listeler; ağ ve parola kullanmaz.",
                 input_schema: json!({"type": "object", "properties": {}}),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "db_query",
                 description: "Veritabanında salt okunur sorgu çalıştırır (Postgres: SELECT/WITH/VALUES/TABLE/EXPLAIN/SHOW; Couchbase: N1QL SELECT). Satır sayısı ve süre sınırlıdır; sonuç canlı veri içerebilir.",
                 input_schema: query_schema("Yalnızca okuma."),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "db_execute",
                 description: "Veritabanında yazabilen komut çalıştırır. Yalnızca bağlantıda allow_write açıksa çalışır; aksi halde reddedilir.",
                 input_schema: query_schema("Veriyi değiştirebilir."),

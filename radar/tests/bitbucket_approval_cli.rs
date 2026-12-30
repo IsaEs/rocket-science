@@ -520,3 +520,153 @@ async fn exact_bad_write_receipts_must_remain_uncertain() {
         }
     }
 }
+
+#[tokio::test]
+async fn review_status_is_a_write_on_both_direct_surfaces_not_a_read() {
+    // No production address, auth, settings or user state: exactly two PUTs to
+    // a disposable loopback fixture after two non-dispatching dry-runs.
+    let temp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::fs::write(temp.path().join("settings.json"), json!({
+        "active_profile":"fixture","profiles":{"fixture":{"bitbucket":{"url":url,"token":"synthetic"}}},
+        "network":{"accept_invalid_certs":false,"timeout_seconds":3,"bypass_proxy":true},
+        "cache":{"enabled":false}
+    }).to_string()).unwrap();
+    let puts = Arc::new(AtomicUsize::new(0));
+    let seen = puts.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let mut first = String::new();
+            reader.read_line(&mut first).await.unwrap();
+            assert!(first.starts_with("PUT /rest/api/1.0/projects/CORE/repos/svc/pull-requests/42/participants/fixture HTTP/"), "{first}");
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                headers.push_str(&line.to_ascii_lowercase());
+            }
+            assert!(headers.contains("authorization: bearer synthetic"));
+            let len = headers
+                .lines()
+                .find_map(|s| s.strip_prefix("content-length: "))
+                .unwrap()
+                .trim()
+                .parse::<usize>()
+                .unwrap();
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"status":"NEEDS_WORK"})
+            );
+            seen.fetch_add(1, Ordering::SeqCst);
+            let body = r#"{"status":"NEEDS_WORK","user":{"slug":"fixture"}}"#;
+            w.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+    });
+    let root = temp.path().to_path_buf();
+    let puts_for_client = puts.clone();
+    let client = tokio::task::spawn_blocking(move || {
+        use std::{io::Write, process::Stdio};
+        let cmd = || {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_radar"));
+            c.current_dir(&root).env_clear();
+            for key in ["SystemRoot", "WINDIR", "COMSPEC"] {
+                if let Some(v) = std::env::var_os(key) {
+                    c.env(key, v);
+                }
+            }
+            for key in [
+                "HOME",
+                "USERPROFILE",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+                "TMP",
+                "TEMP",
+                "TMPDIR",
+            ] {
+                c.env(key, &root);
+            }
+            c
+        };
+        let cli = |dry: bool| {
+            let mut c = cmd();
+            c.args([
+                "--json",
+                "--fresh",
+                "--no-daemon",
+                "bb",
+                "review-status",
+                "--project",
+                "CORE",
+                "--repo",
+                "svc",
+                "--pr",
+                "42",
+                "--user-slug",
+                "fixture",
+                "--status",
+                "NEEDS_WORK",
+            ]);
+            if dry {
+                c.arg("--dry-run");
+            }
+            let out = c.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        let mcp = |dry: bool| {
+            let mut c = cmd()
+                .args(["mcp", "--cwd"])
+                .arg(&root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(c.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bitbucket_review_status","arguments":{"project":"CORE","repo":"svc","pr":42,"user_slug":"fixture","status":"NEEDS_WORK","dry_run":dry}}})).unwrap();
+            let out = c.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_ne!(response["result"]["isError"], true, "{response}");
+            serde_json::from_str::<Value>(
+                response["result"]["content"][0]["text"].as_str().unwrap(),
+            )
+            .unwrap()
+        };
+        let cli_preview = cli(true);
+        let mcp_preview = mcp(true);
+        assert_eq!(cli_preview, mcp_preview);
+        assert_eq!(cli_preview["method"], "PUT");
+        assert_eq!(cli_preview["body"]["status"], "NEEDS_WORK");
+        assert_eq!(puts_for_client.load(Ordering::SeqCst), 0);
+        assert_eq!(cli(false)["status"], "NEEDS_WORK");
+        assert_eq!(mcp(false)["status"], "NEEDS_WORK");
+    });
+    timeout(Duration::from_secs(45), client)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(puts.load(Ordering::SeqCst), 2);
+}
