@@ -540,6 +540,16 @@ impl Reader {
                 self.issue(&dir, "Sayfa tarama sınırı aşıldı");
                 break;
             }
+            if full_bundle {
+                // Retirement markers belong only to retired page directories.
+                // A note in the active catalog contradicts active membership,
+                // even when all other page bytes happen to match the baseline.
+                match self.checked(&dir.join(STALE_NOTE)) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => self.issue(&dir, "Retirement marker in active catalog"),
+                    Err(e) => self.issue(&dir, e),
+                }
+            }
             match self.checked(&dir.join("meta.json")) {
                 Ok(None) => {
                     match self.checked(&dir.join("page.md")) {
@@ -1088,7 +1098,11 @@ fn sync_local_snapshot_mode(
     }
     if full_bundle
         && (any_derived_or_raw(&reader, Path::new(""))?
-            || any_derived_or_raw(&reader, Path::new(STALE_DIR))?)
+            || any_derived_or_raw(&reader, Path::new(STALE_DIR))?
+            || reader.checked(Path::new(STALE_NOTE))?.is_some()
+            || reader
+                .checked(&Path::new(STALE_DIR).join(STALE_NOTE))?
+                .is_some())
     {
         return Ok(SyncLocalEvidence::Incomplete);
     }

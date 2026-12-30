@@ -458,7 +458,8 @@ MCP etkilerini listeler.
   sayfa, tek ilan edilmiş legacy kaynak (ASCII slug klasörü) ve kaynaktan
   seçili sayfaya yerel kimlik/üst öğe zinciri aranır. Kaynak/ata dosyalarında
   şekil ve yeniden okuma kontrolü vardır; eksik ya da belirsiz metadata
-  hazırlık kanıtı değildir.
+  hazırlık kanıtı değildir. Aktif klasörde emeklilik işaretçisi (stale.json)
+  veya metadata olmadan raw/derived dosyaları da eksik/çelişkili kanıttır.
 - Ham baseline hash ve yeniden render edilmiş Markdown baseline hash
   doğrulanır; raw-blocks sayısı ve iki türetilmiş dosyanın legacy writer
   tarafından üretilen **tam** baytları karşılaştırılır. Farklı JSON

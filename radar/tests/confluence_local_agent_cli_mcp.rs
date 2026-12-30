@@ -1681,6 +1681,22 @@ fn bundle_readiness_actual_cli_mcp_source_lineage_and_derived_negatives() {
     assert_eq!(fs::read_to_string(&outside).unwrap(), "# Anahat\n\n");
     fs::remove_file(child.join("outline.md")).unwrap();
     fs::write(child.join("outline.md"), "# Anahat\n\n").unwrap();
+    // A retirement note in the active catalog is contradictory even
+    // if all selected page bytes match; a note-only orphan is also unknown.
+    let orphan = f.root.join("retired-note-only");
+    fs::create_dir(&orphan).unwrap();
+    fs::create_dir_all(f.root.join("_stale")).unwrap();
+    for dir in [&child, &orphan, &f.root, &f.root.join("_stale")] {
+        let note = dir.join("stale.json");
+        fs::write(&note, r#"{"reason":"synthetic retired"}"#).unwrap();
+        bundle_call(&f, &mut mcp, "2", None, "local_incomplete", false);
+        assert_eq!(
+            fs::read_to_string(&note).unwrap(),
+            r#"{"reason":"synthetic retired"}"#
+        );
+        fs::remove_file(note).unwrap();
+    }
+    fs::remove_dir(&orphan).unwrap();
     // Partial unrelated legacy files are uncertainty, not a clean catalog.
     for path in [f.root.join("incomplete"), f.root.join("_stale/incomplete")] {
         fs::create_dir_all(&path).unwrap();
