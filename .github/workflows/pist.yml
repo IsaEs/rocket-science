@@ -17,6 +17,10 @@ on:
         description: Release tag embedded in the binary for self-update (empty for CI builds)
         type: string
         default: ""
+      artifact_name:
+        description: Name of the uploaded Tauri build (the release builds the GPUI pist.exe separately and stages that one)
+        type: string
+        default: pist-windows-x86_64
 
 permissions:
   contents: read
@@ -62,6 +66,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - name: Status probe timing (informational log)
+        run: cargo test --locked --lib probe_timing_report -- --nocapture
       - run: cargo build --release --locked
       - name: Stage binary
         shell: bash
@@ -70,7 +76,7 @@ jobs:
           cp target/release/pist.exe dist/pist.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: pist-windows-x86_64
+          name: ${{ inputs.artifact_name || 'pist-windows-x86_64' }}
           path: pist/dist/pist.exe
           if-no-files-found: error
 

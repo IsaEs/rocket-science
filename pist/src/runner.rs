@@ -196,6 +196,124 @@ fn kill_tree(pid: u32, force: bool) {
     let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
+/// `ports` içinden yerelde bağlantı kabul edenler. Windows'ta kapalı bir porta bağlanmak 200 ms'lik
+/// zaman aşımına kadar sürer (IPv4 ve IPv6 için ikişer kez); bu yüzden dinleyen portlar sistem
+/// tablosundan tek seferde okunur. Tablo okunamazsa eski yoklamaya dönülür; sonuç aynıdır.
+pub(crate) fn open_ports(ports: &[u16]) -> std::collections::BTreeSet<u16> {
+    #[cfg(windows)]
+    if let Some(listening) = listening::ports() {
+        return ports
+            .iter()
+            .copied()
+            .filter(|p| listening.contains(p))
+            .collect();
+    }
+    ports.iter().copied().filter(|p| port_open(*p)).collect()
+}
+
+/// `GetExtendedTcpTable` çıktısının ayrıştırılması ve (Windows'ta) okunması.
+#[cfg_attr(not(windows), allow(dead_code))] // Ayrıştırıcılar Linux'ta yalnız testlerde kullanılır.
+mod listening {
+    use std::collections::BTreeSet;
+
+    const ROW_V4: usize = 24;
+    const ROW_V6: usize = 56;
+
+    fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    }
+
+    fn port_at(bytes: &[u8], at: usize) -> Option<u16> {
+        // Ağ sırasındaki port, DWORD'un düşük 16 biti.
+        Some(u16::from_be(u32_at(bytes, at)? as u16))
+    }
+
+    /// MIB_TCPTABLE_OWNER_PID: yalnız 0.0.0.0 ve 127.0.0.1 dinleyicileri yerel bağlantı kabul eder.
+    pub(super) fn parse_v4(bytes: &[u8], out: &mut BTreeSet<u16>) -> Option<()> {
+        let count = u32_at(bytes, 0)? as usize;
+        for i in 0..count {
+            let row = 4 + i * ROW_V4;
+            let addr = bytes.get(row + 4..row + 8)?;
+            if addr == [0, 0, 0, 0] || addr == [127, 0, 0, 1] {
+                out.insert(port_at(bytes, row + 8)?);
+            }
+        }
+        Some(())
+    }
+
+    /// MIB_TCP6TABLE_OWNER_PID: yalnız `::` ve `::1` dinleyicileri yerel bağlantı kabul eder.
+    pub(super) fn parse_v6(bytes: &[u8], out: &mut BTreeSet<u16>) -> Option<()> {
+        let count = u32_at(bytes, 0)? as usize;
+        for i in 0..count {
+            let row = 4 + i * ROW_V6;
+            let addr = bytes.get(row..row + 16)?;
+            let any = addr.iter().all(|b| *b == 0);
+            let loopback = addr[..15].iter().all(|b| *b == 0) && addr[15] == 1;
+            if any || loopback {
+                out.insert(port_at(bytes, row + 20)?);
+            }
+        }
+        Some(())
+    }
+
+    #[cfg(windows)]
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetExtendedTcpTable(
+            table: *mut u8,
+            size: *mut u32,
+            order: i32,
+            family: u32,
+            class: u32,
+            reserved: u32,
+        ) -> u32;
+    }
+
+    #[cfg(windows)]
+    fn table(family: u32) -> Option<Vec<u8>> {
+        const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+        let mut size = 0u32;
+        let mut buffer = Vec::new();
+        for _ in 0..6 {
+            // SAFETY: arabellek `size` bayt uzunluğunda; çağrı yalnız ona yazar.
+            let code = unsafe {
+                GetExtendedTcpTable(
+                    if buffer.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        buffer.as_mut_ptr()
+                    },
+                    &mut size,
+                    0,
+                    family,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            };
+            match code {
+                0 => {
+                    buffer.truncate(size as usize);
+                    return Some(buffer);
+                }
+                122 => buffer = vec![0u8; size as usize + 4096],
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Dinleyen yerel portlar; tablo okunamazsa `None` (çağıran eski yoklamaya döner).
+    #[cfg(windows)]
+    pub(super) fn ports() -> Option<BTreeSet<u16>> {
+        let mut out = BTreeSet::new();
+        // Her iki tablo da okunamazsa `None`: çağıran eski yoklamaya döner (IPv6 dinleyicisini
+        // sessizce "kapalı" saymak yanlış sonuç verirdi).
+        parse_v4(&table(2)?, &mut out)?;
+        parse_v6(&table(23)?, &mut out)?;
+        Some(out)
+    }
+}
+
 pub(crate) fn port_open(port: u16) -> bool {
     ["127.0.0.1", "::1"].iter().any(|host| {
         host.parse().is_ok_and(|ip| {
@@ -249,6 +367,8 @@ pub struct Runner {
     /// Feature build'leri sırayla: paralel `mvn install` aynı target/ klasörünü ezer.
     // shortcut: kütüphane her servis için yeniden build edilir.
     building: Mutex<()>,
+    /// `close` ile kurulur; sonrasında hiçbir servis başlatılmaz. Kilit (`slots`) altında okunur/yazılır.
+    closed: std::sync::atomic::AtomicBool,
 }
 
 /// İşçinin bir başlatma boyunca taşıdığı bilgiler.
@@ -405,8 +525,10 @@ impl Runner {
             .filter(|(_, s)| s.status.state == Phase::Starting)
             .map(|(id, s)| (id.clone(), s.port, s.generation))
             .collect();
+        let ports: Vec<u16> = starting.iter().map(|(_, port, _)| *port).collect();
+        let open = open_ports(&ports);
         for (id, port, generation) in starting {
-            if port_open(port) {
+            if open.contains(&port) {
                 if let Some(slot) = lock(&self.slots).get_mut(&id) {
                     if slot.generation == generation && slot.status.state == Phase::Starting {
                         slot.status.state = Phase::Running;
@@ -464,6 +586,9 @@ impl Runner {
         service: &str,
         expect: Option<String>,
     ) -> io::Result<()> {
+        if self.is_closed() {
+            return Err(err("pist kapanıyor; servis başlatılmadı"));
+        }
         let StartSelection {
             source,
             version,
@@ -472,6 +597,9 @@ impl Runner {
         self.activate(profile)?;
         let generation = {
             let mut slots = lock(&self.slots);
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(err("pist kapanıyor; servis başlatılmadı"));
+            }
             let status = Status {
                 profile: profile.to_string(),
                 log_profile: profile.to_string(),
@@ -545,6 +673,21 @@ impl Runner {
             }
             thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        let _slots = lock(&self.slots);
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Uygulama çıkarken: yeni başlatmaları kapatır (kilit altında), sonra `shutdown`. Kabul edilmiş ama
+    /// henüz süreç başlatmamış bir başlatma da süreç kurmadan iptal olur.
+    pub fn close(self: &Arc<Self>) {
+        {
+            let _slots = lock(&self.slots);
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.shutdown();
     }
 
     /// Uygulama kapanırken: hiçbir süreç arkada kalmasın.
@@ -654,6 +797,9 @@ impl Runner {
         let (mut child, pid) = {
             // Kilit altında başlat: araya giren "durdur" süreci kaçırmasın.
             let mut slots = lock(&self.slots);
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(err("iptal edildi (pist kapanıyor)"));
+            }
             let slot = slots
                 .get_mut(&job.service)
                 .filter(|s| s.generation == job.generation)
@@ -981,6 +1127,7 @@ fn largest_jar(dir: &Path, since: SystemTime) -> io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
     use std::time::{Duration, SystemTime};
 
     #[test]
@@ -999,6 +1146,132 @@ mod tests {
             .unwrap()
             .ends_with("new.jar"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parses_listening_tables_like_port_open() {
+        use std::collections::BTreeSet;
+        let port_dword = |p: u16| u32::from(p.to_be());
+        // IPv4: 0.0.0.0:8080 ve 127.0.0.1:9090 dinler; 10.0.0.5:7070 yerelden kabul etmez.
+        let mut v4 = 3u32.to_ne_bytes().to_vec();
+        for (addr, port) in [
+            ([0u8, 0, 0, 0], 8080u16),
+            ([127, 0, 0, 1], 9090),
+            ([10, 0, 0, 5], 7070),
+        ] {
+            v4.extend(2u32.to_ne_bytes()); // state
+            v4.extend(addr);
+            v4.extend(port_dword(port).to_ne_bytes());
+            v4.extend([0u8; 8]); // remote addr, remote port
+            v4.extend(1234u32.to_ne_bytes()); // pid
+        }
+        let mut found = BTreeSet::new();
+        super::listening::parse_v4(&v4, &mut found).unwrap();
+        assert_eq!(found, BTreeSet::from([8080, 9090]));
+        // IPv6: :: ve ::1 dinler; fe80::1 kabul etmez.
+        let mut v6 = 3u32.to_ne_bytes().to_vec();
+        let any = [0u8; 16];
+        let mut loopback = [0u8; 16];
+        loopback[15] = 1;
+        let mut link = [0u8; 16];
+        link[0] = 0xfe;
+        link[1] = 0x80;
+        link[15] = 1;
+        for (addr, port) in [(any, 5000u16), (loopback, 5001), (link, 5002)] {
+            v6.extend(addr);
+            v6.extend(0u32.to_ne_bytes()); // scope
+            v6.extend(port_dword(port).to_ne_bytes());
+            v6.extend([0u8; 16]);
+            v6.extend([0u8; 8]); // remote scope, remote port
+            v6.extend(2u32.to_ne_bytes()); // state
+            v6.extend(1234u32.to_ne_bytes()); // pid
+        }
+        let mut found = BTreeSet::new();
+        super::listening::parse_v6(&v6, &mut found).unwrap();
+        assert_eq!(found, BTreeSet::from([5000, 5001]));
+        // Kısa/bozuk tablo hata verir, çökmez.
+        assert!(super::listening::parse_v4(&v4[..10], &mut found).is_none());
+    }
+
+    #[test]
+    fn open_ports_matches_port_open() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let open = listener.local_addr().unwrap().port();
+        let closed = {
+            let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let got = super::open_ports(&[open, closed]);
+        assert!(got.contains(&open));
+        assert!(!got.contains(&closed));
+        assert_eq!(got.contains(&open), super::port_open(open));
+        assert_eq!(got.contains(&closed), super::port_open(closed));
+    }
+
+    /// Gerçek IPv6 dinleyiciler: `::1` ve `::` (Windows'ta varsayılan olarak yalnız IPv6). IPv6 yoksa atlanır.
+    #[test]
+    fn open_ports_sees_real_ipv6_listeners() {
+        let Ok(loopback) = TcpListener::bind("[::1]:0") else {
+            eprintln!("IPv6 loopback yok; test atlandı");
+            return;
+        };
+        let any = TcpListener::bind("[::]:0").unwrap();
+        let (a, b) = (
+            loopback.local_addr().unwrap().port(),
+            any.local_addr().unwrap().port(),
+        );
+        let closed = {
+            let l = TcpListener::bind("[::1]:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let got = super::open_ports(&[a, b, closed]);
+        assert!(got.contains(&a), "::1 dinleyicisi görülmedi");
+        assert!(got.contains(&b), ":: dinleyicisi görülmedi");
+        assert!(!got.contains(&closed));
+        for port in [a, b, closed] {
+            assert_eq!(got.contains(&port), super::port_open(port), "port {port}");
+        }
+    }
+
+    /// Ölçüm (CI günlüğünde `--nocapture` ile okunur): "başlıyor" durumundaki N servis için `statuses()`.
+    #[test]
+    fn probe_timing_report() {
+        use super::*;
+        let ports: Vec<u16> = (0..20)
+            .map(|_| {
+                let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                l.local_addr().unwrap().port()
+            })
+            .collect();
+        let old = std::time::Instant::now();
+        let before: std::collections::BTreeSet<u16> =
+            ports.iter().copied().filter(|p| port_open(*p)).collect();
+        let old = old.elapsed();
+        let new = std::time::Instant::now();
+        let after = open_ports(&ports);
+        let new = new.elapsed();
+        eprintln!(
+            "probe_timing: {} servis, eski yoklama {:?}, tablo {:?}",
+            ports.len(),
+            old,
+            new
+        );
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn closed_runner_starts_nothing() {
+        use super::*;
+        let runner = Arc::new(Runner::default());
+        runner.close();
+        let config =
+            Config::parse("workspace = 'w'\n[services.app]\nport = 1\nbuild = 'b'\n").unwrap();
+        let state = State::default();
+        let e = runner
+            .start(config, &state, crate::config::LIVE_PROFILE, "app")
+            .unwrap_err();
+        assert!(e.to_string().contains("kapanıyor"), "{e}");
+        assert!(runner.statuses().is_empty());
     }
 
     #[test]

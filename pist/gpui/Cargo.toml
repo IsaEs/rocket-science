@@ -1,0 +1,35 @@
+[package]
+name = "pist-gpui"
+version = "0.3.3"
+edition = "2024"
+description = "pist pencere arayüzünün GPUI sürümü (aynı pist.exe adı, CLI ve MCP ortak çekirdekten)"
+rust-version = "1.100"
+publish = false
+
+[[bin]]
+name = "pist"
+path = "src/main.rs"
+
+[features]
+# Beta derlemesi: kendi ev klasörünü kullanır ve `update` kapalıdır. Sürüm derlemesinde kapalıdır.
+beta = []
+
+[dependencies]
+pist = { path = "..", default-features = false }
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", default-features = false }
+serde_json = "1"
+unicode-segmentation = "1"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+
+[profile.release]
+lto = true
+strip = true
+
+# Ayrı bir çalışma alanı: Tauri paketinin Cargo.lock dosyası değişmez.
+[workspace]

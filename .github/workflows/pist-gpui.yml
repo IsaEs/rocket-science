@@ -1,0 +1,148 @@
+name: pist-gpui
+
+# Draft: builds the GPUI interface of pist as a separate package. Does not touch the release
+# workflow; the Tauri build stays the default.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - "pist/gpui/**"
+      - "pist/src/**"
+      - "pist/Cargo.toml"
+      - ".github/workflows/pist-gpui.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pist-gpui-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: pist-gpui (windows-x86_64)
+    runs-on: windows-latest
+    env:
+      # A tag is embedded only so the update round trip below can run against this exact build.
+      RELEASE_TAG: v0.0.0-pr-ci
+    defaults:
+      run:
+        working-directory: pist/gpui
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # Toolchain version comes from pist/gpui/rust-toolchain.toml (1.100.0).
+      - run: rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: pist/gpui
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      # The beta flavour (own home, no update) is tested too; it is built only for the beta pre-release.
+      - run: cargo clippy --locked --all-targets --features beta -- -D warnings
+      - run: cargo test --locked --features beta
+      - run: cargo build --locked --release
+      - name: Interface marker and CLI smoke
+        shell: bash
+        run: |
+          grep -c "PIST_UI_BACKEND=gpui" target/release/pist.exe
+          grep -c "PIST_CHANNEL=release" target/release/pist.exe
+          ./target/release/pist.exe --version
+      - name: Update round trip with the real exes (current release -> this build -> back)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p ../../old-release
+          gh release download --pattern pist.exe --dir ../../old-release --clobber
+          cd ..
+          PIST_TEST_OLD_EXE="$GITHUB_WORKSPACE/old-release/pist.exe" \
+          PIST_TEST_NEW_EXE="$GITHUB_WORKSPACE/pist/gpui/target/release/pist.exe" \
+            cargo test --locked --lib --no-default-features -- --ignored new_exe_replaces_the_old_one --nocapture
+      - name: Icon is embedded in the exe
+        shell: bash
+        run: |
+          python - <<'PY'
+          import struct
+          ico = open("../icons/icon.ico", "rb").read()
+          size, offset = struct.unpack_from("<II", ico, 6 + 8)
+          image = ico[offset:offset + size]
+          exe = open("target/release/pist.exe", "rb").read()
+          assert image in exe, "icon image data not found in pist.exe"
+          print("icon embedded:", size, "bytes")
+          PY
+      - name: Window CLI and MCP test (real window on the hosted desktop session)
+        run: cargo test --locked --release --test window_cli -- --ignored --nocapture
+      - name: Stage beta binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/pist.exe dist/pist.exe
+          (cd dist && sha256sum pist.exe > SHA256SUMS)
+      # Not a release: a build of this exact commit, used by hand for the beta pre-release.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pist-gpui-windows-x86_64
+          path: |
+            pist/gpui/dist/pist.exe
+            pist/gpui/dist/SHA256SUMS
+          if-no-files-found: error
+
+  # Runs only when the label `pist-gpui-beta-release` is added to the PR. Builds the exact PR head and
+  # creates a PRE-RELEASE that is never Latest: `update` of pist, ted and radar read `releases/latest`,
+  # so they do not see it. No RELEASE_TAG or UPDATE_REPO is embedded, so the exe never self-updates.
+  beta:
+    name: beta pre-release
+    if: github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'pist-gpui-beta-release'
+    needs: windows
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: pist/gpui
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - run: rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: pist/gpui
+      # Same checks as the PR job, on exactly this SHA, so the published build is the tested one.
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --features beta -- -D warnings
+      - run: cargo test --locked --features beta
+      - run: cargo build --locked --release --features beta
+      - run: cargo test --locked --release --features beta --test window_cli -- --ignored --nocapture
+      - name: Create pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          tag="pist-gpui-beta-$(date -u +%Y%m%d)-${HEAD_SHA:0:7}"
+          mkdir -p dist
+          cp target/release/pist.exe dist/pist-gpui-beta-windows-x86_64.exe
+          (cd dist && sha256sum pist-gpui-beta-windows-x86_64.exe > SHA256SUMS && cat SHA256SUMS)
+          sum=$(cut -d' ' -f1 dist/SHA256SUMS)
+          {
+            cat ../docs/GPUI-BETA-NOTES.md
+            printf '\n## Derleme\n\n* Kaynak: `%s` (bu commit üzerinde fmt, clippy, testler ve pencere testi koştu, aynı derleme yayımlandı)\n* SHA256: `%s`\n' "$HEAD_SHA" "$sum"
+          } > dist/notes.md
+          gh release create "$tag" dist/pist-gpui-beta-windows-x86_64.exe dist/SHA256SUMS \
+            --prerelease --latest=false --target "$HEAD_SHA" --title "Pist GPUI beta ($tag)" \
+            --notes-file dist/notes.md
+          echo "Pre-release $tag created from $HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
