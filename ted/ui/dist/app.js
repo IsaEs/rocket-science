@@ -3208,6 +3208,77 @@ function localDeployEvidencePanel(items) {
     changed();
     return evidenceCard("Yerel deploy kanıt özeti", h("div", {}, h("p", { class: "muted small", textContent: "Yalnız ekrandaki görevlerden birini seç. Tam beklenen SHA'yı kendin doğrula; kayıt penceresi 60 dakika. Uzak kontrol veya deploy yapılmaz." }), h("div", { class: "bar" }, select, sha), h("label", { class: "toggle" }, confirmed, " Beklenen commit SHA'yı doğruladım"), button, !choices.length ? h("p", { class: "muted small", textContent: "Bu kapsamda benzersiz ve geçerli deploy görevi yok." }) : null, body));
 }
+const worklogInventoryActions = {
+    verify_exact_jira_id_separately: { statuses: ["uncertain"], label: "Jira'daki kesin pozitif ID ile ayrı doğrulama" },
+    verify_exact_tempo_marker_separately: { statuses: ["uncertain", "blocked"], label: "Özgün Tempo marker ile ayrı doğrulama" },
+    blocked_no_usable_receipt: { statuses: ["uncertain", "blocked"], label: "Kullanılabilir makbuz yok; ayrı inceleme" },
+    recorded_sent_read_only: { statuses: ["sent"], label: "Yerel gönderim kaydı; uzak kanıt değil" },
+    legacy_sent_unverified: { statuses: ["sent"], label: "Eski gönderim kaydı; doğrulanmadı" },
+    recorded_not_dispatched_review_only: { statuses: ["failed"], label: "Yerel gönderilmedi kaydı; sadece inceleme" },
+    recorded_rate_limit_review_only: { statuses: ["failed"], label: "Yerel istek sınırı kaydı; sadece inceleme" },
+    review_unknown_receipt: { statuses: ["failed"], label: "Bilinmeyen makbuz; inceleme" },
+    review_saved_draft: { statuses: ["draft"], label: "Kaydedilmiş taslak; inceleme" },
+};
+function worklogInventoryPanel(draft) {
+    const box = h("section", { class: "card", ariaLabel: "Yerel worklog makbuz envanteri" });
+    const notice = h("p", { class: "muted small", textContent: "Yalnız ekrandaki kaydedilmiş taslak revizyonunu okur; uzak Jira/Tempo kanıtı veya yeniden gönderme izni değildir." });
+    const load = h("button", { type: "button", textContent: "Yerel makbuzları incele" });
+    const result = h("div", { role: "status" });
+    box.append(h("h3", { textContent: "Makbuz envanteri (salt okuma)" }), notice, load, result);
+    load.addEventListener("click", async () => {
+        load.disabled = true;
+        result.textContent = "Kaydedilmiş kayıtlar okunuyor…";
+        try {
+            const view = await api(`/worklog/${draft.date}/inventory`);
+            if (!box.isConnected)
+                return;
+            const counts = {
+                draft: 0, sent: 0, failed: 0, blocked: 0, uncertain: 0,
+                held_jira_id_review: 0, held_tempo_marker_review: 0, held_no_usable_receipt: 0,
+            };
+            const expected = new Map(draft.entries.map(e => [e.key, e]));
+            const seen = new Set();
+            if (!view || view.date !== draft.date || view.revision !== draft.revision ||
+                view.evidence !== "saved_local_only_not_remote_proof_or_retry_permission" ||
+                typeof view.full_day_blocked !== "boolean" ||
+                !Array.isArray(view.entries) || view.entries.length !== expected.size || view.entries.length > 1000 ||
+                !view.summary || typeof view.summary !== "object")
+                throw new Error("Inventory mismatch");
+            const list = h("ul");
+            for (const row of view.entries) {
+                const entry = expected.get(row.issue);
+                const action = Object.prototype.hasOwnProperty.call(worklogInventoryActions, row.next_action)
+                    ? worklogInventoryActions[row.next_action] : undefined;
+                if (!entry || seen.has(row.issue) || row.minutes !== entry.minutes || row.status !== entry.status ||
+                    !action || !action.statuses.includes(row.status))
+                    throw new Error("Inventory row mismatch");
+                seen.add(row.issue);
+                counts[row.status]++;
+                if (row.next_action === "verify_exact_jira_id_separately")
+                    counts.held_jira_id_review++;
+                if (row.next_action === "verify_exact_tempo_marker_separately")
+                    counts.held_tempo_marker_review++;
+                if (row.next_action === "blocked_no_usable_receipt")
+                    counts.held_no_usable_receipt++;
+                list.append(h("li", { textContent: `${entry.key} · ${entry.minutes} dk · ${action.label}` }));
+            }
+            const held = counts.blocked + counts.uncertain;
+            if (view.full_day_blocked !== (held > 0) ||
+                Object.keys(counts).some(key => view.summary[key] !== counts[key]) ||
+                counts.held_jira_id_review + counts.held_tempo_marker_review + counts.held_no_usable_receipt !== held)
+                throw new Error("Inventory summary mismatch");
+            result.replaceChildren(h("p", { textContent: `Taslak: ${counts.draft} · Gönderildi kaydı: ${counts.sent} · Hata: ${counts.failed} · Ön kontrol engeli: ${counts.blocked} · Belirsiz: ${counts.uncertain}` }), h("p", { class: held ? "warn" : "muted", textContent: held ? `Günün kayıt engeli: ${held} satır. Jira ID incelemesi: ${counts.held_jira_id_review} · Tempo marker incelemesi: ${counts.held_tempo_marker_review} · Kullanılabilir makbuz yok: ${counts.held_no_usable_receipt}. Engel değişmedi.` : "Kaydedilmiş revizyonda engelli veya belirsiz satır yok; bu bir gönderim izni değildir." }), list);
+        }
+        catch {
+            if (box.isConnected)
+                result.textContent = "Yerel envanter mevcut taslakla doğrulanamadı. Sayfayı yenileyin; hiçbir durum değişmedi.";
+        }
+        finally {
+            load.disabled = false;
+        }
+    });
+    return box;
+}
 // Explicit local preview of performance-budget.py's normalized v1 artifact.
 // The JSON is evidence supplied by the user, not a trusted or live measurement.
 const performanceReportMaxBytes = 256 * 1024;
@@ -3831,6 +3902,7 @@ async function renderPromptReview() {
 /// <reference path="project-explorer.ts" />
 /// <reference path="local-work-panel.ts" />
 /// <reference path="local-evidence-panels.ts" />
+/// <reference path="worklog-inventory-panel.ts" />
 /// <reference path="performance-panel.ts" />
 /// <reference path="prompt-review.ts" />
 /// <reference path="ai-ui-actions.ts" />
@@ -4941,7 +5013,7 @@ function sameSessionPrompt(key, state, record, candidate, draftDigest, bindingDi
     return { element: h("div", { class: "analysis-prompt" }, h("div", { class: "bar" }, start, copy), preview, msg), refresh };
 }
 const analysisViews = new Map();
-function analysisPanel(key, work, reload, bindingPending = false, verifiedReady, developmentError, candidate, draftDigest, bindingDigest) {
+function analysisPanel(key, work, reload, bindingPending = false, verifiedReady, developmentError, candidate, draftDigest, bindingDigest, invalidateReadiness = () => { }) {
     const state = work.analysis ?? emptyAnalysis();
     const approved = analysisReady(state);
     const record = recordedAnalysisApproval(state);
@@ -5102,7 +5174,7 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
                 // The acknowledged write is authoritative: show the new revision without
                 // waiting for the additional workspace GET. A later GET failure cannot
                 // leave controls locked or resurrect the previous approval.
-                section.replaceWith(analysisPanel(key, saved, reload, bindingPending, undefined, undefined, candidate));
+                section.replaceWith(analysisPanel(key, saved, reload, bindingPending, undefined, undefined, candidate, undefined, undefined, invalidateReadiness));
                 reload();
             }
             catch (e) {
@@ -5125,7 +5197,11 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
         } });
         const update = () => {
             const draft = draftValue(), changed = dirty(), hasQuestions = !!draft.open_questions.trim(), required = !!draft.problem.trim() && !!draft.requirements.trim() && !!draft.acceptance_criteria.trim();
+            const wasBlocked = section.dataset.readinessBlocked === "true";
             section.dataset.dirty = String(changed);
+            section.dataset.readinessBlocked = String(changed || saving || remoteChanged);
+            if (wasBlocked || changed || saving || remoteChanged)
+                invalidateReadiness("Analiz düzenleme durumu değişti; önceki gözlem kaldırıldı. Güncel kapsamı yeniden oku.");
             const persisted = state.revision > 0;
             saveStatus.dataset.state = saving ? "saving" : remoteChanged ? "conflict" : changed ? "dirty" : persisted ? "saved" : "empty";
             saveStatus.textContent = saving ? "Kaydediliyor…" : remoteChanged ? "Ajan güncelledi · yerel taslak kaydedilmedi" : changed ? "Kaydedilmemiş değişiklikler" : persisted ? "✓ Kaydedildi · r" + state.revision : "Henüz kaydedilmedi";
@@ -5268,17 +5344,23 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
     section.append(msg);
     return section;
 }
+// A work box is the lifetime of one issue tab; WeakMap avoids accumulating
+// listeners when analysis/work are re-rendered independently.
+const workReadinessInvalidators = new WeakMap();
 const PACKAGE_STATUSES = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
 /// Plan, work packages and agent sessions of a story (recorded with `ted work ...`).
 async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = false) {
     const reload = (discardDraft = false) => drawWork(key, box, analysisBox, summary, discardDraft);
+    const invalidateReadiness = (message, hard = false) => workReadinessInvalidators.get(box)?.(message, hard);
+    invalidateReadiness("İş kaydı yenileniyor.", true);
     try {
-        const { work, plan, events, draft_digest: draftDigest, package_binding_digest: bindingDigest, package_bindings_need_review: bindingPending, development_ready, development_error, same_session_candidate } = await api(`/work/${encodeURIComponent(key)}`);
+        const state = await api(`/work/${encodeURIComponent(key)}`);
+        const { work, plan, events, draft_digest: draftDigest, package_binding_digest: bindingDigest, package_bindings_need_review: bindingPending, development_ready, development_error, same_session_candidate } = state;
         if (!box.isConnected)
             return;
         // A session refresh must not replace edits in the other visible section.
         if (discardAnalysisDraft || !analysisBox.querySelector("[data-dirty=true]")) {
-            analysisBox.replaceChildren(analysisPanel(key, work, discard => void reload(discard), !!bindingPending, development_ready, development_error, same_session_candidate, draftDigest, bindingDigest));
+            analysisBox.replaceChildren(analysisPanel(key, work, discard => void reload(discard), !!bindingPending, development_ready, development_error, same_session_candidate, draftDigest, bindingDigest, invalidateReadiness));
         }
         const readiness = bindingPending ? "Paket bağları inceleme bekliyor" : work.analysis ? analysisReady(work.analysis) ? (development_ready === false ? "Onaylı analiz · hedef doğrulanamadı" : "Onaylı analiz") : "Analiz sürüyor" : "Analiz bekliyor";
         const sessionCount = work.sessions.length;
@@ -5346,13 +5428,16 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
             }
         });
         const sessions = h("section", { class: "session-section" }, h("div", { class: "session-head" }, h("h3", { textContent: "Claude ve Copilot oturumları" }), pill(String(work.sessions.filter(s => !s.analysis_session).length) + " kayıt")), h("p", { class: "muted small", textContent: "Sohbet geçmişleri kendi sağlayıcılarında kalır. TED oturum bağlantılarını ve yalnız onayladığın aktarım metnini saklar." }), h("div", { class: "bar" }, sessionProvider, prepareSession), h("details", { class: "session-attach" }, h("summary", { textContent: "Farklı çalışma dizini (isteğe bağlı)" }), newCwd), ...[...work.sessions].reverse().filter(s => !s.analysis_session).map(s => sessionCard(key, s, () => void reload())), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Claude oturumu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, sid, cwd, attach)), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Copilot oturumunu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, copilotId, copilotCwd, copilotAttach)));
-        const advanced = h("details", { class: "adv", open: work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }), sessions, localSessionAuditPanel(key, work.sessions), h("h3", { textContent: "İş planı ve paketler" }), h("p", { class: "small" }, filesLink(`work/${key}`)), ...(bindingPending && bindingDigest ? [(() => {
+        const readinessCard = workflowReadinessPanel(key, state, () => !analysisBox.querySelector("[data-readiness-blocked=true], [data-dirty=true]") && !box.querySelector("[data-readiness-dirty=true]"));
+        workReadinessInvalidators.set(box, readinessCard.invalidate);
+        const advanced = h("details", { class: "adv", open: work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }), sessions, localSessionAuditPanel(key, work.sessions), h("h3", { textContent: "İş planı ve paketler" }), readinessCard.element, h("p", { class: "small" }, filesLink(`work/${key}`)), ...(bindingPending && bindingDigest ? [(() => {
                 const review = h("button", { type: "button", textContent: "Paket bağlarını onayla", disabled: !work.analysis || !analysisReady(work.analysis) });
                 review.addEventListener("click", async () => {
                     const list = work.packages.map(p => `${p.id} · ${!p.repo && !p.branch && !p.subtask ? "Yalnız planlama (çalıştırılmaz)" : `${p.subtask || "?"} · ${p.repo || "?"} · ${p.branch || "?"}`}`).join("\n");
                     if (!confirm("Bu güncel paket bağlarını inceledim ve onaylıyorum:\n" + list))
                         return;
                     review.disabled = true;
+                    invalidateReadiness("Paket bağları yeniden onaylanıyor.", true);
                     try {
                         await workspaceRequest({ action: "package_review", key, expected_binding: bindingDigest, confirm_binding: true });
                         await reload();
@@ -5368,6 +5453,9 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
                 h("table", {}, ...work.packages.map((p) => {
                     const sel = h("select", { ariaLabel: "Durum" }, ...PACKAGE_STATUSES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === p.status })));
                     sel.addEventListener("change", () => {
+                        // The status write is asynchronous and existing UI does not reload.
+                        // Prior branch-absence/readiness evidence must not survive it.
+                        invalidateReadiness("Paket durumu değişti.", true);
                         api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ status: sel.value }) }).catch((e) => showError(msg, e));
                     });
                     const branch = h("input", { type: "text", value: p.branch, ariaLabel: `Paket ${p.id} branch`, placeholder: "Alt görev anahtarını içeren branch" });
@@ -5376,12 +5464,13 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
                     const canBind = !!bindingDigest && !!p.repo && !!p.subtask && unique && p.subtask !== key;
                     const bind = h("button", { type: "button", textContent: "Branch bağla", disabled: true });
                     branch.disabled = !canBind;
-                    branch.addEventListener("input", () => { bind.disabled = !canBind || !branch.value.trim() || branch.value.trim() === p.branch; });
+                    branch.addEventListener("input", () => { bind.disabled = !canBind || !branch.value.trim() || branch.value.trim() === p.branch; branch.dataset.readinessDirty = String(branch.value !== p.branch); invalidateReadiness("Paket branch düzenleme durumu değişti; önceki gözlem kaldırıldı."); });
                     bind.addEventListener("click", async () => {
                         const next = branch.value.trim();
                         if (!confirm(`${p.id} · ${p.subtask} · ${p.repo}\n${p.branch || "(bağ yok)"} → ${next}\nBu yerel branch bağını değiştirmeyi onaylıyor musun? Development yeniden paket incelemesi gerektirecek.`))
                             return;
                         bind.disabled = true;
+                        invalidateReadiness("Paket branch bağı değişiyor.", true);
                         try {
                             await api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ branch: next, expected_binding: bindingDigest, expected_subtask: p.subtask, expected_repo: p.repo, confirm_binding: true }) });
                             await reload();
@@ -6009,7 +6098,7 @@ function drawDraft(body, draft) {
             drawDraft(body, await persist());
         },
     };
-    body.replaceChildren(h("div", { class: "wl-draft-header" }, h("div", {}, h("h2", { textContent: "Worklog taslağı" }), h("p", { class: "muted small", textContent: `Hazırlandı: ${draft.prepared_at.slice(0, 16).replace("T", " ")} · daha önce girilmiş: ${duration(draft.already_logged_minutes)}` })), h("div", { class: "bar inline" }, pill(`${draft.entries.filter(e => e.status === "sent").length} gönderildi`, "done"), pill(`${remaining} bekliyor`, remaining ? "indeterminate" : ""))), cooldownNote, ...draft.warnings.map((w) => h("p", { class: "warn", textContent: w })), h("div", { class: "wl-table-scroll", tabIndex: 0, ariaLabel: "Worklog kayıtları" }, h("table", { class: "wl-table" }, h("colgroup", {}, ...["wl-key", "wl-summary", "wl-mins", "wl-comment", "wl-status", "wl-remove"].map(c => h("col", { class: c }))), h("thead", {}, h("tr", {}, ...["İş", "Başlık", "Dakika", "Açıklama", "Durum", ""].map(t => h("th", { textContent: t })))), tbody)), h("div", { class: "bar wl-add" }, newKey, add), h("div", { class: "bar wl-actions" }, total, h("span", { class: "grow" }), rebuild, save, send), message);
+    body.replaceChildren(h("div", { class: "wl-draft-header" }, h("div", {}, h("h2", { textContent: "Worklog taslağı" }), h("p", { class: "muted small", textContent: `Hazırlandı: ${draft.prepared_at.slice(0, 16).replace("T", " ")} · daha önce girilmiş: ${duration(draft.already_logged_minutes)}` })), h("div", { class: "bar inline" }, pill(`${draft.entries.filter(e => e.status === "sent").length} gönderildi`, "done"), pill(`${remaining} bekliyor`, remaining ? "indeterminate" : ""))), cooldownNote, worklogInventoryPanel(draft), ...draft.warnings.map((w) => h("p", { class: "warn", textContent: w })), h("div", { class: "wl-table-scroll", tabIndex: 0, ariaLabel: "Worklog kayıtları" }, h("table", { class: "wl-table" }, h("colgroup", {}, ...["wl-key", "wl-summary", "wl-mins", "wl-comment", "wl-status", "wl-remove"].map(c => h("col", { class: c }))), h("thead", {}, h("tr", {}, ...["İş", "Başlık", "Dakika", "Açıklama", "Durum", ""].map(t => h("th", { textContent: t })))), tbody)), h("div", { class: "bar wl-add" }, newKey, add), h("div", { class: "bar wl-actions" }, total, h("span", { class: "grow" }), rebuild, save, send), message);
     updateTotal();
 }
 // ---------- Live versions ----------
@@ -11551,4 +11640,118 @@ ${String(e)}`;
         if (selected && groupPending)
             void loadGroups();
     };
+}
+function readinessIdentifier(value, max) {
+    return typeof value === "string" && value.length <= max && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(value) && !value.includes("..");
+}
+function readinessSha(value) {
+    return typeof value === "string" && /^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$/.test(value) && /[1-9a-fA-F]/.test(value);
+}
+function readinessRef(value) {
+    if (!value.startsWith("refs/heads/") || value.length > 512 || value.includes(".."))
+        return false;
+    const branch = value.slice("refs/heads/".length), lower = branch.toLowerCase();
+    return !["main", "master", "develop", "development", "trunk", "default", "release"].includes(lower) && !lower.startsWith("release/") &&
+        branch.split("/").every(part => part.length > 0 && /^[A-Za-z0-9_.-]+$/.test(part) && !part.startsWith(".") && !part.endsWith(".") && !part.endsWith(".lock"));
+}
+function readinessSnapshot(key, state) {
+    const analysis = state.work.analysis;
+    if (!localKey(key) || state.development_ready !== true || state.package_bindings_need_review !== false || !analysis || !analysisReady(analysis) ||
+        !Number.isSafeInteger(analysis.revision) || analysis.revision < 0 || localDigest(state.draft_digest) === LOCAL_UNKNOWN || localDigest(state.package_binding_digest) === LOCAL_UNKNOWN ||
+        state.work.packages.length > 128)
+        return null;
+    const packages = state.work.packages;
+    const selections = packages.filter(p => readinessIdentifier(p.id, 80) && readinessIdentifier(p.repo, 80) && localKey(p.subtask) && p.subtask !== key &&
+        typeof p.branch === "string" && p.branch.length <= 200 && readinessRef("refs/heads/" + p.branch) &&
+        !p.branch.startsWith("-") && new RegExp("(?:^|[^A-Z0-9])" + p.subtask + "(?:$|[^A-Z0-9])").test(p.branch.toUpperCase()) &&
+        (p.status === "doing" || p.status === "todo") && p.pr_url === "" && packages.filter(q => q.id === p.id).length === 1 &&
+        packages.filter(q => q.repo.toLowerCase() === p.repo.toLowerCase()).length === 1 && packages.filter(q => q.subtask?.toLowerCase() === p.subtask?.toLowerCase()).length === 1)
+        .map(p => ({ package: p.id, service: p.repo, child: p.subtask, branch: p.branch, status: p.status }));
+    return { key, revision: analysis.revision, draft: state.draft_digest, binding: state.package_binding_digest, selections };
+}
+function readinessMatches(expected, actual, selection) {
+    return !!actual && actual.key === expected.key && actual.revision === expected.revision && actual.draft === expected.draft && actual.binding === expected.binding &&
+        actual.selections.some(p => p.package === selection.package && p.service === selection.service && p.child === selection.child && p.branch === selection.branch && p.status === selection.status);
+}
+function readinessTarget(live, environment, ref, sha) {
+    if (!readinessIdentifier(live, 128) || !readinessIdentifier(environment, 80) || environment.toLowerCase().split(/[^a-z0-9]+/).some(w => ["prod", "production", "prd", "live"].includes(w)) ||
+        !readinessRef(ref) || (sha !== "" && !readinessSha(sha)))
+        return null;
+    return { live_key: live, environment, epic_ref: ref, ...(sha ? { expected_epic_sha: sha.toLowerCase() } : {}) };
+}
+function readinessRender(value, s, p, t) {
+    const r = localRecord(value);
+    const yes = ["jira_exact_child_rechecked", "epic_target_configured", "origin_verified", "local_live_snapshot_matches", "remote_refs_rechecked", "evidence_complete", "pr_required_before_epic_integration"];
+    const no = ["epic_local_object_verified", "task_branch_advertised", "epic_conflict_checked", "deployment_proven", "jira_create_authorized", "worktree_preparation_authorized", "branch_creation_authorized", "merge_authorized", "deploy_authorized", "push_authorized", "provider_launch_authorized", "write_authorized", "apply_supported"];
+    const repo = typeof r.repo === "string" ? r.repo.split("/") : [];
+    const id = (v) => typeof v === "string" && /^[1-9][0-9]{0,79}$/.test(v);
+    const ref = (v) => typeof v === "string" && v.length <= 512 && /^[A-Za-z0-9][A-Za-z0-9_./-]*$/.test(v) && !v.includes("..");
+    if (r.contract !== 1 || r.scope !== "pre_branch_read_only_evidence" || r.status !== "exact_observations_match" || r.key !== s.key || r.package !== p.package || r.service !== p.service || r.subtask !== p.child || r.feature_ref !== "refs/heads/" + p.branch ||
+        r.analysis_revision !== s.revision || r.draft_digest !== s.draft || r.package_binding_digest !== s.binding || r.live_key !== t.live_key || r.epic_environment !== t.environment || r.epic_ref !== t.epic_ref ||
+        r.observation_consistency !== "sequential_rechecked_not_atomic_or_reserved" || yes.some(k => r[k] !== true) || no.some(k => r[k] !== false) ||
+        repo.length !== 2 || !repo.every(x => readinessIdentifier(x, 160)) || !id(r.jira_development_type_id) || !id(r.jira_content_type_id) || !id(r.subtask_id) || typeof r.jira_parent_type_id_verified !== "boolean" ||
+        !readinessSha(r.epic_sha) || !readinessSha(r.live_commit_sha) || !readinessSha(r.remote_live_object_sha) || (t.expected_epic_sha !== undefined && r.epic_sha.toLowerCase() !== t.expected_epic_sha) ||
+        !ref(r.configured_live_ref) || !ref(r.remote_live_ref) || evidenceAt(r.live_observed_at) === LOCAL_UNKNOWN || localDigest(r.work_snapshot_digest) === LOCAL_UNKNOWN || localDigest(r.jira_evidence_digest) === LOCAL_UNKNOWN || localRevision(r.package_binding_revision) === LOCAL_UNKNOWN)
+        throw new Error("Kanıt kapsamı uyuşmuyor.");
+    return h("div", {}, h("strong", { textContent: "Okuma anında kesin gözlemler eşleşti (salt okunur)" }), h("p", { class: "warn small", textContent: "Yalnız belirtilen okuma anının tarihsel gözlemidir; güncel karar için yeniden oku. Canlı kayıt deploy kanıtı değildir. Epic SHA yalnız uzak ref ilanıdır; yerel merge/çakışma, test ve canlı sağlık henüz doğrulanmadı. Epic öncesi PR gerekir. Gözlem atomik değildir; branch/worktree oluşturma, Jira yazma, push, merge, deploy ve ajan başlatma yetkisi vermez." }), localFacts(localFact("Alt görev", p.child), localFact("Servis / repo", p.service + " · " + r.repo), localFact("Development ID", r.jira_development_type_id), localFact("Content Type ID", r.jira_content_type_id), localFact("Parent type ID doğrulandı", r.jira_parent_type_id_verified ? "Evet" : "Bilinmiyor"), localFact("Feature ref", "refs/heads/" + p.branch), localFact("Live ref", r.remote_live_ref), localFact("Live commit SHA", r.live_commit_sha), localFact("Epic ref", t.epic_ref), localFact("Epic SHA", r.epic_sha), localFact("Gözlem zamanı", evidenceAt(r.live_observed_at))), localDetails("Bağ ve gözlem özetleri", localFacts(localFact("Analiz revizyonu", String(s.revision)), localFact("Analiz SHA256", s.draft), localFact("Paket bağı revizyonu", String(r.package_binding_revision)), localFact("Paket bağı SHA256", s.binding), localFact("İş kaydı SHA256", String(r.work_snapshot_digest)), localFact("Jira kanıtı SHA256", String(r.jira_evidence_digest)), localFact("Ayarlı live ref", r.configured_live_ref), localFact("Uzak live nesne SHA", r.remote_live_object_sha))));
+}
+function workflowReadinessPanel(key, state, scopeClean) {
+    const section = h("section", { class: "local-work-panel local-evidence-inspection", ariaLabel: "Branch öncesi iş akışı kanıtı" }, h("h3", { textContent: "Branch öncesi iş akışı kanıtı" }), h("p", { class: "muted small", textContent: "Güncel onaylı paketten servis/alt görev ve branch bağını seç. Tam ayarlı canlı anahtarı, üretim dışı ortam ve Epic ref gir. Yalnız düğmeye basıldığında Jira ve Git salt okunur gözlenir; hiçbir kayıt ya da ref değiştirilmez." }));
+    const s = readinessSnapshot(key, state);
+    if (!s || !s.selections.length) {
+        section.append(h("p", { class: "muted small", textContent: "Güncel onaylı, benzersiz alt görev/servis/branch bağı olan ve PR'ı henüz açılmamış paket bulunamadı." }));
+        return { element: section, invalidate: () => { } };
+    }
+    const select = evidenceSelect(s.selections, "Branch öncesi paket", "Paket seç", p => `${p.package} · ${p.service} · ${p.child} · ${p.branch}`);
+    const live = h("input", { type: "text", ariaLabel: "Live kayıt anahtarı", placeholder: "Ayarlı live kayıt anahtarı" });
+    const env = h("input", { type: "text", ariaLabel: "Epic ortamı", placeholder: "Ayarlı üretim dışı ortam" });
+    const epic = h("input", { type: "text", ariaLabel: "Epic tam ref", placeholder: "refs/heads/epic/..." });
+    const sha = h("input", { type: "text", ariaLabel: "Önceki Epic SHA (isteğe bağlı)", placeholder: "Önceki tam SHA (isteğe bağlı)" });
+    const button = h("button", { type: "button", textContent: "Branch öncesi kanıtı oku", disabled: true });
+    const output = h("div", { class: "local-evidence-result" });
+    let generation = 0, controller = null, hardStale = false;
+    const selection = () => evidenceChoice(select, s.selections);
+    const target = () => readinessTarget(live.value, env.value, epic.value, sha.value);
+    const ready = () => !hardStale && scopeClean() && !!selection() && !!target();
+    const invalidate = (message, hard = false) => { hardStale || (hardStale = hard); generation++; controller?.abort(); controller = null; button.disabled = !ready(); output.replaceChildren(h("p", { class: "muted small", role: "status", textContent: hardStale ? "İş kaydı değişiyor veya değişti. Güncel iş kaydını yenile; önceki gözlem kaldırıldı." : message })); };
+    const reset = () => invalidate("Kapsamı seç. Canlı Git/Jira salt okunur kontrolü açıkça başlat.");
+    select.addEventListener("change", reset);
+    for (const input of [live, env, epic, sha])
+        input.addEventListener("input", reset);
+    button.addEventListener("click", async () => {
+        const p = selection(), t = target();
+        if (!p || !t || controller || hardStale)
+            return;
+        if (!scopeClean()) {
+            output.replaceChildren(h("p", { class: "error", role: "status", textContent: "Kaydedilmemiş analiz düzenlemesi var. Kaydet veya vazgeç ve iş kaydını yenile." }));
+            return;
+        }
+        const seq = ++generation, c = new AbortController();
+        controller = c;
+        button.disabled = true;
+        const current = () => seq === generation && section.isConnected && section.getClientRects().length > 0 && scopeClean() && !hardStale;
+        const fresh = async () => readinessMatches(s, readinessSnapshot(key, await api(`/work/${encodeURIComponent(key)}`, { signal: c.signal })), p);
+        output.replaceChildren(h("p", { class: "muted", role: "status", textContent: "Onay, paket bağı, Jira ve Git kanıtları okunuyor…" }));
+        try {
+            if (!await fresh() || !current())
+                throw new Error("stale");
+            const result = await api("/workspace", { method: "POST", signal: c.signal, body: JSON.stringify({ action: "workflow_readiness", key, package: p.package, expected_revision: s.revision, expected_draft_digest: s.draft, expected_binding: s.binding, ...t }) });
+            if (!current() || !await fresh() || !current())
+                throw new Error("stale");
+            output.replaceChildren(readinessRender(result, s, p, t));
+        }
+        catch {
+            if (seq === generation && section.isConnected)
+                output.replaceChildren(h("p", { class: "error", role: "status", textContent: "Kanıt okunamadı veya kapsam değişti. Ayarları ve güncel onaylı iş kaydını kontrol edip yeniden oku." }));
+        }
+        finally {
+            if (seq === generation) {
+                controller = null;
+                button.disabled = !ready();
+            }
+        }
+    });
+    section.append(h("div", { class: "bar" }, select), h("div", { class: "bar" }, live, env, epic, sha), button, output);
+    reset();
+    return { element: section, invalidate };
 }

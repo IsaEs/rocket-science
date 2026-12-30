@@ -454,7 +454,7 @@ fn actual_mcp_requires_separate_endpoint_and_same_evidence() {
     assert_eq!(base_names.len(), 59);
     let local = f.mcp(None, &[list.clone(), call.clone()]);
     let local_names = names(&local[0]);
-    assert_eq!(local_names.len(), 64);
+    assert_eq!(local_names.len(), 65);
     assert!(base_names.is_subset(&local_names));
     assert_eq!(
         local_names
@@ -462,6 +462,7 @@ fn actual_mcp_requires_separate_endpoint_and_same_evidence() {
             .map(String::as_str)
             .collect::<Vec<_>>(),
         [
+            "confluence_local_bundle_readiness",
             "confluence_local_context",
             "confluence_local_graph_neighbors",
             "confluence_local_page",
@@ -480,7 +481,7 @@ fn actual_mcp_requires_separate_endpoint_and_same_evidence() {
     let results = f.mcp(Some(&s.endpoint), &[list, call, bad]);
     assert!(results[0].to_string().contains(TOOL));
     let remote_names = names(&results[0]);
-    assert_eq!(remote_names.len(), 65);
+    assert_eq!(remote_names.len(), 66);
     assert!(local_names.is_subset(&remote_names));
     assert_eq!(
         remote_names

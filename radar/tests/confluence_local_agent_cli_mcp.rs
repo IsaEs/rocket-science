@@ -1337,7 +1337,7 @@ fn derived_wiki_links_and_note_limits_never_expose_outside_data() {
 }
 
 #[test]
-fn combined_opt_in_inventory_lists_exactly_five_unique_local_read_tools() {
+fn combined_opt_in_inventory_lists_exactly_six_unique_local_read_tools() {
     use std::collections::BTreeSet;
     let f = Fixture::new();
     let expected = BTreeSet::from([
@@ -1346,6 +1346,7 @@ fn combined_opt_in_inventory_lists_exactly_five_unique_local_read_tools() {
         "confluence_local_context",
         "confluence_local_graph_neighbors",
         "confluence_local_wiki_provenance",
+        "confluence_local_bundle_readiness",
     ]);
     let mut off = f.mcp(None);
     let off_list = off.list();
@@ -1412,4 +1413,306 @@ fn combined_opt_in_inventory_lists_exactly_five_unique_local_read_tools() {
         .contains("confluence_mirror_sync_preview"));
     assert!(!f.root.join("_graph").exists());
     assert!(!f.root.join("_wiki").exists());
+}
+
+const BUNDLE_TOOL: &str = "confluence_local_bundle_readiness";
+const BUNDLE_RAW: &str = "<p>SECRET_BUNDLE</p>";
+fn bundle_page(path: &Path, id: &str, title: &str, ancestors: Value) {
+    fs::create_dir_all(path).unwrap();
+    let md = format!(
+        "---\nid: {id}\ntitle: \"{title}\"\nversion: 3\nspace: DEMO\n---\n\nSECRET_BUNDLE\n"
+    );
+    fs::write(path.join("page.md"), &md).unwrap();
+    fs::write(path.join("raw.xhtml"), BUNDLE_RAW).unwrap();
+    fs::write(path.join("raw-blocks.json"), "{}\n").unwrap();
+    fs::write(path.join("outline.md"), "# Anahat\n\n").unwrap();
+    fs::write(
+        path.join("meta.json"),
+        json!({
+            "id":id,"title":title,"space":"DEMO","version":3,
+            "parent_id":ancestors.as_array().unwrap().last().map(|a| a["id"].clone()),
+            "ancestors":ancestors,"pulled_at":0,"contentHash":sha(&md),
+            "baselineHash":sha(BUNDLE_RAW),"renderVersion":1,"raw_blocks":0
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+fn bundle_fixture(f: &Fixture) -> PathBuf {
+    let page = f.root.join("page");
+    bundle_page(&page, "1", "SECRET_TITLE", json!([]));
+    fs::write(f.root.join(".radar-mirror"), json!({
+        "schema":2,"sources":[{"root_page_id":"1","root_title":"SECRET_TITLE","dir_name":"page"}]
+    }).to_string()).unwrap();
+    page
+}
+fn bundle_call(
+    f: &Fixture,
+    mcp: &mut Client,
+    id: &str,
+    expected: Option<&str>,
+    outcome: &str,
+    ok: bool,
+) -> Value {
+    let mut cli = vec!["local-bundle-readiness", id];
+    let mut args = json!({"page_id":id});
+    if let Some(expected) = expected {
+        cli.extend(["--expected-revision", expected]);
+        args["expected_revision"] = json!(expected);
+    }
+    let report = cli_value(f.cli(&cli, &f.root), if ok { 0 } else { 3 });
+    assert_eq!(report, mcp_value(&mcp.call(BUNDLE_TOOL, args), !ok));
+    assert_eq!(report["complete"], ok);
+    assert_eq!(report["outcome"], outcome);
+    assert_eq!(report["origin_verified"], false);
+    assert_eq!(report["managed_generation_verified"], false);
+    assert_eq!(report["checkout_state"], "unknown");
+    assert_eq!(report["remote_checked"], false);
+    assert_eq!(report["apply_available"], false);
+    assert_eq!(report["write_allowed"], false);
+    let text = report.to_string();
+    for secret in [
+        "SECRET_BUNDLE",
+        "SECRET_TITLE",
+        "UNAPPROVED_CONTENT",
+        "ROOT_TOKEN",
+        "raw.xhtml",
+        ".radar-mirror",
+    ] {
+        assert!(!text.contains(secret), "unexpected output: {text}");
+    }
+    if !ok {
+        assert!(report["local"].is_null());
+    }
+    report
+}
+
+#[test]
+fn bundle_readiness_actual_cli_mcp_recheck_dirty_and_no_mutation() {
+    let f = Fixture::new();
+    let page = bundle_fixture(&f);
+    let files = [
+        "meta.json",
+        "page.md",
+        "raw.xhtml",
+        "raw-blocks.json",
+        "outline.md",
+    ];
+    let bytes = files.map(|name| fs::read(page.join(name)).unwrap());
+    let marker = fs::read(f.root.join(".radar-mirror")).unwrap();
+    let mut off = f.mcp(None);
+    assert!(!listed(&off.list(), BUNDLE_TOOL));
+    assert_eq!(
+        off.call(BUNDLE_TOOL, json!({"page_id":"1"}))["isError"],
+        true
+    );
+    let mut mcp = f.mcp(Some(&f.root));
+    assert!(listed(&mcp.list(), BUNDLE_TOOL));
+    let clean = bundle_call(&f, &mut mcp, "1", None, "clean_bundle_observed", true);
+    assert_eq!(clean["local"]["dirty"], false);
+    assert_eq!(clean["local"]["source_membership_observed"], true);
+    assert_eq!(clean["local"]["all_five_files_observed"], true);
+    assert_eq!(clean["local"]["derived_files_match_baseline"], true);
+    let revision = clean["local"]["revision"].as_str().unwrap();
+    assert_eq!(revision.len(), 64);
+    assert_eq!(
+        bundle_call(
+            &f,
+            &mut mcp,
+            "1",
+            Some(revision),
+            "clean_bundle_observed",
+            true
+        ),
+        clean
+    );
+    for (name, expected) in files.iter().zip(&bytes) {
+        assert_eq!(fs::read(page.join(name)).unwrap(), *expected);
+    }
+    assert_eq!(fs::read(f.root.join(".radar-mirror")).unwrap(), marker);
+    fs::write(page.join("page.md"), "SECRET_LOCAL_EDIT").unwrap();
+    let dirty = bundle_call(&f, &mut mcp, "1", None, "local_dirty", true);
+    assert_eq!(dirty["local"]["dirty"], true);
+    assert!(!dirty.to_string().contains("SECRET_LOCAL_EDIT"));
+    assert_ne!(dirty["local"]["revision"], revision);
+    bundle_call(
+        &f,
+        &mut mcp,
+        "1",
+        Some(revision),
+        "revision_mismatch",
+        false,
+    );
+    assert_eq!(
+        fs::read_to_string(page.join("page.md")).unwrap(),
+        "SECRET_LOCAL_EDIT"
+    );
+    for (name, expected) in files
+        .iter()
+        .zip(&bytes)
+        .filter(|(name, _)| **name != "page.md")
+    {
+        assert_eq!(fs::read(page.join(name)).unwrap(), *expected);
+    }
+    assert!(!f.root.join("_graph").exists());
+    assert!(!f.root.join("_wiki").exists());
+    for args in [
+        json!({"page_id":"0"}),
+        json!({"page_id":"01"}),
+        json!({"page_id":"../outside"}),
+        json!({"page_id":"1","path":"../other"}),
+        json!({"page_id":"1","expected_revision":null}),
+        json!({"page_id":"1","expected_revision":"not-a-sha"}),
+    ] {
+        assert_eq!(mcp.call(BUNDLE_TOOL, args)["isError"], true);
+    }
+    assert!(!f
+        .cli(&["local-bundle-readiness", "1"], &f.outside)
+        .status
+        .success());
+}
+
+#[test]
+fn bundle_readiness_actual_cli_mcp_source_lineage_and_derived_negatives() {
+    let f = Fixture::new();
+    let parent = bundle_fixture(&f);
+    let child = parent.join("child");
+    bundle_page(
+        &child,
+        "2",
+        "SECRET_CHILD",
+        json!([{"id":"1","title":"SECRET_TITLE"}]),
+    );
+    let mut mcp = f.mcp(Some(&f.root));
+    let child_clean = bundle_call(&f, &mut mcp, "2", None, "clean_bundle_observed", true);
+    assert_eq!(child_clean["local"]["dirty"], false);
+    assert!(!child_clean.to_string().contains("SECRET_CHILD"));
+    let saved_marker = fs::read(f.root.join(".radar-mirror")).unwrap();
+    let saved_meta = fs::read(child.join("meta.json")).unwrap();
+    let mut meta: Value = serde_json::from_slice(&saved_meta).unwrap();
+    meta["ancestors"][0]["title"] = json!("wrong title");
+    fs::write(child.join("meta.json"), meta.to_string()).unwrap();
+    bundle_call(
+        &f,
+        &mut mcp,
+        "2",
+        None,
+        "source_membership_unverified",
+        false,
+    );
+    fs::write(child.join("meta.json"), &saved_meta).unwrap();
+    // Both source roots appear in this page's ancestry: never choose one.
+    fs::write(
+        f.root.join(".radar-mirror"),
+        json!({"schema":2,"sources":[
+            {"root_page_id":"1","root_title":"SECRET_TITLE","dir_name":"page"},
+            {"root_page_id":"2","root_title":"SECRET_CHILD","dir_name":"child"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    bundle_call(
+        &f,
+        &mut mcp,
+        "2",
+        None,
+        "source_membership_unverified",
+        false,
+    );
+    fs::write(
+        f.root.join(".radar-mirror"),
+        json!({"schema":2,"sources":[
+            {"root_page_id":"1","root_title":"SECRET_TITLE","dir_name":"../other"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    bundle_call(
+        &f,
+        &mut mcp,
+        "2",
+        None,
+        "source_membership_unverified",
+        false,
+    );
+    fs::write(
+        f.root.join(".radar-mirror"),
+        json!({"schema":2,"sources":[
+            ["1","SECRET_TITLE","page"]
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    bundle_call(
+        &f,
+        &mut mcp,
+        "2",
+        None,
+        "source_membership_unverified",
+        false,
+    );
+    fs::write(f.root.join(".radar-mirror"), &saved_marker).unwrap();
+    fs::write(
+        child.join("meta.json"),
+        format!(
+            "{{\"version\":3,{}",
+            String::from_utf8_lossy(&saved_meta).trim_start_matches('{')
+        ),
+    )
+    .unwrap();
+    bundle_call(&f, &mut mcp, "2", None, "local_incomplete", false);
+    fs::write(child.join("meta.json"), &saved_meta).unwrap();
+    fs::write(child.join("raw-blocks.json"), "{\"R1\":\"SECRET_BAD\"}\n").unwrap();
+    let altered = fs::read(child.join("raw-blocks.json")).unwrap();
+    bundle_call(&f, &mut mcp, "2", None, "derived_files_mismatch", false);
+    assert_eq!(fs::read(child.join("raw-blocks.json")).unwrap(), altered);
+    fs::write(child.join("raw-blocks.json"), "{}\n").unwrap();
+    fs::remove_file(child.join("outline.md")).unwrap();
+    bundle_call(&f, &mut mcp, "2", None, "derived_files_unavailable", false);
+    fs::write(child.join("outline.md"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    bundle_call(&f, &mut mcp, "2", None, "derived_files_unavailable", false);
+    fs::write(child.join("outline.md"), "# Anahat\n\n").unwrap();
+    // A hard link anywhere in the selected five files is not a normal local object.
+    fs::remove_file(child.join("outline.md")).unwrap();
+    let outside = f.outside.join("outline.md");
+    fs::write(&outside, "# Anahat\n\n").unwrap();
+    fs::hard_link(&outside, child.join("outline.md")).unwrap();
+    bundle_call(&f, &mut mcp, "2", None, "derived_files_unavailable", false);
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "# Anahat\n\n");
+    fs::remove_file(child.join("outline.md")).unwrap();
+    fs::write(child.join("outline.md"), "# Anahat\n\n").unwrap();
+    // A retirement note in the active catalog is contradictory even
+    // if all selected page bytes match; a note-only orphan is also unknown.
+    let orphan = f.root.join("retired-note-only");
+    fs::create_dir(&orphan).unwrap();
+    fs::create_dir_all(f.root.join("_stale")).unwrap();
+    for dir in [&child, &orphan, &f.root, &f.root.join("_stale")] {
+        let note = dir.join("stale.json");
+        fs::write(&note, r#"{"reason":"synthetic retired"}"#).unwrap();
+        bundle_call(&f, &mut mcp, "2", None, "local_incomplete", false);
+        assert_eq!(
+            fs::read_to_string(&note).unwrap(),
+            r#"{"reason":"synthetic retired"}"#
+        );
+        fs::remove_file(note).unwrap();
+    }
+    fs::remove_dir(&orphan).unwrap();
+    // Partial unrelated legacy files are uncertainty, not a clean catalog.
+    for path in [f.root.join("incomplete"), f.root.join("_stale/incomplete")] {
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("raw.xhtml"), "incomplete").unwrap();
+        bundle_call(&f, &mut mcp, "2", None, "local_incomplete", false);
+        fs::remove_dir_all(&path).unwrap();
+    }
+    let stale = f.root.join("_stale/child");
+    bundle_page(
+        &stale,
+        "2",
+        "SECRET_CHILD",
+        json!([{"id":"1","title":"SECRET_TITLE"}]),
+    );
+    bundle_call(&f, &mut mcp, "2", None, "local_ambiguous", false);
+    fs::remove_dir_all(&child).unwrap();
+    bundle_call(&f, &mut mcp, "2", None, "local_stale", false);
+    bundle_call(&f, &mut mcp, "999", None, "local_missing", false);
 }

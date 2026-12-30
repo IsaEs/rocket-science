@@ -30,3 +30,18 @@ ve kaydedilmiş dosyayı değiştirmez.
 Bu ilk adım, #139'un uzak pozitif kanıt ve yerel değişiklik tarafını
 #157/native desktop insan onayı doğrulamasından ayırır. Henüz reconciliation,
 correction veya replay işlemi eklenmedi. Eski send davranışı değişmedi.
+
+Worklog ekranındaki **Yerel makbuzları incele** düğmesi aynı salt okunur
+HTTP işlemini yalnız kullanıcının tıklamasıyla çağırır. Ekrandaki kaydedilmiş
+revizyon, tarih, satırlar ve sayılar eşleşmezse sonuç gösterilmez. Kaydedilmiş
+envanteri ve ayrı inceleme yolunu gösterir; gönderim düğmelerini veya kayıtları
+değiştirmez. Kaydedilmemiş düzenlemeleri kapsamaz.
+
+`summary` alanı beş yerel durumun satır sayısı ve engelli/belirsiz satırların
+ayrı Jira ID / Tempo marker incelemesi veya kullanılabilir makbuz yok
+kategorilerindeki sayısını döndürür. Son üç sayının toplamı engelli + belirsiz
+sayısıdır. Bunlar mevcut kaydedilmiş kayıtların sınıflarıdır; sıfır engel bile
+uzak kayıt kanıtı ya da izin değildir. 32 KiB sınırını aşan kanıt payload'ı
+kullanılabilir olarak gösterilmez; gerçek önizleme ile aynı bayt sınırı
+kullanılır. Uygun görünen satır da ayrı, güncel kanıt ve tam bağlama ihtiyaç
+duyar. CLI / MCP / HTTP aynı yanıtı ve sentetik testleri paylaşır.

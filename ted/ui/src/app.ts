@@ -7,6 +7,7 @@
 /// <reference path="project-explorer.ts" />
 /// <reference path="local-work-panel.ts" />
 /// <reference path="local-evidence-panels.ts" />
+/// <reference path="worklog-inventory-panel.ts" />
 /// <reference path="performance-panel.ts" />
 /// <reference path="prompt-review.ts" />
 /// <reference path="ai-ui-actions.ts" />
@@ -1049,7 +1050,7 @@ function sameSessionPrompt(key:string,state:AnalysisState,record:AnalysisApprova
  return {element:h("div",{class:"analysis-prompt"},h("div",{class:"bar"},start,copy),preview,msg),refresh};
 }
 const analysisViews=new Map<string,{step:number}>();
-function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:boolean)=>void,bindingPending=false,verifiedReady?:boolean,developmentError?:string|null,candidate?:SameSessionCandidate|null,draftDigest?:string,bindingDigest?:string):HTMLElement {
+function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:boolean)=>void,bindingPending=false,verifiedReady?:boolean,developmentError?:string|null,candidate?:SameSessionCandidate|null,draftDigest?:string,bindingDigest?:string,invalidateReadiness:(message:string,hard?:boolean)=>void=()=>{}):HTMLElement {
  const state=work.analysis??emptyAnalysis();
  const approved=analysisReady(state);
  const record=recordedAnalysisApproval(state);
@@ -1176,14 +1177,17 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
       // The acknowledged write is authoritative: show the new revision without
       // waiting for the additional workspace GET. A later GET failure cannot
       // leave controls locked or resurrect the previous approval.
-      section.replaceWith(analysisPanel(key,saved,reload,bindingPending,undefined,undefined,candidate));reload();
+      section.replaceWith(analysisPanel(key,saved,reload,bindingPending,undefined,undefined,candidate,undefined,undefined,invalidateReadiness));reload();
     }catch(e){if(section.isConnected)showError(msg,e);}
     finally{saving=false;if(section.isConnected)update();}
   };
   next.addEventListener("click",()=>{if(!saving&&view.step<labels.length-1){if(dirty()&&!remoteChanged)void saveDraft(view.step+1);else{view.step++;renderStep();}}});
   const update=()=>{
     const draft=draftValue(), changed=dirty(), hasQuestions=!!draft.open_questions.trim(), required=!!draft.problem.trim()&&!!draft.requirements.trim()&&!!draft.acceptance_criteria.trim();
+    const wasBlocked=section.dataset.readinessBlocked==="true";
     section.dataset.dirty=String(changed);
+    section.dataset.readinessBlocked=String(changed||saving||remoteChanged);
+    if(wasBlocked||changed||saving||remoteChanged)invalidateReadiness("Analiz düzenleme durumu değişti; önceki gözlem kaldırıldı. Güncel kapsamı yeniden oku.");
     const persisted=state.revision>0;
     saveStatus.dataset.state=saving?"saving":remoteChanged?"conflict":changed?"dirty":persisted?"saved":"empty";
     saveStatus.textContent=saving?"Kaydediliyor…":remoteChanged?"Ajan güncelledi · yerel taslak kaydedilmedi":changed?"Kaydedilmemiş değişiklikler":persisted?"✓ Kaydedildi · r"+state.revision:"Henüz kaydedilmedi";
@@ -1284,17 +1288,23 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
  }
  section.append(msg);return section;
 }
+// A work box is the lifetime of one issue tab; WeakMap avoids accumulating
+// listeners when analysis/work are re-rendered independently.
+const workReadinessInvalidators=new WeakMap<HTMLElement,ReadinessCard["invalidate"]>();
 const PACKAGE_STATUSES: [string, string][] = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
 
 /// Plan, work packages and agent sessions of a story (recorded with `ted work ...`).
 async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement, summary: HTMLElement, discardAnalysisDraft=false): Promise<void> {
   const reload=(discardDraft=false)=>drawWork(key,box,analysisBox,summary,discardDraft);
+  const invalidateReadiness:ReadinessCard["invalidate"]=(message,hard=false)=>workReadinessInvalidators.get(box)?.(message,hard);
+  invalidateReadiness("İş kaydı yenileniyor.",true);
   try {
-    const { work, plan, events, draft_digest:draftDigest, package_binding_digest:bindingDigest, package_bindings_need_review:bindingPending, development_ready, development_error, same_session_candidate } = await api<WorkState>(`/work/${encodeURIComponent(key)}`);
+    const state = await api<WorkState>(`/work/${encodeURIComponent(key)}`);
+    const { work, plan, events, draft_digest:draftDigest, package_binding_digest:bindingDigest, package_bindings_need_review:bindingPending, development_ready, development_error, same_session_candidate } = state;
     if(!box.isConnected)return;
     // A session refresh must not replace edits in the other visible section.
     if(discardAnalysisDraft||!analysisBox.querySelector("[data-dirty=true]")){
-      analysisBox.replaceChildren(analysisPanel(key,work,discard=>void reload(discard),!!bindingPending,development_ready,development_error,same_session_candidate,draftDigest,bindingDigest));
+      analysisBox.replaceChildren(analysisPanel(key,work,discard=>void reload(discard),!!bindingPending,development_ready,development_error,same_session_candidate,draftDigest,bindingDigest,invalidateReadiness));
     }
     const readiness=bindingPending?"Paket bağları inceleme bekliyor":work.analysis?analysisReady(work.analysis)?(development_ready===false?"Onaylı analiz · hedef doğrulanamadı":"Onaylı analiz"):"Analiz sürüyor":"Analiz bekliyor";
     const sessionCount=work.sessions.length;
@@ -1349,16 +1359,19 @@ async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement,
       ...[...work.sessions].reverse().filter(s=>!s.analysis_session).map(s=>sessionCard(key,s,()=>void reload())),
       h("details",{class:"session-attach"},h("summary",{textContent:"Mevcut Claude oturumu bağla / eski dizini tamamla"}),h("div",{class:"bar"},sid,cwd,attach)),
       h("details",{class:"session-attach"},h("summary",{textContent:"Mevcut Copilot oturumunu bağla / eski dizini tamamla"}),h("div",{class:"bar"},copilotId,copilotCwd,copilotAttach)));
+    const readinessCard=workflowReadinessPanel(key,state,()=>!analysisBox.querySelector("[data-readiness-blocked=true], [data-dirty=true]")&&!box.querySelector("[data-readiness-dirty=true]"));
+    workReadinessInvalidators.set(box,readinessCard.invalidate);
     const advanced = h("details", { class: "adv", open: work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }),
       sessions,localSessionAuditPanel(key,work.sessions),
       h("h3", { textContent: "İş planı ve paketler" }),
+      readinessCard.element,
       h("p", { class: "small" }, filesLink(`work/${key}`)),
       ...(bindingPending&&bindingDigest?[(()=>{
         const review=h("button",{type:"button",textContent:"Paket bağlarını onayla",disabled:!work.analysis||!analysisReady(work.analysis)});
         review.addEventListener("click",async()=>{
           const list=work.packages.map(p=>`${p.id} · ${!p.repo&&!p.branch&&!p.subtask?"Yalnız planlama (çalıştırılmaz)":`${p.subtask||"?"} · ${p.repo||"?"} · ${p.branch||"?"}`}`).join("\n");
           if(!confirm("Bu güncel paket bağlarını inceledim ve onaylıyorum:\n"+list))return;
-          review.disabled=true;
+          review.disabled=true;invalidateReadiness("Paket bağları yeniden onaylanıyor.",true);
           try{await workspaceRequest({action:"package_review",key,expected_binding:bindingDigest,confirm_binding:true});await reload();}
           catch(e){showError(msg,e);review.disabled=false;}
         });
@@ -1373,6 +1386,9 @@ async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement,
               ...work.packages.map((p) => {
                 const sel = h("select", { ariaLabel: "Durum" }, ...PACKAGE_STATUSES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === p.status })));
                 sel.addEventListener("change", () => {
+                  // The status write is asynchronous and existing UI does not reload.
+                  // Prior branch-absence/readiness evidence must not survive it.
+                  invalidateReadiness("Paket durumu değişti.",true);
                   api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ status: sel.value }) }).catch((e) => showError(msg, e));
                 });
                 const branch=h("input",{type:"text",value:p.branch,ariaLabel:`Paket ${p.id} branch`,placeholder:"Alt görev anahtarını içeren branch"});
@@ -1381,11 +1397,11 @@ async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement,
                 const canBind=!!bindingDigest&&!!p.repo&&!!p.subtask&&unique&&p.subtask!==key;
                 const bind=h("button",{type:"button",textContent:"Branch bağla",disabled:true});
                 branch.disabled=!canBind;
-                branch.addEventListener("input",()=>{bind.disabled=!canBind||!branch.value.trim()||branch.value.trim()===p.branch;});
+                branch.addEventListener("input",()=>{bind.disabled=!canBind||!branch.value.trim()||branch.value.trim()===p.branch;branch.dataset.readinessDirty=String(branch.value!==p.branch);invalidateReadiness("Paket branch düzenleme durumu değişti; önceki gözlem kaldırıldı.");});
                 bind.addEventListener("click",async()=>{
                   const next=branch.value.trim();
                   if(!confirm(`${p.id} · ${p.subtask} · ${p.repo}\n${p.branch||"(bağ yok)"} → ${next}\nBu yerel branch bağını değiştirmeyi onaylıyor musun? Development yeniden paket incelemesi gerektirecek.`))return;
-                  bind.disabled=true;
+                  bind.disabled=true;invalidateReadiness("Paket branch bağı değişiyor.",true);
                   try{await api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`,{method:"POST",body:JSON.stringify({branch:next,expected_binding:bindingDigest,expected_subtask:p.subtask,expected_repo:p.repo,confirm_binding:true})});await reload();}
                   catch(e){showError(msg,e);bind.disabled=false;}
                 });
@@ -2101,6 +2117,7 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
         h("p", { class: "muted small", textContent: `Hazırlandı: ${draft.prepared_at.slice(0, 16).replace("T", " ")} · daha önce girilmiş: ${duration(draft.already_logged_minutes)}` })),
       h("div", { class: "bar inline" }, pill(`${draft.entries.filter(e => e.status === "sent").length} gönderildi`, "done"), pill(`${remaining} bekliyor`, remaining ? "indeterminate" : ""))),
     cooldownNote,
+    worklogInventoryPanel(draft),
     ...draft.warnings.map((w) => h("p", { class: "warn", textContent: w })),
     h("div", { class: "wl-table-scroll", tabIndex: 0, ariaLabel: "Worklog kayıtları" },
       h("table", { class: "wl-table" },
