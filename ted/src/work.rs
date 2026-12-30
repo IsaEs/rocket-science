@@ -39,6 +39,22 @@ pub fn valid_branch(value: &str) -> bool {
 
 /// Local naming policy only: the recorded child key must occur as a complete
 /// ASCII-alphanumeric token in the branch. This is not a live Jira/Git proof.
+/// Another package (not `skip`) of the same service already bound to this exact branch. The same
+/// branch name in a different repo is fine; only new writes are checked, never stored records.
+fn branch_in_use<'a>(
+    packages: &'a [Package],
+    skip: &str,
+    repo: &str,
+    branch: &str,
+) -> Option<&'a Package> {
+    if repo.trim().is_empty() || branch.is_empty() {
+        return None;
+    }
+    packages
+        .iter()
+        .find(|p| p.id != skip && p.repo.eq_ignore_ascii_case(repo) && p.branch == branch)
+}
+
 pub fn branch_matches_child(branch: &str, child: &str) -> bool {
     if !valid_branch(branch) || !valid_issue_key(child) {
         return false;
@@ -630,6 +646,14 @@ impl Store {
             {
                 continue;
             }
+            if let Some(other) = branch_in_use(&work.packages, "", &p.repo, &p.branch) {
+                bail!(
+                    "result.json rejected: branch '{}' is already bound to package {} of the same service ({})",
+                    p.branch,
+                    other.id,
+                    p.repo
+                );
+            }
             let id = next_id("p", work.packages.iter().map(|x| x.id.clone()));
             work.packages.push(Package {
                 id,
@@ -783,6 +807,12 @@ impl Store {
         }
         let _lock = self.lock(key)?;
         let mut work = self.load(key)?;
+        if let Some(other) = branch_in_use(&work.packages, "", repo, branch) {
+            bail!(
+                "Branch '{branch}' aynı servis ({repo}) için {} paketine zaten bağlı",
+                other.id
+            );
+        }
         let before = work.identity_digest();
         let id = next_id("p", work.packages.iter().map(|x| x.id.clone()));
         work.packages.push(Package {
@@ -892,13 +922,14 @@ impl Store {
                     "Aynı servis veya alt görev için birden fazla paket var; otomatik bağlama yok"
                 );
             }
-            if work
-                .packages
-                .iter()
-                .any(|p| p.id != id && !p.branch.is_empty() && p.branch == requested_branch)
+            if material
+                && let Some(other) =
+                    branch_in_use(&work.packages, id, &current.repo, requested_branch)
             {
                 bail!(
-                    "Bu branch başka bir pakete bağlı; her paketin branch'i hikâye içinde benzersiz olmalı"
+                    "Branch '{requested_branch}' aynı servis ({}) için {} paketine zaten bağlı",
+                    current.repo,
+                    other.id
                 );
             }
         } else if consent.confirm_binding
@@ -2000,37 +2031,51 @@ mod refine_tests {
     }
 
     #[test]
-    fn package_branch_must_be_unique_in_the_story() {
+    fn package_branch_is_unique_per_service_in_new_writes() {
         let dir = std::env::temp_dir().join(format!("ted-pkg-branch-uniq-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::new(&dir);
-        store.add_package("DEMO-1", "Svc A", "svc-a", "").unwrap();
-        store.add_package("DEMO-1", "Svc B", "svc-b", "").unwrap();
+        store
+            .add_package("DEMO-1", "Svc A", "svc-a", "feature/DEMO-11")
+            .unwrap();
+        // The same branch name in another service is allowed.
+        store
+            .add_package("DEMO-1", "Svc B", "svc-b", "feature/DEMO-11")
+            .unwrap();
+        // The same service and branch again is refused and names the other package.
+        let err = store
+            .add_package("DEMO-1", "Svc A again", "SVC-A", "feature/DEMO-11")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("p1") && err.to_string().contains("feature/DEMO-11"),
+            "{err:#}"
+        );
+        assert_eq!(store.load("DEMO-1").unwrap().packages.len(), 2);
+        // Planning-only packages (no repo / no branch) never collide.
+        store.add_package("DEMO-1", "Plan 1", "", "").unwrap();
+        store.add_package("DEMO-1", "Plan 2", "", "").unwrap();
+        // Re-approving a package's own current branch is not refused.
         let mut seed = store.load("DEMO-1").unwrap();
         seed.packages[0].subtask = "DEMO-11".into();
-        seed.packages[1].subtask = "DEMO-11b".into();
-        seed.packages[1].branch = "feature/DEMO-11-shared".into();
+        seed.packages[1].subtask = "DEMO-12".into();
         store.save(&seed).unwrap();
         let digest = seed.package_binding_digest();
-        let consent = BindingConsent {
-            expected_binding: Some(&digest),
-            expected_subtask: Some("DEMO-11"),
-            expected_repo: Some("svc-a"),
-            confirm_binding: true,
-        };
-        let err = store
+        store
             .set_package_guarded(
                 "DEMO-1",
                 "p1",
                 None,
                 None,
                 None,
-                Some("feature/DEMO-11-shared"),
-                consent,
+                Some("feature/DEMO-11"),
+                BindingConsent {
+                    expected_binding: Some(&digest),
+                    expected_subtask: Some("DEMO-11"),
+                    expected_repo: Some("svc-a"),
+                    confirm_binding: true,
+                },
             )
-            .unwrap_err();
-        assert!(err.to_string().contains("benzersiz"), "{err:#}");
-        assert!(store.load("DEMO-1").unwrap().packages[0].branch.is_empty());
+            .unwrap();
     }
 
     #[test]
