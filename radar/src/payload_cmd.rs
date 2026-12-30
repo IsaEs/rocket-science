@@ -390,6 +390,7 @@ pub fn tool_specs() -> Vec<crate::tools::McpToolSpec> {
     use serde_json::json;
     vec![
         crate::tools::McpToolSpec {
+            effect: crate::tools::McpEffect::ReadWithLocalStore,
             name: "graylog_payloads",
             description: "Graylog'da arar; parçalı mesajları birleştirir (graylog_chunks ayarı), mesajı yerelde saklar ve yalnızca tutamaç (handle) + XML/JSON yapı haritası döner. İçerik için payload_get kullanın. Tam log yerine bunu tercih edin.",
             input_schema: json!({
@@ -408,6 +409,7 @@ pub fn tool_specs() -> Vec<crate::tools::McpToolSpec> {
             }),
         },
         crate::tools::McpToolSpec {
+            effect: crate::tools::McpEffect::LocalRead,
             name: "payload_outline",
             description: "Saklanan mesajın XML/JSON yapı haritasını verir (içerik değil yapı).",
             input_schema: json!({
@@ -420,6 +422,7 @@ pub fn tool_specs() -> Vec<crate::tools::McpToolSpec> {
             }),
         },
         crate::tools::McpToolSpec {
+            effect: crate::tools::McpEffect::LocalRead,
             name: "payload_get",
             description: "Saklanan mesajdan yola göre alan çeker: `Error/Code`, `Offer[3]/Price`, `**/Code`, `Offer/@id`, `a.b[0].c`. Yolcu/kart alanları maskelenir. Uzun sonuç offset/limit ile sayfalanır; bulunamazsa yakın adlar önerilir.",
             input_schema: json!({

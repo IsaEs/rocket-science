@@ -28,7 +28,7 @@ const MAX_READ_ATTEMPTS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum SourceState {
+pub(crate) enum SourceState {
     Recorded,
     Missing,
     Unavailable,
@@ -38,12 +38,12 @@ enum SourceState {
 }
 
 #[derive(Debug, Serialize)]
-struct Source<T> {
-    state: SourceState,
+pub(crate) struct Source<T> {
+    pub(crate) state: SourceState,
     // Expose only issue-scoped relative source labels, never filesystem paths.
-    file: &'static str,
-    bytes_read: usize,
-    data: Option<T>,
+    pub(crate) file: &'static str,
+    pub(crate) bytes_read: usize,
+    pub(crate) data: Option<T>,
 }
 impl<T> Source<T> {
     fn absent(file: &'static str, state: SourceState) -> Self {
@@ -114,24 +114,24 @@ struct EventMetadata {
 }
 
 #[derive(Debug, Serialize)]
-struct Event {
-    at: String,
-    kind: &'static str,
+pub(crate) struct Event {
+    pub(crate) at: String,
+    pub(crate) kind: &'static str,
     /// Offset of the complete observed JSONL record inside events.jsonl.
-    byte_offset: u64,
+    pub(crate) byte_offset: u64,
 }
 
 #[derive(Debug, Serialize)]
-struct History {
-    file_bytes: u64,
-    window_start: u64,
-    window_sha256: String,
-    older_bytes_omitted: bool,
-    incomplete_last_line: bool,
-    invalid_rows: usize,
-    unknown_kinds: usize,
-    omitted_rows: usize,
-    events: Vec<Event>,
+pub(crate) struct History {
+    pub(crate) file_bytes: u64,
+    pub(crate) window_start: u64,
+    pub(crate) window_sha256: String,
+    pub(crate) older_bytes_omitted: bool,
+    pub(crate) incomplete_last_line: bool,
+    pub(crate) invalid_rows: usize,
+    pub(crate) unknown_kinds: usize,
+    pub(crate) omitted_rows: usize,
+    pub(crate) events: Vec<Event>,
 }
 
 #[derive(Debug, Serialize)]
@@ -303,6 +303,22 @@ fn make_index(key: &str, bytes: &[u8], limit: usize) -> Result<WorkIndex> {
     })
 }
 
+fn not_link(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        !meta.file_type().is_symlink()
+            && cap_std::fs::MetadataExt::file_attributes(meta) & 0x400 == 0
+    }
+    #[cfg(not(windows))]
+    {
+        !meta.file_type().is_symlink()
+    }
+}
+
+fn same_identity(a: &Metadata, b: &Metadata) -> bool {
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
 fn open_dir(dir: &Dir, name: &Path) -> Result<Dir, SourceState> {
     let meta = dir.symlink_metadata(name).map_err(|e| {
         if e.kind() == ErrorKind::NotFound {
@@ -311,19 +327,29 @@ fn open_dir(dir: &Dir, name: &Path) -> Result<Dir, SourceState> {
             SourceState::Unavailable
         }
     })?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
+    if !meta.is_dir() || !not_link(&meta) {
         return Err(SourceState::Unavailable);
     }
-    dir.open_dir_nofollow(name).map_err(|e| {
+    let opened = dir.open_dir_nofollow(name).map_err(|e| {
         if e.kind() == ErrorKind::NotFound {
-            SourceState::Missing
+            SourceState::Changed
         } else {
             SourceState::Unavailable
         }
-    })
+    })?;
+    let opened_meta = opened
+        .dir_metadata()
+        .map_err(|_| SourceState::Unavailable)?;
+    if !opened_meta.is_dir() || !not_link(&opened_meta) {
+        return Err(SourceState::Unavailable);
+    }
+    if !same_identity(&meta, &opened_meta) {
+        return Err(SourceState::Changed);
+    }
+    Ok(opened)
 }
 
-fn issue_dir(state_dir: &Path, key: &str) -> Result<Dir, SourceState> {
+fn state_root(state_dir: &Path) -> Result<Dir, SourceState> {
     // Ancestors belong to the configured state root; verify the root itself and
     // every descendant without following a symlink/junction.
     let abs = std::path::absolute(state_dir).map_err(|_| SourceState::Unavailable)?;
@@ -336,8 +362,14 @@ fn issue_dir(state_dir: &Path, key: &str) -> Result<Dir, SourceState> {
             SourceState::Unavailable
         }
     })?;
-    let root = open_dir(&parent, Path::new(leaf))?;
-    open_dir(&open_dir(&root, Path::new("work"))?, Path::new(key))
+    open_dir(&parent, Path::new(leaf))
+}
+
+fn issue_dir(state_dir: &Path, key: &str) -> Result<Dir, SourceState> {
+    open_dir(
+        &open_dir(&state_root(state_dir)?, Path::new("work"))?,
+        Path::new(key),
+    )
 }
 
 fn regular(dir: &Dir, name: &str) -> Result<(File, Metadata), SourceState> {
@@ -348,16 +380,26 @@ fn regular(dir: &Dir, name: &str) -> Result<(File, Metadata), SourceState> {
             SourceState::Unavailable
         }
     })?;
-    if !before.is_file() || before.file_type().is_symlink() || before.nlink() != 1 {
+    if !before.is_file() || !not_link(&before) || before.nlink() != 1 {
         return Err(SourceState::Unavailable);
     }
     let mut opts = OpenOptions::new();
     opts.read(true).follow(FollowSymlinks::No);
+    // A substituted named pipe must not block before file-type validation.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
     let file = dir
         .open_with(name, &opts)
         .map_err(|_| SourceState::Unavailable)?;
     let meta = file.metadata().map_err(|_| SourceState::Unavailable)?;
-    if !meta.is_file() || meta.nlink() > 1 || before.modified().is_err() || meta.modified().is_err()
+    if !meta.is_file()
+        || !not_link(&meta)
+        || meta.nlink() > 1
+        || before.modified().is_err()
+        || meta.modified().is_err()
     {
         return Err(SourceState::Unavailable);
     }
@@ -367,8 +409,7 @@ fn regular(dir: &Dir, name: &str) -> Result<(File, Metadata), SourceState> {
     Ok((file, meta))
 }
 fn same(a: &Metadata, b: &Metadata) -> bool {
-    a.dev() == b.dev()
-        && a.ino() == b.ino()
+    same_identity(a, b)
         && a.len() == b.len()
         && a.modified()
             .ok()
@@ -390,7 +431,8 @@ fn stability(dir: &Dir, name: &str, before: &Metadata, file: &File) -> SourceSta
         || current.nlink() != 1
         || !actual.is_file()
         || !current.is_file()
-        || current.file_type().is_symlink()
+        || !not_link(&actual)
+        || !not_link(&current)
         || before.modified().is_err()
         || actual.modified().is_err()
         || current.modified().is_err()
@@ -426,42 +468,244 @@ fn read_work_once(
     limit: usize,
     after_read: impl FnOnce(),
 ) -> Source<WorkIndex> {
-    let name = "work.json";
+    let raw = read_work_bytes_once(dir, after_read);
+    let data = raw
+        .data
+        .as_deref()
+        .and_then(|bytes| make_index(key, bytes, limit).ok());
+    Source {
+        state: if raw.state == SourceState::Recorded && data.is_none() {
+            SourceState::Invalid
+        } else {
+            raw.state
+        },
+        file: raw.file,
+        bytes_read: raw.bytes_read,
+        data,
+    }
+}
+
+fn read_work_bytes_once(dir: &Dir, after_read: impl FnOnce()) -> Source<Vec<u8>> {
+    read_metadata_bytes_once(dir, "work.json", "work.json", MAX_WORK_BYTES, after_read)
+}
+
+fn read_metadata_bytes_once(
+    dir: &Dir,
+    name: &str,
+    label: &'static str,
+    max: u64,
+    after_read: impl FnOnce(),
+) -> Source<Vec<u8>> {
     let (mut file, meta) = match regular(dir, name) {
         Ok(v) => v,
-        Err(e) => return Source::absent(name, e),
+        Err(e) => return Source::absent(label, e),
     };
-    if meta.len() > MAX_WORK_BYTES {
-        return Source::absent(name, SourceState::Oversized);
+    if meta.len() > max {
+        return Source::absent(label, SourceState::Oversized);
     }
     let mut bytes = Vec::new();
-    if (&mut file)
-        .take(MAX_WORK_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return Source::absent(name, SourceState::Unavailable);
+    if (&mut file).take(max + 1).read_to_end(&mut bytes).is_err() {
+        return Source::absent(label, SourceState::Unavailable);
     }
     after_read();
     let mut state = stability(dir, name, &meta, &file);
-    if state == SourceState::Recorded && bytes.len() as u64 != meta.len() {
+    if bytes.len() as u64 > max {
+        state = SourceState::Oversized;
+    } else if state == SourceState::Recorded && bytes.len() as u64 != meta.len() {
         state = SourceState::Changed;
     }
-    let data = if state == SourceState::Recorded {
-        make_index(key, &bytes, limit).ok()
-    } else {
-        None
-    };
     Source {
-        state: if state == SourceState::Recorded && data.is_none() {
-            SourceState::Invalid
-        } else {
-            state
-        },
-        file: name,
+        state,
+        file: label,
         bytes_read: bytes.len(),
-        data,
+        data: (state == SourceState::Recorded).then_some(bytes),
     }
+}
+
+/// Shared bounded record reader for local projections. Re-resolve the exact
+/// issue path after reading; a replaced directory cannot publish the old
+/// record as if it were still the selected story. No raw bytes reach callers
+/// outside this crate or a serialized read model.
+#[derive(Debug)]
+pub(crate) struct WorkObservation {
+    pub(crate) state: SourceState,
+    pub(crate) file: &'static str,
+    pub(crate) bytes_read: usize,
+    // Deliberately not Serialize: only redacted derived facts may be returned.
+    pub(crate) data: Option<Vec<u8>>,
+}
+
+pub(crate) fn observe_work(state_dir: &Path, key: &str) -> WorkObservation {
+    let raw = if key.len() > 100 || !valid_issue_key(key) {
+        Source::absent("work.json", SourceState::Invalid)
+    } else {
+        retry_changed(|| observe_work_once(state_dir, key, || {}))
+    };
+    WorkObservation {
+        state: raw.state,
+        file: raw.file,
+        bytes_read: raw.bytes_read,
+        data: raw.data,
+    }
+}
+
+/// Fixed local cache filenames only; use the same no-follow and replacement
+/// checks as Work observation. No arbitrary paths or caller-selected file reads.
+#[derive(Clone, Copy)]
+pub(crate) enum CacheFile {
+    Deploy,
+    Jenkins,
+}
+
+pub(crate) fn observe_cache(state_dir: &Path, which: CacheFile) -> WorkObservation {
+    let name = match which {
+        CacheFile::Deploy => "deploy.json",
+        CacheFile::Jenkins => "jenkins.json",
+    };
+    const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+    let raw = retry_changed(|| {
+        let root = match state_root(state_dir) {
+            Ok(d) => d,
+            Err(e) => return Source::absent(name, e),
+        };
+        let raw = read_metadata_bytes_once(&root, name, name, MAX_CACHE_BYTES, || {});
+        if raw.state != SourceState::Recorded {
+            return raw;
+        }
+        let current = match state_root(state_dir) {
+            Ok(d) => d,
+            Err(SourceState::Missing) => return Source::absent(name, SourceState::Changed),
+            Err(e) => return Source::absent(name, e),
+        };
+        match (root.dir_metadata(), current.dir_metadata()) {
+            (Ok(a), Ok(b)) if same_identity(&a, &b) => raw,
+            (Ok(_), Ok(_)) => Source::absent(name, SourceState::Changed),
+            _ => Source::absent(name, SourceState::Unavailable),
+        }
+    });
+    WorkObservation {
+        state: raw.state,
+        file: raw.file,
+        bytes_read: raw.bytes_read,
+        data: raw.data,
+    }
+}
+
+fn observe_work_once(state_dir: &Path, key: &str, after_read: impl FnOnce()) -> Source<Vec<u8>> {
+    let dir = match issue_dir(state_dir, key) {
+        Ok(dir) => dir,
+        Err(state) => return Source::absent("work.json", state),
+    };
+    let raw = read_work_bytes_once(&dir, || {});
+    if raw.state != SourceState::Recorded {
+        return raw;
+    }
+    after_read();
+    let current = match issue_dir(state_dir, key) {
+        Ok(dir) => dir,
+        Err(SourceState::Missing) => return Source::absent("work.json", SourceState::Changed),
+        Err(state) => return Source::absent("work.json", state),
+    };
+    match (dir.dir_metadata(), current.dir_metadata()) {
+        (Ok(a), Ok(b)) if same_identity(&a, &b) => raw,
+        (Ok(_), Ok(_)) => Source::absent("work.json", SourceState::Changed),
+        _ => Source::absent("work.json", SourceState::Unavailable),
+    }
+}
+
+/// Read metadata for a single already bound TED record; never take an arbitrary
+/// filename from a tool caller or disclose the native UUID / legacy run path.
+pub(crate) enum AgentRecord {
+    NativeRegistration,
+    LegacyRun,
+}
+pub(crate) fn observe_agent_record(
+    state_dir: &Path,
+    kind: AgentRecord,
+    id: &str,
+) -> WorkObservation {
+    let (folder, label, valid, max) = match kind {
+        AgentRecord::NativeRegistration => (
+            "agent-live",
+            "agent-live record",
+            crate::workspace::valid_claude_id(id),
+            16 * 1024,
+        ),
+        AgentRecord::LegacyRun => (
+            "agent-runs",
+            "agent-runs record",
+            valid_legacy_run_id(id),
+            MAX_WORK_BYTES,
+        ),
+    };
+    let raw = if valid {
+        let name = if folder == "agent-live" {
+            format!("{}.json", id.to_ascii_lowercase())
+        } else {
+            format!("{id}.json")
+        };
+        retry_changed(|| {
+            let resolve = || open_dir(&state_root(state_dir)?, Path::new(folder));
+            let dir = match resolve() {
+                Ok(dir) => dir,
+                Err(state) => return Source::absent(label, state),
+            };
+            let raw = read_metadata_bytes_once(&dir, &name, label, max, || {});
+            recheck_directory(raw, &dir, resolve)
+        })
+    } else {
+        Source::absent(label, SourceState::Invalid)
+    };
+    WorkObservation {
+        state: raw.state,
+        file: raw.file,
+        bytes_read: raw.bytes_read,
+        data: raw.data,
+    }
+}
+pub(crate) fn valid_legacy_run_id(id: &str) -> bool {
+    if id.len() > 26 {
+        return false;
+    }
+    let parts: Vec<_> = id.splitn(4, '-').collect();
+    matches!(parts.as_slice(), [date, time, n]
+        if date.len() == 8 && time.len() == 6 && !n.is_empty() && n.len() <= 10
+        && !n.starts_with('0') && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())))
+}
+fn recheck_directory<T>(
+    raw: Source<T>,
+    dir: &Dir,
+    resolve: impl FnOnce() -> Result<Dir, SourceState>,
+) -> Source<T> {
+    if raw.state != SourceState::Recorded {
+        return raw;
+    }
+    let current = match resolve() {
+        Ok(dir) => dir,
+        Err(SourceState::Missing) => return Source::absent(raw.file, SourceState::Changed),
+        Err(state) => return Source::absent(raw.file, state),
+    };
+    match (dir.dir_metadata(), current.dir_metadata()) {
+        (Ok(a), Ok(b)) if same_identity(&a, &b) => raw,
+        (Ok(_), Ok(_)) => Source::absent(raw.file, SourceState::Changed),
+        _ => Source::absent(raw.file, SourceState::Unavailable),
+    }
+}
+/// Issue-level event metadata only; the legacy JSONL format has no typed
+/// session identity. This exposes no event text and does not imply attribution.
+pub(crate) fn observe_history(state_dir: &Path, key: &str, limit: usize) -> Source<History> {
+    if key.len() > 80 || !valid_issue_key(key) || !(1..=MAX_LIMIT).contains(&limit) {
+        return Source::absent("events.jsonl", SourceState::Invalid);
+    }
+    retry_changed(|| {
+        let resolve = || issue_dir(state_dir, key);
+        let dir = match resolve() {
+            Ok(dir) => dir,
+            Err(state) => return Source::absent("events.jsonl", state),
+        };
+        let raw = read_history_once(&dir, limit, || {});
+        recheck_directory(raw, &dir, resolve)
+    })
 }
 
 fn read_history(dir: &Dir, limit: usize) -> Source<History> {
@@ -700,6 +944,25 @@ mod tests {
             record.record_sha256,
             format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_directory_replacement_cannot_persist_stale_work_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("work/DEMO-1");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("work.json"), b"old-record").unwrap();
+        let first = observe_work_once(temp.path(), "DEMO-1", || {
+            std::fs::rename(&path, temp.path().join("old")).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("work.json"), b"new-record").unwrap();
+        });
+        assert_eq!(first.state, SourceState::Changed);
+        assert!(first.data.is_none());
+        let fresh = observe_work(temp.path(), "DEMO-1");
+        assert_eq!(fresh.state, SourceState::Recorded);
+        assert_eq!(fresh.data.as_deref(), Some(b"new-record".as_slice()));
     }
 
     #[test]

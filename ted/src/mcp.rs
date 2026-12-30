@@ -152,13 +152,15 @@ fn tools() -> Vec<Value> {
     entries.extend(crate::mcp_monitoring::tools());
     entries.extend(crate::mcp_log_inspection::tools());
     entries.push(crate::agent_inventory::tool());
+    entries.push(crate::ui_action_plan::tool());
+    entries.push(json!({"name":"ted_doctor_local","description":"Read-only local TED/Radar/Pist installation summary, fixed version checks and Radar doctor (no daemon/network probe). Bounded service/status counts, instance labels and arbitrary version details redacted; no paths, config contents, credentials, writes or remote connection checks.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
     entries.push(json!({"name":"ted_worklog_inventory","description":"Read saved local worklog receipt classifications for an exact date; no remote calls, writes, approvals, retry permission, or raw diagnostics.",
         "inputSchema":{"type":"object","properties":{"date":string()},"required":["date"],"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
-    entries.push(json!({"name":"ted_worklog_reconcile_preview","description":"Read fresh exact positive evidence for one uncertain/blocked saved receipt. Require its saved inventory revision and exact issue; Jira needs an explicit positive worklog ID, Tempo forbids an ID and uses the original marker. Never applies, sends or permits retry. No raw payload or remote diagnostics.",
+    entries.push(json!({"name":"ted_worklog_reconcile_preview","description":"Read fresh exact positive evidence for one uncertain/blocked saved receipt. Require its saved inventory revision and exact issue; Jira needs an explicit positive worklog ID, Tempo forbids an ID and uses the original marker. Returns a bounded diagnostic and a non-executable proposed local review only for an exact positive uncertain attempt. Never applies, sends or permits retry. No raw payload or remote diagnostics.",
         "inputSchema":{"type":"object","properties":{"date":string(),"issue":string(),"revision":string(),"jira_id":string()},"required":["date","issue","revision"],"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}}));
-    entries.push(json!({"name":"ted_update_status","description":"Read-only: installed TED version, the last recorded release check (latest tag, state available/up_to_date/deferred/installed_restart_needed/failed, release notes link) and the terminal host state with running terminal count and authenticated spawn-admission capability (not proof of live update support). Makes no network request, writes nothing, never installs or restarts; installing an update is the user's own action in TED's Settings or `ted update`.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
+    entries.push(json!({"name":"ted_update_status","description":"Read-only: installed TED version, the last recorded release check (latest tag, source/manifest/target digests and checked target paths, state available/up_to_date/deferred/installed_restart_needed/partial/failed, release notes link) an advisory download-only preparation receipt (not proof of installability) and the terminal host state with running terminal count and authenticated spawn-admission capability (not proof of live update support). Makes no network request, writes nothing, never installs or restarts; installing an update is the user's own action in TED's Settings or `ted update`.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
     entries.extend(workspace_tools());
     entries.extend(project_tools());
     entries.extend(crate::mcp_workflow::tools());
@@ -211,7 +213,7 @@ fn workspace_tools() -> Vec<Value> {
         entries.push(json!({
         "name":format!("ted_workspace_{name}"),"description":desc,
         "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},
-        "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":matches!(name,"issues"|"work_context"|"morning"|"resume"|"development_preflight"|"package_live_proof")}
+        "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":matches!(name,"issues"|"work_context"|"morning"|"resume"|"development_preflight"|"package_live_proof"|"workflow_readiness")}
     }))
     };
     tool(
@@ -238,6 +240,22 @@ fn workspace_tools() -> Vec<Value> {
             "expected_revision",
             "expected_binding",
             "live_key",
+        ],
+        true,
+    );
+    tool(
+        "workflow_readiness",
+        "Read-only exact pre-branch evidence for one reviewed concrete package: rechecks Jira Development Task child/type/service/Content Type, configured non-production epic target and two fresh live/epic ref observations. No branch creation, worktree, PR, deploy, merge, push or provider launch authority. No caller checkout/endpoint.",
+        json!({"key":strg(),"package":strg(),"expected_revision":{"type":"integer","minimum":0},"expected_draft_digest":strg(),"expected_binding":strg(),"live_key":strg(),"environment":strg(),"epic_ref":strg(),"expected_epic_sha":strg()}),
+        &[
+            "key",
+            "package",
+            "expected_revision",
+            "expected_draft_digest",
+            "expected_binding",
+            "live_key",
+            "environment",
+            "epic_ref",
         ],
         true,
     );
@@ -277,9 +295,38 @@ fn workspace_tools() -> Vec<Value> {
         true,
     );
     tool(
+        "read_model",
+        "WorkReadModelV1: bounded exact local story/package binding, recorded analysis, configured service/repository and PR address only, redacted session facts. External Jira/Git/build/deploy/health/test/ownership unknown; no network, process, write or authorization.",
+        json!({"key":{"type":"string","minLength":1,"maxLength":80,"pattern":"^[A-Z][A-Z0-9]*-[1-9][0-9]*$"}}),
+        &["key"],
+        true,
+    );
+    tool(
+        "agent_audit_timeline",
+        "Historical local metadata for exactly one story and local sN session. Recorded session timestamps and matching native/legacy registration receipts only, with a separate bounded issue-only event tail; no live process/owner proof, raw text, write or replay.",
+        json!({"key":{"type":"string","minLength":1,"maxLength":80,"pattern":"^[A-Z][A-Z0-9]*-[1-9][0-9]*$"},"session":{"type":"string","pattern":"^s[1-9][0-9]{0,9}$"},"limit":{"type":"integer","minimum":1,"maximum":crate::agent_audit_timeline::MAX_LIMIT}}),
+        &["key", "session"],
+        true,
+    );
+    tool(
+        "today_queue",
+        "Advisory top-five deterministic local Today queue for explicit story keys only. Source SHA/draft and binding digests from WorkReadModelV1; no remote, writes, authority or dispatch.",
+        json!({"keys":{"type":"array","items":{"type":"string","minLength":1,"maxLength":80,"pattern":"^[A-Z][A-Z0-9]*-[1-9][0-9]*$"},"minItems":1,"maxItems":crate::work_read_model::today::MAX_STORIES}}),
+        &["keys"],
+        true,
+    );
+    let overlap_selection = json!({"type":"object","properties":{"key":{"type":"string","pattern":"^[A-Z][A-Z0-9]*-[1-9][0-9]*$","maxLength":80},"session":{"type":"string","pattern":"^s[1-9][0-9]{0,9}$"}},"required":["key","session"],"additionalProperties":false});
+    tool(
+        "agent_overlap",
+        "Read-only advisory of two explicit recorded story/session bindings to exact configured linked worktrees. Compares only Git staged names versus HEAD, not unstaged, untracked, committed history, process state or exclusive ownership; incomplete evidence unknown. No paths, contents, credentials, network, writes, or takeover.",
+        json!({"left":overlap_selection.clone(),"right":overlap_selection}),
+        &["left", "right"],
+        true,
+    );
+    tool(
         "development_preflight",
-        "Read-only exact Jira development child plan for explicitly configured affected services; requires approved analysis revision and exact draft/package digests from work_get. Read Jira child inventory and create-screen metadata, validate required fields and exact option IDs. Never write/create, bind packages, launch or authorize apply.",
-        json!({"key":strg(),"services":{"type":"array","items":strg(),"minItems":1,"maxItems":12,"uniqueItems":true},"expected_revision":{"type":"integer","minimum":0},"expected_draft_digest":strg(),"expected_binding":strg()}),
+        "Read-only exact Jira development child plan for explicitly configured affected services; requires approved analysis revision and exact draft/package digests from work_get. Read Jira child inventory and create-screen metadata, validate required fields and exact option IDs. Optional require_complete_scope rejects omitted local services and unresolved planning-only rows before remote reads. Never write/create, bind packages, launch or authorize apply.",
+        json!({"key":strg(),"services":{"type":"array","items":strg(),"minItems":1,"maxItems":crate::development_preflight::MAX_SERVICES,"uniqueItems":true},"require_complete_scope":flag(),"expected_revision":{"type":"integer","minimum":0},"expected_draft_digest":strg(),"expected_binding":strg()}),
         &[
             "key",
             "services",
@@ -333,15 +380,15 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "handoff_preview",
-        "Preview suggested handoff context from local work metadata only; review/edit before copying to Claude. Never fetch provider transcripts or start Claude.",
+        "Preview suggested handoff context from local work metadata only; review/edit before copying to Claude. Pass expected_preview to handoff_create for a stale-source/directory guard; it is not proof of human identity or ownership. Never fetch provider transcripts or start Claude.",
         json!({"key":strg(),"source_id":strg()}),
         &["key", "source_id"],
         true,
     );
     tool(
         "handoff_create",
-        "After explicit user review and approval, save handoff context and a separate fresh Claude UUID in the Copilot working directory. Does not launch an agent or transmit context; use TED desktop terminal or local command. Keep secrets out of summary.",
-        json!({"key":strg(),"source_id":strg(),"context":strg(),"confirmed":flag()}),
+        "After explicit user review and approval, save handoff context and a separate fresh Claude UUID in the Copilot working directory. Supply expected_preview from the reviewed preview to reject changed record, package, analysis or directory identity; omitted legacy callers have no snapshot guarantee. Does not launch an agent or transmit context. Keep secrets out of summary.",
+        json!({"key":strg(),"source_id":strg(),"context":strg(),"confirmed":flag(),"expected_preview":strg()}),
         &["key", "source_id", "context", "confirmed"],
         false,
     );
@@ -765,6 +812,19 @@ async fn handle_with_cache(
                     }
                     return Ok(serde_json::to_value(crate::update::status(state_dir))?);
                 }
+                if name == "ted_doctor_local" {
+                    if args.as_object().is_none_or(|a| !a.is_empty()) {
+                        bail!("ted_doctor_local accepts no arguments");
+                    }
+                    return Ok(serde_json::to_value(crate::doctor::summary(config, config_path, cwd).await)?);
+                }
+                if name == "ted_ai_ui_preview" {
+                    let request: crate::ui_action_plan::PreviewRequest = serde_json::from_value(args)
+                        .map_err(|_| anyhow::anyhow!("Invalid AI UI preview arguments"))?;
+                    return Ok(serde_json::to_value(crate::ui_action_plan::preview(
+                        request.proposal.as_bytes(),
+                    )?)?);
+                }
                 if name == "ted_agent_inventory" {
                     if !args.is_object() {
                         bail!("arguments must be an object");
@@ -1156,6 +1216,16 @@ mod tests {
         .await;
         assert_eq!(preview["isError"], false);
         assert_eq!(payload(&preview)["source_external_id"], "opaque-id");
+        let token = payload(&preview)["expected_preview"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(token.len(), 64);
+        let stale = invoke(
+            "ted_workspace_handoff_create",
+            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":true,"expected_preview":"stale"}),
+        ).await;
+        assert_eq!(stale["isError"], true);
         let denied = invoke(
             "ted_workspace_handoff_create",
             json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":false}),
@@ -1164,7 +1234,7 @@ mod tests {
         assert_eq!(denied["isError"], true);
         let created = invoke(
             "ted_workspace_handoff_create",
-            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":true}),
+            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":true,"expected_preview":token}),
         )
         .await;
         assert_eq!(created["isError"], false);
@@ -1194,7 +1264,18 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 113);
+        assert_eq!(names.len(), 121);
+        let doctor = tools()
+            .into_iter()
+            .find(|t| t["name"] == "ted_doctor_local")
+            .unwrap();
+        assert_eq!(
+            doctor["annotations"],
+            json!({"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false})
+        );
+        assert_eq!(doctor["inputSchema"]["additionalProperties"], false);
+        assert_eq!(doctor["inputSchema"]["properties"], json!({}));
+
         let live_proof = tools()
             .into_iter()
             .find(|t| t["name"] == "ted_workspace_package_live_proof")
@@ -1202,6 +1283,15 @@ mod tests {
         assert_eq!(live_proof["annotations"]["readOnlyHint"], true);
         assert_eq!(live_proof["annotations"]["openWorldHint"], true);
         assert_eq!(live_proof["inputSchema"]["additionalProperties"], false);
+        let readiness = tools()
+            .into_iter()
+            .find(|t| t["name"] == "ted_workspace_workflow_readiness")
+            .unwrap();
+        assert_eq!(readiness["annotations"]["readOnlyHint"], true);
+        assert_eq!(readiness["annotations"]["openWorldHint"], true);
+        assert_eq!(readiness["annotations"]["destructiveHint"], false);
+        assert_eq!(readiness["inputSchema"]["additionalProperties"], false);
+
         assert!(names.iter().any(|n| n == "ted_workspace_package_set"));
         assert!(names.iter().any(|n| n == "ted_workspace_package_review"));
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());

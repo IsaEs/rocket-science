@@ -324,6 +324,13 @@ enum Command {
         #[arg(long, hide = true)]
         keep_session: bool,
     },
+    /// Read-only local installation diagnostics (no network probe or config creation).
+    Doctor {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
     /// Collect the shared error logs, versions and masked settings into one zip to share.
     Support {
         #[command(subcommand)]
@@ -337,9 +344,15 @@ enum Command {
         /// Only report whether a new release exists.
         #[arg(long)]
         check: bool,
+        /// Download/checksum only for the last checked release; terminals stay untouched.
+        #[arg(long, conflicts_with_all = ["check", "status", "force"])]
+        prepare: bool,
         /// Also replace a local (untagged) build.
         #[arg(long)]
         force: bool,
+        /// Explicitly approve the target digest printed by an earlier check.
+        #[arg(long, conflicts_with_all = ["check", "status"])]
+        target_digest: Option<String>,
         /// Print the stored update status and terminal host state as JSON; no network.
         #[arg(long, conflicts_with_all = ["check", "force"])]
         status: bool,
@@ -784,6 +797,15 @@ enum DeployCommand {
         key: String,
         #[arg(long)]
         json: bool,
+    },
+    /// Read only the local recorded post-deploy evidence; no live/test/health claim.
+    EvidenceSummary {
+        env: String,
+        key: String,
+        service: String,
+        expected_sha: String,
+        #[arg(long,default_value_t=ted::deploy::summary::DEFAULT_MAX_AGE_SECONDS)]
+        max_age_seconds: u32,
     },
     /// Start a deploy of a task now through the configured Jira transitions.
     Run {
@@ -1241,6 +1263,27 @@ enum AgentCommand {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Send one explicitly reviewed UTF-8 text prompt (stdin only, max 64 KiB).
+    /// The configured gateway receives the text; nothing is sent to an agent or terminal.
+    Chat {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        model: Option<String>,
+        /// Explicitly consent to transmitting the stdin text to the configured model.
+        #[arg(long)]
+        send: bool,
+    },
+    /// Preview or compare a text-only prompt rewrite; no terminal or agent dispatch.
+    Prompt {
+        #[command(subcommand)]
+        action: PromptAction,
+    },
+    /// Validate manually supplied UI presentation JSON; preview only, no execution.
+    UiPlan {
+        #[command(subcommand)]
+        action: UiPlanAction,
+    },
     /// Agent runs, newest first (JSON).
     Runs {
         #[arg(long)]
@@ -1261,6 +1304,37 @@ enum AgentCommand {
 }
 
 #[derive(Subcommand)]
+enum UiPlanAction {
+    /// Strict raw JSON stdin, bounded 4096 bytes; no execution.
+    Preview,
+}
+
+#[derive(Subcommand)]
+enum PromptAction {
+    /// Strict JSON stdin: {"original":"...","protected":["exact service"]}; shows exact outbound preview.
+    Prepare,
+    /// Strict JSON stdin: draft + expected_revision + proposal; local comparison only.
+    Compare,
+    /// Show exact configured model, canonical HTTPS target and fingerprint for draft JSON stdin (local only).
+    Target {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// REVIEW ONLY. Strict JSON stdin: draft + expected_revision + expected_outbound_sha256 + expected_target_sha256.
+    /// Explicit --send transmits the reviewed preview to the configured HTTPS gateway.
+    Improve {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        send: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum WorkCommand {
     /// Structured local analysis (approval only in the desktop).
     Analysis {
@@ -1271,6 +1345,27 @@ enum WorkCommand {
     List,
     /// Plan, packages and agent sessions of one story (JSON).
     Show { key: String },
+    /// Canonical bounded local story/package facts; no remote, Git or process query.
+    ReadModel { key: String },
+    /// Historical local metadata for one exact session; issue event context remains unbound.
+    AgentAuditTimeline {
+        key: String,
+        session: String,
+        #[arg(long, default_value_t = ted::agent_audit_timeline::DEFAULT_LIMIT)]
+        limit: usize,
+    },
+    /// Advisory top-five local Today queue, explicit story keys only.
+    TodayQueue {
+        #[arg(required=true,num_args=1..)]
+        keys: Vec<String>,
+    },
+    /// Compare two exact recorded sessions: staged names and worktree/branch evidence only.
+    Overlap {
+        left_key: String,
+        left_session: String,
+        right_key: String,
+        right_session: String,
+    },
     /// Bounded, redacted local project-memory evidence for exactly one Jira issue (JSON).
     Memory {
         key: String,
@@ -1295,6 +1390,9 @@ enum WorkCommand {
         key: String,
         #[arg(long = "service", required = true)]
         services: Vec<String>,
+        /// Require all recorded concrete service packages, no unresolved planning-only row.
+        #[arg(long)]
+        require_complete_scope: bool,
         #[arg(long)]
         expected_revision: u64,
         #[arg(long)]
@@ -1659,6 +1757,23 @@ async fn run(command: Command) -> Result<()> {
                     }
                 }
             }
+        }
+        Command::Doctor { config, cwd } => {
+            // Unlike default_config_path(), diagnostics must not create a file.
+            let path = config.unwrap_or_else(|| {
+                let local = PathBuf::from("ted.toml");
+                if local.exists() {
+                    return local;
+                }
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|dir| dir.join("ted.toml")))
+                    .filter(|beside| beside.exists())
+                    .unwrap_or(local)
+            });
+            emit(&serde_json::to_value(
+                ted::doctor::summary_from_file(&path, &cwd).await,
+            )?)?;
         }
         Command::Support {
             command: SupportCommand::Bundle { out, days, config },
@@ -2193,8 +2308,10 @@ async fn run(command: Command) -> Result<()> {
         Command::Update {
             config,
             check,
+            prepare,
             force,
             status,
+            target_digest,
         } => {
             let config = match config {
                 Some(path) => path,
@@ -2205,8 +2322,36 @@ async fn run(command: Command) -> Result<()> {
                 emit(&serde_json::to_value(ted::update::status(&state_dir))?)?;
                 return Ok(());
             }
+            if prepare {
+                let expected = ted::update::status(&state_dir)
+                    .expected_release()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Önce ted update --check ile paketi denetleyin")
+                    })?;
+                if target_digest
+                    .as_deref()
+                    .is_some_and(|d| d != expected.target_digest)
+                {
+                    anyhow::bail!("Onaylanan hedef özeti son denetimle eşleşmiyor");
+                }
+                let report = tokio::task::spawn_blocking(move || {
+                    ted::update::prepare(&settings, &state_dir, &expected)
+                })
+                .await??;
+                emit(&serde_json::to_value(report)?)?;
+                eprintln!(
+                    "Paket yalnız indirildi ve özeti denetlendi; kurulum veya yeniden başlatma yapılmadı."
+                );
+                return Ok(());
+            }
             let report = tokio::task::spawn_blocking(move || {
-                ted::update::run(&settings, &state_dir, check, force)
+                ted::update::run_with_target_digest(
+                    &settings,
+                    &state_dir,
+                    check,
+                    force,
+                    target_digest.as_deref(),
+                )
             })
             .await??;
             println!(
@@ -2214,6 +2359,11 @@ async fn run(command: Command) -> Result<()> {
                 report.latest,
                 report.current.as_deref().unwrap_or("local build")
             );
+            if let Some(digest) = &report.target_digest {
+                println!("Checked target digest: {digest}");
+            } else {
+                println!("Target identity unavailable; recheck before installing.");
+            }
             for tool in &report.tools {
                 println!(
                     "  {:<6} {:<10} {}",
@@ -2247,6 +2397,27 @@ async fn run(command: Command) -> Result<()> {
             command,
         } => {
             let (settings, state_dir) = load_config(&config)?;
+            if let Some(DeployCommand::EvidenceSummary {
+                env,
+                key,
+                service,
+                expected_sha,
+                max_age_seconds,
+            }) = command
+            {
+                emit(&serde_json::to_value(ted::deploy::summary::read(
+                    &settings,
+                    &state_dir,
+                    ted::deploy::summary::Request {
+                        env,
+                        key,
+                        service,
+                        expected_sha,
+                        max_age_seconds,
+                    },
+                )?)?)?;
+                return Ok(());
+            }
             let cfg = &settings.deploy;
             if !cfg.enabled {
                 bail!(
@@ -2261,7 +2432,14 @@ async fn run(command: Command) -> Result<()> {
                 DeployCommand::Status { json } => {
                     let state = ted::deploy::read_status(&bridge, cfg, &previous).await?;
                     if json {
-                        println!("{}", serde_json::to_string_pretty(&state)?);
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&ted::deploy::status_projection(
+                                &settings,
+                                &state,
+                                ted::deploy::now()
+                            ))?
+                        );
                     } else {
                         for e in &state.errors {
                             eprintln!("{e}");
@@ -2303,7 +2481,14 @@ async fn run(command: Command) -> Result<()> {
                     )
                     .await?;
                     if json {
-                        println!("{}", serde_json::to_string_pretty(&state)?);
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&ted::deploy::status_projection(
+                                &settings,
+                                &state,
+                                ted::deploy::now()
+                            ))?
+                        );
                     } else {
                         for error in &state.errors {
                             eprintln!("{error}");
@@ -2326,6 +2511,9 @@ async fn run(command: Command) -> Result<()> {
                             }
                         }
                     }
+                }
+                DeployCommand::EvidenceSummary { .. } => {
+                    unreachable!("local read handled before remote adapter")
                 }
                 DeployCommand::Run { env, key, yes } => {
                     if !yes {
@@ -2818,6 +3006,92 @@ async fn run(command: Command) -> Result<()> {
             }
         }
         Command::Agent {
+            command:
+                AgentCommand::Chat {
+                    config,
+                    model,
+                    send,
+                },
+        } => {
+            if !send {
+                bail!("Text chat requires explicit --send; review the text before transmitting it");
+            }
+            let (settings, _) = load_config(&config)
+                .map_err(|_| anyhow::anyhow!("Text chat configuration could not be loaded"))?;
+            if !settings.agent.ai.text_chat_enabled {
+                bail!("Text chat is disabled; enable [agent.ai] text_chat_enabled explicitly");
+            }
+            // Stdin avoids prompt disclosure in process argv/history. Read a
+            // bounded explicit input; no editor/clipboard/config/session scan.
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .take((ted::internal_ai::MAX_PROMPT_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|_| anyhow::anyhow!("Text chat input could not be read"))?;
+            let prompt = String::from_utf8(bytes)
+                .map_err(|_| anyhow::anyhow!("Text chat input must be UTF-8"))?;
+            let reply = tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => bail!("Text chat cancelled; request not retried"),
+                result = ted::internal_ai::chat(&settings.agent.ai, model.as_deref(), &prompt) => result?,
+            };
+            // JSON keeps terminal control characters escaped. No automatic
+            // agent dispatch, tool execution or application-state mutation.
+            println!("{}", serde_json::to_string(&reply)?);
+        }
+        Command::Agent {
+            command: AgentCommand::Prompt { action },
+        } => {
+            use ted::prompt_improvement as prompt;
+            match action {
+                PromptAction::Prepare => {
+                    let draft: prompt::DraftInput = prompt::read_input(std::io::stdin().lock())?;
+                    let result = prompt::prepare(&draft)?;
+                    println!("{}", serde_json::to_string(&result)?);
+                }
+                PromptAction::Compare => {
+                    let input: prompt::CompareInput = prompt::read_input(std::io::stdin().lock())?;
+                    let result = prompt::compare(input)?;
+                    println!("{}", serde_json::to_string(&result)?);
+                }
+                PromptAction::Target { config, model } => {
+                    let loaded = prompt::load_target(&config)?;
+                    let draft: prompt::DraftInput = prompt::read_input(std::io::stdin().lock())?;
+                    let target = prompt::target_preview(&loaded, model.as_deref(), &draft)?;
+                    println!("{}", serde_json::to_string(&target)?);
+                }
+                PromptAction::Improve {
+                    config,
+                    model,
+                    send,
+                } => {
+                    if !send {
+                        bail!(
+                            "Prompt improvement requires explicit --send; review the outbound preview first"
+                        );
+                    }
+                    let input: prompt::ImproveInput = prompt::read_input(std::io::stdin().lock())?;
+                    let loaded = prompt::load_target(&config)?;
+                    let result = tokio::select! {
+                        biased;
+                        _ = tokio::signal::ctrl_c() => bail!("Prompt improvement cancelled; request not retried"),
+                        result = prompt::improve(&loaded, model.as_deref(), input, send) => result?,
+                    };
+                    println!("{}", serde_json::to_string(&result)?);
+                }
+            }
+        }
+        Command::Agent {
+            command:
+                AgentCommand::UiPlan {
+                    action: UiPlanAction::Preview,
+                },
+        } => {
+            let result = ted::ui_action_plan::read_preview(std::io::stdin().lock())?;
+            println!("{}", serde_json::to_string(&result)?);
+        }
+        Command::Agent {
             command: AgentCommand::Stop { config, run },
         } => {
             let (_, state_dir) = load_config(&config)?;
@@ -2889,6 +3163,64 @@ async fn run(command: Command) -> Result<()> {
                         .into();
                     println!("{}", serde_json::to_string_pretty(&value)?);
                 }
+                WorkCommand::ReadModel { key } => emit(
+                    &ted::workspace::execute(
+                        ted::workspace::Request::ReadModel { key },
+                        &settings,
+                        &cwd,
+                        &state_dir,
+                    )
+                    .await?,
+                )?,
+                WorkCommand::AgentAuditTimeline {
+                    key,
+                    session,
+                    limit,
+                } => emit(
+                    &ted::workspace::execute(
+                        ted::workspace::Request::AgentAuditTimeline {
+                            key,
+                            session,
+                            limit,
+                        },
+                        &settings,
+                        &cwd,
+                        &state_dir,
+                    )
+                    .await?,
+                )?,
+                WorkCommand::TodayQueue { keys } => emit(
+                    &ted::workspace::execute(
+                        ted::workspace::Request::TodayQueue { keys },
+                        &settings,
+                        &cwd,
+                        &state_dir,
+                    )
+                    .await?,
+                )?,
+                WorkCommand::Overlap {
+                    left_key,
+                    left_session,
+                    right_key,
+                    right_session,
+                } => emit(
+                    &ted::workspace::execute(
+                        ted::workspace::Request::AgentOverlap {
+                            left: ted::agent_overlap::Selection {
+                                key: left_key,
+                                session: left_session,
+                            },
+                            right: ted::agent_overlap::Selection {
+                                key: right_key,
+                                session: right_session,
+                            },
+                        },
+                        &settings,
+                        &cwd,
+                        &state_dir,
+                    )
+                    .await?,
+                )?,
                 WorkCommand::Memory { key, limit } => {
                     println!(
                         "{}",
@@ -2911,6 +3243,7 @@ async fn run(command: Command) -> Result<()> {
                 WorkCommand::DevelopmentPreflight {
                     key,
                     services,
+                    require_complete_scope,
                     expected_revision,
                     expected_draft_digest,
                     expected_binding,
@@ -2919,6 +3252,7 @@ async fn run(command: Command) -> Result<()> {
                         ted::workspace::Request::DevelopmentPreflight {
                             key,
                             services,
+                            require_complete_scope,
                             expected_revision,
                             expected_draft_digest,
                             expected_binding,

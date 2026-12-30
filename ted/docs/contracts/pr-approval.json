@@ -1,6 +1,18 @@
 {
+  "schema": "ted.operation-contract",
+  "schema_version": 1,
+  "group": "direct_pr_approval",
+  "http_auth": "daemon_token",
+  "fixture_tests": [
+    "approval_parity"
+  ],
+  "ui_tests": [
+    "pr-manual-approval-smoke.cjs",
+    "pr-approval-origin-smoke.cjs"
+  ],
   "operations": [
-    {"http":"GET /prs/{project}/{repo}/{id}/approve-preview","cli":"pr approve-preview","mcp":"ted_pr_approve_preview","mcp_required":["project","repo","pr"]},
-    {"http":"POST /prs/{project}/{repo}/{id}/approve","cli":"pr approve --expected TOKEN --yes","mcp":"ted_pr_approve","mcp_required":["project","repo","pr","expected","confirmed"]}
-  ]
+    {"http":"GET /api/prs/{project}/{repo}/{id}/approve-preview","cli":"pr approve-preview","mcp":"ted_pr_approve_preview","mcp_required":["project","repo","pr"],"id":"pr.approve-preview","effect":"read","confirmation":null,"availability":"available","remote_read":true},
+    {"http":"POST /api/prs/{project}/{repo}/{id}/approve","cli":"pr approve --expected TOKEN --yes","mcp":"ted_pr_approve","mcp_required":["project","repo","pr","expected","confirmed"],"id":"pr.approve","effect":"external_write","confirmation":{"http":"expected + confirmed","cli":"--expected + --yes","mcp":"expected + confirmed"},"availability":"gated"}
+  ],
+  "boundary": "Direct approval of the exact preview/actor/revisions; not PR merge or comment publication. Uncertain sends are not retried."
 }

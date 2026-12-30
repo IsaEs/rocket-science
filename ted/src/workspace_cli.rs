@@ -36,9 +36,14 @@ pub fn request(path: &Path, yes: bool) -> Result<Request> {
         Request::Overview
         | Request::LiveVersions
         | Request::PackageLiveProof { .. }
+        | Request::WorkflowReadiness { .. }
         | Request::Issues
         | Request::Morning
         | Request::WorkGet { .. }
+        | Request::ReadModel { .. }
+        | Request::AgentAuditTimeline { .. }
+        | Request::TodayQueue { .. }
+        | Request::AgentOverlap { .. }
         | Request::ProjectMemory { .. }
         | Request::WorkContext { .. }
         | Request::HandoffPreview { .. }

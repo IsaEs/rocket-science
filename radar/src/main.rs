@@ -14,6 +14,8 @@ mod mcp;
 mod mirror;
 mod mirror_agent;
 mod mirror_graph;
+#[cfg(test)]
+mod mirror_managed_candidate;
 mod mirror_md;
 mod mirror_sync_preview;
 mod mirror_wiki;
@@ -828,6 +830,14 @@ enum ConfluenceAction {
         /// Profildeki mutlak kökün aynısı; alternatif kök seçmez.
         #[arg(long, value_name = "ABSOLUTE_ROOT")]
         confirm_root: PathBuf,
+    },
+    /// Observe one legacy page bundle locally; no remote access or apply.
+    LocalBundleReadiness {
+        page_id: String,
+        #[arg(long, value_name = "ABSOLUTE_ROOT")]
+        confirm_root: PathBuf,
+        #[arg(long, value_name = "SHA256")]
+        expected_revision: Option<String>,
     },
     /// Compare one exact page ID with a separately confirmed endpoint; no sync/write.
     SyncPreview {
@@ -1893,6 +1903,7 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
                 | ConfluenceAction::Show { .. }
                 | ConfluenceAction::LocalSearch { .. }
                 | ConfluenceAction::LocalPage { .. }
+                | ConfluenceAction::LocalBundleReadiness { .. }
                 | ConfluenceAction::SyncPreview { .. }
                 | ConfluenceAction::LocalContext { .. }
                 | ConfluenceAction::LocalGraphNeighbors { .. }
@@ -2296,6 +2307,27 @@ async fn execute_cli(
                 &confirm_root,
             )?;
             let data = scope.page(&page_id, start_line, line_count)?;
+            print_json(&data)?;
+            return local_mirror_result(&data);
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::LocalBundleReadiness {
+                    page_id,
+                    confirm_root,
+                    expected_revision,
+                },
+        } => {
+            if settings_path.is_some() {
+                anyhow::bail!("Bundle readiness requires direct CLI");
+            }
+            let settings = mirror_agent::load_settings(Some(&cwd))?;
+            let scope = mirror_agent::Scope::from_settings(
+                &settings,
+                cli.profile.as_deref(),
+                &confirm_root,
+            )?;
+            let data = scope.bundle_readiness(&page_id, expected_revision.as_deref())?;
             print_json(&data)?;
             return local_mirror_result(&data);
         }
@@ -2903,6 +2935,7 @@ async fn execute_cli(
                 | ConfluenceAction::Show { .. }
                 | ConfluenceAction::LocalSearch { .. }
                 | ConfluenceAction::LocalPage { .. }
+                | ConfluenceAction::LocalBundleReadiness { .. }
                 | ConfluenceAction::SyncPreview { .. }
                 | ConfluenceAction::LocalContext { .. }
                 | ConfluenceAction::LocalGraphNeighbors { .. }

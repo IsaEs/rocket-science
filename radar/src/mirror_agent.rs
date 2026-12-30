@@ -10,6 +10,7 @@ pub const SEARCH: &str = "confluence_local_search";
 pub const PAGE: &str = "confluence_local_page";
 pub const CONTEXT: &str = "confluence_local_context";
 pub const GRAPH: &str = "confluence_local_graph_neighbors";
+pub const BUNDLE_READINESS: &str = "confluence_local_bundle_readiness";
 pub const WIKI_PROVENANCE: &str = "confluence_local_wiki_provenance";
 pub const MAX_CONTEXT_SECTIONS: usize = 8;
 pub const MAX_CONTEXT_LINES: usize = 100;
@@ -86,6 +87,14 @@ impl Scope {
     /// user path or a reload of the profile after MCP launch.
     pub(crate) fn sync_preview_snapshot(&self, id: &str) -> Result<mirror::SyncLocalEvidence> {
         mirror::sync_local_snapshot(&self.root, id)
+    }
+
+    pub fn bundle_readiness(
+        &self,
+        page_id: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<Value> {
+        mirror::local_bundle_readiness(&self.root, page_id, expected_revision)
     }
 
     pub fn search(&self, term: &str, limit: usize) -> Result<Value> {
@@ -185,6 +194,18 @@ impl Scope {
                     .map_err(|_| anyhow!("Geçersiz yerel graf argümanları"))?;
                 self.graph_neighbors(&args.page_id, args.depth, args.limit)
             }
+            BUNDLE_READINESS => {
+                if !arguments.is_object()
+                    || arguments
+                        .get("expected_revision")
+                        .is_some_and(|v| !v.is_string())
+                {
+                    bail!("Bundle readiness expects one page ID and optional SHA-256 revision");
+                }
+                let args: BundleArguments = serde_json::from_value(arguments.clone())
+                    .map_err(|_| anyhow!("Invalid local bundle readiness arguments"))?;
+                self.bundle_readiness(&args.page_id, args.expected_revision.as_deref())
+            }
             WIKI_PROVENANCE => {
                 if !arguments.as_object().is_some_and(|obj| obj.is_empty()) {
                     bail!("Yerel wiki provenance argüman kabul etmez");
@@ -194,6 +215,13 @@ impl Scope {
             _ => bail!("Bilinmeyen yerel ayna ajan aracı"),
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BundleArguments {
+    page_id: String,
+    expected_revision: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -317,6 +345,7 @@ fn graph_limit() -> usize {
 pub fn specs() -> Vec<McpToolSpec> {
     vec![
         McpToolSpec {
+            effect: crate::tools::McpEffect::LocalRead,
             name: SEARCH,
             description: "Only explicitly opted-in, process-pinned local Confluence mirror: bounded search excerpts with page ID, last mirrored version, current content SHA-256 and line. Never remote, raw XHTML or arbitrary paths.",
             input_schema: json!({
@@ -327,6 +356,7 @@ pub fn specs() -> Vec<McpToolSpec> {
             }),
         },
         McpToolSpec {
+            effect: crate::tools::McpEffect::LocalRead,
             name: PAGE,
             description: "Only explicitly opted-in, process-pinned local Confluence mirror: bounded line excerpts for an exact numeric page ID; version is last mirrored, current SHA-256 and dirty status refer to local Markdown. No path or raw/full page parameter.",
             input_schema: json!({
@@ -338,6 +368,7 @@ pub fn specs() -> Vec<McpToolSpec> {
             }),
         },
         McpToolSpec {
+            effect: crate::tools::McpEffect::LocalRead,
             name: CONTEXT,
             description: "Opt-in pinned local Confluence context preview for exact page ID, mirrored version, current local SHA-256 and bounded line range. Revalidates each selected citation; stale/unsafe/credential-shaped content is withheld. Untrusted Markdown only, no remote/wiki/raw paths or external writes.",
             input_schema: json!({
@@ -354,6 +385,7 @@ pub fn specs() -> Vec<McpToolSpec> {
             }),
         },
         McpToolSpec {
+            effect: crate::tools::McpEffect::LocalRead,
             name: GRAPH,
             description: "Opt-in pinned derived local graph candidate neighbors, numeric page IDs and page link kinds only. Bounded, no wiki/content/title/path or live source freshness; unverified legacy graph cache, never authoritative.",
             input_schema: json!({
@@ -365,6 +397,16 @@ pub fn specs() -> Vec<McpToolSpec> {
             }),
         },
         McpToolSpec {
+            effect: crate::tools::McpEffect::LocalRead,
+            name: BUNDLE_READINESS,
+            description: "Explicit opt-in local legacy mirror bundle observation for one canonical page ID, optional prior revision recheck. Bounded metadata only: five files, reconstructed baseline and declared source lineage; no body, path, network, origin authority, managed ownership or write.",
+            input_schema: json!({"type":"object","properties":{
+                "page_id":{"type":"string","pattern":"^[1-9][0-9]{0,63}$"},
+                "expected_revision":{"type":"string","pattern":"^[a-f0-9]{64}$"}
+            },"required":["page_id"],"additionalProperties":false}),
+        },
+        McpToolSpec {
+            effect: crate::tools::McpEffect::LocalRead,
             name: WIKI_PROVENANCE,
             description: "Opt-in pinned derived local wiki source provenance observation. Compare recorded version/hash with uniquely resolved current local page. Legacy missing hash is unknown. Metadata only, no note/body/path/source hashes; never authoritative or remote, no writes.",
             input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),

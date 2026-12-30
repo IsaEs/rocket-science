@@ -4,9 +4,9 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
 (async()=>{
  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
  try {
-  let observeMode=false;
+  let observeMode=false, proofDiagnosis="exact_positive_observation", invalidPlan=false, inventoryMode="valid";
   const page=await browser.newPage({viewport:{width:1100,height:800}});
-  const root=path.join(__dirname,".."),errors=[],sends=[],proofs=[];
+  const root=path.join(__dirname,".."),errors=[],sends=[],proofs=[],inventories=[];
   page.on("pageerror",e=>errors.push(e.message));
   const date="2026-12-15",token="a".repeat(64),long="long worklog text ".repeat(180);
   let draft={date,revision:"one",prepared_at:"",target_minutes:60,already_logged_minutes:0,warnings:[],entries:[{key:"DEMO-1",summary:"Fixture",minutes:60,comment:long,commits:0,from_jira:false,status:"draft"}]};
@@ -22,12 +22,27 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    if(u.pathname.startsWith("/api/sessions/"))return json({sessions:[]});
    if(u.pathname.endsWith("/logged"))return json({logged:[]});
    if(u.pathname.startsWith("/api/worklog/")){
+    if(u.pathname.endsWith("/inventory")){
+      assert.equal(req.method(),"GET");inventories.push(u.pathname);
+      const e=draft.entries[0],held=e.status==="uncertain"||e.status==="blocked";
+      const next_action=held?(e.receipt.payload.backend==="jira"?"verify_exact_jira_id_separately":"verify_exact_tempo_marker_separately"):"review_saved_draft";
+      const summary={draft:held?0:1,sent:0,failed:0,blocked:e.status==="blocked"?1:0,uncertain:e.status==="uncertain"?1:0,
+        held_jira_id_review:next_action==="verify_exact_jira_id_separately"?1:0,held_tempo_marker_review:next_action==="verify_exact_tempo_marker_separately"?1:0,held_no_usable_receipt:0};
+      if(inventoryMode==="bad-summary")summary.uncertain+=1;
+      return json({date,revision:inventoryMode==="stale"?"stale":draft.revision,full_day_blocked:held,
+        evidence:"saved_local_only_not_remote_proof_or_retry_permission",summary,
+        entries:[{issue:e.key,minutes:e.minutes,status:e.status,next_action}]});
+    }
     if(u.pathname.endsWith("/reconcile/preview")){
       proofs.push(req.postDataJSON());
       const backend=draft.entries[0].receipt.payload.backend;
-      assert.deepEqual(proofs.at(-1),{date,issue:"DEMO-1",revision:"three",...(backend==="jira"?{jira_id:"42"}:{})});
+      assert.deepEqual(proofs.at(-1),{date,issue:"DEMO-1",revision:draft.revision,...(backend==="jira"?{jira_id:"42"}:{})});
       assert.equal(req.method(),"POST");
-      return json({date,issue:"DEMO-1",revision:"three",backend,outcome:"positive",receipt_id:"42",apply_available:false,retry_allowed:false});
+      const positive=proofDiagnosis==="exact_positive_observation" || proofDiagnosis==="exact_positive_preflight_blocked";
+      return json({date,issue:"DEMO-1",revision:draft.revision,backend,status:draft.entries[0].status,full_day_blocked:true,
+        outcome:positive?"positive":"unknown",diagnosis:proofDiagnosis,receipt_id:positive?"42":null,apply_available:false,retry_allowed:false,
+        review_plan:proofDiagnosis==="exact_positive_observation"?{action:"record_positive_observation_only",unchanged_status:"uncertain",native_confirmation_required:true,
+          local_write_available:invalidPlan,remote_write_available:false,day_unlock_available:false}:null});
     }
     if(u.pathname.endsWith("/preview"))return json({expected:token,observe_only:observeMode,entries:[{backend:"tempo",context:{profile:"fixture",site:"https://jira.example/rest/api/2",actor:"me"},issue:"DEMO-1",date,start:"08:00",utc_offset:"",minutes:60,comment:draft.entries[0].comment,attributes:[["_Account_","a"]],marker:"[ted:2026-12-15:DEMO-1]"}]});
     if(u.pathname.endsWith("/send")){
@@ -55,6 +70,20 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(sends.length,1);
   assert.ok(await open.isDisabled());
   assert.ok(await page.getByRole("button",{name:"Yeniden hazırla",exact:true}).isDisabled());
+  // Read-only inventory is explicit; no request until the user opens it.
+  assert.equal(inventories.length,0);
+  const inventoryButton=page.getByRole("button",{name:"Yerel makbuzları incele",exact:true});
+  await inventoryButton.click();
+  await page.getByText("Günün kayıt engeli: 1 satır. Jira ID incelemesi: 0 · Tempo marker incelemesi: 1 · Kullanılabilir makbuz yok: 0. Engel değişmedi.",{exact:true}).waitFor();
+  assert.equal(inventories.length,1);assert.equal(proofs.length,0);assert.equal(sends.length,1);
+  assert.ok(await open.isDisabled());
+  inventoryMode="stale";await inventoryButton.click();
+  await page.getByText("Yerel envanter mevcut taslakla doğrulanamadı. Sayfayı yenileyin; hiçbir durum değişmedi.",{exact:true}).waitFor();
+  assert.equal(await page.getByText("Günün kayıt engeli:",{exact:false}).count(),0);
+  inventoryMode="bad-summary";await inventoryButton.click();
+  await page.getByText("Yerel envanter mevcut taslakla doğrulanamadı. Sayfayı yenileyin; hiçbir durum değişmedi.",{exact:true}).waitFor();
+  assert.equal(inventories.length,3);assert.equal(proofs.length,0);assert.equal(sends.length,1);
+  inventoryMode="valid";
   await page.getByRole("button",{name:"Kaydı doğrula (salt okuma)",exact:true}).click();
   await page.getByText("Uzak kayıt doğrulandı (ID 42). Yerel durum değişmedi; yeniden gönderme izni yok.",{exact:true}).waitFor();
   assert.equal(proofs.length,1);
@@ -73,13 +102,30 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await jiraProof.click();
   await page.getByText("Uzak kayıt doğrulandı (ID 42). Yerel durum değişmedi; yeniden gönderme izni yok.",{exact:true}).waitFor();
   assert.equal(proofs.length,2);
+  await page.getByText("İnceleme önerisi:",{exact:false}).waitFor();
+  proofDiagnosis="proof_binding_mismatch";await jiraProof.click();
+  await page.getByText("Kanıt mevcut kayıtla eşleşmedi. Durum değişmedi; yeniden göndermeyin.",{exact:true}).waitFor();
+  assert.equal(await page.getByText("İnceleme önerisi:",{exact:false}).count(),0);
+  proofDiagnosis="proof_unavailable";await jiraProof.click();
+  await page.getByText("Kanıt okuması tamamlanamadı veya uyumlu değil. Durum değişmedi; yeniden göndermeyin.",{exact:true}).waitFor();
+  proofDiagnosis="remote_facts_unverified";await jiraProof.click();
+  await page.getByText("Mevcut uzak kayıt kesin doğrulanamadı. Durum değişmedi; yeniden göndermeyin.",{exact:true}).waitFor();
+  invalidPlan=true;proofDiagnosis="exact_positive_observation";await jiraProof.click();
+  await page.getByText("Kanıt doğrulanamadı; gerekirse kaydı yenileyin. Yerel durum değişmedi.",{exact:true}).waitFor();
+  assert.equal(await page.getByText("İnceleme önerisi:",{exact:false}).count(),0);
+  assert.equal(proofs.length,6);
   assert.equal(sends.length,1);
   assert.ok(await open.isDisabled());
   // Reload a separate synthetic blocked draft (not an actual reset).
   observeMode=true;draft.entries[0].status="blocked";draft.entries[0].note="";draft.revision="blocked-fixture";
+  draft.entries[0].receipt={payload:{backend:"tempo"},outcome:"blocked"};proofDiagnosis="exact_positive_preflight_blocked";
   await page.reload();
   await page.getByRole("button",{name:"Worklog",exact:true}).click();
   await page.getByText("ön kontrol engeli; POST yok",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"Kaydı doğrula (salt okuma)",exact:true}).click();
+  await page.getByText("Ön kontrol engeli devam ediyor; mevcut kayıt ayrı incelenmeli.",{exact:true}).waitFor();
+  assert.equal(await page.getByText("İnceleme önerisi:",{exact:false}).count(),0);
+  assert.equal(proofs.length,7);assert.equal(sends.length,1);
   const recheck=page.getByRole("button",{name:"Engelli kaydı yeniden kontrol et",exact:true});
   assert.ok(await recheck.isEnabled());
   assert.ok(await page.getByRole("button",{name:"Yeniden hazırla",exact:true}).isDisabled());

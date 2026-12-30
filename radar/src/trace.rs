@@ -72,6 +72,7 @@ impl TraceOptions {
 
 pub fn trace_tool_spec() -> McpToolSpec {
     McpToolSpec {
+        effect: crate::tools::McpEffect::RemoteRead,
         name: "radar_trace",
         description: "Bir correlation/trace id'yi Graylog ve OpenShift pod loglarında paralel arar; olayları zamana göre tek akışta birleştirir, art arda tekrarlanan satırları sıkıştırır.",
         input_schema: json!({

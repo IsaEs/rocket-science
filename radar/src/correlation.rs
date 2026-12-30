@@ -38,6 +38,7 @@ pub struct ServiceHealthOptions {
 pub fn correlation_tool_specs() -> Vec<McpToolSpec> {
     vec![
         McpToolSpec {
+            effect: crate::tools::McpEffect::RemoteRead,
             name: "radar_diagnose",
             description: "Bir Jira issue anahtarı için Jira, Confluence, Bitbucket, Graylog, SonarQube ve OpenShift verilerini paralel çekip tek raporda birleştirir.",
             input_schema: json!({
@@ -57,6 +58,7 @@ pub fn correlation_tool_specs() -> Vec<McpToolSpec> {
             }),
         },
         McpToolSpec {
+            effect: crate::tools::McpEffect::RemoteRead,
             name: "radar_service_health",
             description: "Bir servis için OpenShift pod sağlığı, Graylog hata logları, SonarQube kalitesi ve opsiyonel Fortify güvenlik bulgularını paralel toplar.",
             input_schema: json!({

@@ -1,9 +1,18 @@
 {
-  "schema":"ted.operation-contract",
-  "schema_version":1,
-  "group":"worklog_recovery_evidence",
-  "operations":[
-    {"id":"worklog.reconcile.preview","http":"POST /api/worklog/{date}/reconcile/preview","cli":"ted worklog --config ted.toml reconcile-preview --date YYYY-MM-DD --issue DEMO-1 --revision INVENTORY_REVISION [--jira-id POSITIVE_ID]","mcp":"ted_worklog_reconcile_preview","mcp_required":["date","issue","revision"],"effect":"read","confirmation":null}
+  "schema": "ted.operation-contract",
+  "schema_version": 1,
+  "group": "worklog_recovery_evidence",
+  "http_auth": "daemon_token",
+  "fixture_tests": [
+    "worklog_lifecycle"
   ],
-  "boundary":"Read-only fresh positive evidence for one saved uncertain/blocked receipt. Exact inventory revision, immutable payload, profile/site/actor and issue are verified. Jira positive ID or unique immutable Tempo marker only. Neither positive nor unknown authorizes apply, retry, send, day unblocking or local/remote state change. Raw identities, diagnostics, comments, attributes and payload tokens are not exposed by TED."
+  "ui_tests": [
+    "worklog-preview-smoke.cjs"
+  ],
+  "mcp_prefixes": ["ted_worklog_"],
+  "operations": [
+    {"id":"worklog.reconcile.preview","http":"POST /api/worklog/{date}/reconcile/preview","cli":"ted worklog --config ted.toml reconcile-preview --date YYYY-MM-DD --issue DEMO-1 --revision INVENTORY_REVISION [--jira-id POSITIVE_ID]","mcp":"ted_worklog_reconcile_preview","mcp_required":["date","issue","revision"],"effect":"read","confirmation":null,"availability":"available","remote_read":true},
+    {"id":"worklog.reconcile.apply","http":null,"cli":null,"mcp":null,"effect":"external_write","availability":"held","exception":"No recovery apply, replay or day-unlock path is authorized by preview evidence."}
+  ],
+  "boundary": "Read-only fresh positive evidence for one saved uncertain/blocked receipt. Exact inventory revision, immutable payload, profile/site/actor and issue are verified. Jira positive ID or unique immutable Tempo marker only. Allowlisted diagnostic categories distinguish unavailable proof, mismatched binding and correctly bound unknown observation. Exact positive uncertain attempted receipt alone may receive a non-executable local observation review proposal with unchanged status and all write/unlock gates false. Neither positive nor unknown authorizes apply, retry, send, day unblocking or local/remote state change. Raw identities, diagnostics, comments, attributes and payload tokens are not exposed by TED."
 }

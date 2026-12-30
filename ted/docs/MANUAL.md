@@ -37,11 +37,50 @@ Config dosyasının tamamı: ted manual ayarlar.
   ted daemon --config ted.toml --cwd "." eski tarayıcı modunu korur;
   --no-open sadece sunucuyu çalıştırır. Bu mod açıkken desktop'a
   geçmeden önce eski daemon'u durdurun.
-- ted update --check yeni release'i kontrol eder. Kurulum için açık terminal
+- ted update --check yeni release'i kontrol eder. İsterseniz açık terminal
+  varken `ted update --prepare` (Ayarlar > Paketi önceden indir) ile yalnız
+  son denetlenmiş yayının eksik araçlarını indirebilir ve SHA256 kontrolünden
+  geçirebilirsiniz. Bu tek yuvalı, boyutu sınırlı, çalıştırılmayan yerel
+  önbellek bir kurulum onayı değildir; kurulum, yeniden başlatma veya terminal
+  kapatma yapmaz. Normal kurulumda kaynak, manifest, hedef kimliği, önbellek
+  byte'ları ve aday sürümü yeniden doğrulanır ve mevcut masaüstü/host kilidi
+  uygulanır. Bozuk ya da eksik önbellek kurulumu yetkilendirmez; normal indirme
+  yolu kullanılabilir. Eski yayının önbelleği, beklenmeyen veya kesintili
+  hazırlık dosyası üzerine yazılmaz ya da silinmez; yeni bir önceden indirme
+  için bunlar elle incelenmelidir. Normal kurulum bu hazırlık dosyasına bağlı değildir.
+  Kurulum için açık terminal
   oturumlarını kapatın ve TED'i tepsiden tamamen kapatın; aynı yapılandırmayla
   ted update çalıştırın. Açık veya durumu bilinmeyen masaüstü/hostta kurulum
   ertelenir; hiçbir süreç otomatik kapatılmaz. Aynı yapılandırma için
   masaüstü kilidi ve terminal başlatma kilidi kurulum boyunca tutulur.
+  TED/Radar/Pist'in mevcut yapılandırılmış hedefleri paket olarak değerlendirilir:
+  tüm hedefler ayrı, bağlantısız ve doğru araç olmalı, bütün hedef kilitleri
+  deterministik sırada alınır; tüm seçilen release dosyaları SHA256 ve sürüm
+  ile doğrulanıp aynı hedef dizininde exclusive hazırlanmadan ilk değişim yapılmaz.
+  Senkron değiştirme hatasında yalnız bu işlemin doğrulanan yedekleri geri konur;
+  bilinmeyen dosya üzerine yazılmaz. Kurtarma doğrulanamazsa durum partial
+  olur, kurulu sürüm bilinmiyor gösterilir. İlk dosya değişiminden önce state
+  dizininde exclusive, boyutu sınırlı ve sync edilmiş `update-bundle-intent.json`
+  kaydı yazılır: tam hedef listesi, özgün ve aday SHA/kimlikleri, kurtarma
+  dizinleri, kaynak, sürüm ve manifest özeti. Süreç kesilir veya doğrulanmış
+  geri alma tamamlanamazsa kayıt korunur; bozuk/eski kayıt da yeni kontrol,
+  kurulum ve yeniden denetimden onay üretmeyi engeller. Otomatik kayıt silme,
+  yeniden deneme veya kurtarma yoktur. Uzman incelemesiyle tüm hedefler ve
+  yedekler doğrulanana kadar güncelleme durur. Mutlak yapılandırılmış Radar
+  hedefi kayıp olsa da listeden atılmaz; onaylanan hedef yolları değişirse
+  kurulum reddedilir. Onay ayrıca tam yapılandırılmış/kanonik hedef yolları,
+  dizin ve dosya kimliği ile mevcut SHA256 kanıtını bağlayan hedef özetini
+  içerir. Eski özet bulunmayan kontroller yeniden yapılır; aynı yayın/manifest
+  ile başka hedef kontrolü eski onayı geçersiz kılar. UI özet ve hedef
+  yollarını gösterir; CLI son kayıtlı kontrolün hedef özetini yazdırır. `ted update --target-digest <özet>`
+  önceki kontrolde görülen hedef özetini açıkça onaylar; yalnız `ted update`
+  o anki son geçerli kayıtlı kontrolü onaylar. Her iki yol kilit altında
+  aynı hedef ve onay kaydını yeniden doğrular.
+  Başarılı değişimde özgün
+  dosya *.bundle-<rastgele>/previous.exe (platform uzantısı) altında korunur.
+  Bu bir güç kesintisine dayanıklı çok dosyalı atomik transaction değildir;
+  bağımsız eski sürümler/başka düzenleyiciler veya harici süreçler için ortak
+  yaşam boyu lease sağlamaz, aktif terminal politikası değişmemiştir.
   Eski (başlatma kilidini desteklemeyen) hostta açık terminal görünmese
   dahi hostun kendiliğinden sonlanmasını bekleyin. `ted update --status`
   ve `ted_update_status` için `terminal_host.spawn_admission_fenced`
@@ -151,7 +190,8 @@ ve MCP `ted_pods_logs` aracının `container` alanı ile de kullanabilirsiniz.
   [release_notes] key_pattern commit içinden Jira anahtarını belirler.
   [agent] command argüman dizisi, mode (background/terminal), name,
   auto_run, terminal; session_root (opsiyonel tam proje kökü, yalnız yeni interaktif Jira oturumları); [agent.ai] ile model ve token_env referansı.
-  TED kendisi model çağırmaz. Çalıştırılan komut sizin yetkinizle çalışır.
+  Agent komutu sizin yetkinizle çalışır. Metin sohbeti ayrıca
+  text_chat_enabled=true ve her çağrıda --send gerektirir.
 - [update] enabled, interval_hours, repo/base/proxy. Güvenilir release
   kaynağı kullanın; değişen sürüm otomatik kurulabilir.
 
@@ -246,10 +286,13 @@ Günüm: en fazla üç odak, son kayıtlar, önbellekten deploy ve elle review/b
 Jira işinde Claude CLI veya Copilot CLI seç, yeni oturumu hazırla ve TED terminalinde açıkça başlat. Tam Copilot UUID ile mevcut oturum aynı cwd'de --resume=UUID; yeni oturum --session-id UUID. Native veya resmi npm Node loader seçilir; TED MCP hesabı, izin, güven, sandbox veya kurumsal politikaları değiştirmez. MCP: ted_workspace_session_prepare(key,provider,cwd?), ted_workspace_session_retry(key,id,external_id,confirmed), ted_workspace_resume_info(key,id), ted_workspace_resume(key,id,confirmed). Copilot için checkpoint sağlayıcısı ve tam UUID açıkça verilir.
 
 ### Analiz → Development
-İlgili Jira işinde ayrı analiz alt görevi yoksa bile Analizi başlat; tek mevcut geçerli oturum dizini varsa kullanılır, yoksa config tabanlı standart iş klasörü (<state_dir>/work/<KEY>/request) otomatik oluşturulur. Farklı mutlak dizin seçimi isteğe bağlıdır. Sağlayıcıyı seç; ilk analiz terminali açıkça başlatıldığında sohbet sabit analiz yönergesiyle otomatik başlar. Mevcut oturumda tekrar gönderilmez; eski kayda manuel kopyalama seçeneği vardır. Adım adım görünüm veya tüm alanlar ile kullanıcı taslağı olgunlaştırabilir. Ajanın yetkili TED MCP erişimi varsa analysis_get ve analysis_save ile güncel revizyonu okuyup amaç, iş kuralları/gereksinimler, varsayımlar, kabul kriterleri, açık sorular ve karar/risk metinlerini kaydeder; yoksa birlikte hazırlanan sonucu formdan kaydet. MCP revizyonları yerelde otomatik görünür; kaydedilmemiş insan düzenlemesi korunur. Analizi yenile de kullanılabilir. Amaç, gereksinimler ve kabul kriterleri gerekli; çözülmemiş açık sorular gerekçeli ve açık kabul ister. Kaydedilen revizyonu insan olarak onayla → Development’a geç. Arayüzde aynı sağlayıcıda varsayılan aynı analiz oturumudur; özgün kayıt, UUID ve doğrulanan dizin korunur. Yeni development oturumu seçilebilir; farklı sağlayıcıda ayrı UUID zorunludur. Onaylı özeti göster/kopyala ve özgün ya da ayrı terminale kendin gönder. Analiz değişirse onay bayatlar; aynı analiz oturumu yine analiz için kullanılabilir, development yönergesi yeni onaya kadar verilmez. Seçilen hedef/sağlayıcı yeniden onayda korunur. Aynı oturum seçimi canlı process/sohbet geçmişi veya tek yazıcı kanıtı değildir. Çalışan terminal, eski plan/not ve Jira durumları değişmez. TED doğrudan model API çağırmaz; yalnız açık ilk Jira oturumu başlatmasında sabit yönerge verilir; onaylı development özeti ve handoff metni elle gönderilir. Jira geçişi veya alt görev oluşturmaz. MCP: ted_workspace_analysis_get(key), ted_workspace_analysis_start(key,cwd?,provider?), ted_workspace_analysis_save(key,expected_revision,draft), ted_workspace_analysis_approve(key,expected_revision,confirmed,accept_questions?,question_reason?,provider?,mode?,expected_same_session?), ted_workspace_analysis_retry(key,id,external_id,confirmed). mode: same_session (açık seçim) veya new_session; API üzerinden mode belirtilmezse mevcut seçim korunur, ilk onayda ayrı oturum kullanılır; ayrı seçenekte UUID'ler ayrı, çalışma dizini aynıdır; aynı seçenekte yeni kayıt veya terminal oluşturulmaz. Aynı oturumda `analysis_get.same_session_candidate.binding` hedefini kullanıcıya gösterip `expected_same_session` alanına fingerprint ver; fingerprint insan onayı kanıtı değildir. Ajan approval çağıramaz: HTTP/MCP/CLI onay istekleri reddedilir. Windows TED masaüstünde tam güncel taslağı ve native varsayılan Hayır onay penceresindeki digest/hedefi kişi doğrular. `ted work analysis get|start|save|retry` yerel CLI parity; approve her zaman reddedilir. Paket bağları ve oturum seçimi korumaları bağımsız kalır.
+İlgili Jira işinde ayrı analiz alt görevi yoksa bile Analizi başlat; tek mevcut geçerli oturum dizini varsa kullanılır, yoksa config tabanlı standart iş klasörü (<state_dir>/work/<KEY>/request) otomatik oluşturulur. Farklı mutlak dizin seçimi isteğe bağlıdır. Sağlayıcıyı seç; ilk analiz terminali açıkça başlatıldığında sohbet sabit analiz yönergesiyle otomatik başlar. Mevcut oturumda tekrar gönderilmez; eski kayda manuel kopyalama seçeneği vardır. Adım adım görünüm veya tüm alanlar ile kullanıcı taslağı olgunlaştırabilir. Ajanın yetkili TED MCP erişimi varsa analysis_get ve analysis_save ile güncel revizyonu okuyup amaç, iş kuralları/gereksinimler, varsayımlar, kabul kriterleri, açık sorular ve karar/risk metinlerini kaydeder; yoksa birlikte hazırlanan sonucu formdan kaydet. MCP revizyonları yerelde otomatik görünür; kaydedilmemiş insan düzenlemesi korunur. Analizi yenile de kullanılabilir. Amaç, gereksinimler ve kabul kriterleri gerekli; çözülmemiş açık sorular gerekçeli ve açık kabul ister. Kaydedilen revizyonu insan olarak onayla → Aynı oturumda development’a geç veya Yeni development oturumu onayla. Arayüzde aynı sağlayıcıda varsayılan aynı analiz oturumudur; özgün kayıt, UUID ve doğrulanan dizin korunur. Yeni development oturumu seçilebilir; farklı sağlayıcıda ayrı UUID zorunludur. Onaydan sonra özgün analiz kaydının hemen yanında Aynı oturumda development’a devam et düğmesi görünür; güncel revizyon, taslak/paket digest’leri ve aynı sağlayıcı/UUID/dizin hedefi tekrar doğrulanır. Onaylı yönergeyi göster/kopyala ve özgün terminale kendin gönder. Ayrı oturum seçildiğinde Onaylı özeti göster/kopyala kullanılır. Kaydedilmemiş düzenlemeler, değişen onay veya doğrulanamayan hedef devam düğmesini/yönergeyi bloke eder; otomatik terminal açılmaz ve metin gönderilmez. Analiz değişirse onay bayatlar; aynı analiz oturumu yine analiz için kullanılabilir, development yönergesi yeni onaya kadar verilmez. Seçilen hedef/sağlayıcı yeniden onayda korunur. Aynı oturum seçimi canlı process/sohbet geçmişi veya tek yazıcı kanıtı değildir. Çalışan terminal, eski plan/not ve Jira durumları değişmez. TED doğrudan model API çağırmaz; yalnız açık ilk Jira oturumu başlatmasında sabit yönerge verilir; onaylı development özeti ve handoff metni elle gönderilir. Jira geçişi veya alt görev oluşturmaz. MCP: ted_workspace_analysis_get(key), ted_workspace_analysis_start(key,cwd?,provider?), ted_workspace_analysis_save(key,expected_revision,draft), ted_workspace_analysis_approve(key,expected_revision,confirmed,accept_questions?,question_reason?,provider?,mode?,expected_same_session?), ted_workspace_analysis_retry(key,id,external_id,confirmed). mode: same_session (açık seçim) veya new_session; API üzerinden mode belirtilmezse mevcut seçim korunur, ilk onayda ayrı oturum kullanılır; ayrı seçenekte UUID'ler ayrı, çalışma dizini aynıdır; aynı seçenekte yeni kayıt veya terminal oluşturulmaz. Aynı oturumda `analysis_get.same_session_candidate.binding` hedefini kullanıcıya gösterip `expected_same_session` alanına fingerprint ver; fingerprint insan onayı kanıtı değildir. Ajan approval çağıramaz: HTTP/MCP/CLI onay istekleri reddedilir. Windows TED masaüstünde tam güncel taslağı ve native varsayılan Hayır onay penceresindeki digest/hedefi kişi doğrular. `ted work analysis get|start|save|retry` yerel CLI parity; approve her zaman reddedilir. Paket bağları ve oturum seçimi korumaları bağımsız kalır.
 
 ### Copilot → Claude aktarımı
-İlgili Jira işi altında mevcut Copilot kaydını kullanın veya Copilot'un kendi ID'si ve özgün yerel çalışma diziniyle bağlayın. Claude’a aktar → Yerel özeti hazırla → metni (gerekirse Copilot'tan alınan kısa özetle) düzenle ve kontrol et → Yeni Claude kaydı oluştur. TED ayrı bir Claude UUID'si üretir; Copilot ID'si resume UUID'si değildir. Onaylanan metin yerelde saklanır, otomatik olarak Claude'a aktarılmaz. Metni yerel panoya kopyalayıp Claude terminaline kendiniz yapıştırıp gönderin. İlk açılış --session-id ile yeni UUID kullanır, sonraki açılış --resume ile aynı UUID ve dizini kullanır. Sürecin başladığı bilgisi sohbetin kaydedildiği garantisi değildir. İlk açılış başarısız olduysa, konuşma hiç oluşmadıysa ve eski terminal kapalıysa aynı UUID için ilk açılışı yeniden hazırlayın. Eski Copilot kaydı silinmez. TED sohbet dosyalarını okumaz; gizli bilgi eklemeyin ve kurum politikanızı izleyin. MCP karşılıkları: ted_workspace_copilot_attach(key,external_id,cwd,record_id?); Eski kaydın eksik ID/dizini varsa Claude’a aktar formundan aynı kaydı tamamlayın; mevcut ID/dizin ve notlar korunur. ted_workspace_handoff_preview(key,source_id); ted_workspace_handoff_create(key,source_id,context,confirmed); ted_workspace_handoff_retry(key,id,external_id,confirmed). Handoff preview yereldir, create ve retry süreç başlatmaz.
+
+Masaüstündeki aktarım önizlemesi yerel kaynak kaydı, güncel analiz/paket bağları ve mevcut dizin kimliğine bağlı bir `expected_preview` özeti döndürür. Kayıt oluştururken bu özet gönderilir ve yazım kilidi altında tekrar doğrulanır; değişiklikte yeni önizleme gerekir. CLI/MCP/HTTP aynı isteğe opsiyonel `expected_preview` ekleyebilir; eski çağrılar uyumludur fakat bu güncellik kanıtına sahip değildir. Özet, insan kimliği, aktif süreç, tek yazıcı ya da otomatik oturum devri kanıtı değildir. Hiçbir süreç açılmaz, metin gönderilmez.
+
+İlgili Jira işi altında mevcut Copilot kaydını kullanın veya Copilot'un kendi ID'si ve özgün yerel çalışma diziniyle bağlayın. Oturum kartındaki Claude’a aktar düğmesi (tek tıklama yerel önizlemeyi hazırlar, Claude açılmaz) → metni (gerekirse Copilot'tan alınan kısa özetle) düzenle ve kontrol et → Yeni Claude kaydı oluştur. TED ayrı bir Claude UUID'si üretir; Copilot ID'si resume UUID'si değildir. Onaylanan metin yerelde saklanır, otomatik olarak Claude'a aktarılmaz. Metni yerel panoya kopyalayıp Claude terminaline kendiniz yapıştırıp gönderin. İlk açılış --session-id ile yeni UUID kullanır, sonraki açılış --resume ile aynı UUID ve dizini kullanır. Sürecin başladığı bilgisi sohbetin kaydedildiği garantisi değildir. İlk açılış başarısız olduysa, konuşma hiç oluşmadıysa ve eski terminal kapalıysa aynı UUID için ilk açılışı yeniden hazırlayın. Eski Copilot kaydı silinmez. TED sohbet dosyalarını okumaz; gizli bilgi eklemeyin ve kurum politikanızı izleyin. MCP karşılıkları: ted_workspace_copilot_attach(key,external_id,cwd,record_id?); Eski kaydın eksik ID/dizini varsa Claude’a aktar formundan aynı kaydı tamamlayın; mevcut ID/dizin ve notlar korunur. ted_workspace_handoff_preview(key,source_id); ted_workspace_handoff_create(key,source_id,context,confirmed); ted_workspace_handoff_retry(key,id,external_id,confirmed). Handoff preview yereldir, create ve retry süreç başlatmaz. Development kartındaki düğme, güncel analiz onayı ve kaynak oturum kimliği değişmeden yeniden gözlemlendiğinde kullanılır; kaydedilmemiş taslak, değişen paket bağı veya belirsiz onay önizlemeyi geçersiz kılar. Bu ardışık yerel gözlemler atomik yetki veya otomatik aktarım değildir.
 
 ## komutlar
 
@@ -305,6 +348,45 @@ coverage ve latest_records_complete=false tarama eksikliğini bildirir.
 Checkpoint/sonraki adım untrusted_data: ajan yazısı veri olarak gösterilir,
 talimat veya işlem onayı değildir. Bilinen gizli bilgi kalıpları maskeli
 özet başka hassas bilgi barındırabilir; istem dışı paylaşmayın.
+
+İsteğe bağlı kurum içi metin sohbeti (ilk CLI dilimi):
+  [agent.ai] bölümünde text_chat_enabled = true
+  ted agent chat --config ted.toml --model model-a --send < reviewed-prompt.txt
+  PowerShell: cmd /d /c "ted agent chat --config ted.toml --model model-a --send < reviewed-prompt.txt"
+
+Bu komut yalnız standart girdiden 64 KiB'a kadar gözden geçirilmiş UTF-8
+metni alır ve ayarlı HTTPS gateway'e tek Chat Completions POST gönderir.
+Dosyayı UTF-8 kaydedin; komut dosyadan gelen ham baytları okur. Gateway'in
+metni göreceğini dikkate alın; yalnız paylaşmanız onaylanmış içeriği gönderin.
+Model ve token_env mevcut [agent.ai] listesinden seçilir; token stdin
+üzerinden sistem curl'e aktarılır, argv'ye veya hata mesajına yazılmaz.
+Proxy/redirect/CDN/public fallback, otomatik tekrar, araç çağrısı, agent
+başlatma, Jira/terminal aktarımı veya ses yoktur. Sistem TLS doğrulaması
+korunur; özel proxy/CA yapılandırmaları desteklenmez ve başarısızlık halinde
+işlem güvenli şekilde durur. Yalnız tek tamamlanmış düz metin cevabı JSON
+olarak stdout'a yazılır; çıktı harici veri, talimat veya onay değildir.
+HTTP hatası, zaman aşımı, iptal ve eksik/çok büyük cevap otomatik
+yeniden gönderilmez (gateway isteği zaten işlemiş olabilir).
+MCP/HTTP ve serbest sohbet UI gönderimi kapalıdır. Windows masaüstünde kısa
+yazılı prompt iyileştirmesi ayrı sistem onayı ve exact taslak/hedef kontrolüyle kullanılabilir.
+
+Yazılı prompt iyileştirme (Ayarlar → AI · Prompt: yerel önizleme, hedef ve karşılaştırma; Windows masaüstünde kısa metinler için yerel sistem onayı, uzun metinler için CLI):
+  ted agent prompt prepare < draft.json
+  ted agent prompt compare < compare.json
+  ted agent prompt target --config ted.toml --model model-a < draft.json
+  ted agent prompt improve --config ted.toml --model model-a --send < improve.json
+AI arayüz eylem önerisi (yalnız yerel önizleme):
+  ted agent ui-plan preview < proposal.json
+  MCP: ted_ai_ui_preview (proposal = ham JSON metni)
+  Ayarlar → AI · Arayüz eylemleri: açık insan incelemesinden sonra seçilen tek yerel görünümü uygula; otomatik araç/terminal/remote işlem yok.
+
+İlk komut yalnız seçilmiş metinden exact model isteği önizlemesi ve taslak/istek
+hash'i üretir. İkinci komut dışarıdan verilen öneriyi internet olmadan karşılaştırır.
+Üçüncü komut mevcut ayarlı hedefin exact model/HTTPS adresi, token_env adı ve
+taslakla bağlı hedef hash’ini yerelde gösterir. Son komut üç hash doğrulandıktan
+ve --send açıkça verildikten sonra aynı dondurulmuş ayarla modeli çağırır. Korunan Jira/SHA/branch/komut/negation gözlemleri değişirse
+öneri bloke olur; eşleşse bile kullanıcı incelemesi zorunludur. Terminale otomatik
+gönderim, agent başlatma veya onay yok. JSON giriş sözleşmeleri: PROMPT-IMPROVEMENT.md.
 
 Okuma ve görev hazırlığı (Radar'a bağlanabilir):
   ted issues --config ted.toml
@@ -377,3 +459,48 @@ Terminal düğmesinin yanındaki **Output**, TED daemon’ının son 500 tamamla
 ### Yerel proje belleği (salt okunur)
 
 Seçili Jira işinin sınırlandırılmış kayıt kanıtı: İşler → Oturumlar → Proje belleği. CLI: `ted work --config ted.toml memory KEY --limit 30`; MCP: `ted_workspace_project_memory(key,limit?)`. Serbest metin ve sağlayıcı kimliği çıkarılır; Git/PR/canlı süreç kanıtı veya onay değildir. [Ayrıntılar ve sınırlar](PROJECT-MEMORY.md).
+
+Yerel ortak iş durum modeli: CLI `ted work --config ted.toml read-model KEY`; MCP `ted_workspace_read_model(key)`. Jira, Git, build/deploy/test ve agent sahipliği henüz dış kanıt olarak okunmaz. [WorkReadModelV1](WORK-READ-MODEL.md).
+
+### Birleşik branch-öncesi iş akışı kanıtı (salt okunur)
+
+Geliştirme alt görevi **zaten mevcut** ve paket/onay bağı güncelken
+İşler → Oturumlar → İş planı ve paketler → **Branch öncesi iş akışı kanıtı** kartında yalnız onaylı, benzersiz alt görev/servis/branch bağı olan ve PR kaydı olmayan paketi seçin. Live anahtarı, ortam ve tam Epic ref ayarlardaki değerler ile birebir girilir (önceki tam Epic SHA isteğe bağlıdır). Yalnız açık okuma düğmesi Jira/Git gözlemi yapar. Yerel bağ okuma öncesi ve sonrası tekrar kontrol edilir; değişirse kanıt gösterilmez. Sonuç yalnız okuma anının tarihsel gözlemidir; analiz/branch düzenlemesi, paket durumu yazımı veya iş yenilemesi eski sonucu derhal kaldırır. Paket durum/bağ yazısından sonra yeni iş kaydı yüklenmeden tekrar okunmaz. Content Type ID, live commit ve Epic SHA aynı gözlemde ayrı ayrı gösterilir; PR/merge/deploy yetkisi değildir.
+
+CLI/MCP paritesi: `ted_workspace_workflow_readiness` ya da aynı JSON ile
+`ted workspace --config ted.toml --request readiness.json`
+(auth HTTP: `POST /api/workspace`, TED oturum tokenı) tek paket için
+birleşik yan yana kanıt verir:
+
+```json
+{"action":"workflow_readiness","key":"DEMO-1","package":"p1","expected_revision":2,"expected_draft_digest":"<güncel-analiz-digest>","expected_binding":"<güncel-paket-digest>","live_key":"svc","environment":"dev","epic_ref":"refs/heads/epic/DEMO-99_dev"}
+```
+
+MCP'de action yoktur. İsteğe bağlı `expected_epic_sha` tam önceki
+gözlem SHA'sıdır. Tam Pist servis anahtarı, `jira.development.services`,
+`releases.repos` (hem paket hem live anahtarı), `agent.repos` içindeki
+kimlik bilgisiz HTTPS origin ve `epic_integration.allow` içindeki açık,
+üretim dışı ortam/depo/ref/origin bağı birebir eşleşmelidir. Yeni
+bir servis, ortam, branch veya origin tahmin edilmez. Local path origin
+bu birleşik işlemde kabul edilmez.
+
+Önce Jira parent/Development Task type+service+Content Type ve aktör/site
+kapsamı okunur; aynı onaylı iş kaydı SHA'sına bağlı canlı/epic Git
+gözlemleri alınır; Jira ve yerel kayıt yeniden doğrulanır. İki Git
+uzak ref ilanı hem canlı nesneyi hem epic SHA'yı hem görünür eski görev
+branch'inin bulunmadığını birlikte kontrol eder. Epic canlı kaynak
+veya görev branch'i olamaz. Canlı ana klon/yerel tracking/tag kanıtı
+mevcut salt-okunur `package_live_proof` kapılarını aynen kullanır.
+Epic SHA yalnız uzak gözlemdir; epic yerel nesnesi, PR, conflict,
+deploy veya merge kanıtı değildir. Mevcut/blocked/done paket ya da
+PR kaydı, eski bağ, eksik/uyuşmayan Jira kanıtı veya değişen ref
+reddedilir. Toplam 180 s sınır; hata halinde tam kanıt verilmez.
+
+Başarı `exact_observations_match`, `evidence_complete:true`
+yalnız sıralı tekrar doğrulanmış gözlemdir; atomik snapshot, rezervasyon,
+branch/worktree yaratma veya kullanıcı yetkisi değildir. Tüm yazma,
+Jira create, merge/push/deploy/provider başlatma ve apply bayrakları false.
+Henüz PR yoksa eski epic PR advisory yolu çağrılmaz: PR ve sonraki teknik
+kontroller ayrı aşamadır. Canlı dosyadaki ref deploy edilmiş sürüm kanıtı
+olarak sunulmaz. Yerel iş dosyası, Git ref/config/index ve Jira değişmez;
+yalnız bounded read, geçici Git gözlem alanı ve normal tanı akışı.

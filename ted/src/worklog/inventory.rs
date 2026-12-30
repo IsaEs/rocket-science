@@ -19,7 +19,44 @@ pub struct Inventory {
     /// Existing dispatch fence from the saved draft, not refreshed authority.
     pub full_day_blocked: bool,
     pub evidence: &'static str,
+    pub summary: InventorySummary,
     pub entries: Vec<Row>,
+}
+
+/// Counts describe this saved revision only. Even zero held rows does not
+/// assert remote completeness or permission to dispatch.
+#[derive(Debug, Default, Serialize)]
+pub struct InventorySummary {
+    pub draft: usize,
+    pub sent: usize,
+    pub failed: usize,
+    pub blocked: usize,
+    pub uncertain: usize,
+    pub held_jira_id_review: usize,
+    pub held_tempo_marker_review: usize,
+    pub held_no_usable_receipt: usize,
+}
+
+impl InventorySummary {
+    fn from_rows(rows: &[Row]) -> Self {
+        let mut summary = Self::default();
+        for row in rows {
+            match row.status {
+                EntryStatus::Draft => summary.draft += 1,
+                EntryStatus::Sent => summary.sent += 1,
+                EntryStatus::Failed => summary.failed += 1,
+                EntryStatus::Blocked => summary.blocked += 1,
+                EntryStatus::Uncertain => summary.uncertain += 1,
+            }
+            match row.next_action {
+                "verify_exact_jira_id_separately" => summary.held_jira_id_review += 1,
+                "verify_exact_tempo_marker_separately" => summary.held_tempo_marker_review += 1,
+                "blocked_no_usable_receipt" => summary.held_no_usable_receipt += 1,
+                _ => {}
+            }
+        }
+        summary
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -104,7 +141,7 @@ pub(super) fn read_snapshot(store: &Store, date: &str) -> Result<Draft> {
 
 pub fn inventory(store: &Store, date: &str) -> Result<Inventory> {
     let draft = read_snapshot(store, date)?;
-    let entries = draft
+    let entries: Vec<Row> = draft
         .entries
         .iter()
         .map(|entry| {
@@ -122,9 +159,26 @@ pub fn inventory(store: &Store, date: &str) -> Result<Inventory> {
                 };
             // Uncertain rows preserve opaque legacy diagnostics, and even a known
             // outcome or a canonical numeric ID is not fresh proof of dispatch.
+            let proof_payload_fits =
+                if matches!(entry.status, EntryStatus::Uncertain | EntryStatus::Blocked) {
+                    receipt.is_some_and(|r| recovery::proof_payload_json(&r.payload).is_ok())
+                } else {
+                    false
+                };
             let next_action = match (entry.status, backend, outcome) {
-                (EntryStatus::Uncertain, Some("jira"), _) => "verify_exact_jira_id_separately",
-                (EntryStatus::Uncertain | EntryStatus::Blocked, Some("tempo"), _) => {
+                (EntryStatus::Uncertain, Some("jira"), Some("attempted"))
+                    if proof_payload_fits
+                        && receipt.is_some_and(|r| r.id.as_deref().is_none_or(visible_id)) =>
+                {
+                    "verify_exact_jira_id_separately"
+                }
+                (EntryStatus::Uncertain, Some("tempo"), Some("attempted"))
+                    if proof_payload_fits
+                        && receipt.is_some_and(|r| r.id.as_deref().is_none_or(visible_id)) =>
+                {
+                    "verify_exact_tempo_marker_separately"
+                }
+                (EntryStatus::Blocked, Some("tempo"), Some("blocked")) if proof_payload_fits => {
                     "verify_exact_tempo_marker_separately"
                 }
                 (EntryStatus::Uncertain | EntryStatus::Blocked, _, _) => {
@@ -164,6 +218,7 @@ pub fn inventory(store: &Store, date: &str) -> Result<Inventory> {
         revision: draft.revision()?,
         full_day_blocked: draft.manual_recheck_required(),
         evidence: "saved_local_only_not_remote_proof_or_retry_permission",
+        summary: InventorySummary::from_rows(&entries),
         entries,
     })
 }

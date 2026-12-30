@@ -115,6 +115,7 @@ impl<'a> ServiceTool for JenkinsClient<'a> {
         let build = json!({ "type": "string", "description": "Build numarası veya lastBuild (varsayılan), lastFailedBuild, lastSuccessfulBuild", "default": "lastBuild" });
         vec![
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "jenkins_job",
                 description: "Jenkins job veya klasör bilgisini ve yalnız son build’i getirir; job verilmezse kök job listesini döner.",
                 input_schema: json!({
@@ -123,6 +124,7 @@ impl<'a> ServiceTool for JenkinsClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "jenkins_build",
                 description: "Jenkins build sonucunu, tetikleyen nedeni ve commit'leri getirir.",
                 input_schema: json!({
@@ -132,6 +134,7 @@ impl<'a> ServiceTool for JenkinsClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "jenkins_log",
                 description: "Jenkins build konsol çıktısının son satırlarını getirir.",
                 input_schema: json!({

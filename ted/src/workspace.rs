@@ -342,12 +342,42 @@ pub enum Request {
     WorkGet {
         key: String,
     },
+    ReadModel {
+        key: String,
+    },
+    AgentAuditTimeline {
+        key: String,
+        session: String,
+        #[serde(default = "default_audit_limit")]
+        limit: usize,
+    },
+    TodayQueue {
+        keys: Vec<String>,
+    },
+    AgentOverlap {
+        left: crate::agent_overlap::Selection,
+        right: crate::agent_overlap::Selection,
+    },
     DevelopmentPreflight {
         key: String,
         services: Vec<String>,
+        #[serde(default)]
+        require_complete_scope: bool,
         expected_revision: u64,
         expected_draft_digest: String,
         expected_binding: String,
+    },
+    WorkflowReadiness {
+        key: String,
+        package: String,
+        expected_revision: u64,
+        expected_draft_digest: String,
+        expected_binding: String,
+        live_key: String,
+        environment: String,
+        epic_ref: String,
+        #[serde(default)]
+        expected_epic_sha: Option<String>,
     },
     ProjectMemory {
         key: String,
@@ -399,6 +429,8 @@ pub enum Request {
         source_id: String,
         context: String,
         confirmed: bool,
+        #[serde(default)]
+        expected_preview: Option<String>,
     },
     HandoffRetry {
         key: String,
@@ -497,6 +529,9 @@ pub enum Request {
         confirm_binding: bool,
     },
 }
+fn default_audit_limit() -> usize {
+    crate::agent_audit_timeline::DEFAULT_LIMIT
+}
 fn default_memory_limit() -> usize {
     crate::project_memory::DEFAULT_LIMIT
 }
@@ -519,7 +554,15 @@ pub async fn execute(
     // Exact proof uses only its one configured repository. Do not run origin
     // hint discovery in unrelated repositories before this read-only request.
     let store = Store::new(state_dir).with_session_root(&config.agent.session_root);
-    let store = if matches!(&req, PackageLiveProof { .. }) {
+    let store = if matches!(
+        &req,
+        PackageLiveProof { .. }
+            | WorkflowReadiness { .. }
+            | ReadModel { .. }
+            | TodayQueue { .. }
+            | AgentOverlap { .. }
+            | AgentAuditTimeline { .. }
+    ) {
         store
     } else {
         store.with_origin_hints(crate::agent_run::origin_hints(&config.agent.repos))
@@ -561,9 +604,26 @@ pub async fn execute(
         FocusAdd { key } => focus_edit(state_dir, &key, true),
         FocusRemove { key } => focus_edit(state_dir, &key, false),
         WorkGet { key } => store.context(&key),
+        ReadModel { key } => Ok(serde_json::to_value(crate::work_read_model::read(
+            config, state_dir, &key,
+        )?)?),
+        AgentAuditTimeline {
+            key,
+            session,
+            limit,
+        } => Ok(serde_json::to_value(crate::agent_audit_timeline::read(
+            state_dir, &key, &session, limit,
+        )?)?),
+        TodayQueue { keys } => Ok(serde_json::to_value(crate::work_read_model::today::read(
+            config, state_dir, &keys,
+        )?)?),
+        AgentOverlap { left, right } => Ok(serde_json::to_value(
+            crate::agent_overlap::read(config, state_dir, left, right).await?,
+        )?),
         DevelopmentPreflight {
             key,
             services,
+            require_complete_scope,
             expected_revision,
             expected_draft_digest,
             expected_binding,
@@ -575,9 +635,39 @@ pub async fn execute(
                 crate::development_preflight::PlanRequest {
                     key,
                     services,
+                    require_complete_scope,
                     expected_revision,
                     expected_draft_digest,
                     expected_binding,
+                },
+            )
+            .await
+        }
+        WorkflowReadiness {
+            key,
+            package,
+            expected_revision,
+            expected_draft_digest,
+            expected_binding,
+            live_key,
+            environment,
+            epic_ref,
+            expected_epic_sha,
+        } => {
+            crate::development_preflight::readiness(
+                config,
+                cwd,
+                state_dir,
+                crate::development_preflight::ReadinessRequest {
+                    key,
+                    package,
+                    expected_revision,
+                    expected_draft_digest,
+                    expected_binding,
+                    live_key,
+                    environment,
+                    epic_ref,
+                    expected_epic_sha,
                 },
             )
             .await
@@ -668,8 +758,13 @@ pub async fn execute(
             source_id,
             context,
             confirmed,
+            expected_preview,
         } => {
-            let (work, id) = store.handoff_create(&key, &source_id, &context, confirmed)?;
+            let (work, id) = if let Some(expected) = expected_preview.as_deref() {
+                store.handoff_create_bound(&key, &source_id, &context, confirmed, Some(expected))?
+            } else {
+                store.handoff_create(&key, &source_id, &context, confirmed)?
+            };
             Ok(json!({"id":id,"work":work}))
         }
         HandoffRetry {
@@ -966,6 +1061,164 @@ mod tests {
                 .is_ok()
         );
     }
+    #[test]
+    fn guarded_handoff_rejects_stale_source_package_and_replaced_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("original");
+        std::fs::create_dir(&cwd).unwrap();
+        let store = Store::new(tmp.path());
+        let key = "DEMO-54";
+        let (_, source) = store
+            .attach_copilot(key, "opaque-source", &cwd, None)
+            .unwrap();
+        let preview = || {
+            store.handoff_preview(key, &source).unwrap()["expected_preview"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let token = preview();
+        assert_eq!(token.len(), 64);
+        // A fresh approval still needs explicit review; preview is not authority.
+        assert!(
+            store
+                .handoff_create_bound(key, &source, "summary", false, Some(&token))
+                .is_err()
+        );
+        let mut edited = store.load(key).unwrap();
+        edited.sessions[0].checkpoint = "new checkpoint".into();
+        store.save(&edited).unwrap();
+        assert!(
+            store
+                .handoff_create_bound(key, &source, "summary", true, Some(&token))
+                .is_err()
+        );
+        let token = preview();
+        let mut edited = store.load(key).unwrap();
+        edited.package_binding_revision += 1;
+        store.save(&edited).unwrap();
+        assert!(
+            store
+                .handoff_create_bound(key, &source, "summary", true, Some(&token))
+                .is_err()
+        );
+        let token = preview();
+        // Keep the old directory alive so the replacement cannot reuse its identity.
+        std::fs::rename(&cwd, tmp.path().join("old")).unwrap();
+        std::fs::create_dir(&cwd).unwrap();
+        assert!(
+            store
+                .handoff_create_bound(key, &source, "summary", true, Some(&token))
+                .is_err()
+        );
+        assert_eq!(store.load(key).unwrap().sessions.len(), 1);
+        let token = preview();
+        let (saved, id) = store
+            .handoff_create_bound(key, &source, "summary", true, Some(&token))
+            .unwrap();
+        assert_eq!(saved.sessions.len(), 2);
+        assert_eq!(saved.sessions[0].checkpoint, "new checkpoint");
+        let target = saved.sessions[1].handoff.as_ref().unwrap();
+        assert_eq!(target.approved_preview.as_deref(), Some(token.as_str()));
+        assert!(!target.launched);
+        assert_eq!(
+            store
+                .handoff_create_bound(key, &source, "summary", true, Some(&token))
+                .unwrap()
+                .1,
+            id
+        );
+        assert!(
+            store
+                .handoff_create_bound(key, &source, "different", true, Some(&token))
+                .is_err()
+        );
+        assert_eq!(store.load(key).unwrap(), saved);
+        assert!(
+            target
+                .approved_target
+                .as_deref()
+                .is_some_and(|v| v.len() == 64)
+        );
+
+        // Matching preview/context alone must not make an altered existing
+        // target an idempotent success (or point the UI at an ambiguous row).
+        for alteration in [
+            "id",
+            "uuid",
+            "agent",
+            "cwd",
+            "repo",
+            "branch",
+            "package",
+            "source_external",
+            "context",
+            "duplicate_id",
+            "duplicate_uuid",
+        ] {
+            let mut corrupt = saved.clone();
+            let target = &mut corrupt.sessions[1];
+            match alteration {
+                "id" => target.id = "s999".into(),
+                "uuid" => target.external_id = "00000000-0000-4000-8000-000000000000".into(),
+                "agent" => target.agent = "Copilot".into(),
+                "cwd" => target.cwd = None,
+                "repo" => target.repo = "other".into(),
+                "branch" => target.branch = "feature/OTHER-1".into(),
+                "package" => target.package = "other".into(),
+                "source_external" => {
+                    target.handoff.as_mut().unwrap().source_external_id = "other".into()
+                }
+                "context" => target.handoff.as_mut().unwrap().context = "altered".into(),
+                "duplicate_id" | "duplicate_uuid" => {
+                    let mut other = target.clone();
+                    other.handoff = None;
+                    if alteration == "duplicate_id" {
+                        other.external_id = "00000000-0000-4000-8000-000000000001".into();
+                    } else {
+                        other.id = "s999".into();
+                        other.external_id = other.external_id.to_ascii_uppercase();
+                    }
+                    corrupt.sessions.push(other);
+                }
+                _ => unreachable!(),
+            }
+            store.save(&corrupt).unwrap();
+            assert!(store.handoff_preview(key, &source).is_err(), "{alteration}");
+            assert!(
+                store
+                    .handoff_create_bound(key, &source, "summary", true, Some(&token))
+                    .is_err(),
+                "{alteration}"
+            );
+            assert_eq!(store.load(key).unwrap(), corrupt, "{alteration}");
+        }
+        store.save(&saved).unwrap();
+        assert_eq!(
+            store
+                .handoff_create_bound(key, &source, "summary", true, Some(&token))
+                .unwrap()
+                .1,
+            id
+        );
+        // Launch lifecycle and legitimate checkpoints do not change identity.
+        let mut launched = saved.clone();
+        launched.sessions[1].handoff.as_mut().unwrap().launched = true;
+        launched.sessions[1].checkpoint = "continued work".into();
+        store.save(&launched).unwrap();
+        assert_eq!(
+            store.handoff_preview(key, &source).unwrap()["existing_claude_id"],
+            id
+        );
+        assert_eq!(
+            store
+                .handoff_create_bound(key, &source, "summary", true, Some(&token))
+                .unwrap()
+                .1,
+            id
+        );
+    }
+
     #[test]
     fn copilot_handoff_preserves_source_and_uses_distinct_uuid_and_exact_cwd() {
         let tmp = tempfile::tempdir().unwrap();

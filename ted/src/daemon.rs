@@ -597,6 +597,10 @@ async fn updater(app: Arc<App>) {
 pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/status", get(status))
+        .route(
+            "/performance/sample",
+            get(crate::live_performance::current_sample),
+        )
         .route("/output", get(output_snapshot))
         .route("/activity", get(activity_summary))
         .route("/issues", get(list_issues))
@@ -627,8 +631,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/settings", get(get_settings).put(put_settings))
         .route("/config", get(get_config).put(put_config))
         .route("/doctor", get(local_doctor))
+        .route("/doctor/summary", get(local_doctor_summary))
         .route("/update", get(update_status))
         .route("/update/check", post(update_check))
+        .route("/update/prepare", post(update_prepare))
         .route("/update/install", post(update_install))
         .route("/doctor/connections", post(doctor_connections))
         .route("/config/validate", post(validate_config))
@@ -641,6 +647,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/support/bundle", post(support_bundle))
         .route("/deploy", get(deploy_state))
         .route("/deploy/refresh", post(deploy_refresh))
+        .route("/deploy/evidence-summary", post(deploy_evidence_summary))
         .route("/deploy/{env}/{key}/check", post(deploy_check))
         .route("/deploy/{env}/{key}", post(deploy_now))
         .route("/jenkins", get(jenkins_state))
@@ -663,6 +670,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/files/open", post(files_open))
         .route("/agent", get(agent_state))
         .route("/agent/inventory", get(agent_inventory))
+        .route(
+            "/ai-ui/preview",
+            post(ai_ui_preview).layer(axum::extract::DefaultBodyLimit::max(26 * 1024)),
+        )
         .route("/agent/runs", post(agent_start))
         .route("/agent/runs/{id}/log", get(agent_log))
         .route("/agent/runs/{id}/stop", post(agent_stop))
@@ -906,7 +917,34 @@ async fn update_check(State(app): State<Arc<App>>) -> Response {
     update_action(app, true, None).await
 }
 
-/// Installs only the exact source/tag/manifest shown by the last successful
+/// Explicit download only for the currently reviewed exact release. This route
+/// cannot acquire the install gate, execute the candidate or restart TED.
+async fn update_prepare(
+    State(app): State<Arc<App>>,
+    Json(request): Json<crate::update::ExpectedRelease>,
+) -> Response {
+    if !request.valid()
+        || crate::update::status(&app.state_dir)
+            .expected_release()
+            .as_ref()
+            != Some(&request)
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "Onaylanan paket son denetimle eşleşmiyor; önce güncellemeleri tekrar denetleyin",
+        );
+    }
+    let (config, state_dir) = (app.config.clone(), app.state_dir.clone());
+    match tokio::task::spawn_blocking(move || crate::update::prepare(&config, &state_dir, &request))
+        .await
+    {
+        Ok(Ok(_)) => Json(crate::update::status(&app.state_dir)).into_response(),
+        Ok(Err(e)) => failure(e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// Installs only the exact source/tag/manifest/targets shown by the last successful
 /// check. No new independent approval mechanism; existing release gates remain.
 async fn update_install(
     State(app): State<Arc<App>>,
@@ -916,7 +954,7 @@ async fn update_install(
     if !request.valid() || checked.as_ref() != Some(&request) {
         return error(
             StatusCode::CONFLICT,
-            "Onaylanan sürüm veya manifest son denetimle eşleşmiyor; önce güncellemeleri tekrar denetleyin",
+            "Onaylanan sürüm, manifest veya paket hedefi son denetimle eşleşmiyor; önce güncellemeleri tekrar denetleyin",
         );
     }
     update_action(app, false, Some(request)).await
@@ -942,6 +980,11 @@ async fn update_action(
 
 async fn local_doctor(State(app): State<Arc<App>>) -> Response {
     Json(crate::doctor::local(&app.config, &app.config_path, &app.radar_cwd).await).into_response()
+}
+
+async fn local_doctor_summary(State(app): State<Arc<App>>) -> Response {
+    Json(crate::doctor::summary(&app.config, &app.config_path, &app.radar_cwd).await)
+        .into_response()
 }
 
 async fn doctor_connections(State(app): State<Arc<App>>) -> Response {
@@ -1580,6 +1623,24 @@ async fn request_pr_drafts(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrP
         // Work files only: Claude owns execution. Legacy explicit CLI launcher remains.
         Ok(run) => Json(run).into_response(),
         Err(err) => failure(err),
+    }
+}
+
+/// Stateless typed review only; never execute a step, even if the proposal
+/// includes text claiming human confirmation. The outer request preserves
+/// raw inner JSON so duplicate fields and unknown parameters fail closed.
+async fn ai_ui_preview(
+    body: Result<
+        Json<crate::ui_action_plan::PreviewRequest>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> Response {
+    let Ok(Json(request)) = body else {
+        return error(StatusCode::BAD_REQUEST, "Invalid AI UI preview arguments");
+    };
+    match crate::ui_action_plan::preview(request.proposal.as_bytes()) {
+        Ok(preview) => Json(preview).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &err.to_string()),
     }
 }
 
@@ -3013,13 +3074,31 @@ async fn deploy_view(app: &App, state: &deploy::State) -> Value {
             "label": if e.label.is_empty() { e.name.to_uppercase() } else { e.label.clone() },
             "auto": e.auto,
         })).collect::<Vec<_>>(),
-        "state": state,
+        "state": deploy::status_projection(&app.config, state, deploy::now()),
     })
 }
 
 async fn deploy_state(State(app): State<Arc<App>>) -> Response {
     let state = app.deploy_store.load();
     Json(deploy_view(&app, &state).await).into_response()
+}
+
+async fn deploy_evidence_summary(
+    State(app): State<Arc<App>>,
+    Json(req): Json<deploy::summary::Request>,
+) -> Response {
+    let result = tokio::task::spawn_blocking(move || {
+        deploy::summary::read(&app.config, &app.state_dir, req)
+    })
+    .await;
+    match result {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(err)) => error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Local deploy evidence unavailable",
+        ),
+    }
 }
 
 async fn deploy_refresh(State(app): State<Arc<App>>) -> Response {
@@ -3100,7 +3179,7 @@ async fn deploy_check(
         (!valid).then_some("Görev doğrulanamadı; Deploy ayrıntısına bakın"),
     );
     let mut view = deploy_view(&app, &state).await;
-    view["checked"] = json!(checked);
+    view["checked"] = deploy::status_projection(&app.config, &checked, deploy::now());
     Json(view).into_response()
 }
 

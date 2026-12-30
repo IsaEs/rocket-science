@@ -8,6 +8,7 @@ let profile = LIVE;
 let rendered = "";
 let lines = [];
 let trees = {}; // servis -> feature worktree'si { found, dir, branch }
+const pendingAdoptions = new Set();
 let lastSeq = 0;
 const sections = JSON.parse(localStorage.getItem("sections") || "{}"); // bölüm -> açık mı
 
@@ -101,6 +102,9 @@ function row(service) {
   };
 
   const blocked = tree?.blocked;
+  const canAdopt = !!blocked && tree?.adoption_available === true && !busy(status);
+  const adoptionKey = JSON.stringify([targetProfile, name]);
+  const adoptionPending = pendingAdoptions.has(adoptionKey);
   const missing = tree && !tree.found && !busy(status);
 
   // Çalışan kaynak, bu profilin istediğinden farklıysa (ör. Canlı'da başka bir feature) açıkça yazılır.
@@ -118,8 +122,34 @@ function row(service) {
     ? el("span", { className: "badge", textContent: status.profile, title: `${status.profile} feature'ı çalışıyor${logContext}` })
     : busy(status) ? el("span", { className: "badge", textContent: "Canlı", title: `Canlı kaynak çalışıyor${logContext}` }) : "";
 
-  const action = el("button", { textContent: blocked && !busy(status) ? "Doğrulama gerekli" : missing ? "Worktree aç" : busy(status) ? "Durdur" : "Başlat", disabled: !!blocked && !busy(status) });
+  const action = el("button", { textContent: canAdopt ? (adoptionPending ? "doğrulanıyor…" : "Worktree doğrula") : blocked && !busy(status) ? "Doğrulama gerekli" : missing ? "Worktree aç" : busy(status) ? "Durdur" : "Başlat", disabled: adoptionPending || (!!blocked && !canAdopt && !busy(status)) });
   action.onclick = async () => {
+    if (canAdopt) {
+      if (pendingAdoptions.has(adoptionKey)) return;
+      pendingAdoptions.add(adoptionKey);
+      action.disabled = true;
+      action.textContent = "doğrulanıyor…";
+      try {
+        const candidate = await call("inspect_worktree_adoption", { profile: targetProfile, service: name });
+        if (!action.isConnected || profile !== targetProfile || members()[name] !== "feature" || candidate.profile !== targetProfile ||
+            candidate.service !== name || candidate.skip || !candidate.branch || !candidate.path) return;
+        if (!confirm(`${targetProfile} / ${name}
+Branch: ${candidate.branch}
+Yol: ${candidate.path}
+Repo: ${candidate.repository || "bilinmiyor"}
+Bu mevcut worktree kaydedilsin mi? Kod veya branch değişmez; canlı tabanı kanıtlanmış sayılmaz.`)) return;
+        if (!action.isConnected || profile !== targetProfile || members()[name] !== "feature") return;
+        await call("adopt_selected_worktree", { profile: targetProfile, service: name,
+          branch: candidate.branch, path: candidate.path, repository: candidate.repository ?? null });
+        await loadTrees();
+      } catch (_) {
+        // The banner shows the native failure. Never fall back to another tree.
+      } finally {
+        pendingAdoptions.delete(adoptionKey);
+        render();
+      }
+      return;
+    }
     if (missing) {
       action.disabled = true;
       action.textContent = "açılıyor…";

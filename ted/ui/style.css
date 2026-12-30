@@ -1017,3 +1017,94 @@ p.error[role="alert"] { padding: 10px 14px; border: 1px solid color-mix(in srgb,
 .cf-local-document pre {white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);padding:8px;border:1px solid var(--line)}
 .cf-local-document h1,.cf-local-document h2,.cf-local-document h3 {margin:12px 0 6px}
 .cf-excerpt {width:100%;min-height:12em;box-sizing:border-box;resize:vertical;font:inherit}
+
+/* Read-only local evidence panels. Keep unknown evidence visibly separate. */
+.local-work-panel{border:1px solid var(--line);border-radius:var(--r-card);padding:10px;margin:8px 0;min-width:0;overflow-wrap:anywhere}
+.local-work-heading{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;min-width:0}
+.local-work-heading h3{margin:0}
+.local-work-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;margin:8px 0}
+.local-work-fact{min-width:0;overflow-wrap:anywhere}
+.local-work-fact dt{font-size:12px;color:var(--muted);margin-bottom:2px}
+.local-work-fact dd{margin:0;white-space:normal;font-size:13px}
+.local-work-details{border-top:1px solid var(--line);padding:6px 0}
+.local-work-details summary{cursor:pointer;font-size:13px;overflow-wrap:anywhere}
+.local-work-row{border:1px solid var(--line);border-radius:var(--r-card);padding:8px;margin:8px 0;min-width:0;overflow-wrap:anywhere}
+.local-work-row p{margin:4px 0}
+.local-today-queue .local-work-heading .pill{white-space:normal;max-width:100%;overflow-wrap:anywhere}
+.local-today-scope{overflow-wrap:anywhere}
+@media(max-width:750px){.local-work-facts{grid-template-columns:minmax(0,1fr)}}
+/* Local performance evidence preview. Reuses shell/theme tokens; no live charts or polling. */
+.performance-panel{max-width:1100px;margin:0 auto;min-width:0}
+.performance-panel h1{font-size:22px;margin:0 0 8px}
+.performance-panel input[type=file]{max-width:100%;min-width:0}
+.performance-panel code{overflow-wrap:anywhere}
+.performance-report{display:grid;gap:12px;min-width:0}
+.performance-card{border:1px solid var(--line);border-radius:var(--r-card);padding:12px;min-width:0}
+.performance-card h2{font-size:16px;margin:0 0 6px}
+.performance-card h3{font-size:14px;margin:12px 0 6px}
+.performance-card p{margin:6px 0;overflow-wrap:anywhere}
+.performance-card details{margin-top:10px}
+.performance-card summary{cursor:pointer;font-weight:600;color:var(--fg)}
+.performance-table-wrap{max-width:100%;overflow-x:auto}
+.performance-table-wrap th,.performance-table-wrap td{overflow-wrap:anywhere}
+.performance-table-wrap td{font-variant-numeric:tabular-nums}
+.performance-source{display:grid;grid-template-columns:minmax(0,auto) minmax(0,1fr);gap:4px 12px}
+.performance-source dt{color:var(--muted)}
+.performance-source dd{margin:0;overflow-wrap:anywhere;min-width:0}
+@media(max-width:560px){.performance-source{grid-template-columns:minmax(0,1fr);gap:0}.performance-source dd{margin:0 0 5px}}
+/* Local prompt review: restrained scrollable exact-text panes, no rich HTML. */
+.ai-review-card { display:grid; gap:10px; margin-bottom:12px; }
+.ai-review-card label:not(.ai-review-consent) { display:grid; gap:5px; }
+.ai-review-card textarea { width:100%; box-sizing:border-box; resize:vertical; font-family:inherit; }
+.ai-review-result { min-width:0; overflow-wrap:anywhere; }
+.ai-review-result:empty { display:none; }
+.ai-review-text { white-space:pre-wrap; overflow-wrap:anywhere; max-height:24rem; overflow:auto; margin:6px 0; padding:8px; border:1px solid var(--line); border-radius:4px; }
+.ai-review-anchors { padding-inline-start:20px; }
+.ai-review-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+.ai-review-consent { display:flex; align-items:flex-start; gap:8px; }
+@media(max-width:690px) { .ai-review-pair { grid-template-columns:1fr; } }
+/* Reviewed AI presentation proposal: no executable rich text. */
+.ai-ui-card { margin-bottom:12px; display:grid; gap:8px; }
+.ai-ui-card textarea { width:100%; min-width:0; resize:vertical; font-family:ui-monospace,monospace; }
+.ai-ui-card code { overflow-wrap:anywhere; }
+.ai-ui-consent { display:flex; align-items:flex-start; gap:8px; }
+.ai-ui-list { padding-inline-start:20px; display:grid; gap:8px; }
+.ai-ui-list li > button { display:block; margin-top:8px; }
+
+/* Explicit local evidence inspectors, not action controls. */
+.local-evidence-inspection{min-width:0;overflow-wrap:anywhere}
+.local-evidence-inspection>h3{font-size:14px;margin:0 0 8px}
+.local-evidence-inspection .bar{flex-wrap:wrap;gap:6px}
+.local-evidence-inspection select,.local-evidence-inspection input[type=text]{min-width:0;max-width:100%;flex:1 1 180px}
+.local-evidence-inspection .toggle{margin:6px 8px 6px 0}
+.local-evidence-timeline{list-style-position:inside;padding:0;margin:8px 0}
+.local-evidence-timeline time{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+
+/* Explicit bounded local samples; independent from imported CI evidence. */
+.live-performance{margin-bottom:14px;min-width:0}
+.live-performance .bar{flex-wrap:wrap;gap:6px}
+.live-performance table td{font-variant-numeric:tabular-nums}
+/* Confluence local workspace: responsive document explorer, reader, context. */
+.cf-workspace .cf-local-layout{display:grid;grid-template-columns:minmax(210px,26fr) minmax(300px,50fr) minmax(190px,24fr);gap:8px;align-items:start}
+.cf-workspace .cf-results,.cf-workspace .cf-detail,.cf-workspace .cf-context{min-width:0;min-height:240px;max-height:74vh;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:12px;overflow-wrap:anywhere}
+.cf-workspace .cf-results .cf-tree{max-height:none;overflow:visible}
+.cf-workspace .cf-context h3{margin:0 0 8px;font-size:15px}
+.cf-workspace .cf-context h4{margin:8px 0 4px;font-size:13px}
+.cf-workspace .cf-context-group{border-top:1px solid var(--line);padding:7px 0}
+.cf-workspace .cf-context-links{display:grid;gap:5px;align-items:start;justify-items:start}
+.cf-workspace .cf-context-links button,.cf-workspace .cf-doc-row button{max-width:100%;text-align:left;white-space:normal}
+.cf-workspace .cf-context-ref{border:1px solid var(--line);border-radius:4px;padding:2px 5px;font-size:12px}
+.cf-workspace .cf-doc-row{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;padding:7px 0;border-bottom:1px solid var(--line)}
+.cf-workspace .cf-local-document{max-width:75ch;margin:0 auto;line-height:1.6}
+.cf-workspace .cf-local-document pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.cf-workspace .cf-children button{white-space:normal}
+.cf-workspace .cf-controls select,.cf-workspace .cf-controls input,.cf-workspace .cf-controls button{min-width:0;max-width:100%}
+.cf-workspace .cf-controls button{white-space:normal;overflow-wrap:anywhere}
+@media(max-width:1150px){.cf-workspace .cf-local-layout{grid-template-columns:minmax(200px,28fr) minmax(0,72fr)}.cf-workspace .cf-context{grid-column:2;max-height:none;min-height:0}}
+@media(max-width:760px){.cf-workspace .cf-local-layout{grid-template-columns:minmax(0,1fr)}.cf-workspace .cf-context{grid-column:auto}.cf-workspace .cf-results{max-height:36vh}.cf-workspace .cf-detail{max-height:none}}
+/* Task-scoped local Deploy evidence: collapsed until explicitly opened. */
+.deploy-local-evidence { min-width:0; overflow-wrap:anywhere; border-top:1px solid var(--line); padding-top:5px; }
+.deploy-local-evidence > summary { cursor:pointer; }
+.deploy-local-evidence-body { min-width:0; padding:6px 0 2px; }
+.deploy-local-evidence-body .local-work-facts { min-width:0; }
+.deploy-local-evidence-body .bar > button { max-width:100%; white-space:normal; }

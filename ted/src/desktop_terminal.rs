@@ -2037,25 +2037,310 @@ fn native_approval_origin_is_exact_and_untrusted_routes_are_denied() {
     }
 }
 
-/// Permissions of the run-time `dashboard` capability: one per approval command.
+/// Permissions of the run-time `dashboard` capability: exact native operations.
 /// Add the command here and in `build.rs` (nothing else is copied per action).
-pub const DASHBOARD_PERMISSIONS: &[&str] = &["allow-analysis-approve-native"];
+pub const DASHBOARD_PERMISSIONS: &[&str] = &[
+    "allow-analysis-approve-native",
+    "allow-prompt-review-native",
+    "allow-prompt-improve-native",
+];
+
+/// Only three local, stateless review operations. A network request cannot be
+/// represented by these actions, and the configured path is supplied by the
+/// native host, never the page. The same bounded Rust parser serves the CLI.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptReviewAction {
+    Prepare,
+    Compare,
+    Target,
+}
+
+fn prompt_review_local(
+    config_path: &std::path::Path,
+    action: PromptReviewAction,
+    input: &str,
+    model: Option<&str>,
+) -> Result<serde_json::Value> {
+    use ted::prompt_improvement as prompt;
+    match action {
+        PromptReviewAction::Prepare if model.is_none() => {
+            let draft = prompt::read_input(input.as_bytes())?;
+            Ok(serde_json::to_value(prompt::prepare(&draft)?)?)
+        }
+        PromptReviewAction::Compare if model.is_none() => {
+            let review = prompt::read_input(input.as_bytes())?;
+            Ok(serde_json::to_value(prompt::compare(review)?)?)
+        }
+        PromptReviewAction::Target => {
+            let draft = prompt::read_input(input.as_bytes())?;
+            let loaded = prompt::load_target(config_path)?;
+            Ok(serde_json::to_value(prompt::target_preview(
+                &loaded, model, &draft,
+            )?)?)
+        }
+        _ => anyhow::bail!("Prompt review action does not accept a model"),
+    }
+}
+
+/// Desktop-only local preview: this deliberately never calls chat/improve,
+/// reads token values, executes a command, opens a terminal or writes files.
+#[tauri::command]
+pub async fn prompt_review_native(
+    window: Webview,
+    host: State<'_, TerminalHost>,
+    action: PromptReviewAction,
+    input: String,
+    model: Option<String>,
+) -> Result<serde_json::Value, String> {
+    if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
+        return Err("Prompt önizlemesi yalnızca TED penceresinde kullanılabilir.".into());
+    }
+    // Match read_input's encoded cap before queueing work on a blocking thread.
+    if input.len() > 192 * 1024 || model.as_ref().is_some_and(|m| m.len() > 512) {
+        return Err("Prompt review input exceeds its limits".into());
+    }
+    let config = host.config_path.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        prompt_review_local(&config, action, &input, model.as_deref())
+    })
+    .await
+    .map_err(|_| "Prompt review task failed".to_string())?
+    .map_err(|e| e.to_string())?;
+    if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
+        return Err("Prompt önizleme hedefi değişti.".into());
+    }
+    Ok(result)
+}
+
+// Independent per-process request slot. A duplicate click/other webview cannot
+// queue a request behind the dialog or send while an earlier call is in flight.
+static PROMPT_SEND_ACTIVE: AtomicBool = AtomicBool::new(false);
+struct PromptSendSlot;
+impl PromptSendSlot {
+    fn acquire() -> Result<Self, String> {
+        PROMPT_SEND_ACTIVE
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .map(|_| Self)
+            .map_err(|_| "Bir model isteği zaten sürüyor.".into())
+    }
+}
+impl Drop for PromptSendSlot {
+    fn drop(&mut self) {
+        PROMPT_SEND_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn prompt_native_send_slot_is_one_request_and_releases_on_drop() {
+    let slot = PromptSendSlot::acquire().unwrap();
+    assert!(PromptSendSlot::acquire().is_err());
+    drop(slot);
+    assert!(PromptSendSlot::acquire().is_ok());
+}
+
+/// A distinct desktop-only operation, not a new local-preview action. Exact
+/// config/draft/destination are derived server-side, and the OS must confirm
+/// the person's original text and endpoint before any network/credential read.
+#[tauri::command]
+pub async fn prompt_improve_native(
+    window: Webview,
+    host: State<'_, TerminalHost>,
+    input: String,
+    model: Option<String>,
+) -> Result<serde_json::Value, String> {
+    use ted::prompt_improvement as prompt;
+    if !cfg!(windows)
+        || window.label() != MAIN
+        || !window.url().is_ok_and(|url| dashboard_url(&url))
+    {
+        return Err("Model gönderimi yalnızca Windows TED penceresinde kullanılabilir.".into());
+    }
+    if input.len() > 192 * 1024 || model.as_ref().is_some_and(|m| m.len() > 512) {
+        return Err("Prompt input exceeds its limits".into());
+    }
+    let _slot = PromptSendSlot::acquire()?;
+    let config_path = host.config_path.clone();
+    let preview_path = config_path.clone();
+    let selected = model.clone();
+    let (request, summary) = tauri::async_runtime::spawn_blocking(move || {
+        let request = prompt::read_input(input.as_bytes())?;
+        let loaded = prompt::load_target(&preview_path)?;
+        let summary = prompt::native_confirmation_summary(&loaded, selected.as_deref(), &request)?;
+        Ok::<_, anyhow::Error>((request, summary))
+    })
+    .await
+    .map_err(|_| "Prompt review task failed".to_string())?
+    .map_err(|e| e.to_string())?;
+
+    confirm_native_dialog(&window, "TED · Prompt modeline gönderim", summary).await?;
+
+    // Re-read after the blocking human decision: changes to the configured
+    // recipient or draft fingerprint fail closed before resolving a token.
+    // The immutable snapshot returned here is the one the transport uses.
+    let loaded = tauri::async_runtime::spawn_blocking(move || prompt::load_target(&config_path))
+        .await
+        .map_err(|_| "Prompt target could not be reloaded".to_string())?
+        .map_err(|e| e.to_string())?;
+    if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
+        return Err("Prompt hedefi değişti.".into());
+    }
+    let reply = prompt::improve(&loaded, model.as_deref(), request, true)
+        .await
+        .map_err(|e| e.to_string())?;
+    if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
+        return Err("Prompt hedefi değişti; model isteği zaten ulaşmış olabilir.".into());
+    }
+    serde_json::to_value(reply).map_err(|_| "Prompt response could not be encoded".into())
+}
+
+#[cfg(test)]
+#[test]
+fn prompt_native_local_actions_are_exact_and_stateless() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("ted.toml");
+    let draft = json!({"original":"Metni düzenle.\nDEMO-42\nMerge etme.","protected":["DEMO-42"]});
+    let prepared = prompt_review_local(
+        &config,
+        PromptReviewAction::Prepare,
+        &draft.to_string(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(prepared["original"], draft["original"]);
+    assert!(
+        prepared["outbound_text"]
+            .as_str()
+            .unwrap()
+            .contains("DEMO-42")
+    );
+    let comparison = json!({
+        "draft":draft,
+        "expected_revision":prepared["revision"],
+        "proposal":"Metni açıklığa kavuştur.\nDEMO-42\nMerge etme."
+    });
+    let compared = prompt_review_local(
+        &config,
+        PromptReviewAction::Compare,
+        &comparison.to_string(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(compared["decision"], "review_required");
+    let mut stale = comparison.clone();
+    stale["expected_revision"] = json!("stale");
+    assert!(
+        prompt_review_local(
+            &config,
+            PromptReviewAction::Compare,
+            &stale.to_string(),
+            None,
+        )
+        .is_err()
+    );
+    let mut changed = comparison.clone();
+    changed["proposal"] = json!("DEMO-99");
+    let blocked = prompt_review_local(
+        &config,
+        PromptReviewAction::Compare,
+        &changed.to_string(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(blocked["decision"], "blocked");
+
+    let settings = |enabled: bool, base: &str| {
+        format!(
+            r#"version=1
+[radar]
+executable="radar"
+[workflows]
+directory="workflows"
+[agent.ai]
+text_chat_enabled={enabled}
+base_url={base:?}
+model="model-a"
+[[agent.ai.models]]
+name="model-a"
+token_env="TED_SYNTHETIC_TOKEN"
+"#
+        )
+    };
+    std::fs::write(&config, settings(false, "https://fixture.invalid/v1")).unwrap();
+    assert!(
+        prompt_review_local(
+            &config,
+            PromptReviewAction::Target,
+            &draft.to_string(),
+            None
+        )
+        .is_err()
+    );
+    std::fs::write(&config, settings(true, "https://fixture.invalid/v1")).unwrap();
+    let target = prompt_review_local(
+        &config,
+        PromptReviewAction::Target,
+        &draft.to_string(),
+        Some("model-a"),
+    )
+    .unwrap();
+    assert_eq!(target["requested_model"], "model-a");
+    assert_eq!(
+        target["canonical_endpoint"],
+        "https://fixture.invalid/v1/chat/completions"
+    );
+    assert_eq!(target["draft_revision"], prepared["revision"]);
+    assert_eq!(target["outbound_sha256"], prepared["outbound_sha256"]);
+    assert_eq!(target["token_env"], "TED_SYNTHETIC_TOKEN");
+    assert!(
+        prompt_review_local(
+            &config,
+            PromptReviewAction::Target,
+            &draft.to_string(),
+            Some("not-configured")
+        )
+        .is_err()
+    );
+    std::fs::write(&config, settings(true, "https://second.invalid/v1")).unwrap();
+    let changed_target = prompt_review_local(
+        &config,
+        PromptReviewAction::Target,
+        &draft.to_string(),
+        None,
+    )
+    .unwrap();
+    assert_ne!(target["target_sha256"], changed_target["target_sha256"]);
+    assert!(serde_json::from_str::<PromptReviewAction>("\"improve\"").is_err());
+    assert!(
+        prompt_review_local(
+            &config,
+            PromptReviewAction::Prepare,
+            &draft.to_string(),
+            Some("model-a")
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+}
 
 static DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_DENIED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 const DENIED_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Shared tail of every approval command: only the dashboard webview of this
-/// daemon, one native dialog at a time, a short pause after a "No", then the
-/// proof for `binding`. `summary` must be built from stored state, never from
-/// page text.
-pub async fn confirm_and_mint(
+/// A single shared native dialog channel. The caller builds the complete
+/// human-readable summary from independently validated state.
+async fn confirm_native_dialog(
     window: &Webview,
     title: &str,
     summary: String,
-    binding: [u8; 32],
-    epoch: u64,
-) -> Result<String, String> {
+) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
         return Err("Onay yalnızca TED penceresinden verilebilir.".into());
@@ -2071,15 +2356,27 @@ pub async fn confirm_and_mint(
     if DIALOG_OPEN.swap(true, Ordering::SeqCst) {
         return Err("Başka bir onay penceresi açık.".into());
     }
+    // Keep the gate held until the actual OS dialog exits, even if a caller
+    // drops its future (e.g. closed webview). Do not allow a second dialog.
+    struct DialogSlot;
+    impl Drop for DialogSlot {
+        fn drop(&mut self) {
+            DIALOG_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let slot = DialogSlot;
     let title = title.to_string();
-    let confirmed = tauri::async_runtime::spawn_blocking(move || native_confirm(&title, &summary))
-        .await
-        .map_err(|e| e.to_string());
-    DIALOG_OPEN.store(false, Ordering::SeqCst);
-    if !confirmed? {
-        if let Ok(mut t) = LAST_DENIED.lock() {
+    let confirmed = tauri::async_runtime::spawn_blocking(move || {
+        let _slot = slot;
+        let confirmed = native_confirm(&title, &summary);
+        if !confirmed && let Ok(mut t) = LAST_DENIED.lock() {
             *t = Some(std::time::Instant::now());
         }
+        confirmed
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if !confirmed {
         return Err(
             "Onay verilmedi (yerel onay penceresi yanıtlanmadı veya bu platformda yok).".into(),
         );
@@ -2088,6 +2385,19 @@ pub async fn confirm_and_mint(
     if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
         return Err("Onay hedefi değişti; yeniden onaylayın.".into());
     }
+    Ok(())
+}
+
+/// Approval proof is only minted for the existing analysis action, never for
+/// text transfer. Both operations share the one-dialog and denial cooldown.
+pub async fn confirm_and_mint(
+    window: &Webview,
+    title: &str,
+    summary: String,
+    binding: [u8; 32],
+    epoch: u64,
+) -> Result<String, String> {
+    confirm_native_dialog(window, title, summary).await?;
     ted::approval_proof::mint_in_epoch(binding, epoch).map_err(|e| e.to_string())
 }
 

@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_SERVICES: usize = 12;
+pub(crate) const MAX_SERVICES: usize = 16;
 const MAX_CHILDREN: usize = 40;
 const WORK_LIMIT: usize = 4 * 1024 * 1024;
 
@@ -35,6 +35,8 @@ pub struct DevelopmentPreflightConfig {
     pub issue_type: String,
     pub issue_type_id: String,
     pub parent_types: Vec<String>,
+    /// Optional exact site-specific ID for every allowed parent type.
+    pub parent_type_ids: BTreeMap<String, String>,
     pub service_field: String,
     pub content_type_field: String,
     pub services: BTreeMap<String, ServiceMapping>,
@@ -48,6 +50,7 @@ impl Default for DevelopmentPreflightConfig {
             issue_type: "Development Task".into(),
             issue_type_id: String::new(),
             parent_types: vec!["Story".into(), "Bug".into()],
+            parent_type_ids: BTreeMap::new(),
             service_field: String::new(),
             content_type_field: String::new(),
             services: BTreeMap::new(),
@@ -150,6 +153,22 @@ impl DevelopmentPreflightConfig {
                 && self.parent_types.iter().all(|s| clean(s, 80)),
             "Configure exact development issue type and parent types"
         );
+        let parent_names: BTreeSet<_> = self.parent_types.iter().collect();
+        ensure!(
+            parent_names.len() == self.parent_types.len(),
+            "Duplicate parent type name"
+        );
+        if !self.parent_type_ids.is_empty() {
+            let ids: BTreeSet<_> = self.parent_type_ids.values().collect();
+            ensure!(
+                self.parent_type_ids.keys().collect::<BTreeSet<_>>() == parent_names
+                    && ids.len() == parent_names.len()
+                    && ids
+                        .iter()
+                        .all(|id| numeric_id(id) && id.as_str() != self.issue_type_id),
+                "Configure unique exact parent type IDs for every allowed parent name"
+            );
+        }
         ensure!(
             extra_field(&self.service_field)
                 && self.service_field != self.content_type_field
@@ -209,6 +228,8 @@ impl DevelopmentPreflightConfig {
 pub struct PlanRequest {
     pub key: String,
     pub services: Vec<String>,
+    #[serde(default)]
+    pub require_complete_scope: bool,
     pub expected_revision: u64,
     pub expected_draft_digest: String,
     pub expected_binding: String,
@@ -236,7 +257,7 @@ fn select(cfg: &DevelopmentPreflightConfig, request: &PlanRequest) -> Result<Vec
         same_project(&request.key, &cfg.project)
             && !request.services.is_empty()
             && request.services.len() <= MAX_SERVICES,
-        "Select an exact configured parent and 1..12 affected services"
+        "Select an exact configured parent and 1..16 affected services"
     );
     let mut selected = request.services.clone();
     selected.sort();
@@ -339,6 +360,7 @@ struct ParentInventory {
     parent_id: String,
     parent_type_id: String,
     parent_type: String,
+    parent_type_id_verified: bool,
     children: BTreeMap<String, String>,
 }
 fn verifies_issue_site(
@@ -370,6 +392,15 @@ fn parent_inventory(
             && fields["project"]["key"] == cfg.project,
         "Unexpected Jira parent identity/type"
     );
+    let parent_type_id_verified = !cfg.parent_type_ids.is_empty();
+    if parent_type_id_verified {
+        ensure!(
+            cfg.parent_type_ids
+                .get(parent_type)
+                .is_some_and(|expected| expected == parent_type_id),
+            "Jira parent type ID differs from configured exact mapping"
+        );
+    }
     let subtasks = fields["subtasks"]
         .as_array()
         .context("Missing Jira child inventory")?;
@@ -394,6 +425,7 @@ fn parent_inventory(
         parent_id: parent_id.into(),
         parent_type_id: parent_type_id.into(),
         parent_type: parent_type.into(),
+        parent_type_id_verified,
         children,
     })
 }
@@ -504,25 +536,26 @@ async fn inventory(
     }
     Ok((parent, children))
 }
-fn local_packages<'a>(
+/// Verify every local package before remote reads even for a partial request.
+/// Planning-only rows carry no service identity and cannot prove exhaustive scope.
+fn local_package_scope<'a>(
     w: &'a Work,
     cfg: &DevelopmentPreflightConfig,
-    children: &[ChildEvidence],
-) -> Result<BTreeMap<String, &'a crate::work::Package>> {
+) -> Result<(BTreeMap<String, &'a crate::work::Package>, usize)> {
     let mut ids = BTreeSet::new();
     let mut child_keys = BTreeSet::new();
     let mut mapped = BTreeMap::new();
+    let mut planning_only = 0;
     for p in &w.packages {
         ensure!(
             clean(&p.id, 80) && ids.insert(&p.id),
             "Duplicate/invalid local package ID"
         );
         if p.is_planning_only() {
+            planning_only += 1;
             continue;
         }
-        // Work::Package.repo is the exact Pist service/library key, not a
-        // Bitbucket PROJECT/repo or slug. The validated explicit config map
-        // binds that key to the separately reported remote repository.
+        // Exact Pist service/library key, not Bitbucket slug or display name.
         let (name, _) = cfg
             .services
             .get_key_value(&p.repo)
@@ -531,11 +564,12 @@ fn local_packages<'a>(
             mapped.insert(name.clone(), p).is_none() && clean(&p.title, 240),
             "Duplicate local service package or invalid title"
         );
-        let observed = children.iter().find(|c| c.service.as_deref() == Some(name));
         if !p.subtask.is_empty() {
             ensure!(
-                child_keys.insert(&p.subtask) && observed.is_some_and(|c| c.key == p.subtask),
-                "Local subtask differs from exact observed Jira development child"
+                same_project(&p.subtask, &cfg.project)
+                    && p.subtask != w.key
+                    && child_keys.insert(&p.subtask),
+                "Duplicate or invalid local subtask identity"
             );
         }
         if !p.branch.is_empty() {
@@ -545,7 +579,79 @@ fn local_packages<'a>(
             );
         }
     }
+    Ok((mapped, planning_only))
+}
+fn verify_local_children(
+    mapped: &BTreeMap<String, &crate::work::Package>,
+    children: &[ChildEvidence],
+) -> Result<()> {
+    for (name, p) in mapped {
+        if !p.subtask.is_empty() {
+            ensure!(
+                children
+                    .iter()
+                    .any(|c| c.service.as_ref() == Some(name) && c.key == p.subtask),
+                "Local subtask differs from exact observed Jira development child"
+            );
+        }
+    }
+    Ok(())
+}
+fn local_packages<'a>(
+    w: &'a Work,
+    cfg: &DevelopmentPreflightConfig,
+    children: &[ChildEvidence],
+) -> Result<BTreeMap<String, &'a crate::work::Package>> {
+    let (mapped, _) = local_package_scope(w, cfg)?;
+    verify_local_children(&mapped, children)?;
     Ok(mapped)
+}
+
+/// Coverage of the recorded local concrete identities, never inferred scope
+/// from free-form requirements or a claim about missing external work.
+#[derive(Debug, Serialize)]
+struct ScopeCoverage {
+    require_complete_scope: bool,
+    recorded_service_count: usize,
+    selected_service_count: usize,
+    unselected_services: Vec<String>,
+    planning_only_package_count: usize,
+    complete_recorded_scope: bool,
+    unrepresented_jira_development_services: Vec<String>,
+    jira_development_scope_reconciled: bool,
+}
+fn scope_coverage(
+    mapped: &BTreeMap<String, &crate::work::Package>,
+    planning_only: usize,
+    selected: &[String],
+    require_complete_scope: bool,
+) -> Result<ScopeCoverage> {
+    ensure!(
+        selected.iter().all(|name| mapped.contains_key(name)),
+        "Selected service has no exact local package; prepare and review its plan first"
+    );
+    let unselected_services: Vec<_> = mapped
+        .keys()
+        .filter(|name| selected.binary_search(name).is_err())
+        .cloned()
+        .collect();
+    let complete_recorded_scope = unselected_services.is_empty() && planning_only == 0;
+    ensure!(
+        !require_complete_scope || complete_recorded_scope,
+        "Complete recorded scope required; omitted services: {}; unresolved planning-only package count: {}",
+        unselected_services.join(", "),
+        planning_only
+    );
+    Ok(ScopeCoverage {
+        require_complete_scope,
+        recorded_service_count: mapped.len(),
+        selected_service_count: selected.len(),
+        unselected_services,
+        planning_only_package_count: planning_only,
+        complete_recorded_scope,
+        unrepresented_jira_development_services: Vec::new(),
+        jira_development_scope_reconciled: false,
+    })
 }
 fn fields_for(cfg: &DevelopmentPreflightConfig, name: &str) -> Map<String, Value> {
     let s = &cfg.services[name];
@@ -640,11 +746,20 @@ pub async fn preflight(
         let before=work_bytes(&dir)?;
         let work:Work=serde_json::from_slice(&before)?;
         local_snapshot(&work,&r)?;
+        let (packages, planning_only)=local_package_scope(&work,cfg)?;
+        let mut scope=scope_coverage(&packages,planning_only,&selected,r.require_complete_scope)?;
         let bridge=RadarBridge::new(&config.radar,cwd);
         let context=bridge.worklog_context().await?;
         context_valid(&context,cfg)?;
         let (parent, children)=inventory(&bridge,cfg,&r.key).await?;
-        let packages=local_packages(&work,cfg,&children)?;
+        verify_local_children(&packages,&children)?;
+        scope.unrepresented_jira_development_services=children.iter().filter_map(|child|child.service.as_ref())
+            .filter(|name|!packages.contains_key(*name)).cloned().collect();
+        scope.unrepresented_jira_development_services.sort();
+        scope.jira_development_scope_reconciled=scope.unrepresented_jira_development_services.is_empty();
+        ensure!(!r.require_complete_scope||scope.jira_development_scope_reconciled,
+            "Complete scope requires reconciling existing Jira Development Tasks absent from the recorded local service plan: {}",
+            scope.unrepresented_jira_development_services.join(", "));
         let mut rows=vec![];
         for name in selected {
             let p=packages.get(&name).context("Selected service has no exact local package; prepare and review its plan first")?;
@@ -679,9 +794,162 @@ pub async fn preflight(
             "analysis_revision":r.expected_revision,"draft_digest":r.expected_draft_digest,
             "package_binding_revision":work.package_binding_revision,"package_binding_digest":r.expected_binding,
             "work_snapshot_digest":hash(&before),"jira_context":context,"inventory":parent,
-            "child_evidence":children,"services":rows,"apply_supported":false,"write_authorized":false,
-            "warnings":["No Jira create, local binding, Git ref, deploy or launch authorization. Inventory is an advisory observation, not distributed uniqueness or a durable receipt."]});
+            "child_evidence":children,"services":rows,"scope_coverage":scope,"apply_supported":false,"write_authorized":false,
+            "warnings":["No Jira create, local binding, Git ref, deploy or launch authorization. Inventory is an advisory observation, not distributed uniqueness or a durable receipt.","Scope coverage quantifies recorded local service packages only, never infers affected services from free-form analysis or proves external completeness."]});
         plan["plan_digest"]=json!(hash(&serde_json::to_vec(&plan)?));
         Ok::<_,anyhow::Error>(plan)
     }).await.context("Development preflight timed out; no writes")?
+}
+
+/// One selected, already approved concrete package before any branch or PR
+/// exists. No caller-supplied Jira evidence, arbitrary repo path or origin.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadinessRequest {
+    pub key: String,
+    pub package: String,
+    pub expected_revision: u64,
+    pub expected_draft_digest: String,
+    pub expected_binding: String,
+    pub live_key: String,
+    pub environment: String,
+    pub epic_ref: String,
+    #[serde(default)]
+    pub expected_epic_sha: Option<String>,
+}
+
+/// Cross-evidence join for the *pre-branch* stage. Existing epic advisory
+/// requires an OPEN PR and is deliberately not called here. Reuse the exact
+/// Development Task inventory parser and the existing live-proof plumbing;
+/// no create-screen dry run is needed for an already-bound child.
+pub async fn readiness(
+    config: &TedConfig,
+    cwd: &Path,
+    state_dir: &Path,
+    request: ReadinessRequest,
+) -> Result<Value> {
+    use crate::package_live_proof;
+    let cfg = &config.jira.development;
+    cfg.validate(&config.releases.repos)?;
+    ensure!(
+        cfg.enabled
+            && same_project(&request.key, &cfg.project)
+            && valid_identifier(&request.package)
+            && request.package.len() <= 80
+            && clean(&request.environment, 80)
+            && clean(&request.epic_ref, 512)
+            && clean(&request.live_key, 128)
+            && request.expected_epic_sha.as_ref().is_none_or(|s| {
+                matches!(s.len(), 40 | 64)
+                    && s.bytes().all(|b| b.is_ascii_hexdigit())
+                    && s.bytes().any(|b| b != b'0')
+            }),
+        "Exact configured story, package and optional epic SHA required"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        // Preserve the stricter existing Jira preflight root boundary before
+        // handing the canonical state path to the Git proof.
+        let path = Store::new(state_dir).dir(&request.key)?;
+        let dir = open_dir(&path).map_err(|_|anyhow::anyhow!("Local work directory unavailable or unsafe"))?;
+        let state = state_dir.canonicalize().map_err(|_|anyhow::anyhow!("Local state root unavailable"))?;
+        let before = work_bytes(&dir).map_err(|_|anyhow::anyhow!("Local work record unavailable or unsafe"))?;
+        let work: Work = serde_json::from_slice(&before).map_err(|_|anyhow::anyhow!("Invalid local work record"))?;
+        let p = work.packages.iter().find(|p|p.id==request.package).context("Exact package missing")?;
+        let plan = PlanRequest {
+            key: request.key.clone(), services: vec![p.repo.clone()],
+            expected_revision: request.expected_revision,
+            require_complete_scope: false,
+            expected_binding: request.expected_binding.clone(),
+            expected_draft_digest: request.expected_draft_digest.clone(),
+        };
+        select(cfg,&plan)?;
+        local_snapshot(&work,&plan)?;
+        ensure!(work.development_ready() && work.package_target_ready(&p.id)
+            && matches!(p.status.as_str(),"todo"|"doing") && p.pr_url.is_empty(),
+            "Current reviewed concrete new package required; existing or blocked work must be reconciled");
+        let remote_repo = cfg.services.get(&p.repo).context("Exact service/repo mapping required")?;
+        let (project, slug) = remote_repo.repo.split_once('/').context("Exact project/repo required")?;
+        // The same configured service key and explicit live key must map to
+        // the same remote identity. No fallback/default project or slug guess.
+        ensure!(config.releases.repos.get(&p.repo)==Some(&remote_repo.repo)
+            && config.releases.repos.get(&request.live_key)==Some(&remote_repo.repo),
+            "Live key and package must share the exact configured repository");
+        let agent = config.agent.repos.get(&p.repo).context("Exact configured agent repository required")?;
+        let origin = agent.origin_url.as_deref().context("Configured HTTPS origin required")?;
+        ensure!(package_live_proof::configured_https_repo(origin).as_deref()==Some(remote_repo.repo.as_str()),
+            "Exact credential-free HTTPS origin must match configured project/repo");
+        let feature_ref = format!("refs/heads/{}",p.branch);
+        config.epic_integration.prebranch_target(&request.environment,project,slug,&request.epic_ref,&feature_ref,origin)?;
+
+        let bridge = RadarBridge::new(&config.radar,cwd);
+        let context = bridge.worklog_context().await.map_err(|_|anyhow::anyhow!("Fresh Jira scope unavailable"))?;
+        context_valid(&context,cfg)?;
+        let (parent,children) = inventory(&bridge,cfg,&request.key).await.map_err(|_|anyhow::anyhow!("Exact Jira Development Task inventory unavailable or contradictory"))?;
+        let mapped = local_packages(&work,cfg,&children)?;
+        ensure!(mapped.get(&p.repo).is_some_and(|entry|entry.id==p.id),
+            "Exact local service binding missing");
+        let child = children.iter().find(|c|c.service.as_deref()==Some(p.repo.as_str()) && c.key==p.subtask)
+            .context("Exact existing Development Task child required; no child creation here")?;
+        let live = package_live_proof::prove_with_epic(config,&state,package_live_proof::ProofRequest{
+            key:&request.key,package:&p.id,expected_revision:request.expected_revision,
+            expected_binding:&request.expected_binding,live_key:&request.live_key,
+        },&package_live_proof::EpicTarget{
+                reference:&request.epic_ref,expected_sha:request.expected_epic_sha.as_deref(),
+            }).await.map_err(|_|anyhow::anyhow!("Exact unchanged live/epic ref evidence unavailable; review current refs and checkout"))?;
+        ensure!(live["story"]==request.key && live["package"]==p.id
+            && live["subtask"]==p.subtask && live["service"]==p.repo
+            && live["branch"]==p.branch && live["analysis_revision"]==request.expected_revision
+            && live["package_binding_digest"]==request.expected_binding
+            && live["work_snapshot_digest"]==hash(&before)
+            && live["epic_ref"]==request.epic_ref
+            && live["origin_verified"]==true && live["local_snapshot_matches"]==true
+            && live["remote_rechecked"]==true && live["task_branch_advertised"]==false
+            && live["write_authorized"]==false && live["worktree_preparation_authorized"]==false,
+            "Git observation does not match exact local/Jira package");
+        // A fresh child inventory and scope must still agree after the
+        // paired remote Git observations. They are sequential observations,
+        // not a distributed transaction, reservation or execution grant.
+        let (end_parent,end_children)=inventory(&bridge,cfg,&request.key).await.map_err(|_|anyhow::anyhow!("Jira inventory recheck unavailable or contradictory"))?;
+        let end_context=bridge.worklog_context().await.map_err(|_|anyhow::anyhow!("Jira scope recheck unavailable"))?;
+        ensure!(end_parent==parent && end_children==children && end_context==context,
+            "Jira identity, scope or child inventory changed; recheck required");
+        let current=open_dir(&path).map_err(|_|anyhow::anyhow!("Local work directory recheck failed"))?;
+        let old_identity=dir.dir_metadata().map_err(|_|anyhow::anyhow!("Local work identity unavailable"))?;
+        let current_identity=current.dir_metadata().map_err(|_|anyhow::anyhow!("Local work identity recheck failed"))?;
+        let current_bytes=work_bytes(&current).map_err(|_|anyhow::anyhow!("Local work record recheck failed"))?;
+        ensure!(identity(&current_identity)==identity(&old_identity)
+            && current_bytes==before,
+            "Local work snapshot changed; recheck required");
+        let jira_evidence_digest=hash(&serde_json::to_vec(&(&context,&parent,&children))?);
+        // Only selected fixed fields; never project raw Jira inventory, actor,
+        // origin/path, child create body, free-form package or provider context.
+        let identity_and_jira=json!({
+            "contract":1,"scope":"pre_branch_read_only_evidence","status":"exact_observations_match",
+            "key":request.key,"package":p.id,"service":p.repo,"repo":remote_repo.repo,
+            "subtask":child.key,"subtask_id":child.id,"feature_ref":feature_ref,
+            "analysis_revision":request.expected_revision,"draft_digest":request.expected_draft_digest,
+            "package_binding_digest":request.expected_binding,"package_binding_revision":work.package_binding_revision,
+            "work_snapshot_digest":hash(&before),"jira_evidence_digest":jira_evidence_digest,
+            "jira_development_type_id":child.issue_type_id,"jira_content_type_id":remote_repo.content_type_id,
+            "jira_parent_type_id_verified":parent.parent_type_id_verified,
+            "jira_exact_child_rechecked":true
+        });
+        let git_and_limits=json!({
+            "epic_environment":request.environment,"epic_ref":request.epic_ref,
+            "epic_sha":live["epic_sha"],"epic_target_configured":true,"epic_local_object_verified":false,
+            "live_key":request.live_key,"configured_live_ref":live["configured_ref"],
+            "remote_live_ref":live["remote_ref"],"remote_live_object_sha":live["remote_object_sha"],"live_commit_sha":live["commit_sha"],
+            "origin_verified":true,"local_live_snapshot_matches":true,"remote_refs_rechecked":true,
+            "task_branch_advertised":false,"live_observed_at":live["checked_at"],"evidence_complete":true,
+            "observation_consistency":"sequential_rechecked_not_atomic_or_reserved",
+            "pr_required_before_epic_integration":true,"epic_conflict_checked":false,"deployment_proven":false,
+            "jira_create_authorized":false,"worktree_preparation_authorized":false,"branch_creation_authorized":false,
+            "merge_authorized":false,"deploy_authorized":false,"push_authorized":false,"provider_launch_authorized":false,
+            "write_authorized":false,"apply_supported":false,
+            "note":"One configured pre-branch evidence observation only. Live file is not deployment evidence; epic SHA is a remote advertisement, not a local merge or conflict check. Re-run before any separately authorized operation; no reservation or mutation."
+        });
+        let mut report=identity_and_jira;
+        report.as_object_mut().expect("object").extend(git_and_limits.as_object().expect("object").clone());
+        Ok::<_,anyhow::Error>(report)
+    }).await.context("Pre-branch evidence observation timed out; no writes")?
 }

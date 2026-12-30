@@ -43,7 +43,7 @@ async fn config_save_reloads_owned_daemon_twice_with_same_token_and_clean_stop()
     let cfg_path = root.path().join("ted.toml");
     let state = root.path().join("state");
     let original = format!(
-        "version=1\n[radar]\nexecutable='radar'\n[workflows]\ndirectory='workflows'\n[daemon]\nport={port}\nstate_dir='state'\n[worklog]\nauto_send=false\nnotify=false\nrun_at='23:59'\n[update]\nenabled=false\n"
+        "version=1\n[radar]\nexecutable='radar'\n[workflows]\ndirectory='workflows'\n[daemon]\nport={port}\nstate_dir='state'\n[worklog]\nauto_send=false\nnotify=false\nrun_at='23:59'\n[update]\nenabled=false\nrepo='fixture/repo'\nbase='https://invalid.invalid'\n"
     );
     std::fs::write(&cfg_path, &original).unwrap();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -95,15 +95,17 @@ async fn config_save_reloads_owned_daemon_twice_with_same_token_and_clean_stop()
     let checked = json!({
         "installed_version":"fixture", "installed_tag":"v1",
         "running_version":"fixture", "running_tag":"v1",
-        "latest":"v2", "manifest_sha256":"a".repeat(64), "source_id":"b".repeat(64),
+        "latest":"v2", "manifest_sha256":"a".repeat(64), "source_id":"b".repeat(64), "target_digest":"d".repeat(64),
         "state":"available", "detail":null, "notes_url":null, "checked_at":null, "tools":[]
     });
     let status_path = state.join("update-status.json");
     std::fs::write(&status_path, serde_json::to_vec(&checked).unwrap()).unwrap();
     for body in [
-        json!({"tag":"v2","manifest_sha256":"c".repeat(64),"source_id":"b".repeat(64)}),
-        json!({"tag":"v2","manifest_sha256":"a".repeat(64),"source_id":"c".repeat(64)}),
-        json!({"tag":"v3","manifest_sha256":"a".repeat(64),"source_id":"b".repeat(64)}),
+        json!({"tag":"v2","manifest_sha256":"c".repeat(64),"source_id":"b".repeat(64),"target_digest":"d".repeat(64)}),
+        json!({"tag":"v2","manifest_sha256":"a".repeat(64),"source_id":"c".repeat(64),"target_digest":"d".repeat(64)}),
+        json!({"tag":"v3","manifest_sha256":"a".repeat(64),"source_id":"b".repeat(64),"target_digest":"d".repeat(64)}),
+        json!({"tag":"v2","manifest_sha256":"a".repeat(64),"source_id":"b".repeat(64),"target_digest":"e".repeat(64)}),
+        json!({"tag":"v2","manifest_sha256":"a".repeat(64),"source_id":"b".repeat(64)}),
         json!({"tag":"v2"}),
     ] {
         assert!(
@@ -112,6 +114,50 @@ async fn config_save_reloads_owned_daemon_twice_with_same_token_and_clean_stop()
                 .is_none()
         );
     }
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&status_path).unwrap()).unwrap(),
+        checked
+    );
+    // Actual CLI: stale explicit digest is rejected before any release source
+    // request. --status exposes the exact currently recorded digest.
+    let mut cli = std::process::Command::new(env!("CARGO_BIN_EXE_ted"));
+    let cli_status = cli
+        .current_dir(root.path())
+        .args(["update", "--status", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .unwrap();
+    assert!(cli_status.status.success(), "{:?}", cli_status);
+    let cli_status: Value = serde_json::from_slice(&cli_status.stdout).unwrap();
+    assert_eq!(cli_status["target_digest"], "d".repeat(64));
+    for digest in ["e".repeat(64), "invalid".into()] {
+        let cli = std::process::Command::new(env!("CARGO_BIN_EXE_ted"))
+            .current_dir(root.path())
+            .args(["update", "--config"])
+            .arg(&cfg_path)
+            .args(["--target-digest", &digest])
+            .output()
+            .unwrap();
+        assert!(!cli.status.success());
+        assert!(
+            String::from_utf8_lossy(&cli.stderr).contains("hedef özeti son denetimle eşleşmiyor")
+        );
+    }
+    let same = std::process::Command::new(env!("CARGO_BIN_EXE_ted"))
+        .current_dir(root.path())
+        .args(["update", "--config"])
+        .arg(&cfg_path)
+        .args(["--target-digest", &"d".repeat(64)])
+        .output()
+        .unwrap();
+    assert!(!same.status.success());
+    // Source ID is deliberately synthetic; accepted digest reaches the existing
+    // source validation, which refuses before any network request.
+    assert!(
+        String::from_utf8_lossy(&same.stderr).contains("sürüm/kaynak/manifest geçersiz"),
+        "{:?}",
+        same
+    );
     assert_eq!(
         serde_json::from_slice::<Value>(&std::fs::read(&status_path).unwrap()).unwrap(),
         checked

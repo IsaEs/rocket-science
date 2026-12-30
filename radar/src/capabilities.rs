@@ -31,19 +31,17 @@ const READ: &[&str] = &[
     "confluence read",
     "confluence spaces",
     "confluence space",
-    "confluence pull",
-    "confluence sync",
     "confluence status",
     "confluence find",
     "confluence show",
     "confluence local-search",
     "confluence local-page",
     "confluence sync-preview",
+    "confluence local-bundle-readiness",
     "confluence local-context",
     "confluence local-graph-neighbors",
     "confluence local-wiki-provenance",
     "confluence diff",
-    "confluence graph build",
     "confluence graph neighbors",
     "confluence graph path",
     "confluence graph orphans",
@@ -62,7 +60,6 @@ const READ: &[&str] = &[
     "bb view-pr",
     "bb merge-status",
     "bb pr-comments",
-    "bb review-status",
     "oc pods",
     "oc logs",
     "graylog search",
@@ -88,7 +85,6 @@ const READ: &[&str] = &[
     "payload outline",
     "payload get",
     "payload join",
-    "payload store",
 ];
 
 /// Change an external system or the shared live-versions file.
@@ -108,6 +104,7 @@ const WRITE: &[&str] = &[
     "bb approve",
     "bb decline",
     "bb comment-pr",
+    "bb review-status",
     "bb delete-pr-comment",
     "oc rollout-restart",
     "tempo worklog-add",
@@ -116,8 +113,12 @@ const WRITE: &[&str] = &[
     "live unset",
 ];
 
-/// Local setup and process management; not for workflows.
+/// Local setup, storage mutations and process management; not for generic read workflows.
 const LOCAL: &[&str] = &[
+    "confluence pull",
+    "confluence sync",
+    "confluence graph build",
+    "payload store",
     "manual",
     "capabilities",
     "mcp",
@@ -132,25 +133,6 @@ const LOCAL: &[&str] = &[
     "daemon start",
     "daemon status",
     "daemon stop",
-];
-
-const MCP_WRITE: &[&str] = &[
-    "jira_comment",
-    "jira_transition",
-    "jira_create",
-    "jira_update",
-    "jira_assign",
-    "jira_worklog_add",
-    "confluence_create_page",
-    "confluence_update_page",
-    "bitbucket_create_pr",
-    "bitbucket_approve_pr",
-    "bitbucket_decline_pr",
-    "bitbucket_comment_pr",
-    "bitbucket_delete_pr_comment",
-    "oc_rollout_restart",
-    "tempo_worklog_add",
-    "db_execute",
 ];
 
 pub fn access(path: &str) -> Option<&'static str> {
@@ -215,7 +197,8 @@ pub fn document() -> Value {
         .map(|t| {
             json!({
                 "name": t.name,
-                "access": if MCP_WRITE.contains(&t.name) { "write" } else { "read" },
+                "access": t.effect.access(),
+                "effect": t.effect,
             })
         })
         .collect();
@@ -227,7 +210,8 @@ pub fn document() -> Value {
         .map(|spec| {
             json!({
                 "name": spec.name,
-                "access": "read",
+                "access": spec.effect.access(),
+                "effect": spec.effect,
                 "requires": "explicit profile opt-in and mcp --allow-local-mirror ABSOLUTE_ROOT",
                 "scope": "local_mirror",
                 "requires_local_mirror": true,
@@ -238,9 +222,11 @@ pub fn document() -> Value {
             })
         })
         .collect();
+    let preview = crate::mirror_sync_preview::spec();
     optional_tools.push(json!({
-        "name": crate::mirror_sync_preview::spec().name,
-        "access": "read",
+        "name": preview.name,
+        "access": preview.effect.access(),
+        "effect": preview.effect,
         "requires": "explicit profile opt-in, mcp --allow-local-mirror ABSOLUTE_ROOT and separate --allow-mirror-remote-preview CONFIRMED_ENDPOINT",
         "scope": "local_mirror_remote_preview",
         "requires_local_mirror": true,
@@ -289,11 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_write_tools_exist_and_document_is_versioned() {
-        let names: Vec<&str> = all_mcp_tools().iter().map(|t| t.name).collect();
-        for w in MCP_WRITE {
-            assert!(names.contains(w), "{w}");
-        }
+    fn capability_document_is_versioned() {
         let doc = document();
         assert_eq!(doc["schema_version"], SCHEMA_VERSION);
         let search = doc["commands"]

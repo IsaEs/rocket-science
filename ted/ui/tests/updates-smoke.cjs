@@ -8,7 +8,7 @@ const fs=require("node:fs"),path=require("node:path");
   const page=await browser.newPage({viewport:{width:1280,height:900}});
   const errors=[],calls=[];page.on("pageerror",e=>errors.push(e.message));
   const shell=path.join(__dirname,"..");
-  let installBody=null;let status={installed_version:"0.9.0 (v2026.12.27)",installed_tag:"v2026.12.27",latest:null,state:"unknown",detail:null,notes_url:null,checked_at:null,tools:[],terminal_host:{state:"compatible",live_sessions:2,live_known:true,host_version:"0.9.0",host_protocol:1,survives_app_exit:false}};
+  let installBody=null, prepareBody=null, checkCount=0;let status={installed_version:"0.9.0 (v2026.12.27)",installed_tag:"v2026.12.27",latest:null,state:"unknown",detail:null,notes_url:null,checked_at:null,tools:[],terminal_host:{state:"compatible",live_sessions:2,live_known:true,host_version:"0.9.0",host_protocol:1,survives_app_exit:false}};
   await page.route("**/*",async route=>{
    const url=new URL(route.request().url());if(url.hostname!=="ted.test")return route.abort();
    const assets={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
@@ -22,8 +22,11 @@ const fs=require("node:fs"),path=require("node:path");
     case "/api/doctor":return send({tools:[],ted_config:"present",workflows:"present",pist_config:"present",radar_config:"present",radar_services:[]});
     case "/api/update":calls.push("GET /update");return send(status);
     case "/api/update/check":
-     calls.push(route.request().method()+" /update/check");
-     status={...status,terminal_host:{...status.terminal_host,live_sessions:0,spawn_admission_fenced:false},latest:"v2026.12.28",manifest_sha256:"a".repeat(64),source_id:"b".repeat(64),state:"available",checked_at:"2026-12-28T08:00:00Z",notes_url:"https://github.com/o/r/releases/tag/v2026.12.28"};return send(status);
+     calls.push(route.request().method()+" /update/check");checkCount++;
+     status={...status,terminal_host:{...status.terminal_host,live_sessions:0,spawn_admission_fenced:false},latest:"v2026.12.28",manifest_sha256:"a".repeat(64),source_id:"b".repeat(64),target_digest:"c".repeat(64),target_paths:[["ted","C:/fixture/ted.exe"],["radar","C:/fixture/radar.exe"]],state:"available",checked_at:"2026-12-28T08:00:00Z",notes_url:"https://github.com/o/r/releases/tag/v2026.12.28"};if(checkCount===1)delete status.target_digest;if(checkCount===3)status.terminal_host.live_sessions=2;return send(status);
+    case "/api/update/prepare":
+     calls.push(route.request().method()+" /update/prepare");prepareBody=route.request().postDataJSON();
+     status={...status,prepared_cache:{tag:"v2026.12.28",tools:["ted","radar"],bytes:1048576}};return send(status);
     case "/api/update/install":
      calls.push(route.request().method()+" /update/install");
      installBody=route.request().postDataJSON();
@@ -44,19 +47,24 @@ const fs=require("node:fs"),path=require("node:path");
   assert.equal(await card.getByRole("button",{name:"İndir ve kur"}).isHidden(),true,"nothing to install yet");
   await card.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
   await card.getByText("Yeni sürüm hazır",{exact:true}).waitFor();
+  assert.equal(await card.getByRole("button",{name:"İndir ve kur"}).isHidden(),true,"legacy status lacks target review");
+  assert.equal(await card.getByRole("button",{name:"Paketi önceden indir"}).isHidden(),true,"legacy status cannot prepare unchecked bytes");
+  await card.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
+  await card.getByText("Paket hedef özeti: "+ "c".repeat(64),{exact:true}).waitFor();
   await card.getByText("başlatma kilidini desteklemiyor",{exact:false}).waitFor();
+  await card.getByText("Radar: C:/fixture/radar.exe",{exact:true}).waitFor();
   const notes=card.getByRole("link",{name:"Sürüm notları"});
   assert.equal(await notes.getAttribute("rel"),"noopener noreferrer");
   const install=card.getByRole("button",{name:"İndir ve kur"});
   await install.click();
-  assert.deepEqual(calls,["GET /update","POST /update/check"],"one click only arms the install");
+  assert.deepEqual(calls,["GET /update","POST /update/check","POST /update/check"],"one click only arms the install");
   await card.getByRole("button",{name:"Emin misiniz? Tekrar tıklayın"}).click();
   await card.getByText("Kısmen güncellendi",{exact:true}).waitFor();
-  assert.deepEqual(installBody,{tag:"v2026.12.28",manifest_sha256:"a".repeat(64),source_id:"b".repeat(64)},"installing binds exact checked manifest and source");
+  assert.deepEqual(installBody,{tag:"v2026.12.28",manifest_sha256:"a".repeat(64),source_id:"b".repeat(64),target_digest:"c".repeat(64)},"installing binds exact checked manifest, source and targets");
   await card.getByText("TED: Kuruldu, yeniden açın",{exact:true}).waitFor();
   await card.getByText("Radar: Başarısız: özet tutmuyor",{exact:true}).waitFor();
   await card.getByText("Pist: Güncel",{exact:true}).waitFor();
-  assert.deepEqual(calls,["GET /update","POST /update/check","POST /update/install"]);
+  assert.deepEqual(calls,["GET /update","POST /update/check","POST /update/check","POST /update/install"]);
   // Native desktop remains check-only in the conservative first migration.
   // Server-side locking is separately tested by the Rust fixture, not mocked here.
   await page.addInitScript(()=>{window.__TED_DESKTOP__=true;});
@@ -67,7 +75,13 @@ const fs=require("node:fs"),path=require("node:path");
   await nativeCard.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
   await nativeCard.getByText("Yeni sürüm hazır",{exact:true}).waitFor();
   assert.equal(await nativeCard.getByRole("button",{name:"İndir ve kur"}).isHidden(),true,"native desktop check cannot arm installation");
-  assert.deepEqual(calls,["GET /update","POST /update/check","POST /update/install","GET /update","POST /update/check"]);
+  assert.deepEqual(calls,["GET /update","POST /update/check","POST /update/check","POST /update/install","GET /update","POST /update/check"]);
+  await nativeCard.getByText("2 açık terminal",{exact:false}).waitFor();
+  await nativeCard.getByRole("button",{name:"Paketi önceden indir"}).click();
+  await nativeCard.getByText("Önceden indirilen paket kaydı:",{exact:false}).waitFor();
+  assert.deepEqual(prepareBody,{tag:"v2026.12.28",manifest_sha256:"a".repeat(64),source_id:"b".repeat(64),target_digest:"c".repeat(64)});
+  assert.equal(await nativeCard.getByRole("button",{name:"İndir ve kur"}).isHidden(),true,"download-only preparation never unlocks a desktop install");
+  assert.deepEqual(calls,["GET /update","POST /update/check","POST /update/check","POST /update/install","GET /update","POST /update/check","POST /update/prepare"]);
   assert.deepEqual(errors,[]);
   console.log("Updates card: stored status only, explicit check, browser exact install, native check-only and manual close guidance PASS");
  }finally{await browser.close();}

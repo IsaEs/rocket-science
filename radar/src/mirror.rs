@@ -954,6 +954,14 @@ pub(crate) fn sync_local_snapshot(root: &AgentRoot, id: &str) -> Result<SyncLoca
     local::sync_local_snapshot(root, id)
 }
 
+pub(crate) fn local_bundle_readiness(
+    root: &AgentRoot,
+    page_id: &str,
+    expected_revision: Option<&str>,
+) -> Result<Value> {
+    local::local_bundle_readiness(root, page_id, expected_revision)
+}
+
 pub(crate) fn pin_local_agent_root(dir: &Path) -> Result<AgentRoot> {
     local::pin_agent_root(dir)
 }

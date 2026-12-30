@@ -333,10 +333,30 @@ fn path_present(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn unbound_error(profile: &str, id: &str) -> io::Error {
-    err(format!(
-        "{profile}/{id}: worktree branch kaydı yok; kullanılmadı. Kayıtsız worktree'leri `pist worktree-adopt` ile listeleyip `--confirm` ile kaydedin (tek tek: `pist worktree-adopt --only {profile}/{id}=<branch> --confirm`), katı doğrulama için `pist worktree --from <SHA> --origin-url <URL> --branch <branch>` kullanın veya ayarlarda tam [worktree.legacy.{profile}.{id}] yol/branch tanımlayın."
-    ))
+#[derive(Debug)]
+struct UnboundWorktree(String);
+impl std::fmt::Display for UnboundWorktree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for UnboundWorktree {}
+
+pub fn is_unbound_error(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<UnboundWorktree>())
+}
+
+fn unbound_error(profile: &str, id: &str, adoptable: bool) -> io::Error {
+    if !adoptable {
+        // The conventional folder is absent, so selected adoption has nothing
+        // to inspect. Untyped on purpose: the UI must not offer a dead-end button.
+        return err(format!(
+            "{profile}/{id}: worktree branch kaydı yok ve geleneksel klasör yok; başka bir worktree otomatik seçilmedi. Katı doğrulama için `pist worktree --from <SHA> --origin-url <URL> --branch <branch>` kullanın."
+        ));
+    }
+    io::Error::other(UnboundWorktree(format!(
+        "{profile}/{id}: worktree branch kaydı yok; seçili worktree doğrulanmalı. CLI: `pist worktree-adopt --target {profile}/{id}`, ardından `--only {profile}/{id}=<branch> --confirm`. Katı doğrulama için `pist worktree --from <SHA> --origin-url <URL> --branch <branch>` kullanın."
+    )))
 }
 
 pub fn feature_dir_expect(
@@ -391,8 +411,10 @@ pub fn feature_dir_expect(
     // A caller-supplied expectation is additional evidence, not authorization
     // to run an unbound candidate. A prior managed record cannot silently
     // become legacy if both of its markers disappear.
-    if expected.is_some() || path_present(&conventional)? {
-        return Err(unbound_error(profile, id));
+    let present = path_present(&conventional)?;
+    if expected.is_some() || present {
+        // Adoption inspects only the conventional folder; offer it only if it exists.
+        return Err(unbound_error(profile, id, present));
     }
     if !repo.is_dir() {
         return Ok(None);
@@ -403,7 +425,7 @@ pub fn feature_dir_expect(
         .into_iter()
         .any(|(dir, branch)| mentions(&branch, profile) && dir.is_dir())
     {
-        return Err(unbound_error(profile, id));
+        return Err(unbound_error(profile, id, false));
     }
     Ok(None)
 }
@@ -850,6 +872,27 @@ fn inspect_unbound(config: &Config, profile: &str, id: &str) -> Unbound {
     row
 }
 
+/// Inspect only the explicitly selected target. No workspace enumeration and no
+/// fallback to a similarly named branch or another repository.
+pub fn selected_unbound(config: &Config, profile: &str, id: &str) -> io::Result<Unbound> {
+    if !plain_name(profile) || !plain_name(id) {
+        return Err(err("geçersiz profil/servis"));
+    }
+    if !config.services.contains_key(id) && !config.libs.contains_key(id) {
+        return Err(err(format!("{id}: pist.toml'da tanımlı değil")));
+    }
+    if config.legacy_tree(profile, id).is_some() || bound_branch(config, profile, id)?.is_some() {
+        return Err(err(format!(
+            "{profile}/{id}: zaten kayıtlı veya açık legacy tanımı var"
+        )));
+    }
+    let row = inspect_unbound(config, profile, id);
+    if let Some(why) = &row.skip {
+        return Err(err(format!("{profile}/{id}: {why}")));
+    }
+    Ok(row)
+}
+
 /// Kaydı olmayan (iki kayıt da yok, açık legacy tanımı yok) tüm `.worktrees/<profil>/<servis>`
 /// klasörlerini listeler. Hiçbir şey değiştirmez; anlaşılmayanlar nedenle birlikte atlanır.
 pub fn list_unbound(config: &Config) -> io::Result<Vec<Unbound>> {
@@ -923,6 +966,18 @@ pub fn list_unbound(config: &Config) -> io::Result<Vec<Unbound>> {
     Ok(rows)
 }
 
+pub fn selected_unbound_row(config: &Config, profile: &str, id: &str) -> Unbound {
+    selected_unbound(config, profile, id).unwrap_or_else(|e| Unbound {
+        profile: profile.to_string(),
+        service: id.to_string(),
+        path: config.worktree(profile, id),
+        branch: None,
+        repository: None,
+        dirty: false,
+        skip: Some(mask_urls(&e.to_string())),
+    })
+}
+
 /// Gösterilen listenin kısa kodu (yol, branch ve atlanma durumuna göre). `--all` bu kodu ister:
 /// liste değiştiyse kod değişir ve toplu kayıt reddedilir.
 pub fn list_code(rows: &[Unbound]) -> String {
@@ -963,6 +1018,18 @@ pub fn adopt_unbound(
     id: &str,
     branch: &str,
 ) -> io::Result<Unbound> {
+    adopt_unbound_checked(config, profile, id, branch, None)
+}
+
+/// Desktop confirmation binds the exact inspected path and masked repository too.
+/// Re-check under the existing repo lock; no launch or checkout is performed here.
+pub fn adopt_unbound_checked(
+    config: &Config,
+    profile: &str,
+    id: &str,
+    branch: &str,
+    expected: Option<(&Path, Option<&str>)>,
+) -> io::Result<Unbound> {
     if !plain_name(profile) || !plain_name(id) {
         return Err(err(format!("{profile}/{id}: geçersiz ad; kaydedilmedi")));
     }
@@ -995,6 +1062,13 @@ pub fn adopt_unbound(
             "{profile}/{id}: gerçek branch '{}', istenen '{branch}'; kaydedilmedi",
             row.branch.as_deref().unwrap_or("?")
         )));
+    }
+    if let Some((path, repository)) = expected {
+        if row.path != path || row.repository.as_deref() != repository {
+            return Err(err(format!(
+                "{profile}/{id}: yol veya repo değişti; yeniden doğrula"
+            )));
+        }
     }
     // Yazmadan önce: pozitif HEAD kanıtı ve iki kayıt yolu (biri hesaplanamıyorsa hiç yazılmaz).
     let Some(before) = head(&row.path) else {
@@ -1949,6 +2023,49 @@ mod tests {
             refused.to_string().contains("pist worktree-adopt"),
             "{refused}"
         );
+        assert!(is_unbound_error(&refused));
+        // Conventional folder absent but another worktree mentions the profile:
+        // still refused, but never offered as selected adoption (dead end).
+        let elsewhere = root.join("elsewhere-svc-f");
+        git(
+            &config.repo("svc-f"),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature/STORY-9-other",
+                elsewhere.to_str().unwrap(),
+            ],
+        );
+        assert!(!config.worktree("STORY-9", "svc-f").exists());
+        let dead_end = feature_dir(&config, "STORY-9", "svc-f", &config.repo("svc-f")).unwrap_err();
+        assert!(!is_unbound_error(&dead_end), "{dead_end}");
+        assert!(selected_unbound(&config, "STORY-9", "svc-f").is_err());
+        assert!(!has_binding(&config, "STORY-9", "svc-f"));
+        let selected = selected_unbound(&config, "STORY-9", "svc-a").unwrap();
+        assert_eq!(selected.branch.as_deref(), Some("feature/CHILD-1"));
+        assert_eq!(selected.path, a);
+        assert!(selected_unbound(&config, "STORY-9", "svc-c").is_err());
+        assert!(selected_unbound(&config, "STORY-9", "svc-d").is_err());
+        assert!(selected_unbound(&config, "..", "svc-a").is_err());
+        assert!(adopt_unbound_checked(
+            &config,
+            "STORY-9",
+            "svc-a",
+            "feature/CHILD-1",
+            Some((&b, selected.repository.as_deref())),
+        )
+        .is_err());
+        assert!(adopt_unbound_checked(
+            &config,
+            "STORY-9",
+            "svc-a",
+            "feature/CHILD-1",
+            Some((&a, Some("wrong/repo"))),
+        )
+        .is_err());
+        assert!(!has_binding(&config, "STORY-9", "svc-a"));
         // Yanlış branch, atlanan satır, yabancı klasör ve bağlı satır kaydedilmez.
         for (svc, branch) in [
             ("svc-a", "feature/OTHER"),
@@ -1964,7 +2081,14 @@ mod tests {
         assert!(!has_binding(&config, "STORY-9", "svc-a"));
         // Seçilen kaydedilir; worktree, dosyalar ve HEAD aynı kalır.
         let head_b = head(&b);
-        adopt_unbound(&config, "STORY-9", "svc-a", "feature/CHILD-1").unwrap();
+        adopt_unbound_checked(
+            &config,
+            "STORY-9",
+            "svc-a",
+            "feature/CHILD-1",
+            Some((&a, selected.repository.as_deref())),
+        )
+        .unwrap();
         adopt_unbound(&config, "STORY-9", "svc-b", "feature/CHILD-2").unwrap();
         assert_eq!(head(&b), head_b);
         assert!(b.join("wip.txt").exists());

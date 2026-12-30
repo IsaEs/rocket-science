@@ -273,10 +273,33 @@ pub fn incomplete_search(data: &Value) -> Option<String> {
     })
 }
 
+/// Rules for previously misclassified legacy Radar commands, not a second
+/// capability inventory. Older companions advertised these exact mutators as
+/// read-only. Never admit them through the generic read bridge, including the
+/// actual Bitbucket CLI alias. Direct approved domain operations are separate.
+fn deny_legacy_false_read(argv: &[String]) -> Result<()> {
+    let words: Vec<_> = argv.iter().map(String::as_str).collect();
+    let denied = match words.as_slice() {
+        ["bb" | "bitbucket", "review-status", ..] => Some("bb review-status"),
+        ["confluence", "pull", ..] => Some("confluence pull"),
+        ["confluence", "sync", ..] => Some("confluence sync"),
+        ["confluence", "graph", "build", ..] => Some("confluence graph build"),
+        ["payload", "store", ..] => Some("payload store"),
+        _ => None,
+    };
+    if let Some(command) = denied {
+        bail!(
+            "radar `{command}` is not read-only (legacy capability false-read); generic reads refused"
+        );
+    }
+    Ok(())
+}
+
 /// Checks `argv` against a `radar capabilities` document: the command must
 /// exist, be classified `read`, and every `--option` must be one it accepts.
 /// Returns the command path.
 pub fn check_read_command(capabilities: &Value, argv: &[String]) -> Result<String> {
+    deny_legacy_false_read(argv)?;
     if capabilities["schema"] != "radar.capabilities" {
         bail!("radar does not report capabilities; update radar");
     }
@@ -652,6 +675,8 @@ impl ReadRequest<'_> {
                 if argv.iter().any(|a| GLOBAL_FLAGS.contains(&a.as_str())) {
                     bail!("Radar global flags are set by ted");
                 }
+                // Also enforce on resolved argv before a child process is spawned.
+                deny_legacy_false_read(argv)?;
                 Ok(argv.to_vec())
             }
             Self::JiraIssue { key } => {
