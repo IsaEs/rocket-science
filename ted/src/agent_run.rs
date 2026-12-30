@@ -161,6 +161,8 @@ pub struct AiModel {
 pub struct AiConfig {
     /// Gateway URL, e.g. `https://ai.example.com/v1`. Empty switches the integration off.
     pub base_url: String,
+    /// Separately opt in to a manually sent, text-only gateway chat.
+    pub text_chat_enabled: bool,
     /// Model used when none is chosen; defaults to the first of `models`.
     pub model: String,
     pub models: Vec<AiModel>,
@@ -879,6 +881,7 @@ mod tests {
     fn ai_env_picks_model_and_reads_token_from_env() {
         let ai = AiConfig {
             base_url: "https://gw.example/v1/".into(),
+            text_chat_enabled: false,
             model: String::new(),
             models: vec![
                 AiModel {

@@ -684,6 +684,7 @@ impl<'a> ServiceTool for TempoClient<'a> {
     fn tool_specs() -> Vec<McpToolSpec> {
         vec![
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "tempo_worklogs",
                 description: "Tempo Timesheets worklog kayıtlarını tarih aralığına göre arar (varsayılan: token sahibi).",
                 input_schema: json!({
@@ -699,6 +700,7 @@ impl<'a> ServiceTool for TempoClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "tempo_worklog_add",
                 description: "Tempo Timesheets'e worklog yazar; iş öznitelikleri ve tekrar yazımı önleyen idempotency_key destekler. dry_run ile önizler.",
                 input_schema: json!({
@@ -718,6 +720,7 @@ impl<'a> ServiceTool for TempoClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "tempo_attributes",
                 description: "Tempo iş özniteliklerini (anahtar, ad, tip, zorunluluk) listeler.",
                 input_schema: json!({ "type": "object", "properties": {} }),

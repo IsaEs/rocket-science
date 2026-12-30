@@ -884,6 +884,7 @@ impl<'a> ServiceTool for JiraClient<'a> {
     fn tool_specs() -> Vec<McpToolSpec> {
         vec![
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "jira_search",
                 description: "Jira Data Center üzerinde JQL sorgusu ile issue arar. Sonuç `complete`, `total`, `next_start` ve kısmi hata için `error` içerir.",
                 input_schema: json!({
@@ -898,6 +899,7 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "jira_view",
                 description: "Belirtilen Jira issue anahtarının (örn. PROJ-123) detaylarını, yorumlarını ve alt görevlerini getirir.",
                 input_schema: json!({
@@ -909,6 +911,7 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "jira_comment",
                 description: "Bir Jira issue kaydına yorum ekler.",
                 input_schema: json!({
@@ -921,6 +924,7 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "jira_transition",
                 description: "Bir Jira issue kaydının statüsünü hedef duruma geçirir.",
                 input_schema: json!({
@@ -937,6 +941,7 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "jira_create",
                 description: "Jira Data Center issue oluşturur.",
                 input_schema: json!({
@@ -957,6 +962,7 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "jira_update",
                 description: "Jira issue özetini, açıklamasını, önceliğini, etiketlerini, atananını veya özel alanlarını (fields) günceller.",
                 input_schema: json!({
@@ -975,6 +981,7 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "jira_assign",
                 description: "Jira issue'yu Data Center kullanıcı adına atar.",
                 input_schema: json!({
@@ -987,6 +994,7 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "jira_subtasks",
                 description: "Jira issue alt görevlerini listeler.",
                 input_schema: json!({
@@ -996,6 +1004,7 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "jira_transitions",
                 description: "Jira issue için kullanılabilir statü geçişlerini listeler.",
                 input_schema: json!({
@@ -1005,6 +1014,7 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "jira_editmeta",
                 description: "Jira issue için düzenlenebilir alan metaverisini getirir.",
                 input_schema: json!({
@@ -1014,6 +1024,7 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "jira_worklogs",
                 description: "Jira issue worklog kayıtlarını listeler; isteğe bağlı tarih aralığıyla süzer.",
                 input_schema: json!({
@@ -1027,6 +1038,7 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "jira_issue_commits",
                 description: "Jira issue'ya bağlı Bitbucket commit'lerini (development paneli) listeler; isteğe bağlı gün aralığıyla süzer.",
                 input_schema: json!({
@@ -1040,6 +1052,7 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "jira_worklog_add",
                 description: "Jira issue'ya worklog ekler (kalan tahmin değişmez). Tempo özniteliği gerekiyorsa tempo_worklog_add kullanın.",
                 input_schema: json!({
@@ -1057,11 +1070,13 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "jira_priorities",
                 description: "Jira öncelik seçeneklerini listeler.",
                 input_schema: json!({ "type": "object", "properties": {} }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "jira_user",
                 description: "Jira Data Center kullanıcı adını arar.",
                 input_schema: json!({

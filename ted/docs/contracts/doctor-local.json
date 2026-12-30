@@ -1,0 +1,14 @@
+{
+  "schema": "ted.operation-contract",
+  "schema_version": 1,
+  "group": "installation_doctor",
+  "http_auth": "daemon_token",
+  "fixture_tests": [
+    "doctor_local_parity"
+  ],
+  "mcp_prefixes": ["ted_doctor_"],
+  "operations": [
+    {"id":"doctor.local","http":"GET /api/doctor/summary","cli":"doctor","mcp":"ted_doctor_local","mcp_required":[],"effect":"read","availability":"available","confirmation":null,"remote_read":false}
+  ],
+  "boundary": "Fixed local checks only; no daemon/network probe or raw path/config/token. A stale loaded binding refuses probing until reload. Legacy UI /api/doctor is independent; not asserted identical to the summary."
+}

@@ -1251,6 +1251,22 @@ enum AgentCommand {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Send one explicitly reviewed UTF-8 text prompt (stdin only, max 64 KiB).
+    /// The configured gateway receives the text; nothing is sent to an agent or terminal.
+    Chat {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        model: Option<String>,
+        /// Explicitly consent to transmitting the stdin text to the configured model.
+        #[arg(long)]
+        send: bool,
+    },
+    /// Preview or compare a text-only prompt rewrite; no terminal or agent dispatch.
+    Prompt {
+        #[command(subcommand)]
+        action: PromptAction,
+    },
     /// Agent runs, newest first (JSON).
     Runs {
         #[arg(long)]
@@ -1271,6 +1287,31 @@ enum AgentCommand {
 }
 
 #[derive(Subcommand)]
+enum PromptAction {
+    /// Strict JSON stdin: {"original":"...","protected":["exact service"]}; shows exact outbound preview.
+    Prepare,
+    /// Strict JSON stdin: draft + expected_revision + proposal; local comparison only.
+    Compare,
+    /// Show exact configured model, canonical HTTPS target and fingerprint for draft JSON stdin (local only).
+    Target {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// REVIEW ONLY. Strict JSON stdin: draft + expected_revision + expected_outbound_sha256 + expected_target_sha256.
+    /// Explicit --send transmits the reviewed preview to the configured HTTPS gateway.
+    Improve {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        send: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum WorkCommand {
     /// Structured local analysis (approval only in the desktop).
     Analysis {
@@ -1281,6 +1322,13 @@ enum WorkCommand {
     List,
     /// Plan, packages and agent sessions of one story (JSON).
     Show { key: String },
+    /// Canonical bounded local story/package facts; no remote, Git or process query.
+    ReadModel { key: String },
+    /// Advisory top-five local Today queue, explicit story keys only.
+    TodayQueue {
+        #[arg(required=true,num_args=1..)]
+        keys: Vec<String>,
+    },
     /// Bounded, redacted local project-memory evidence for exactly one Jira issue (JSON).
     Memory {
         key: String,
@@ -2860,6 +2908,83 @@ async fn run(command: Command) -> Result<()> {
             }
         }
         Command::Agent {
+            command:
+                AgentCommand::Chat {
+                    config,
+                    model,
+                    send,
+                },
+        } => {
+            if !send {
+                bail!("Text chat requires explicit --send; review the text before transmitting it");
+            }
+            let (settings, _) = load_config(&config)
+                .map_err(|_| anyhow::anyhow!("Text chat configuration could not be loaded"))?;
+            if !settings.agent.ai.text_chat_enabled {
+                bail!("Text chat is disabled; enable [agent.ai] text_chat_enabled explicitly");
+            }
+            // Stdin avoids prompt disclosure in process argv/history. Read a
+            // bounded explicit input; no editor/clipboard/config/session scan.
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .take((ted::internal_ai::MAX_PROMPT_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|_| anyhow::anyhow!("Text chat input could not be read"))?;
+            let prompt = String::from_utf8(bytes)
+                .map_err(|_| anyhow::anyhow!("Text chat input must be UTF-8"))?;
+            let reply = tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => bail!("Text chat cancelled; request not retried"),
+                result = ted::internal_ai::chat(&settings.agent.ai, model.as_deref(), &prompt) => result?,
+            };
+            // JSON keeps terminal control characters escaped. No automatic
+            // agent dispatch, tool execution or application-state mutation.
+            println!("{}", serde_json::to_string(&reply)?);
+        }
+        Command::Agent {
+            command: AgentCommand::Prompt { action },
+        } => {
+            use ted::prompt_improvement as prompt;
+            match action {
+                PromptAction::Prepare => {
+                    let draft: prompt::DraftInput = prompt::read_input(std::io::stdin().lock())?;
+                    let result = prompt::prepare(&draft)?;
+                    println!("{}", serde_json::to_string(&result)?);
+                }
+                PromptAction::Compare => {
+                    let input: prompt::CompareInput = prompt::read_input(std::io::stdin().lock())?;
+                    let result = prompt::compare(input)?;
+                    println!("{}", serde_json::to_string(&result)?);
+                }
+                PromptAction::Target { config, model } => {
+                    let loaded = prompt::load_target(&config)?;
+                    let draft: prompt::DraftInput = prompt::read_input(std::io::stdin().lock())?;
+                    let target = prompt::target_preview(&loaded, model.as_deref(), &draft)?;
+                    println!("{}", serde_json::to_string(&target)?);
+                }
+                PromptAction::Improve {
+                    config,
+                    model,
+                    send,
+                } => {
+                    if !send {
+                        bail!(
+                            "Prompt improvement requires explicit --send; review the outbound preview first"
+                        );
+                    }
+                    let input: prompt::ImproveInput = prompt::read_input(std::io::stdin().lock())?;
+                    let loaded = prompt::load_target(&config)?;
+                    let result = tokio::select! {
+                        biased;
+                        _ = tokio::signal::ctrl_c() => bail!("Prompt improvement cancelled; request not retried"),
+                        result = prompt::improve(&loaded, model.as_deref(), input, send) => result?,
+                    };
+                    println!("{}", serde_json::to_string(&result)?);
+                }
+            }
+        }
+        Command::Agent {
             command: AgentCommand::Stop { config, run },
         } => {
             let (_, state_dir) = load_config(&config)?;
@@ -2931,6 +3056,24 @@ async fn run(command: Command) -> Result<()> {
                         .into();
                     println!("{}", serde_json::to_string_pretty(&value)?);
                 }
+                WorkCommand::ReadModel { key } => emit(
+                    &ted::workspace::execute(
+                        ted::workspace::Request::ReadModel { key },
+                        &settings,
+                        &cwd,
+                        &state_dir,
+                    )
+                    .await?,
+                )?,
+                WorkCommand::TodayQueue { keys } => emit(
+                    &ted::workspace::execute(
+                        ted::workspace::Request::TodayQueue { keys },
+                        &settings,
+                        &cwd,
+                        &state_dir,
+                    )
+                    .await?,
+                )?,
                 WorkCommand::Memory { key, limit } => {
                     println!(
                         "{}",

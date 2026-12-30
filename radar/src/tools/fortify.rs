@@ -67,6 +67,7 @@ impl<'a> FortifyClient<'a> {
 impl<'a> ServiceTool for FortifyClient<'a> {
     fn tool_specs() -> Vec<McpToolSpec> {
         vec![McpToolSpec {
+            effect: crate::tools::McpEffect::RemoteRead,
             name: "fortify_issues",
             description: "Fortify SSC üzerinde uygulama versiyonu için statik kod analizi güvenlik bulgularını (varsayılan: Critical ve High) getirir.",
             input_schema: json!({

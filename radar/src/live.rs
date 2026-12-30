@@ -149,6 +149,7 @@ pub const TOOL_NAME: &str = "radar_live_versions";
 
 pub fn live_tool_spec() -> McpToolSpec {
     McpToolSpec {
+        effect: crate::tools::McpEffect::LocalRead,
         name: TOOL_NAME,
         description: "Canlıda çalışan sürümleri döner: servis adı -> tag/branch. pist ve ted ile ortak ~/.live-versions.toml dosyasından okunur (LIVE_VERSIONS_FILE ile değişir).",
         input_schema: json!({ "type": "object", "properties": {} }),

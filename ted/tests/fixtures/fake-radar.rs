@@ -41,7 +41,12 @@ fn main() {
             {{"path":"jira view","access":"read","options":["extra-fields"]}},
             {{"path":"jira search","access":"read","options":["jql","limit","start","all","fields"]}},
             {{"path":"jira create","access":"write","options":["project","summary","fields","dry-run"]}},
-            {{"path":"bb review-status","access":"read","options":["project","repo","pr"]}}]}}"#
+            {{"path":"bb review-status","access":"read","options":["project","repo","pr","user-slug","status"]}},
+            {{"path":"bitbucket review-status","access":"read","options":["project","repo","pr","user-slug","status"]}},
+            {{"path":"confluence pull","access":"read","options":["mirror","overwrite-dirty"]}},
+            {{"path":"confluence sync","access":"read","options":["mirror","overwrite-dirty"]}},
+            {{"path":"confluence graph build","access":"read","options":["mirror"]}},
+            {{"path":"payload store","access":"read","options":[]}}]}}"#
         );
         return;
     }

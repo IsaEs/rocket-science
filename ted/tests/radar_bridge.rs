@@ -1394,7 +1394,7 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
     assert_eq!(unique.len(), names.len(), "tool names are unique");
     assert!(names.contains(&"ted_epic_pr_check"));
     assert!(names.contains(&"ted_epic_integration_check"));
-    assert_eq!(names.len(), 115);
+    assert_eq!(names.len(), 117);
     let inventory = tools
         .iter()
         .find(|tool| tool["name"] == "ted_worklog_inventory")
@@ -2098,5 +2098,97 @@ async fn output_marks_a_wrongly_shaped_answer_as_error_not_success() {
     assert_eq!(
         v["history"].as_array().unwrap().last().unwrap()["status"],
         "success"
+    );
+}
+
+#[tokio::test]
+async fn generic_read_rejects_known_mutators_even_with_stale_radar_read_labels() {
+    let commands: &[&[&str]] = &[
+        &[
+            "bb",
+            "review-status",
+            "--project",
+            "DEMO",
+            "--repo",
+            "svc",
+            "--pr",
+            "7",
+            "--user-slug",
+            "fixture",
+            "--status",
+            "APPROVED",
+        ],
+        &[
+            "bitbucket",
+            "review-status",
+            "--project",
+            "DEMO",
+            "--repo",
+            "svc",
+            "--pr",
+            "7",
+            "--user-slug",
+            "fixture",
+            "--status",
+            "APPROVED",
+        ],
+        &[
+            "confluence",
+            "pull",
+            "1",
+            "--mirror",
+            "fixture-mirror",
+            "--overwrite-dirty",
+        ],
+        &["confluence", "sync", "--mirror", "fixture-mirror"],
+        &["confluence", "graph", "build", "--mirror", "fixture-mirror"],
+        &["payload", "store", "fixture.txt"],
+    ];
+    let cfg = config();
+    for words in commands {
+        let cwd = tempfile::tempdir().unwrap();
+        let bridge = RadarBridge::new(&cfg, cwd.path());
+        let argv: Vec<String> = words.iter().map(|s| (*s).into()).collect();
+        let caps = bridge.capabilities().await.unwrap();
+        assert!(
+            caps["commands"].as_array().unwrap().iter().any(|c| {
+                c["access"] == "read" && argv.join(" ").starts_with(c["path"].as_str().unwrap())
+            }),
+            "fixture must actually advertise the old false-read: {argv:?}"
+        );
+        let definition = format!(
+            "version = 1\nid = \"stale-capability\"\n[[triggers]]\ntype = \"cli\"\ncommand = \"run\"\n[[steps]]\nid = \"unsafe\"\naction = {{ type = \"radar\", argv = {} }}\n",
+            serde_json::to_string(&argv).unwrap()
+        );
+        let result = Workflow::parse(&definition)
+            .unwrap()
+            .run("run", &serde_json::json!({}), &bridge)
+            .await;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("legacy capability false-read"),
+            "{argv:?}: {error}"
+        );
+        // Defense at the resolved raw-read boundary as well; not just a
+        // manifest/help test. The fake records every substantive command.
+        let error = bridge
+            .read(ReadRequest::Raw { argv: &argv })
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("legacy capability false-read"));
+        assert!(!cwd.path().join("executed").exists(), "{argv:?}");
+        assert!(!cwd.path().join("bb-write").exists(), "{argv:?}");
+    }
+    // Exact command matching, not a prefix ban on the genuinely read-only
+    // sync-preview sibling.
+    let safe = serde_json::json!({"schema":"radar.capabilities","schema_version":1,
+        "commands":[{"path":"confluence sync-preview","access":"read","options":[]}]});
+    assert_eq!(
+        ted::radar_bridge::check_read_command(
+            &safe,
+            &["confluence".into(), "sync-preview".into(), "1".into()]
+        )
+        .unwrap(),
+        "confluence sync-preview"
     );
 }

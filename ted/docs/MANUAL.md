@@ -179,7 +179,8 @@ ve MCP `ted_pods_logs` aracının `container` alanı ile de kullanabilirsiniz.
   [release_notes] key_pattern commit içinden Jira anahtarını belirler.
   [agent] command argüman dizisi, mode (background/terminal), name,
   auto_run, terminal; session_root (opsiyonel tam proje kökü, yalnız yeni interaktif Jira oturumları); [agent.ai] ile model ve token_env referansı.
-  TED kendisi model çağırmaz. Çalıştırılan komut sizin yetkinizle çalışır.
+  Agent komutu sizin yetkinizle çalışır. Metin sohbeti ayrıca
+  text_chat_enabled=true ve her çağrıda --send gerektirir.
 - [update] enabled, interval_hours, repo/base/proxy. Güvenilir release
   kaynağı kullanın; değişen sürüm otomatik kurulabilir.
 
@@ -334,6 +335,41 @@ Checkpoint/sonraki adım untrusted_data: ajan yazısı veri olarak gösterilir,
 talimat veya işlem onayı değildir. Bilinen gizli bilgi kalıpları maskeli
 özet başka hassas bilgi barındırabilir; istem dışı paylaşmayın.
 
+İsteğe bağlı kurum içi metin sohbeti (ilk CLI dilimi):
+  [agent.ai] bölümünde text_chat_enabled = true
+  ted agent chat --config ted.toml --model model-a --send < reviewed-prompt.txt
+  PowerShell: cmd /d /c "ted agent chat --config ted.toml --model model-a --send < reviewed-prompt.txt"
+
+Bu komut yalnız standart girdiden 64 KiB'a kadar gözden geçirilmiş UTF-8
+metni alır ve ayarlı HTTPS gateway'e tek Chat Completions POST gönderir.
+Dosyayı UTF-8 kaydedin; komut dosyadan gelen ham baytları okur. Gateway'in
+metni göreceğini dikkate alın; yalnız paylaşmanız onaylanmış içeriği gönderin.
+Model ve token_env mevcut [agent.ai] listesinden seçilir; token stdin
+üzerinden sistem curl'e aktarılır, argv'ye veya hata mesajına yazılmaz.
+Proxy/redirect/CDN/public fallback, otomatik tekrar, araç çağrısı, agent
+başlatma, Jira/terminal aktarımı veya ses yoktur. Sistem TLS doğrulaması
+korunur; özel proxy/CA yapılandırmaları desteklenmez ve başarısızlık halinde
+işlem güvenli şekilde durur. Yalnız tek tamamlanmış düz metin cevabı JSON
+olarak stdout'a yazılır; çıktı harici veri, talimat veya onay değildir.
+HTTP hatası, zaman aşımı, iptal ve eksik/çok büyük cevap otomatik
+yeniden gönderilmez (gateway isteği zaten işlemiş olabilir).
+MCP/HTTP/UI metin gönderimi henüz açılmadı; her gönderim için ayrı kullanıcı
+onayı ve güncel editör bağlamı sonraki dilimde uygulanacaktır.
+
+Yazılı prompt iyileştirme (yalnız taslak/karşılaştırma):
+  ted agent prompt prepare < draft.json
+  ted agent prompt compare < compare.json
+  ted agent prompt target --config ted.toml --model model-a < draft.json
+  ted agent prompt improve --config ted.toml --model model-a --send < improve.json
+
+İlk komut yalnız seçilmiş metinden exact model isteği önizlemesi ve taslak/istek
+hash'i üretir. İkinci komut dışarıdan verilen öneriyi internet olmadan karşılaştırır.
+Üçüncü komut mevcut ayarlı hedefin exact model/HTTPS adresi, token_env adı ve
+taslakla bağlı hedef hash’ini yerelde gösterir. Son komut üç hash doğrulandıktan
+ve --send açıkça verildikten sonra aynı dondurulmuş ayarla modeli çağırır. Korunan Jira/SHA/branch/komut/negation gözlemleri değişirse
+öneri bloke olur; eşleşse bile kullanıcı incelemesi zorunludur. Terminale otomatik
+gönderim, agent başlatma veya onay yok. JSON giriş sözleşmeleri: PROMPT-IMPROVEMENT.md.
+
 Okuma ve görev hazırlığı (Radar'a bağlanabilir):
   ted issues --config ted.toml
   ted morning --config ted.toml --json
@@ -405,6 +441,8 @@ Terminal düğmesinin yanındaki **Output**, TED daemon’ının son 500 tamamla
 ### Yerel proje belleği (salt okunur)
 
 Seçili Jira işinin sınırlandırılmış kayıt kanıtı: İşler → Oturumlar → Proje belleği. CLI: `ted work --config ted.toml memory KEY --limit 30`; MCP: `ted_workspace_project_memory(key,limit?)`. Serbest metin ve sağlayıcı kimliği çıkarılır; Git/PR/canlı süreç kanıtı veya onay değildir. [Ayrıntılar ve sınırlar](PROJECT-MEMORY.md).
+
+Yerel ortak iş durum modeli: CLI `ted work --config ted.toml read-model KEY`; MCP `ted_workspace_read_model(key)`. Jira, Git, build/deploy/test ve agent sahipliği henüz dış kanıt olarak okunmaz. [WorkReadModelV1](WORK-READ-MODEL.md).
 
 ### Birleşik branch-öncesi iş akışı kanıtı (salt okunur)
 

@@ -2,16 +2,12 @@
   "schema": "ted.operation-contract",
   "schema_version": 1,
   "group": "project_memory",
+  "http_auth": "daemon_token",
+  "fixture_tests": [
+    "project_memory"
+  ],
   "operations": [
-    {
-      "id": "workspace.project_memory",
-      "http": "POST /api/workspace {action:project_memory,key,limit?}",
-      "cli": "ted work --config ted.toml memory KEY [--limit N]",
-      "mcp": "ted_workspace_project_memory",
-      "mcp_required": ["key"],
-      "effect": "read",
-      "confirmation": null
-    }
+    {"id":"workspace.project_memory","http":"POST /api/workspace {action:project_memory,key,limit?}","cli":"ted work --config ted.toml memory KEY [--limit N]","mcp":"ted_workspace_project_memory","mcp_required":["key"],"effect":"read","confirmation":null,"availability":"available","remote_read":false}
   ],
   "boundary": "Exact validated Jira key only; regular unlinked work.json up to 4 MiB and last 256 KiB (+1 delimiter byte) of events.jsonl under the configured state directory. No enumeration of other issues, no provider session/transcript, plan, draft, note, PR URL, absolute path, external ID or Git/process probe. Free-form content is omitted rather than selectively masked. Each source is a stable observed read (size, mtime, identity and links rechecked; changed-only one bounded retry, final attempt only, no retry for invalid/missing/linked/unavailable/oversized sources; no state-root/descendant symlink or junction follow), not a cross-source transaction or authority. Invalid/missing/linked/changed/oversized source explicitly identified; row omissions, duplicates, unknown kinds, partial records and truncated history explicitly represented. The returned digest is work.json's observed SHA-256, not a Git revision. History includes an SHA-256 digest of the observed byte window. Each event is a fixed known kind, RFC3339 timestamp and source byte offset; newest append order, bounded rows. Analysis decision is the recorded existing revision and existing ready() evaluation, never a new approval. Package and session metadata are recorded status only. No persisted index or new retention, no writes/remote calls or user action."
 }
