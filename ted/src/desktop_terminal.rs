@@ -2369,10 +2369,8 @@ async fn confirm_native_dialog(
     let confirmed = tauri::async_runtime::spawn_blocking(move || {
         let _slot = slot;
         let confirmed = native_confirm(&title, &summary);
-        if !confirmed {
-            if let Ok(mut t) = LAST_DENIED.lock() {
-                *t = Some(std::time::Instant::now());
-            }
+        if !confirmed && let Ok(mut t) = LAST_DENIED.lock() {
+            *t = Some(std::time::Instant::now());
         }
         confirmed
     })
