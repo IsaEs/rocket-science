@@ -61,6 +61,7 @@ pub mod trace;
 pub mod triage;
 pub mod update;
 pub mod work;
+pub mod work_read_model;
 pub mod workflow;
 pub mod workflow_agent;
 mod workflow_events;

@@ -1281,6 +1281,13 @@ enum WorkCommand {
     List,
     /// Plan, packages and agent sessions of one story (JSON).
     Show { key: String },
+    /// Canonical bounded local story/package facts; no remote, Git or process query.
+    ReadModel { key: String },
+    /// Advisory top-five local Today queue, explicit story keys only.
+    TodayQueue {
+        #[arg(required=true,num_args=1..)]
+        keys: Vec<String>,
+    },
     /// Bounded, redacted local project-memory evidence for exactly one Jira issue (JSON).
     Memory {
         key: String,
@@ -2931,6 +2938,24 @@ async fn run(command: Command) -> Result<()> {
                         .into();
                     println!("{}", serde_json::to_string_pretty(&value)?);
                 }
+                WorkCommand::ReadModel { key } => emit(
+                    &ted::workspace::execute(
+                        ted::workspace::Request::ReadModel { key },
+                        &settings,
+                        &cwd,
+                        &state_dir,
+                    )
+                    .await?,
+                )?,
+                WorkCommand::TodayQueue { keys } => emit(
+                    &ted::workspace::execute(
+                        ted::workspace::Request::TodayQueue { keys },
+                        &settings,
+                        &cwd,
+                        &state_dir,
+                    )
+                    .await?,
+                )?,
                 WorkCommand::Memory { key, limit } => {
                     println!(
                         "{}",

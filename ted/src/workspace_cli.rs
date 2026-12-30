@@ -40,6 +40,8 @@ pub fn request(path: &Path, yes: bool) -> Result<Request> {
         | Request::Issues
         | Request::Morning
         | Request::WorkGet { .. }
+        | Request::ReadModel { .. }
+        | Request::TodayQueue { .. }
         | Request::ProjectMemory { .. }
         | Request::WorkContext { .. }
         | Request::HandoffPreview { .. }
