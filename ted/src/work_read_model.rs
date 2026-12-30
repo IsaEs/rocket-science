@@ -17,6 +17,7 @@ use std::{
     path::Path,
 };
 
+pub mod today;
 const MAX_PACKAGES: usize = 128;
 const MAX_SESSIONS: usize = 128;
 const MAX_KEY: usize = 80;

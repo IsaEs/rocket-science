@@ -301,6 +301,13 @@ fn workspace_tools() -> Vec<Value> {
         true,
     );
     tool(
+        "today_queue",
+        "Advisory top-five deterministic local Today queue for explicit story keys only. Source SHA/draft and binding digests from WorkReadModelV1; no remote, writes, authority or dispatch.",
+        json!({"keys":{"type":"array","items":{"type":"string","minLength":1,"maxLength":80,"pattern":"^[A-Z][A-Z0-9]*-[1-9][0-9]*$"},"minItems":1,"maxItems":crate::work_read_model::today::MAX_STORIES}}),
+        &["keys"],
+        true,
+    );
+    tool(
         "development_preflight",
         "Read-only exact Jira development child plan for explicitly configured affected services; requires approved analysis revision and exact draft/package digests from work_get. Read Jira child inventory and create-screen metadata, validate required fields and exact option IDs. Optional require_complete_scope rejects omitted local services and unresolved planning-only rows before remote reads. Never write/create, bind packages, launch or authorize apply.",
         json!({"key":strg(),"services":{"type":"array","items":strg(),"minItems":1,"maxItems":crate::development_preflight::MAX_SERVICES,"uniqueItems":true},"require_complete_scope":flag(),"expected_revision":{"type":"integer","minimum":0},"expected_draft_digest":strg(),"expected_binding":strg()}),

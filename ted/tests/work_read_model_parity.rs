@@ -116,6 +116,16 @@ fn normalize(mut v: Value) -> Value {
     {
         assert!(chrono::DateTime::parse_from_rfc3339(at.as_str().unwrap()).is_ok());
     }
+    if v["schema"] == "ted.today-local-queue" {
+        for row in v["rows"].as_array_mut().unwrap() {
+            let at = row["evidence"]
+                .as_object_mut()
+                .unwrap()
+                .remove("observed_at")
+                .unwrap();
+            assert!(chrono::DateTime::parse_from_rfc3339(at.as_str().unwrap()).is_ok());
+        }
+    }
     v
 }
 fn fixture() -> Value {
@@ -491,6 +501,198 @@ async fn local_model_actual_entrypoints_and_negative_parity() {
         extra["action"] = json!("read_model");
         assert_eq!(http(port, token, extra).await.0, 422);
     }
+    // Real Today queue: explicit scope, deterministic top five, exact source
+    // evidence, all priority classes, no duplicate rows or unrelated discovery.
+    let mut blocked = record.clone();
+    blocked["key"] = json!("DEMO-10");
+    blocked["packages"][0]["status"] = json!("blocked");
+    save(
+        &state,
+        "work/DEMO-10/work.json",
+        &serde_json::to_vec(&blocked).unwrap(),
+    );
+    let mut stale_approval = record.clone();
+    stale_approval["key"] = json!("DEMO-11");
+    stale_approval["analysis"]["approval"]["revision"] = json!(1);
+    save(
+        &state,
+        "work/DEMO-11/work.json",
+        &serde_json::to_vec(&stale_approval).unwrap(),
+    );
+    let mut review = record.clone();
+    review["key"] = json!("DEMO-12");
+    save(
+        &state,
+        "work/DEMO-12/work.json",
+        &serde_json::to_vec(&review).unwrap(),
+    );
+    let mut progress = record.clone();
+    progress["key"] = json!("DEMO-13");
+    progress["packages"].as_array_mut().unwrap().pop();
+    progress["sessions"][0]["started_at"] = json!("2000-01-01T00:00:00Z");
+    progress["sessions"][0]["last_seen_at"] = json!("2000-01-01T01:00:00Z");
+    save(
+        &state,
+        "work/DEMO-13/work.json",
+        &serde_json::to_vec(&progress).unwrap(),
+    );
+    let mut next = progress.clone();
+    next["key"] = json!("DEMO-14");
+    next["packages"][0]["status"] = json!("todo");
+    next["packages"][0]["pr_url"] = json!("");
+    next["sessions"] = json!([]);
+    save(
+        &state,
+        "work/DEMO-14/work.json",
+        &serde_json::to_vec(&next).unwrap(),
+    );
+    let keys = [
+        "DEMO-14", "DEMO-10", "DEMO-12", "DEMO-13", "DEMO-11", "DEMO-10",
+    ];
+    let queue = |keys: &[&str]| {
+        let mut args = vec!["work", "--config", config.to_str().unwrap(), "today-queue"];
+        args.extend(keys);
+        let out = run(&config, &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        normalize(serde_json::from_slice(&out.stdout).unwrap())
+    };
+    let q = queue(&keys);
+    assert_eq!(q["schema"], "ted.today-local-queue");
+    assert_eq!(q["authority"], "none");
+    assert_eq!(q["story_count"], 5);
+    assert_eq!(q["omitted_count"], 0);
+    let rows = q["rows"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["priority"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+    assert_eq!(rows[0]["state"], "blocked_recorded");
+    assert_eq!(rows[1]["state"], "stale");
+    assert_eq!(rows[2]["state"], "review_required");
+    assert_eq!(rows[3]["state"], "stale");
+    assert_eq!(rows[4]["state"], "recorded");
+    for (idx, row) in rows.iter().enumerate() {
+        assert_eq!(row["link"]["kind"], "local_story");
+        assert_eq!(row["link"]["story"], format!("DEMO-{}", 10 + idx));
+        assert_eq!(row["evidence"]["remote_progress"], "unknown");
+        assert_eq!(row["evidence"]["source_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(row["evidence"]["draft_digest"].as_str().unwrap().len(), 64);
+        let exact = cli(&config, row["link"]["story"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            row["evidence"]["source_sha256"],
+            exact["source"]["record_sha256"]
+        );
+        assert_eq!(
+            row["evidence"]["draft_digest"],
+            exact["data"]["analysis"]["draft_digest"]
+        );
+        assert_eq!(
+            row["evidence"]["approval_draft_digest"],
+            exact["data"]["analysis"]["approval_draft_digest"]
+        );
+        assert_eq!(
+            row["evidence"]["package_binding_digest"],
+            exact["data"]["package_binding_digest"]
+        );
+    }
+    assert!(!q.to_string().contains("SECRET-"));
+    let reverse = ["DEMO-10", "DEMO-11", "DEMO-12", "DEMO-13", "DEMO-14"];
+    assert_eq!(q, queue(&reverse));
+    let call_queue = |keys: Value| {
+        rpc(
+            &config,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ted_workspace_today_queue","arguments":{"keys":keys}}}),
+        )
+    };
+    let response = call_queue(json!(keys));
+    assert_ne!(response["isError"], true);
+    assert_eq!(
+        q,
+        normalize(serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap())
+    );
+    let queue_req = json!({"action":"today_queue","keys":keys});
+    assert_eq!(http(port, "bad", queue_req.clone()).await.0, 401);
+    assert_eq!(http(port, token, queue_req.clone()).await, (200, q.clone()));
+    std::fs::write(&req, queue_req.to_string()).unwrap();
+    let out = run(
+        &config,
+        &[
+            "workspace",
+            "--config",
+            config.to_str().unwrap(),
+            "--request",
+            req.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(q, normalize(serde_json::from_slice(&out.stdout).unwrap()));
+    let corrupt = queue(&["DEMO-1"]);
+    assert_eq!(corrupt["rows"][0]["priority"], 1);
+    assert_eq!(corrupt["rows"][0]["state"], "unknown");
+    assert_eq!(corrupt["rows"][0]["evidence"]["source_state"], "invalid");
+    assert!(corrupt["rows"][0]["evidence"]["source_sha256"].is_null());
+    let top = queue(&[
+        "DEMO-14", "DEMO-10", "DEMO-11", "DEMO-12", "DEMO-13", "DEMO-404", "DEMO-405",
+    ]);
+    assert_eq!(top["candidate_count"], 7);
+    assert_eq!(top["omitted_count"], 2);
+    assert_eq!(top["rows"][2]["link"]["story"], "DEMO-404");
+    assert_eq!(top["rows"][2]["state"], "missing");
+    assert_eq!(top["rows"][2]["evidence"]["source_state"], "missing");
+    assert!(top["rows"][2]["evidence"]["source_sha256"].is_null());
+    assert!(!state.join("work/DEMO-404").exists());
+    progress["sessions"][0]["last_seen_at"] = json!("2099-01-01T00:00:00Z");
+    save(
+        &state,
+        "work/DEMO-13/work.json",
+        &serde_json::to_vec(&progress).unwrap(),
+    );
+    let unknown = queue(&["DEMO-13"]);
+    assert_eq!(unknown["rows"][0]["state"], "unknown");
+    assert!(unknown["rows"][0]["evidence"]["local_session_last_recorded_at"].is_null());
+    for bad in [json!([]), json!(["DEMO-01"]), json!(vec!["DEMO-1"; 17])] {
+        assert_eq!(call_queue(bad.clone())["isError"], true);
+        assert_eq!(
+            http(port, token, json!({"action":"today_queue","keys":bad}))
+                .await
+                .0,
+            400
+        );
+    }
+    assert_eq!(
+        http(
+            port,
+            token,
+            json!({"action":"today_queue","keys":["DEMO-10"],"confirmed":true})
+        )
+        .await
+        .0,
+        422
+    );
+    assert!(
+        !run(
+            &config,
+            &[
+                "work",
+                "--config",
+                config.to_str().unwrap(),
+                "today-queue",
+                "DEMO-01"
+            ]
+        )
+        .status
+        .success()
+    );
     // Restore fixture and verify operation never changed the source or ancillary files.
     std::fs::write(&work_path, &saved).unwrap();
     assert_eq!(http(port, token, args).await, (200, direct));

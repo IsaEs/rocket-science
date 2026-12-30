@@ -345,6 +345,9 @@ pub enum Request {
     ReadModel {
         key: String,
     },
+    TodayQueue {
+        keys: Vec<String>,
+    },
     DevelopmentPreflight {
         key: String,
         services: Vec<String>,
@@ -538,7 +541,7 @@ pub async fn execute(
     let store = Store::new(state_dir).with_session_root(&config.agent.session_root);
     let store = if matches!(
         &req,
-        PackageLiveProof { .. } | WorkflowReadiness { .. } | ReadModel { .. }
+        PackageLiveProof { .. } | WorkflowReadiness { .. } | ReadModel { .. } | TodayQueue { .. }
     ) {
         store
     } else {
@@ -583,6 +586,9 @@ pub async fn execute(
         WorkGet { key } => store.context(&key),
         ReadModel { key } => Ok(serde_json::to_value(crate::work_read_model::read(
             config, state_dir, &key,
+        )?)?),
+        TodayQueue { keys } => Ok(serde_json::to_value(crate::work_read_model::today::read(
+            config, state_dir, &keys,
         )?)?),
         DevelopmentPreflight {
             key,

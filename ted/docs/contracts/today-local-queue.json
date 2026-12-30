@@ -1,0 +1,19 @@
+{
+  "schema": "ted.operation-contract",
+  "schema_version": 1,
+  "group": "today_local_queue",
+  "http_auth": "daemon_token",
+  "fixture_tests": ["work_read_model_parity"],
+  "operations": [{
+    "id": "work.today_queue",
+    "http": "POST /api/workspace {action:today_queue,keys}",
+    "cli": "work today-queue",
+    "mcp": "ted_workspace_today_queue",
+    "mcp_required": ["keys"],
+    "effect": "read",
+    "remote_read": false,
+    "availability": "available",
+    "confirmation": null
+  }],
+  "boundary": "TodayLocalQueueV1 is advisory top five for an explicit list of 1–16 canonical story keys. Deterministic priority then exact key ordering; repeated exact keys deduplicated. No global inventory, existing Today pin mutation, remote observation or authority. Source hash and approval/binding revisions/digests are recorded evidence only. Remote progress always unknown; aged matching local session bookkeeping is never live ownership proof. Typed local-story links, fixed action codes, no arbitrary note/URL or dispatch."
+}

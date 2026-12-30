@@ -245,8 +245,8 @@ async fn configured_local_excerpt_entrypoints_and_denials() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(listed["tools"].as_array().unwrap().len(), 116);
-    assert_eq!(base_names.len(), 116);
+    assert_eq!(listed["tools"].as_array().unwrap().len(), 117);
+    assert_eq!(base_names.len(), 117);
     for expected in [
         "ted_doctor_local",
         "ted_workspace_package_live_proof",
@@ -302,8 +302,8 @@ async fn configured_local_excerpt_entrypoints_and_denials() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools["tools"].as_array().unwrap().len(), 118);
-    assert_eq!(opted_names.len(), 118);
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 119);
+    assert_eq!(opted_names.len(), 119);
     assert!(base_names.is_subset(&opted_names));
     assert_eq!(
         opted_names
