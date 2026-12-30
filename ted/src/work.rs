@@ -892,6 +892,15 @@ impl Store {
                     "Aynı servis veya alt görev için birden fazla paket var; otomatik bağlama yok"
                 );
             }
+            if work
+                .packages
+                .iter()
+                .any(|p| p.id != id && !p.branch.is_empty() && p.branch == requested_branch)
+            {
+                bail!(
+                    "Bu branch başka bir pakete bağlı; her paketin branch'i hikâye içinde benzersiz olmalı"
+                );
+            }
         } else if consent.confirm_binding
             || consent.expected_binding.is_some()
             || consent.expected_repo.is_some()
@@ -1988,6 +1997,40 @@ mod refine_tests {
         let mut same = json!("x".repeat(20));
         trim_strings(&mut same, 0);
         assert_eq!(same.as_str().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn package_branch_must_be_unique_in_the_story() {
+        let dir = std::env::temp_dir().join(format!("ted-pkg-branch-uniq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(&dir);
+        store.add_package("DEMO-1", "Svc A", "svc-a", "").unwrap();
+        store.add_package("DEMO-1", "Svc B", "svc-b", "").unwrap();
+        let mut seed = store.load("DEMO-1").unwrap();
+        seed.packages[0].subtask = "DEMO-11".into();
+        seed.packages[1].subtask = "DEMO-11b".into();
+        seed.packages[1].branch = "feature/DEMO-11-shared".into();
+        store.save(&seed).unwrap();
+        let digest = seed.package_binding_digest();
+        let consent = BindingConsent {
+            expected_binding: Some(&digest),
+            expected_subtask: Some("DEMO-11"),
+            expected_repo: Some("svc-a"),
+            confirm_binding: true,
+        };
+        let err = store
+            .set_package_guarded(
+                "DEMO-1",
+                "p1",
+                None,
+                None,
+                None,
+                Some("feature/DEMO-11-shared"),
+                consent,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("benzersiz"), "{err:#}");
+        assert!(store.load("DEMO-1").unwrap().packages[0].branch.is_empty());
     }
 
     #[test]
