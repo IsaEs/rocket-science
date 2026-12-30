@@ -384,6 +384,7 @@ pub mod engine {
             Self {
                 root,
                 loaded: Mutex::new(None),
+                runtime_loaded: Default::default(),
             }
         }
 
