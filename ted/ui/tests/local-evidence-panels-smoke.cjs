@@ -145,7 +145,12 @@ const deploy=(req,mode)=>{
   await target.waitFor();
   assert.equal(await shaInput.inputValue(),"");assert.equal(await deployButton.isDisabled(),true);
   await target.selectOption({label:"DEMO-1 · dev · API"});await shaInput.fill("abc123");assert.equal(await confirmed.isDisabled(),true);
-  await shaInput.fill(sha.toUpperCase());assert.equal(await deployButton.isDisabled(),true);await confirmed.check();
+  await shaInput.fill("");await shaInput.focus();await page.keyboard.insertText("a".repeat(64));
+  assert.equal(await shaInput.inputValue(),"a".repeat(64));assert.equal(await shaInput.getAttribute("aria-invalid"),"true");
+  assert.equal(await confirmed.isDisabled(),true);assert.equal(await deployButton.isDisabled(),true);
+  await deployPanel.getByText("Geçersiz commit SHA: tam 40 onaltılık karakter gir; değer değiştirilmez.").waitFor();
+  await page.keyboard.press("Enter");assert.equal(evidenceCalls().filter(c=>c.action==="deploy_evidence_summary").length,0);
+  await shaInput.fill(sha.toUpperCase());assert.equal(await shaInput.getAttribute("aria-invalid"),"false");assert.equal(await deployButton.isDisabled(),true);await confirmed.check();
   assert.equal(evidenceCalls().filter(c=>c.action==="deploy_evidence_summary").length,0);
   const oldDeploy=hold("deploy_evidence_summary");await deployButton.focus();await page.keyboard.press("Enter");await oldDeploy.entered;
   await target.selectOption({label:"DEMO-2 · test · UI"});assert.equal(await shaInput.inputValue(),"");assert.equal(await confirmed.isChecked(),false);

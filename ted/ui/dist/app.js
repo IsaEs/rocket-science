@@ -3184,7 +3184,7 @@ function renderDeployEvidence(value, expected) {
 function localDeployEvidencePanel(items) {
     const choices = evidenceDistinct(items.filter(i => localKey(i.key) && evidenceDeployName(i.env) && evidenceDeployName(i.service, true)).map(i => ({ env: i.env, key: i.key, service: i.service })), i => i.env + "|" + i.key + "|" + i.service);
     const select = evidenceSelect(choices, "Yerel kanıt için deploy görevi", "Görev / ortam / servis seç", s => s.key + " · " + s.env + " · " + s.service);
-    const sha = h("input", { type: "text", ariaLabel: "Beklenen tam commit SHA", placeholder: "Beklenen commit SHA (40 hex)", maxLength: 40, autocomplete: "off", spellcheck: false });
+    const sha = h("input", { type: "text", ariaLabel: "Beklenen tam commit SHA", placeholder: "Beklenen commit SHA (40 hex)", autocomplete: "off", spellcheck: false });
     const confirmed = h("input", { type: "checkbox", ariaLabel: "Beklenen SHA doğrulandı" });
     const button = h("button", { type: "button", textContent: "Yerel deploy kanıtını oku" });
     const body = h("div", { class: "local-evidence-result" });
@@ -3193,7 +3193,13 @@ function localDeployEvidencePanel(items) {
         return scope && confirmed.checked && /^[a-fA-F0-9]{40}$/.test(expected) ? { ...scope, expected_sha: expected.toLowerCase(), max_age_seconds: 3600 } : null;
     };
     const reader = evidenceReader(button, body, () => !!request());
-    const changed = () => { confirmed.checked = false; confirmed.disabled = !evidenceChoice(select, choices) || !/^[a-fA-F0-9]{40}$/.test(sha.value); reader.reset("Exact görevi, 40 haneli SHA'yı ve doğrulama kutusunu seç."); };
+    const changed = () => {
+        const valid = /^[a-fA-F0-9]{40}$/.test(sha.value), invalid = sha.value !== "" && !valid;
+        sha.setAttribute("aria-invalid", String(invalid));
+        confirmed.checked = false;
+        confirmed.disabled = !evidenceChoice(select, choices) || !valid;
+        reader.reset(invalid ? "Geçersiz commit SHA: tam 40 onaltılık karakter gir; değer değiştirilmez." : "Exact görevi, 40 haneli SHA'yı ve doğrulama kutusunu seç.");
+    };
     select.addEventListener("change", () => { sha.value = ""; changed(); });
     sha.addEventListener("input", changed);
     confirmed.addEventListener("change", () => reader.reset("Beklenen SHA'yı doğrula ve yerel kanıtı oku."));
