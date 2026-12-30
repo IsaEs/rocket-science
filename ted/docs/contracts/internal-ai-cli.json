@@ -37,7 +37,7 @@
       "cli": "agent prompt prepare",
       "effect": "read",
       "availability": "cli_only",
-      "exception": "Local stdout preview of explicit stdin. MCP/HTTP/UI held pending reviewed integration.",
+      "exception": "Local stdout preview of explicit stdin. Native dashboard local review uses the same bounded Rust core. MCP/HTTP held.",
       "refused_surfaces": [
         "mcp",
         "http"
@@ -49,7 +49,7 @@
       "cli": "agent prompt compare",
       "effect": "read",
       "availability": "cli_only",
-      "exception": "Offline comparison, exact revision, no action authority. MCP/HTTP/UI held pending reviewed integration.",
+      "exception": "Offline comparison, exact revision, no action authority. Native dashboard local review uses the same bounded Rust core. MCP/HTTP held.",
       "refused_surfaces": [
         "mcp",
         "http"
@@ -61,7 +61,7 @@
       "cli": "agent prompt target",
       "effect": "read",
       "availability": "cli_only",
-      "exception": "Local target and digest; no credential values or provider call. MCP/HTTP/UI held pending reviewed integration.",
+      "exception": "Local target and digest; no credential values or provider call. Native dashboard local review uses the same bounded Rust core. MCP/HTTP held.",
       "refused_surfaces": [
         "mcp",
         "http"
@@ -73,7 +73,7 @@
       "cli": "agent prompt improve",
       "effect": "external_disclosure",
       "availability": "cli_only",
-      "exception": "Explicit send plus draft, outbound and target digest equality and enabled gateway; local review-only result. MCP/HTTP/UI held pending reviewed integration.",
+      "exception": "Explicit send plus draft, outbound and target digest equality and enabled gateway; local review-only result. Native UI can prepare reviewed CLI JSON only; actual send remains CLI-only. MCP/HTTP send held.",
       "refused_surfaces": [
         "mcp",
         "http"
@@ -81,5 +81,8 @@
       "cli_confirmation": "--send"
     }
   ],
-  "boundary": "CLI-only stateless text operations. No real gateway in fixtures, user data, auto dispatch, persisted text, native human consent claim, MCP or HTTP. Held prefixes guard reserved names, not arbitrary route discovery."
+  "boundary": "CLI remains the sole dispatch surface. Native exact-dashboard IPC exposes only local prepare/compare/target, plus manual reviewed CLI export; no send, token resolution, persisted text or automatic action. No real gateway in fixtures, user data, MCP or HTTP. Held prefixes guard reserved names, not arbitrary route discovery.",
+  "ui_tests": [
+    "prompt-review-smoke.cjs"
+  ]
 }

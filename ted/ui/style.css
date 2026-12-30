@@ -1052,3 +1052,14 @@ p.error[role="alert"] { padding: 10px 14px; border: 1px solid color-mix(in srgb,
 .performance-source dt{color:var(--muted)}
 .performance-source dd{margin:0;overflow-wrap:anywhere;min-width:0}
 @media(max-width:560px){.performance-source{grid-template-columns:minmax(0,1fr);gap:0}.performance-source dd{margin:0 0 5px}}
+/* Local prompt review: restrained scrollable exact-text panes, no rich HTML. */
+.ai-review-card { display:grid; gap:10px; margin-bottom:12px; }
+.ai-review-card label:not(.ai-review-consent) { display:grid; gap:5px; }
+.ai-review-card textarea { width:100%; box-sizing:border-box; resize:vertical; font-family:inherit; }
+.ai-review-result { min-width:0; overflow-wrap:anywhere; }
+.ai-review-result:empty { display:none; }
+.ai-review-text { white-space:pre-wrap; overflow-wrap:anywhere; max-height:24rem; overflow:auto; margin:6px 0; padding:8px; border:1px solid var(--line); border-radius:4px; }
+.ai-review-anchors { padding-inline-start:20px; }
+.ai-review-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+.ai-review-consent { display:flex; align-items:flex-start; gap:8px; }
+@media(max-width:690px) { .ai-review-pair { grid-template-columns:1fr; } }

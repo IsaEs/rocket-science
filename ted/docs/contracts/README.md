@@ -27,7 +27,10 @@ deliberate and reviewed.
   --send`, distinct from native human consent. Reserved held MCP/HTTP prefixes
   are checked against current registration, not asserted to detect arbitrary
   new names. The actual explicit-send, opt-in, destination and digest checks
-  remain in the existing domain fixtures; no UI or remote authority is added.
+  remain in the existing domain fixtures. The native dashboard prompt review
+  UI reuses the local prepare/compare/target implementation via exact-dashboard
+  IPC. It adds no HTTP/MCP route or disclosure authority; actual sends still
+  require explicit CLI input and `--send`.
 - `http_auth: daemon_token` identifies the existing authenticated loopback
   boundary. CLI and MCP use their existing local process/stdio and configured
   credentials; neither authenticates a human or authorizes a new action by

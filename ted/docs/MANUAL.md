@@ -356,7 +356,7 @@ yeniden gönderilmez (gateway isteği zaten işlemiş olabilir).
 MCP/HTTP/UI metin gönderimi henüz açılmadı; her gönderim için ayrı kullanıcı
 onayı ve güncel editör bağlamı sonraki dilimde uygulanacaktır.
 
-Yazılı prompt iyileştirme (yalnız taslak/karşılaştırma):
+Yazılı prompt iyileştirme (Ayarlar → AI · Prompt: masaüstünde yerel önizleme, hedef ve karşılaştırma; gönderim yalnız CLI):
   ted agent prompt prepare < draft.json
   ted agent prompt compare < compare.json
   ted agent prompt target --config ted.toml --model model-a < draft.json

@@ -3092,6 +3092,229 @@ async function renderPerformance() {
     });
     mount.append(h("section", { class: "performance-panel", ariaLabel: "Performans raporu" }, h("h1", { textContent: "Performans raporu" }), h("p", { class: "muted", textContent: "Açıkça seçilen yerel normalize JSON'u yalnız bu ekranda önizler. Dosya yüklenmez, saklanmaz; ağ isteği veya benchmark başlatılmaz." }), h("p", {}, h("code", { textContent: "python3 .github/scripts/performance-budget.py <artifact-directory> > report.json" })), h("div", { class: "bar" }, input, clear), status, body));
 }
+function aiReviewInvoke() {
+    return window.__TAURI__?.core?.invoke;
+}
+const aiReviewDigest = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+const aiReviewBytes = (value) => new TextEncoder().encode(value).byteLength;
+function aiReviewTargetMatches(p, t, choice) {
+    return t.schema_version === 1 && t.text_chat_enabled === true && aiReviewDigest(t.config_identity)
+        && aiReviewDigest(t.target_sha256) && t.draft_revision === p.revision && t.outbound_sha256 === p.outbound_sha256
+        && typeof t.canonical_endpoint === "string" && t.canonical_endpoint.startsWith("https://")
+        && typeof t.requested_model === "string" && /^[A-Za-z0-9_.:/-]{1,512}$/.test(t.requested_model)
+        && (choice === null || t.requested_model === choice)
+        && typeof t.token_env === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(t.token_env);
+}
+function aiReviewSameTarget(a, b) {
+    return a.target_sha256 === b.target_sha256 && a.config_identity === b.config_identity
+        && a.requested_model === b.requested_model && a.canonical_endpoint === b.canonical_endpoint
+        && a.token_env === b.token_env && a.draft_revision === b.draft_revision
+        && a.outbound_sha256 === b.outbound_sha256;
+}
+async function renderPromptReview() {
+    const mount = view;
+    const invoke = aiReviewInvoke();
+    const title = h("h2", { textContent: "AI · Yazılı prompt çalışma alanı" });
+    const intro = h("p", { class: "muted", textContent: "Yalnız elle girilen metni incele. Jira, dosyalar, terminal geçmişi veya seçili oturum okunmaz. Model sonucu bir öneridir, onay veya komut değildir." });
+    const availability = h("p", { class: "muted small", textContent: invoke
+            ? "Hazırlık, hedef önizleme ve karşılaştırma yerel çalışır. Bu ekrandan AI ağına gönderim yok; yalnız açık CLI adımı."
+            : "Yerel önizleme için TED masaüstünü aç. Tarayıcıda bu işlemler ve ağ gönderimi kapalı." });
+    const original = h("textarea", { rows: 8, spellcheck: false, autocomplete: "off", ariaLabel: "Orijinal prompt", placeholder: "İyileştirmek istediğin metni buraya gir." });
+    const anchors = h("textarea", { rows: 3, spellcheck: false, autocomplete: "off", ariaLabel: "Korunacak ifadeler", placeholder: "Her satıra bir birebir korunacak ifade" });
+    const model = h("input", { type: "text", spellcheck: false, autocomplete: "off", ariaLabel: "Model adı", maxLength: 512, placeholder: "Boş: yapılandırılmış varsayılan model" });
+    const proposal = h("textarea", { rows: 8, spellcheck: false, autocomplete: "off", ariaLabel: "Önerilen prompt", placeholder: "Herhangi bir kaynaktan aldığın öneriyi elle yapıştır." });
+    const status = h("p", { role: "status", class: "muted small" });
+    const draftOut = h("div", { class: "ai-review-result" });
+    const targetOut = h("div", { class: "ai-review-result" });
+    const compareOut = h("div", { class: "ai-review-result" });
+    const exportOut = h("div", { class: "ai-review-result" });
+    const prepare = h("button", { type: "button", textContent: "Yerel önizle" });
+    const targetBtn = h("button", { type: "button", textContent: "Model hedefini önizle" });
+    const compareBtn = h("button", { type: "button", textContent: "Yerel karşılaştır" });
+    const exportBtn = h("button", { type: "button", textContent: "CLI istek JSON'unu hazırla" });
+    const cancel = h("button", { type: "button", textContent: "Önizlemeyi iptal et" });
+    const clear = h("button", { type: "button", textContent: "Temizle" });
+    const reviewed = h("input", { type: "checkbox" });
+    const reviewLabel = h("label", { class: "ai-review-consent" }, reviewed, "Tam gönderilecek metni ve bu model hedefini inceledim. CLI'de ayrıca kendim gönderirim.");
+    let epoch = 0;
+    let pending = false;
+    let prepared = null;
+    let target = null;
+    let draft = null;
+    function currentDraft() {
+        return { original: original.value, protected: anchors.value.split(/\r?\n/).filter(line => line.length > 0) };
+    }
+    function choice() { return model.value === "" ? null : model.value; }
+    function statusText(message) { status.textContent = message; }
+    function alive(ticket) { return ticket === epoch && mount.isConnected; }
+    function controls() {
+        const valid = original.value.trim() !== "" && aiReviewBytes(original.value) <= 16 * 1024;
+        prepare.disabled = !invoke || pending || !valid;
+        targetBtn.disabled = !invoke || pending || !prepared || prepared.possible_credential;
+        compareBtn.disabled = !invoke || pending || !prepared || !proposal.value.trim() || aiReviewBytes(proposal.value) > 16 * 1024;
+        reviewed.disabled = pending || !prepared || !target || prepared.possible_credential;
+        exportBtn.disabled = reviewed.disabled || !reviewed.checked;
+        cancel.disabled = !pending;
+    }
+    function resetExport() { reviewed.checked = false; exportOut.replaceChildren(); }
+    function resetTarget() { target = null; targetOut.replaceChildren(); resetExport(); }
+    function resetDraft() {
+        prepared = null;
+        draft = null;
+        draftOut.replaceChildren();
+        compareOut.replaceChildren();
+        resetTarget();
+    }
+    function invalidate(message) { ++epoch; pending = false; statusText(message); controls(); }
+    function textBlock(text) { return h("pre", { class: "ai-review-text", textContent: text }); }
+    function detailText(label, value) {
+        return h("p", { class: "small" }, h("strong", { textContent: label + " · " }), h("span", { textContent: value }));
+    }
+    function occurrenceList(rows) {
+        const list = h("ul", { class: "ai-review-anchors" });
+        for (const item of rows)
+            list.append(h("li", {}, h("span", { class: "muted small", textContent: item.kind }), textBlock(item.exact)));
+        return h("details", {}, h("summary", { textContent: `Korunan gözlemler (${rows.length})` }), list);
+    }
+    function drawPrepared(p) {
+        draftOut.replaceChildren(h("h3", { textContent: "Tam gönderim önizlemesi (yerel)" }), detailText("Taslak revizyonu", p.revision), detailText("Gönderim SHA256", p.outbound_sha256), p.possible_credential
+            ? h("p", { class: "warn", textContent: "Olası kimlik bilgisi tespit edildi. Model hedefi ve CLI gönderim isteği kapalı. Metinden çıkar." })
+            : h("p", { class: "muted small", textContent: "Bu tam içerik yalnız CLI'de açık --send ile gönderilebilir. Bilinmeyen hassas içerikleri de kendin kontrol et." }), textBlock(p.outbound_text), occurrenceList(p.protected_occurrences), h("p", { class: "muted small", textContent: "Korunan sözdizimi anlam eşitliğini kanıtlamaz. Düz servis adlarını ayrıca belirt." }));
+    }
+    function drawTarget(t) {
+        targetOut.replaceChildren(h("h3", { textContent: "Yerel model hedefi · ağa gidilmedi" }), detailText("Model", t.requested_model), detailText("HTTPS hedefi", t.canonical_endpoint), detailText("Ortam değişkeni adı (değer değil)", t.token_env), detailText("Yapılandırma yolu kimliği", t.config_identity), detailText("Hedef SHA256", t.target_sha256), h("p", { class: "muted small", textContent: "Model, hedef, yapılandırma yolu veya taslak değişirse CLI eski isteği reddeder. Gerçek bağlantı bu önizlemede doğrulanmaz." }));
+    }
+    function drawComparison(c) {
+        const blocked = c.decision === "blocked";
+        compareOut.replaceChildren(h("h3", { textContent: blocked ? "Bloke · korunan içerik değişti" : "İnsan incelemesi gerekli" }), h("p", { class: blocked ? "warn" : "muted small", textContent: blocked
+                ? "Bu öneriyi kabul etme: korunan içerik veya güvenlik gözlemi değişti."
+                : c.unchanged ? "Metin aynı. Yine de bu otomatik onay değildir." : "Tanınan korunan içerikler eşleşiyor; anlam ve niyeti ayrıca kontrol et." }), ...c.blocked_reasons.map(reason => h("p", { class: "small", textContent: reason })), h("div", { class: "ai-review-pair" }, h("section", {}, h("strong", { textContent: "Orijinal" }), textBlock(c.original)), h("section", {}, h("strong", { textContent: "Öneri · henüz onaylanmadı" }), textBlock(c.proposal))), detailText("Korunan sıra", c.protected_sequence_changed === null ? "Bilinmiyor" : c.protected_sequence_changed ? "Değişti" : "Aynı"), ...c.count_changes.map(change => h("p", { class: "small" }, textBlock(change.anchor.exact), h("span", { textContent: `Orijinal ${change.original_count} → öneri ${change.proposal_count}` }))), h("p", { class: "muted small", textContent: "Bu ekrandan öneri otomatik gönderilmez, kopyalanmaz veya terminale uygulanmaz." }));
+    }
+    async function local(action, value, selected = null) {
+        if (!invoke)
+            throw new Error("Yerel masaüstü gerekli");
+        const input = JSON.stringify(value);
+        if (aiReviewBytes(input) > 192 * 1024)
+            throw new Error("Girdi sınırı aşıldı");
+        return await invoke("prompt_review_native", { action, input, model: selected });
+    }
+    async function run(work) {
+        const ticket = ++epoch;
+        pending = true;
+        statusText("Yerel inceleme sürüyor…");
+        controls();
+        try {
+            await work(ticket);
+        }
+        catch {
+            if (alive(ticket))
+                statusText("Yerel inceleme yapılamadı. Metin sınırlarını, birebir korunan ifadeleri ve kayıtlı AI ayarını kontrol et.");
+        }
+        finally {
+            if (alive(ticket)) {
+                pending = false;
+                controls();
+            }
+        }
+    }
+    original.addEventListener("input", () => { resetDraft(); invalidate("Taslak değişti. Yeniden önizle."); });
+    anchors.addEventListener("input", () => { resetDraft(); invalidate("Korunan ifadeler değişti. Yeniden önizle."); });
+    model.addEventListener("input", () => { resetTarget(); invalidate("Model değişti. Hedefi yeniden önizle."); });
+    proposal.addEventListener("input", () => { compareOut.replaceChildren(); invalidate("Öneri değişti. Yeniden karşılaştır."); });
+    reviewed.addEventListener("change", () => { exportOut.replaceChildren(); controls(); });
+    cancel.addEventListener("click", () => { resetDraft(); invalidate("Önizleme iptal edildi. Geç sonuçlar gösterilmeyecek."); });
+    clear.addEventListener("click", () => {
+        original.value = anchors.value = model.value = proposal.value = "";
+        resetDraft();
+        invalidate("Metinler temizlendi.");
+    });
+    prepare.addEventListener("click", () => void run(async (ticket) => {
+        resetDraft();
+        const snapshot = currentDraft();
+        const p = await local("prepare", snapshot);
+        if (!alive(ticket))
+            return;
+        if (p.schema_version !== 1 || p.human_review_required !== true || !aiReviewDigest(p.revision)
+            || !aiReviewDigest(p.outbound_sha256) || p.original !== snapshot.original
+            || JSON.stringify(p.explicit_protected) !== JSON.stringify(snapshot.protected)
+            || typeof p.outbound_text !== "string" || aiReviewBytes(p.outbound_text) > 64 * 1024
+            || typeof p.possible_credential !== "boolean" || !Array.isArray(p.protected_occurrences))
+            throw new Error("Invalid local preview");
+        draft = snapshot;
+        prepared = p;
+        drawPrepared(p);
+        statusText("Yerel önizleme hazır.");
+    }));
+    targetBtn.addEventListener("click", () => void run(async (ticket) => {
+        const p = prepared, d = draft, selected = choice();
+        resetTarget();
+        if (!p || !d || p.possible_credential)
+            return;
+        const t = await local("target", d, selected);
+        if (!alive(ticket))
+            return;
+        if (!aiReviewTargetMatches(p, t, selected))
+            throw new Error("Invalid target preview");
+        target = t;
+        drawTarget(t);
+        statusText("Model hedefi hazır. Her iki önizlemeyi incele.");
+    }));
+    compareBtn.addEventListener("click", () => void run(async (ticket) => {
+        const p = prepared, d = draft, value = proposal.value;
+        compareOut.replaceChildren();
+        if (!p || !d)
+            return;
+        const c = await local("compare", { draft: d, expected_revision: p.revision, proposal: value });
+        if (!alive(ticket))
+            return;
+        if (c.schema_version !== 1 || c.human_review_required !== true || c.revision !== p.revision || c.original !== d.original
+            || c.proposal !== value || !["blocked", "review_required"].includes(c.decision)
+            || !Array.isArray(c.blocked_reasons) || !Array.isArray(c.count_changes))
+            throw new Error("Invalid comparison");
+        drawComparison(c);
+        statusText(c.decision === "blocked" ? "Öneri bloke." : "Karşılaştırma hazır. İnsan incelemesi gerekli.");
+    }));
+    exportBtn.addEventListener("click", () => void run(async (ticket) => {
+        const p = prepared, d = draft, t = target, selected = choice();
+        exportOut.replaceChildren();
+        if (!p || !d || !t || !reviewed.checked || p.possible_credential)
+            return;
+        // Read the current configured destination again. The eventual CLI also
+        // reconstructs all three digests from its own immutable config snapshot.
+        const fresh = await local("target", d, selected);
+        if (!alive(ticket))
+            return;
+        if (!aiReviewTargetMatches(p, fresh, selected) || !aiReviewSameTarget(t, fresh)) {
+            resetTarget();
+            statusText("Model hedefi değişti. Hedefi yeniden önizle ve incele.");
+            return;
+        }
+        const body = JSON.stringify({ draft: d, expected_revision: p.revision, expected_outbound_sha256: p.outbound_sha256, expected_target_sha256: t.target_sha256 }, null, 2);
+        const json = h("textarea", { rows: 7, readOnly: true, spellcheck: false, autocomplete: "off", value: body, ariaLabel: "CLI istek JSON" });
+        const copy = h("button", { type: "button", textContent: "JSON'u kopyala" });
+        copy.addEventListener("click", async () => {
+            const copiedAt = epoch;
+            try {
+                if (!navigator.clipboard)
+                    throw new Error("Clipboard unavailable");
+                await navigator.clipboard.writeText(json.value);
+                if (alive(copiedAt))
+                    statusText("JSON kopyalandı. Yalnız kendin dosyaya kaydet ve komutu çalıştır.");
+            }
+            catch {
+                if (alive(copiedAt)) {
+                    json.focus();
+                    json.select();
+                    statusText("JSON seçildi. Ctrl+C ile kopyala.");
+                }
+            }
+        });
+        exportOut.append(h("h3", { textContent: "Elle CLI adımı · gönderilmedi" }), h("p", { class: "muted small", textContent: "JSON'u UTF-8 improve.json olarak kaydet. Ayarlar ekranındaki aynı TED ayar dosyasının tam yolunu kullan. Bu dosya hassas olabilir; saklama/silme sana ait. Açık --send olmadan gönderim yok." }), json, copy, textBlock(`ted agent prompt improve --config "<aynı TED ayar dosyası>" --model=${t.requested_model} --send < improve.json`), h("p", { class: "small", textContent: "PowerShell'de UTF-8 dosya yönlendirmesi için cmd /d /c kullan veya cmd terminalinde çalıştır. Çıktıdaki comparison.proposal metnini elle yukarıya yapıştırıp karşılaştır. Hedef değişirse komut reddedilir; yeniden önizle." }));
+        statusText("CLI JSON hazır. Hiçbir veri modele gönderilmedi.");
+    }));
+    mount.replaceChildren(title, intro, availability, h("section", { class: "card ai-review-card" }, h("h3", { textContent: "1 · Taslak" }), h("label", {}, h("strong", { textContent: "Orijinal prompt" }), original), h("label", {}, h("span", { textContent: "Korunacak ifadeler (isteğe bağlı, satır başına bir tane)" }), anchors), h("div", { class: "bar" }, prepare, cancel, clear), status, draftOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "2 · İsteğe bağlı model hedefi" }), h("label", {}, h("span", { textContent: "Yapılandırılmış model adı (birebir)" }), model), targetBtn, targetOut, reviewLabel, exportBtn, exportOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "3 · Öneriyi karşılaştır (model gerekmez)" }), h("label", {}, h("span", { textContent: "Önerilen prompt" }), proposal), compareBtn, compareOut), h("details", { class: "card" }, h("summary", { textContent: "Serbest metin sohbeti · mevcut CLI" }), h("p", { textContent: "Yalnız kayıtlı HTTPS kurumsal model; varsayılan kapalı. Ağ çağrısı bu ekranda yok. Metnini kendin gözden geçirip UTF-8 dosyaya kaydet; aynı ayarı ve model adını seç." }), textBlock('ted agent chat --config "<TED ayar dosyası>" --model <model> --send < reviewed-prompt.txt'), h("p", { class: "muted small", textContent: "Yanıt yalnız metin. Araç, terminal, Jira veya başka işlem otomatik çalışmaz." })));
+    controls();
+}
 /// <reference path="config-guide.ts" />
 /// <reference path="split-layout.ts" />
 /// <reference path="workspace-shell.ts" />
@@ -3101,6 +3324,7 @@ async function renderPerformance() {
 /// <reference path="project-explorer.ts" />
 /// <reference path="local-work-panel.ts" />
 /// <reference path="performance-panel.ts" />
+/// <reference path="prompt-review.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
 class ApiError extends Error {
@@ -7768,7 +7992,7 @@ async function renderDay() {
 const navGroups = {
     today: [], issues: [], project: [], prs: [], worklog: [], approvals: [], confluence: [], files: [],
     services: [["deploy", "Deploy"], ["jenkins", "Jenkins"], ["compare", "Karşılaştır"], ["errors", "Hata Takibi · Analiz"]],
-    config: [["config", "Ayarlar"], ["live", "Canlı sürümler"], ["agents", "Agent Manager"], ["performance", "Performans"]],
+    config: [["config", "Ayarlar"], ["live", "Canlı sürümler"], ["agents", "Agent Manager"], ["performance", "Performans"], ["prompt-review", "AI · Prompt"]],
 };
 let activeScreen = "today";
 let projectIssueKey = "";
@@ -7848,7 +8072,7 @@ function show(name, leaveConfirmed = false) {
     }));
     secondary.hidden = navGroups[group].length === 0;
     renderIssueTabs();
-    const views = { project: async () => projectExplorer.mount(view, projectIssueKey || issueTabs.current()), today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig, performance: renderPerformance };
+    const views = { project: async () => projectExplorer.mount(view, projectIssueKey || issueTabs.current()), today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig, performance: renderPerformance, "prompt-review": renderPromptReview };
     view = h("div", { class: "screen-view" });
     root.replaceChildren(view);
     root.scrollTop = 0;
@@ -7917,7 +8141,7 @@ function setupCommandPalette() {
         ["Günüm", "today", "Alt+1"], ["İşler", "issues", "Alt+2"], ["Proje / Explorer", "project", "Alt+3"], ["PR'lar", "prs", "Alt+4"],
         ["Deploy / Servisler", "deploy", "Alt+5"], ["Jenkins", "jenkins"], ["Hata Takibi · Analiz", "errors"], ["Karşılaştır", "compare"],
         ["Worklog", "worklog", "Alt+6"], ["Onaylar", "approvals", "Alt+7"], ["Dokümanlar", "confluence", "Alt+8"], ["Dosyalar", "files", "Alt+9"],
-        ["Ayarlar", "config", "Ctrl+,"], ["Canlı sürümler", "live"],
+        ["Ayarlar", "config", "Ctrl+,"], ["Canlı sürümler", "live"], ["AI · Prompt", "prompt-review"],
     ];
     const screenItems = screens.map(([label, id, key]) => ({ label, group: "Ekranlar", hint: key, run: () => show(id) }));
     const panelItems = [

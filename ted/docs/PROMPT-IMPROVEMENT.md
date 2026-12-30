@@ -1,11 +1,38 @@
 # Prompt improvement: text-only, review-only (first slice)
 
-This is a local draft/protected-syntax guard plus an optional explicit call to the existing
+This is a local draft/protected-syntax guard plus an optional explicit CLI call to the existing
 internal AI adapter. It does not read current UI, clipboard, editor, session transcript,
 repository, task state, or company data. Only the exact user-supplied stdin JSON is used.
 There is no session binding, MCP registration, daemon route, agent launch, PTY input,
-automatic send, or native approval path. The caller must manually review the resulting
+automatic send, or native send/approval path. The caller must manually review the resulting
 text before deciding what to copy/use. A review state is not an approval or a command.
+
+## TED desktop review workspace
+
+Open Ayarlar → AI · Prompt (or Ctrl+K and search AI · Prompt). Only explicit
+text and optional exact anchor lines entered in this workspace are processed.
+Desktop IPC is restricted to the exact main dashboard WebView/daemon URL.
+It calls the same bounded local Rust prepare, compare and target functions
+as the CLI; there is no HTTP/MCP route or model call. Browser mode is disabled
+for these previews. Editing inputs invalidates the relevant preview; cancelling
+or leaving the view ignores late results. Prompt text/results are not persisted.
+
+Review the complete outbound text, protected observations and selected configured
+HTTPS model target. The model name is optional (blank uses configured default),
+and the token environment reference is shown by **name only**. This is not a
+connection test. An obvious credential warning prevents target/export from the UI.
+After explicitly checking the review box, TED re-reads the target and refuses
+export if the fingerprint changed. The resulting JSON may be manually copied
+into a UTF-8 `improve.json` file. Run the displayed CLI command with the exact
+same TED configuration path; the CLI revalidates the draft, outbound and target
+digests before any explicit `--send`. A pasted proposal can be compared locally,
+whether or not a model was used. The comparison never dispatches the proposal.
+
+A native model-send dialog is intentionally not added: a full bounded outbound
+preview and exact per-request disclosure require a suitable trusted review and
+cancellation mechanism. Free text chat is currently the existing opt-in CLI.
+No public fallback, automatic AI/PTY/terminal dispatch, actual token access or
+corporate gateway validation is introduced by this workspace.
 
 ## CLI and preview flow
 
@@ -93,7 +120,6 @@ anchors. This must not be treated as authority to submit a prompt or an action.
 Limits: 192 KiB encoded input, 16 KiB each original/proposal, 512 lines, 32 explicit
 anchors (256 bytes each), 512 protected observations, 64 KiB exact outbound preview.
 Protected extraction is bounded and does not use arbitrary regex from user/model.
-Later UI must add a native explicit per-request disclosure preview and verified
-editor/terminal generation fence; this stateless CLI has no selected session.
+Native send and editor/terminal dispatch remain held pending trusted per-request disclosure and a verified generation fence; this stateless review has no selected session.
 
 Tests use synthetic text and an in-memory mock provider (including exact A→B target invalidation and successful new B review), plus real CLI local preview/refusal paths with synthetic config and observable loopback listeners (no connection). No actual company network, prompt or session is used.
