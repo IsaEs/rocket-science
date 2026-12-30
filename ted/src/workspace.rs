@@ -565,7 +565,9 @@ pub async fn execute(
     ) {
         store
     } else {
-        store.with_origin_hints(crate::agent_run::origin_hints(&config.agent.repos))
+        store
+            .with_origin_hints(crate::agent_run::origin_hints(&config.agent.repos))
+            .with_epic_flow(!config.epic_integration.allow.is_empty())
     };
     match req {
         Overview => overview(config, state_dir),

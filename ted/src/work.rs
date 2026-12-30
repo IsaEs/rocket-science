@@ -428,6 +428,8 @@ pub struct Store {
     pub(crate) session_root: Option<PathBuf>,
     /// Expected origin URL lines for the development prompt (see `agent_run::origin_hints`).
     pub(crate) origin_hints: String,
+    /// True when `[epic_integration]` has an allowed epic: the prompt then carries the epic flow.
+    pub(crate) epic_flow: bool,
 }
 
 impl Store {
@@ -437,7 +439,13 @@ impl Store {
             root: std::path::absolute(&root).unwrap_or(root),
             session_root: None,
             origin_hints: String::new(),
+            epic_flow: false,
         }
+    }
+
+    pub fn with_epic_flow(mut self, enabled: bool) -> Self {
+        self.epic_flow = enabled;
+        self
     }
 
     pub fn with_origin_hints(mut self, hints: String) -> Self {
