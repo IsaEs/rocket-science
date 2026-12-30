@@ -176,12 +176,49 @@ async fn worktrees(profile: String) -> Result<BTreeMap<String, Value>> {
                 Err(e) => json!({
                     "found": false,
                     "blocked": e.to_string(),
+                    "adoption_available": git::is_unbound_error(&e),
                     "dir": config.worktree(&profile, id).display().to_string(),
                 }),
             };
             out.insert(id.clone(), tree);
         }
         Ok(out)
+    })
+    .await
+}
+
+/// User-initiated local preview for the selected absent binding; no global scan.
+#[tauri::command]
+async fn inspect_worktree_adoption(profile: String, service: String) -> Result<Value> {
+    blocking(move || {
+        let config = Config::load()?;
+        let profile = config::name(&profile).map_err(err)?;
+        known(&config, &service)?;
+        Ok(json!(git::selected_unbound(&config, &profile, &service)?))
+    })
+    .await
+}
+
+/// Only saves the exact explicitly reviewed local branch; never starts a process.
+#[tauri::command]
+async fn adopt_selected_worktree(
+    profile: String,
+    service: String,
+    branch: String,
+    path: String,
+    repository: Option<String>,
+) -> Result<Value> {
+    blocking(move || {
+        let config = Config::load()?;
+        let profile = config::name(&profile).map_err(err)?;
+        known(&config, &service)?;
+        Ok(json!(git::adopt_unbound_checked(
+            &config,
+            &profile,
+            &service,
+            &branch,
+            Some((std::path::Path::new(&path), repository.as_deref())),
+        )?))
     })
     .await
 }
@@ -414,6 +451,8 @@ pub fn run() -> io::Result<()> {
             fetch,
             jira_issue,
             worktrees,
+            inspect_worktree_adoption,
+            adopt_selected_worktree,
             prepare_worktree,
             scan_repos,
             set_live,
