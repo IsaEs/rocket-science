@@ -22,6 +22,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Fast-fail text when another claimant holds the approval queue. The daemon answers it with
+/// 503 + `Retry-After` (nothing was done), never 502.
+pub const APPROVAL_QUEUE_BUSY: &str = "Approval queue busy; retry";
+
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -408,7 +412,7 @@ impl Store {
         run_id: &str,
         action: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        let _claim = self.try_claim()?.context("Approval queue busy; retry")?;
+        let _claim = self.try_claim()?.context(APPROVAL_QUEUE_BUSY)?;
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return action(),
@@ -446,7 +450,7 @@ impl Store {
         repo: &str,
         pr: u64,
     ) -> Result<FileLock> {
-        let _claim = self.try_claim()?.context("Approval queue busy; retry")?;
+        let _claim = self.try_claim()?.context(APPROVAL_QUEUE_BUSY)?;
         let drafts = DraftStore::new(&self.state_dir);
         let lock = drafts
             .try_lock(project, repo, pr)?
@@ -1203,7 +1207,7 @@ mod tests {
                     crate::pr_ops::preview_publication(&bridge, tmp.path(), "P", "r", 5, &[0])
                         .await
                         .unwrap_err();
-                if screen.to_string() == "Approval queue busy; retry" {
+                if screen.to_string() == APPROVAL_QUEUE_BUSY {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     continue;
                 }

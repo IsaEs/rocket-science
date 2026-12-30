@@ -124,7 +124,13 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const tracked = !/^\/(status|activity|performance\/sample)(\?|\/|$)/.test(path);
   if (tracked) shellBusy(1);
   try {
-    const response = await fetch(`/api${path}`, { ...init, headers });
+    // A busy approval queue or drafts lock answers 503 + Retry-After and did nothing, so a
+    // short bounded retry is safe; every other failure is shown at once.
+    let response = await fetch(`/api${path}`, { ...init, headers });
+    for (let attempt = 0; attempt < 3 && response.status === 503 && response.headers.has("Retry-After"); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+      response = await fetch(`/api${path}`, { ...init, headers });
+    }
     const body = await response.json().catch(() => ({}));
     if (!response.ok) {
       throw new ApiError(String(body.error ?? response.statusText), response.status);
