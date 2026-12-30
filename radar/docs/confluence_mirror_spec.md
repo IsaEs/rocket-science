@@ -431,3 +431,65 @@ also requires separately confirmed `--allow-mirror-remote-preview
 CONFIRMED_ENDPOINT`. `remote_read` is true only for that preview; both scopes
 declare `local_write:false` and `remote_write:false`. Inventory does not
 enable any tool, load credentials, contact the endpoint or authorize writes.
+
+### Yerel sayfa paketi hazırlık gözlemi (salt okunur)
+
+`local-bundle-readiness` eski biçimli, mevcut ayna üzerinde tek bir aktif
+sayfanın beş dosyasını (**page.md, raw.xhtml, meta.json, raw-blocks.json,
+outline.md**) denetler. Profilin etkin yerel ayna kökü ile açıkça onaylanan
+mutlak kök birebir uyuşmalıdır. Ağ/Confluence tokeni gerekmez. Bu komut
+senkronizasyon, yeni managed store, aktarım, onarım, onay, uygulama veya yazma
+başlatmaz.
+
+```console
+radar --json --profile example confluence local-bundle-readiness 12345 --confirm-root "D:/Projects/example-confluence-mirror"
+radar --json --profile example confluence local-bundle-readiness 12345 --confirm-root "D:/Projects/example-confluence-mirror" --expected-revision <önceki-local.revision>
+```
+
+Opt-in STDIO MCP: `confluence_local_bundle_readiness({"page_id":"12345"})`;
+isteğe bağlı `expected_revision` önceki çıktının 64 karakter küçük harf
+SHA-256 değeridir. Varsayılan araç listesinde yoktur, yalnız
+`mcp --allow-local-mirror ABSOLUTE_ROOT` ile açılan altı yerel salt-okunur
+araçtan biridir. Ayrı uzak uç opt-in'i gerekmez. `capabilities` hem CLI hem
+MCP etkilerini listeler.
+
+- Her gözlemde link/ junction/ reparse/ hardlink reddeden, sabitlenmiş yerel
+  Reader kullanılır. Tam aktif+emekli sayfa kimliği taraması, tek seçili
+  sayfa, tek ilan edilmiş legacy kaynak (ASCII slug klasörü) ve kaynaktan
+  seçili sayfaya yerel kimlik/üst öğe zinciri aranır. Kaynak/ata dosyalarında
+  şekil ve yeniden okuma kontrolü vardır; eksik ya da belirsiz metadata
+  hazırlık kanıtı değildir.
+- Ham baseline hash ve yeniden render edilmiş Markdown baseline hash
+  doğrulanır; raw-blocks sayısı ve iki türetilmiş dosyanın legacy writer
+  tarafından üretilen **tam** baytları karşılaştırılır. Farklı JSON
+  biçimlendirmesi, eksik outline veya değişmiş türetilmiş dosya da bilinmeyen
+  kanıttır. Yerel Markdown değişikliği korunur; baseline'den ayrılan dosya
+  `local_dirty` olarak raporlanır. Çıktı yalnız durum, ID, sürüm ve tüm
+  seçili dosyalar/kaynak gözlemi/kök kimliğini bağlayan opak revision taşır.
+  İçerik, başlık, ham veri, dosya yolu veya token dönmez.
+- Pozitif sonuç için iki ayrı, uyumlu gözlem gerekir. Gözlem başına mevcut
+  Reader limitleri: 20.000 kayıt, 2.000 aktif+emekli sayfa, 64 seviye,
+  32 MiB toplam okuma; seçili Markdown/ham/iki türetilmiş dosya için ayrı
+  1 MiB cap, metadata 64 KiB, marker 256 KiB. En fazla iki gözlem, yani
+  toplu taramanın maliyeti en fazla bu limitlerin iki katıdır. Revision
+  eşleşmezse veya ikinci gözlem değişirse eski kanıt gösterilmez.
+- `clean_bundle_observed` / `local_dirty` tamamlanmış **yerel gözlem**;
+  diğer durumlar (`local_missing`, `local_stale`, `local_ambiguous`,
+  `local_incomplete`, `source_membership_unverified`,
+  `derived_files_unavailable`, `derived_files_mismatch`,
+  `derived_files_over_budget`, `local_changed_during_check`,
+  `revision_mismatch`) tamamlanmamış olup CLI 3/MCP isError döndürür.
+  Her sonuçta `write_allowed:false`, `apply_available:false`,
+  `origin_verified:false`, `managed_generation_verified:false`,
+  `checkout_state:"unknown"`, `remote_checked:false`.
+- Aynı revision bir kilit, insan onayı, source-instance attestation veya
+  transaction değildir. İki uyumlu gözlem aynı anda tüm dosyaların tek
+  atomik snapshot'ı olduğunu kanıtlamaz; aynı anda düzenleyen hostile
+  filesystem ve aynı bayta geri dönüş algılanmayabilir. Legacy writer,
+  managed apply/CAS, power-loss, gerçek kurum aynası ve Windows VDI kabulü
+  ayrı tutulur. Varolan tek sayfalık uzak `sync-preview` sözleşmesi değişmez.
+
+İlgili tasarımlar: #224 origin-bound refresh tasarımı, #228 test-only managed
+CAS, #247 test-only managed apply candidate. Bu özellik sadece mevcut legacy
+dosyalarını salt-okunur gözlemler; bu taslaklarda önerilen writer/managed
+route'u etkinleştirmez.
