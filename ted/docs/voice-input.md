@@ -1,5 +1,7 @@
 # Sesle prompt girişi (terminal paneli)
 
+> **Yeni özellik, gerçek mikrofonla denenmedi.** Sentetik konuşmayla Linux ve Windows CI'da model kurulumu ve tanıma doğrulandı; mikrofon izni (WebView2), VDI ses yönlendirmesi, Türkçe karakterlerin terminale yazılması ve düğme/kısayol akışı henüz gerçek kullanımda görülmedi.
+
 Terminal panelinin altındaki **🎙 Konuş** düğmesi (veya `Ctrl+Shift+Boşluk`) basılı tutulur,
 konuşulur, bırakılınca yerel Duyu-small modeli (cipetpet-native 0.1.0, Türkçe + İngilizce) metne çevirir.
 
