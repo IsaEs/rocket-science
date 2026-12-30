@@ -382,7 +382,7 @@ Bu komutlar (radar, ted, pist) veya MCP erişilemezse yetkiyi aşmaya çalışma
 
 /// Added only when the user configured an `[epic_integration]` target. The feature branch stays
 /// based on the live version and independent of the epic; the epic only receives the reviewed PR.
-const EPIC_FLOW_RULES: &str = "Epic akışı (yalnız seçili, izinli bir DEV/TEST epic hedefi için):\n\
+const EPIC_FLOW_RULES: &str = "Epic akışı (yalnız bu iş seçili, izinli bir DEV/TEST epic'e entegre edilecekse geçerlidir; aksi halde bu bölümü yok say):\n\
 a. Feature branch canlı sürümden türer ve epic'ten bağımsız kalır; epic branch'ini feature'a merge/rebase etme, feature HEAD'ini ve çalışma ağacını koru.\n\
 b. Sıra: önce kaynak branch'i it, sonra feature → seçili epic için PR'ı oluştur (production/release hedefi değil) ve kesin PR kimliği ile hedefini doğrula; PR'ı Jira alt görevine bağla. PR oluşturulmadan ve alt göreve bağlanmadan epic'e hiçbir entegrasyon/push yapma; görev ilerlemez. PR oluşturma 404/500 verirse atlama, tahmin etme; bunu kanıt hatası olarak bildir (çakışma veya push başarısızlığı kanıtı değildir).\n\
 c. Epic'e entegrasyon yalnız PR oluşup bağlandıktan sonra, kesin kaynak/hedef SHA ve uzak ref kanıtıyla ve benim açık onayımla yapılır; salt okunur epic gözlem raporu birleştirme izni değildir. Çakışma varsa yalnız epic hedefinin tam SHA'sındaki yalıtılmış yerel worktree'de feature'ı epic'in üstüne merge ederek çöz; POM/yapılandırma çözümü yalnız orada kalır. Force push, branch silme veya feature'a epic taşıma yok.\n";
@@ -1803,6 +1803,10 @@ mod tests {
             .to_string();
         assert!(epic_prompt.contains("Epic akışı"));
         assert!(epic_prompt.contains("feature → seçili epic için PR"));
+        // The paragraph is conditional: it must say it applies only to work going into an epic.
+        assert!(
+            epic_prompt.contains("entegre edilecekse geçerlidir; aksi halde bu bölümü yok say")
+        );
         store
             .set_package_guarded(
                 key,
