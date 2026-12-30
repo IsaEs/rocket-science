@@ -242,9 +242,28 @@ fn worktree_adopt_is_cli_only_and_lists_without_writing() {
     let out = pist().arg("worktree-adopt").output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("Kayıtsız worktree yok"));
+    // Explicit target/only never list unrelated entries; a missing target is
+    // diagnostic-only, and target mode cannot be used to write.
+    let unrelated = home.join("work/.worktrees/OTHER-1/unknown");
+    std::fs::create_dir_all(&unrelated).unwrap();
+    for args in [
+        vec!["--target", "STORY-1/shop", "--json"],
+        vec!["--only", "STORY-1/shop=feature/CHILD-1", "--json"],
+    ] {
+        let out = pist().arg("worktree-adopt").args(&args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let rows = json["listed"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["profile"], "STORY-1");
+        assert_eq!(rows[0]["service"], "shop");
+        assert_eq!(json["changed"], false);
+    }
     // Seçim yok: --confirm reddedilir. Bozuk seçim ve --all + --only birlikte de reddedilir.
     for args in [
         vec!["--confirm"],
+        vec!["--target", "STORY-1/shop", "--confirm"],
+        vec!["--target", "STORY-1/shop", "--all"],
         vec!["--only", "bozuk", "--confirm"],
         vec!["--all", "--only", "A-1/svc=b"],
         vec!["--all", "--confirm"],
