@@ -187,6 +187,7 @@ pub fn worktrees(profile: String) -> Result<BTreeMap<String, Value>> {
                 Err(e) => json!({
                     "found": false,
                     "blocked": e.to_string(),
+                    "adoption_available": git::is_unbound_error(&e),
                     "dir": config.worktree(&profile, id).display().to_string(),
                 }),
             };
@@ -197,6 +198,38 @@ pub fn worktrees(profile: String) -> Result<BTreeMap<String, Value>> {
 }
 
 /// Profil için servisin worktree'sini açar (adında profil geçen branch varsa onu).
+/// Seçili ve kayıtsız servis için yerel önizleme; genel tarama yapmaz.
+pub fn inspect_worktree_adoption(profile: String, service: String) -> Result<Value> {
+    blocking(move || {
+        let config = Config::load()?;
+        let profile = config::name(&profile).map_err(err)?;
+        known(&config, &service)?;
+        Ok(json!(git::selected_unbound(&config, &profile, &service)?))
+    })
+}
+
+/// Yalnız açıkça gözden geçirilen yerel branch'i kaydeder; hiçbir süreç başlatmaz.
+pub fn adopt_selected_worktree(
+    profile: String,
+    service: String,
+    branch: String,
+    path: String,
+    repository: Option<String>,
+) -> Result<Value> {
+    blocking(move || {
+        let config = Config::load()?;
+        let profile = config::name(&profile).map_err(err)?;
+        known(&config, &service)?;
+        Ok(json!(git::adopt_unbound_checked(
+            &config,
+            &profile,
+            &service,
+            &branch,
+            Some((std::path::Path::new(&path), repository.as_deref())),
+        )?))
+    })
+}
+
 pub fn prepare_worktree(profile: String, service: String) -> Result<Value> {
     blocking(move || {
         let profile = config::name(&profile).map_err(err)?;

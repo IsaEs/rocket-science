@@ -160,6 +160,9 @@ enum Cmd {
         /// Kaydedilecek satır: `profil/servis=branch` (tekrarlanabilir; branch listedekiyle birebir aynı olmalı)
         #[arg(long = "only", value_name = "PROFİL/SERVİS=BRANCH")]
         only: Vec<String>,
+        /// Yalnız bu profil/servisi incele; başka worktree taranmaz (salt okunur).
+        #[arg(long, value_name = "PROFİL/SERVİS", conflicts_with_all = ["only", "all", "confirm"])]
+        target: Option<String>,
         /// Listelenen ve atlanmayan tüm satırları kaydet; `--code` ile gösterilen listenin kodu gerekir
         #[arg(long, conflicts_with = "only")]
         all: bool,
@@ -700,13 +703,13 @@ fn execute(command: Cmd) -> io::Result<u8> {
         }
         Cmd::WorktreeAdopt {
             only,
+            target,
             all,
             code,
             confirm,
             json,
         } => {
             let config = config::Config::load()?;
-            let rows = git::list_unbound(&config)?;
             let mut picks: Vec<(String, String, String)> = Vec::new();
             for item in &only {
                 let parsed = item.split_once('=').and_then(|(left, branch)| {
@@ -725,6 +728,21 @@ fn execute(command: Cmd) -> io::Result<u8> {
                 }
                 picks.push(pick);
             }
+            // A selected target must never trigger inspection of unrelated worktrees.
+            let rows = if let Some(target) = target {
+                let (profile, service) = target
+                    .split_once('/')
+                    .filter(|(p, s)| config::name(p).is_ok() && config::name(s).is_ok())
+                    .ok_or_else(|| io::Error::other("--target profil/servis biçiminde olmalı"))?;
+                vec![git::selected_unbound_row(&config, profile, service)]
+            } else if !picks.is_empty() {
+                picks
+                    .iter()
+                    .map(|(p, s, _)| git::selected_unbound_row(&config, p, s))
+                    .collect()
+            } else {
+                git::list_unbound(&config)?
+            };
             if all {
                 picks = rows
                     .iter()

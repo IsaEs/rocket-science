@@ -58,6 +58,20 @@ async fn worktrees(profile: String) -> Result<BTreeMap<String, Value>> {
     bg(move || api::worktrees(profile)).await
 }
 #[tauri::command]
+async fn inspect_worktree_adoption(profile: String, service: String) -> Result<Value> {
+    bg(move || api::inspect_worktree_adoption(profile, service)).await
+}
+#[tauri::command]
+async fn adopt_selected_worktree(
+    profile: String,
+    service: String,
+    branch: String,
+    path: String,
+    repository: Option<String>,
+) -> Result<Value> {
+    bg(move || api::adopt_selected_worktree(profile, service, branch, path, repository)).await
+}
+#[tauri::command]
 async fn prepare_worktree(profile: String, service: String) -> Result<Value> {
     bg(move || api::prepare_worktree(profile, service)).await
 }
@@ -116,6 +130,8 @@ pub fn run() -> io::Result<()> {
             fetch,
             jira_issue,
             worktrees,
+            inspect_worktree_adoption,
+            adopt_selected_worktree,
             prepare_worktree,
             scan_repos,
             set_live,
