@@ -27,7 +27,7 @@ pub(crate) use pist::state_queue::{ticket as state_ticket, turn as state_turn};
 /// başka bir sürecin kapatılması riski alınmaz (kod hazır, düğme gizli).
 const FREE_PORT_ENABLED: bool = false;
 
-pub(crate) const ROW_H: f32 = 35.0; // 32 px satır + 3 px boşluk (.row margin-bottom)
+pub(crate) const ROW_H: f32 = 35.33; // 32 px satır + 3 px boşluk (.row margin-bottom)
 pub(crate) const SANS: &str = "Segoe UI";
 pub(crate) const MONO: &str = "Cascadia Mono";
 
@@ -46,6 +46,7 @@ pub(crate) struct Tree {
     dir: String,
     branch: Option<String>,
     blocked: Option<String>,
+    adoption_available: bool,
 }
 
 fn parse_trees(map: BTreeMap<String, Value>) -> BTreeMap<String, Tree> {
@@ -57,6 +58,8 @@ fn parse_trees(map: BTreeMap<String, Value>) -> BTreeMap<String, Tree> {
                 dir: text("dir").unwrap_or_default(),
                 branch: text("branch"),
                 blocked: text("blocked"),
+                adoption_available: x.get("adoption_available").and_then(Value::as_bool)
+                    == Some(true),
             };
             (k, tree)
         })
@@ -132,6 +135,8 @@ pub struct PistApp {
     pub(crate) members_cache: BTreeMap<String, String>,
     pub(crate) trees_gen: u64,
     pub(crate) free_req: Option<FreeReq>,
+    pub(crate) adopt_req: Option<AdoptReq>,
+    adopt_pending: std::collections::HashSet<(String, String)>,
     pub(crate) dialog: crate::dialogs::Dialog,
     pub(crate) settings: crate::settings::SettingsState,
     pub(crate) vers: crate::dialogs::VersionsState,
@@ -148,6 +153,16 @@ pub(crate) struct FreeReq {
     pub service: String,
     pub port: u64,
     pub who: Vec<(u32, String)>,
+}
+
+/// Seçili worktree'yi kaydetmeden önce gösterilen önizleme (kullanıcı onayı bekler).
+#[derive(Clone)]
+pub(crate) struct AdoptReq {
+    pub profile: String,
+    pub service: String,
+    pub branch: String,
+    pub path: String,
+    pub repository: Option<String>,
 }
 
 pub(crate) struct Tip {
@@ -271,6 +286,8 @@ impl PistApp {
             members_cache: BTreeMap::new(),
             trees_gen: 0,
             free_req: None,
+            adopt_req: None,
+            adopt_pending: Default::default(),
             dialog: crate::dialogs::Dialog::None,
             settings: crate::settings::SettingsState::new(cx),
             vers: Default::default(),
@@ -532,6 +549,61 @@ impl PistApp {
     }
 
     // ---- profil mantığı (app.js ile aynı kurallar) ----
+    /// "Worktree doğrula": önce yalnız-okuma önizleme; yazma yalnız onaydan sonra.
+    fn inspect_adoption(&mut self, profile: String, service: String, cx: &mut Context<Self>) {
+        let key = (profile.clone(), service.clone());
+        if !self.adopt_pending.insert(key.clone()) {
+            return;
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (p, s) = (profile.clone(), service.clone());
+            let result = cx
+                .background_executor()
+                .spawn(async move { ui_api::inspect_worktree_adoption(p, s) })
+                .await;
+            let _ = this.update(cx, |t, cx| {
+                t.adopt_pending.remove(&key);
+                match result {
+                    Ok(c) => {
+                        let text = |k: &str| c.get(k).and_then(Value::as_str).map(str::to_owned);
+                        let same = text("profile").as_deref() == Some(profile.as_str())
+                            && text("service").as_deref() == Some(service.as_str());
+                        let skip = c.get("skip").is_some_and(|v| !v.is_null());
+                        // Seçim bu arada değiştiyse (profil/kaynak) önizleme açılmaz.
+                        let current = t.profile == profile
+                            && t.members().get(&service).map(String::as_str) == Some("feature");
+                        if let (true, false, true, Some(branch), Some(path)) =
+                            (same, skip, current, text("branch"), text("path"))
+                            && !branch.is_empty()
+                            && !path.is_empty()
+                        {
+                            t.adopt_req = Some(AdoptReq {
+                                profile,
+                                service,
+                                branch,
+                                path,
+                                repository: text("repository"),
+                            });
+                            t.dialog = crate::dialogs::Dialog::Adopt;
+                        }
+                    }
+                    Err(e) => t.banner = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Önizleme açıkken seçim değiştiyse (profil, kaynak) iptal eder.
+    pub(crate) fn adopt_still_valid(&self) -> bool {
+        self.adopt_req.as_ref().is_some_and(|r| {
+            self.profile == r.profile
+                && self.members().get(&r.service).map(String::as_str) == Some("feature")
+        })
+    }
+
     pub(crate) fn members(&self) -> BTreeMap<String, String> {
         if let Some(m) = self.data.profiles.get(&self.profile) {
             return m.clone();
@@ -1247,6 +1319,10 @@ impl Render for PistApp {
             self.scrollable(Sb::Dialog),
             self.scrollable(Sb::Form),
         ];
+        if self.dialog == crate::dialogs::Dialog::Adopt && !self.adopt_still_valid() {
+            self.dialog = crate::dialogs::Dialog::None;
+            self.adopt_req = None;
+        }
         let key = (
             self.dialog,
             self.settings.form_view,
@@ -1627,45 +1703,50 @@ impl Render for PistApp {
                                 .map(|s| s.name.clone()),
                         );
                         d.child(
-                            div()
-                                .id("filter-list")
-                                .absolute()
-                                .top(px(36.))
-                                .left_0()
-                                .min_w(px(160.))
-                                .max_h(px((f32::from(window.viewport_size().height)
-                                    - (services_h + 128.0))
-                                    .clamp(120.0, 320.0)))
-                                .overflow_y_scroll()
-                                .occlude()
-                                .bg(p.panel)
-                                .border_1()
-                                .border_color(p.line)
-                                .rounded(px(8.))
-                                .py(px(4.))
-                                .children(items.into_iter().map(|name| {
-                                    let label = if name.is_empty() {
-                                        "Tüm servisler".to_owned()
-                                    } else {
-                                        name.clone()
-                                    };
-                                    let current = name == self.service_filter;
-                                    div()
-                                        .id(SharedString::from(format!("filter:{name}")))
-                                        .px(px(11.))
-                                        .py(px(4.))
-                                        .cursor_pointer()
-                                        .tab_index(0)
-                                        .focus_visible(|s| {
-                                            s.border_1().border_color(crate::theme::FOCUS_RING)
-                                        })
-                                        .when(current, |d| d.bg(p.accent_soft).text_color(p.accent))
-                                        .hover(|d| d.bg(p.accent_soft))
-                                        .child(label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_service_filter(name.clone(), cx)
-                                        }))
-                                })),
+                            gpui::deferred(
+                                div()
+                                    .id("filter-list")
+                                    .absolute()
+                                    .top(px(36.))
+                                    .left_0()
+                                    .min_w(px(160.))
+                                    .max_h(px((f32::from(window.viewport_size().height)
+                                        - (services_h + 128.0))
+                                        .clamp(120.0, 320.0)))
+                                    .overflow_y_scroll()
+                                    .occlude()
+                                    .bg(p.panel)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .rounded(px(8.))
+                                    .py(px(4.))
+                                    .children(items.into_iter().map(|name| {
+                                        let label = if name.is_empty() {
+                                            "Tüm servisler".to_owned()
+                                        } else {
+                                            name.clone()
+                                        };
+                                        let current = name == self.service_filter;
+                                        div()
+                                            .id(SharedString::from(format!("filter:{name}")))
+                                            .px(px(11.))
+                                            .py(px(4.))
+                                            .cursor_pointer()
+                                            .tab_index(0)
+                                            .focus_visible(|s| {
+                                                s.border_1().border_color(crate::theme::FOCUS_RING)
+                                            })
+                                            .when(current, |d| {
+                                                d.bg(p.accent_soft).text_color(p.accent)
+                                            })
+                                            .hover(|d| d.bg(p.accent_soft))
+                                            .child(label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_service_filter(name.clone(), cx)
+                                            }))
+                                    })),
+                            )
+                            .with_priority(1),
                         )
                     }),
             )
@@ -1977,7 +2058,7 @@ impl PistApp {
     fn shell(&self, p: &Palette, opacity: f32) -> Div {
         let d = div()
             .w_full()
-            .h(px(32.))
+            .h(px(32.33))
             .px(px(10.))
             .flex()
             .items_center()
@@ -2093,7 +2174,16 @@ impl PistApp {
                     .map(|(n, pid)| (*pid as u32, n.clone()))
                     .collect()
             });
-        let action_label = if blocked.is_some() && !is_busy {
+        let can_adopt =
+            blocked.is_some() && tree.as_ref().is_some_and(|t| t.adoption_available) && !is_busy;
+        let adopt_pending = self.adopt_pending.contains(&(target.clone(), name.clone()));
+        let action_label = if can_adopt {
+            if adopt_pending {
+                "doğrulanıyor…"
+            } else {
+                "Worktree doğrula"
+            }
+        } else if blocked.is_some() && !is_busy {
             "Doğrulama gerekli"
         } else if missing {
             "Worktree aç"
@@ -2102,7 +2192,7 @@ impl PistApp {
         } else {
             "Başlat"
         };
-        let action_off = blocked.is_some() && !is_busy;
+        let action_off = adopt_pending || (blocked.is_some() && !can_adopt && !is_busy);
 
         let check_fill: gpui::Hsla = if p.bg.l < 0.5 {
             gpui::rgb(0x99C8FF).into()
@@ -2272,7 +2362,9 @@ impl PistApp {
                 }
                 let runner = this.runner.clone();
                 let (profile, service) = (act_target.clone(), act_name.clone());
-                if missing {
+                if can_adopt {
+                    this.inspect_adoption(profile, service, cx);
+                } else if missing {
                     this.run_bg(cx, move || {
                         ui_api::prepare_worktree(profile, service).map(|_| ())
                     });
@@ -2565,4 +2657,28 @@ pub fn run() -> io::Result<()> {
     pist::control::forget();
     runner.close();
     Ok(())
+}
+
+#[cfg(test)]
+mod adoption_tests {
+    use super::parse_trees;
+    use serde_json::json;
+
+    #[test]
+    fn adoption_flag_only_when_explicitly_true() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            "a".to_owned(),
+            json!({"found": false, "blocked": "x", "adoption_available": true}),
+        );
+        map.insert("b".to_owned(), json!({"found": false, "blocked": "x"}));
+        map.insert(
+            "c".to_owned(),
+            json!({"found": false, "blocked": "x", "adoption_available": "true"}),
+        );
+        let t = parse_trees(map);
+        assert!(t["a"].adoption_available);
+        assert!(!t["b"].adoption_available);
+        assert!(!t["c"].adoption_available);
+    }
 }

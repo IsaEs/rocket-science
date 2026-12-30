@@ -18,6 +18,7 @@ pub enum Dialog {
     Layout,
     Settings,
     FreePort,
+    Adopt,
 }
 
 #[derive(Default)]
@@ -157,6 +158,7 @@ impl PistApp {
             return;
         }
         self.dialog = Dialog::None;
+        self.adopt_req = None;
         self.vers.generation += 1;
         self.vers.open = None;
         cx.notify();
@@ -263,44 +265,49 @@ impl PistApp {
             all.extend(list.iter().cloned());
             let svc = name.clone();
             select = select.child(
-                div()
-                    .id(SharedString::from(format!("vlist:{name}")))
-                    .absolute()
-                    .top(px(34.))
-                    .left_0()
-                    .w_full()
-                    .max_h(px(240.))
-                    .overflow_y_scroll()
-                    .occlude()
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .rounded(px(8.))
-                    .py(px(4.))
-                    .children(all.into_iter().map(|v| {
-                        let current = v == saved;
-                        let svc = svc.clone();
-                        let value = v.clone();
-                        div()
-                            .id(SharedString::from(format!("v:{svc}:{v}")))
-                            .px(px(11.))
-                            .py(px(3.))
-                            .cursor_pointer()
-                            .tab_index(0)
-                            .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
-                            .when(current, |d| d.bg(p.accent_soft).text_color(p.accent))
-                            .hover(|d| d.bg(p.accent_soft))
-                            .child(if v.is_empty() {
-                                "Repodaki açık hali".to_owned()
-                            } else {
-                                v.clone()
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.vers.open = None;
-                                let (s, val) = (svc.clone(), value.clone());
-                                this.run_state(cx, move || ui_api::set_live(s, val), None);
-                            }))
-                    })),
+                gpui::deferred(
+                    div()
+                        .id(SharedString::from(format!("vlist:{name}")))
+                        .absolute()
+                        .top(px(34.))
+                        .left_0()
+                        .w_full()
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .occlude()
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .rounded(px(8.))
+                        .py(px(4.))
+                        .children(all.into_iter().map(|v| {
+                            let current = v == saved;
+                            let svc = svc.clone();
+                            let value = v.clone();
+                            div()
+                                .id(SharedString::from(format!("v:{svc}:{v}")))
+                                .px(px(11.))
+                                .py(px(3.))
+                                .cursor_pointer()
+                                .tab_index(0)
+                                .focus_visible(|s| {
+                                    s.border_1().border_color(crate::theme::FOCUS_RING)
+                                })
+                                .when(current, |d| d.bg(p.accent_soft).text_color(p.accent))
+                                .hover(|d| d.bg(p.accent_soft))
+                                .child(if v.is_empty() {
+                                    "Repodaki açık hali".to_owned()
+                                } else {
+                                    v.clone()
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.vers.open = None;
+                                    let (s, val) = (svc.clone(), value.clone());
+                                    this.run_state(cx, move || ui_api::set_live(s, val), None);
+                                }))
+                        })),
+                )
+                .with_priority(1),
             );
         }
         div()
@@ -323,6 +330,23 @@ impl PistApp {
                     .child(select),
             )
             .into_any_element()
+    }
+
+    /// Onay verilince: seçim hâlâ aynıysa yalnız incelenen kayıt yazılır.
+    pub(crate) fn confirm_adoption(&mut self, cx: &mut Context<Self>) {
+        if !self.adopt_still_valid() {
+            self.close_dialog(cx);
+            return;
+        }
+        let Some(r) = self.adopt_req.take() else {
+            return;
+        };
+        self.dialog = Dialog::None;
+        self.run_bg(cx, move || {
+            ui_api::adopt_selected_worktree(r.profile, r.service, r.branch, r.path, r.repository)
+                .map(|_| ())
+        });
+        cx.notify();
     }
 
     // ---- Gruplar ve gizlenenler ----
@@ -606,6 +630,53 @@ impl PistApp {
                         ),
                     )
             }
+            Dialog::Adopt => {
+                let req = self.adopt_req.clone();
+                let title = req
+                    .as_ref()
+                    .map_or(String::new(), |r| format!("{} / {}", r.profile, r.service));
+                let line = |k: &str, v: String| {
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(div().text_color(p.muted).child(k.to_owned()))
+                        .child(div().child(v))
+                };
+                let branch = req.as_ref().map(|r| r.branch.clone()).unwrap_or_default();
+                let path = req.as_ref().map(|r| r.path.clone()).unwrap_or_default();
+                let repo = req
+                    .as_ref()
+                    .and_then(|r| r.repository.clone())
+                    .unwrap_or_else(|| "bilinmiyor".to_owned());
+                div()
+                    .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).child(title))
+                    .child(
+                        div()
+                            .my(px(8.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(line("Branch:", branch))
+                            .child(line("Yol:", path))
+                            .child(line("Repo:", repo)),
+                    )
+                    .child(div().text_size(px(12.)).text_color(p.muted).child("Bu mevcut worktree kaydedilsin mi? Kod veya branch değişmez; canlı tabanı kanıtlanmış sayılmaz."))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .mt(px(10.))
+                            .child(pill(p, "Vazgeç").on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))))
+                            .child(
+                                pill(p, "Kaydet")
+                                    .bg(p.accent)
+                                    .border_color(p.accent)
+                                    .text_color(p.on_accent)
+                                    .on_click(cx.listener(|this, _, _, cx| this.confirm_adoption(cx))),
+                            ),
+                    )
+            }
             Dialog::None => div(),
         };
         Some(
@@ -645,7 +716,9 @@ impl PistApp {
                                 .pb(px(18.))
                                 .pr(px(if scrolls { 33. } else { 18. }))
                                 .child(body)
-                                .child(div().flex().justify_end().mt(px(10.)).child(close)),
+                                .when(kind != Dialog::Adopt, |d| {
+                                    d.child(div().flex().justify_end().mt(px(10.)).child(close))
+                                }),
                         )
                         .children(self.scrollbar(crate::ui::Sb::Dialog, p, cx))
                 })
