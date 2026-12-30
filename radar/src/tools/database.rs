@@ -587,7 +587,7 @@ impl ServiceTool for DatabaseClient<'_> {
     fn tool_specs() -> Vec<McpToolSpec> {
         vec![
             McpToolSpec {
-                effect: crate::tools::McpEffect::RemoteRead,
+                effect: crate::tools::McpEffect::LocalRead,
                 name: "db_list",
                 description: "Yapılandırılmış veritabanı bağlantılarını (Postgres, Couchbase) listeler; ağ ve parola kullanmaz.",
                 input_schema: json!({"type": "object", "properties": {}}),

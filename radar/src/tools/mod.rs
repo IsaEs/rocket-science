@@ -29,11 +29,11 @@ pub enum McpEffect {
 }
 impl McpEffect {
     pub fn access(self) -> &'static str {
-        // Preserve the v1 capability vocabulary for existing consumers. The
-        // richer effect field distinguishes explicit local storage.
+        // Preserve the v1 read/write vocabulary for existing consumers, but
+        // explicit persistent local storage must not masquerade as pure read.
         match self {
-            Self::LocalRead | Self::RemoteRead | Self::ReadWithLocalStore => "read",
-            Self::ExternalWrite => "write",
+            Self::LocalRead | Self::RemoteRead => "read",
+            Self::ReadWithLocalStore | Self::ExternalWrite => "write",
         }
     }
 }

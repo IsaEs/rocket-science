@@ -1577,7 +1577,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 }),
             },
             McpToolSpec {
-                effect: crate::tools::McpEffect::RemoteRead,
+                effect: crate::tools::McpEffect::ExternalWrite,
                 name: "bitbucket_review_status",
                 description: "Kullanıcı PR review durumunu günceller; dry_run ile önizler.",
                 input_schema: json!({

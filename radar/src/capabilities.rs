@@ -31,8 +31,6 @@ const READ: &[&str] = &[
     "confluence read",
     "confluence spaces",
     "confluence space",
-    "confluence pull",
-    "confluence sync",
     "confluence status",
     "confluence find",
     "confluence show",
@@ -43,7 +41,6 @@ const READ: &[&str] = &[
     "confluence local-graph-neighbors",
     "confluence local-wiki-provenance",
     "confluence diff",
-    "confluence graph build",
     "confluence graph neighbors",
     "confluence graph path",
     "confluence graph orphans",
@@ -62,7 +59,6 @@ const READ: &[&str] = &[
     "bb view-pr",
     "bb merge-status",
     "bb pr-comments",
-    "bb review-status",
     "oc pods",
     "oc logs",
     "graylog search",
@@ -88,7 +84,6 @@ const READ: &[&str] = &[
     "payload outline",
     "payload get",
     "payload join",
-    "payload store",
 ];
 
 /// Change an external system or the shared live-versions file.
@@ -108,6 +103,7 @@ const WRITE: &[&str] = &[
     "bb approve",
     "bb decline",
     "bb comment-pr",
+    "bb review-status",
     "bb delete-pr-comment",
     "oc rollout-restart",
     "tempo worklog-add",
@@ -116,8 +112,12 @@ const WRITE: &[&str] = &[
     "live unset",
 ];
 
-/// Local setup and process management; not for workflows.
+/// Local setup, storage mutations and process management; not for generic read workflows.
 const LOCAL: &[&str] = &[
+    "confluence pull",
+    "confluence sync",
+    "confluence graph build",
+    "payload store",
     "manual",
     "capabilities",
     "mcp",

@@ -708,10 +708,8 @@ fn capabilities_matches_optional_mcp_inventory_without_contacting_endpoint() {
     for row in declared {
         let effect = row["effect"].as_str().expect("mandatory explicit effect");
         match effect {
-            "local_read" | "remote_read" | "read_with_local_store" => {
-                assert_eq!(row["access"], "read")
-            }
-            "external_write" => assert_eq!(row["access"], "write"),
+            "local_read" | "remote_read" => assert_eq!(row["access"], "read"),
+            "read_with_local_store" | "external_write" => assert_eq!(row["access"], "write"),
             _ => panic!("unknown tool effect: {row}"),
         }
     }
@@ -726,6 +724,7 @@ fn capabilities_matches_optional_mcp_inventory_without_contacting_endpoint() {
         "jira_create",
         "confluence_create_page",
         "bitbucket_approve_pr",
+        "bitbucket_review_status",
         "oc_rollout_restart",
         "tempo_worklog_add",
         "db_execute",
@@ -736,6 +735,29 @@ fn capabilities_matches_optional_mcp_inventory_without_contacting_endpoint() {
     assert_eq!(effect("payload_outline"), "local_read");
     assert_eq!(effect("radar_live_versions"), "local_read");
     assert_eq!(effect("jira_search"), "remote_read");
+    assert_eq!(effect("db_list"), "local_read");
+    // Historically misclassified commands actually modify remote/local state.
+    // The generic TED read workflow consumes this legacy CLI access field.
+    let command_access = |path: &str| {
+        cap["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"] == path)
+            .unwrap()["access"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(command_access("bb review-status"), "write");
+    for path in [
+        "confluence pull",
+        "confluence sync",
+        "confluence graph build",
+        "payload store",
+    ] {
+        assert_eq!(command_access(path), "local", "{path}");
+    }
+    assert_eq!(command_access("confluence sync-preview"), "read");
     let local_names = names(&local_only[0]);
     let both_names = names(&both[0]);
     assert!(default_names.is_subset(&local_names));

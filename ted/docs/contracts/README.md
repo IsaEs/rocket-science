@@ -54,8 +54,14 @@ Radar's existing `capabilities` remains its registry, with mandatory typed
 MCP effects at each registration site rather than an implicit not-write →
 read fallback. Its compatibility `access` field keeps the v1 vocabulary;
 the new explicit `effect` distinguishes local reads, remote reads, reads
-that persist a local payload handle, and external writes. Consumers requiring
-pure read must recognize that distinction rather than equating all
-`access: read` entries with no local persistence. Default and separately
+that persist a local payload handle, and external writes. The explicit payload
+store effect uses compatibility `access: write` (not a pure read); the
+`bitbucket_review_status` setter also uses `write`. CLI `bb review-status`
+is a write and `confluence pull/sync`, `confluence graph build`, and
+`payload store` are local operations, not generic reads. An exact negative
+compatibility guard also refuses these known misclassifications (including
+the `bitbucket` alias) in TED even with stale Radar capability metadata and
+again at resolved raw argv admission. Direct user-facing typed domain
+operations remain unchanged. Default and separately
 opted-in local/remote mirror MCP inventories are tested against actual stdio
 listing; nothing additional is enabled.

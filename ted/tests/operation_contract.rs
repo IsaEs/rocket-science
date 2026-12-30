@@ -202,7 +202,11 @@ fn validate(contracts: &[Contract]) -> Result<(), String> {
             let all_surfaces = cli_path.is_some() && h.is_some() && o.mcp.is_some();
             let read = matches!(o.effect, Effect::Read);
             match o.availability {
-                Availability::Available if read && all_surfaces && o.confirmation.is_none() => {}
+                Availability::Available
+                    if read
+                        && all_surfaces
+                        && o.confirmation.is_none()
+                        && o.remote_read.is_some() => {}
                 Availability::Gated
                     if !read
                         && !matches!(o.effect, Effect::NativePresentation)
@@ -241,13 +245,14 @@ fn validate(contracts: &[Contract]) -> Result<(), String> {
                         && o.refused_surfaces.len() == 3 => {}
                 _ => return Err(format!("unsafe effect/availability on {}", o.id)),
             }
-            if let Some(action) = &o.cli_action {
-                if !identifier(action)
-                    || cli_path.as_deref() != Some(&["workspace".to_owned()][..])
-                    || h.as_ref().and_then(|h| h.action.as_ref()) != Some(action)
-                {
-                    return Err(format!("wrong CLI multiplexed action on {}", o.id));
-                }
+            if let Some(action) = &o.cli_action
+                && (!identifier(action)
+                    || !cli_path
+                        .as_deref()
+                        .is_some_and(|p| p.len() == 1 && p[0] == "workspace")
+                    || h.as_ref().and_then(|h| h.action.as_ref()) != Some(action))
+            {
+                return Err(format!("wrong CLI multiplexed action on {}", o.id));
             }
             if o.http_effect
                 .as_deref()
@@ -261,10 +266,10 @@ fn validate(contracts: &[Contract]) -> Result<(), String> {
             {
                 return Err(format!("inconsistent gate on {}", o.id));
             }
-            if let Some(req) = &o.mcp_required {
-                if o.mcp.is_none() || req.iter().collect::<BTreeSet<_>>().len() != req.len() {
-                    return Err(format!("invalid MCP required fields on {}", o.id));
-                }
+            if let Some(req) = &o.mcp_required
+                && (o.mcp.is_none() || req.iter().collect::<BTreeSet<_>>().len() != req.len())
+            {
+                return Err(format!("invalid MCP required fields on {}", o.id));
             }
         }
     }
@@ -372,6 +377,29 @@ fn manifest_registry_matches_real_cli_mcp_and_routes() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let registry = contracts(&root);
     validate(&registry).unwrap();
+    // The coverage boundary is a set of domain groups (not another list of
+    // operation names). Deleting a complete manifest must not silently
+    // remove a previously covered family from the contract gate.
+    let groups: BTreeSet<_> = registry.iter().map(|c| c.group.as_str()).collect();
+    for required in [
+        "project",
+        "installation_doctor",
+        "refinement",
+        "epic_evidence",
+        "agent_inventory",
+        "deploy_jenkins_read",
+        "direct_pr_approval",
+        "direct_pr_publication",
+        "project_memory",
+        "configured_workflow",
+        "worklog_inventory",
+        "worklog_recovery_evidence",
+    ] {
+        assert!(
+            groups.contains(required),
+            "missing P0 contract group {required}"
+        );
+    }
     let fixture = tempfile::tempdir().unwrap();
     let tools = mcp_list(fixture.path());
     let actual: BTreeMap<_, _> = tools
@@ -590,4 +618,7 @@ fn rejects_unknown_effect_duplicate_identity_and_held_exposure() {
         validate(&[c]).is_err(),
         "write cannot default to available read"
     );
+    let mut c: Contract = serde_json::from_str(raw).unwrap();
+    c.operations[0].remote_read = None;
+    assert!(validate(&[c]).is_err(), "no implicit remote-read hint");
 }
