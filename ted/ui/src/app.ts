@@ -765,7 +765,7 @@ function projectMemoryCard(key:string):HTMLElement {
 }
 
 function openWorkspaceIssue(key:string):void {if(activeScreen==="issues"&&selectedKey===key&&root.querySelector(".issue-section-tabs"))return;requestedIssue=key;show("issues");}
-type HandoffPreview={source_id:string;source_external_id:string;cwd:string|null;suggested_context:string;existing_claude_id:string|null};
+type HandoffPreview={source_id:string;source_external_id:string;cwd:string|null;suggested_context:string;existing_claude_id:string|null;expected_preview:string|null};
 type DevelopmentHandoffGuard={blocked:()=>boolean;verify:(current:()=>boolean)=>Promise<void>;subscribe:(refresh:()=>void)=>void};
 function copilotHandoffForm(key:string,s:AgentSession,reload:()=>void,blocked=false,guard?:DevelopmentHandoffGuard):{button:HTMLButtonElement;panel:HTMLElement;notice:HTMLElement} {
  const panel=h("section",{class:"session-handoff",hidden:true,ariaLabel:"Claude aktarım önizlemesi"});
@@ -825,6 +825,8 @@ function copilotHandoffForm(key:string,s:AgentSession,reload:()=>void,blocked=fa
       }catch(e){if(current(version)){showError(msg,e);complete.disabled=false;busy(false);}}});
       body.replaceChildren(h("p",{class:"muted",textContent:"Bu eski Copilot kaydının eksik ID/dizin bilgisini tamamla. Mevcut notlar ve özgün kayıt korunur."}),h("div",{class:"bar"},missingId,missingCwd,complete));return;
     }
+    if(!draft.expected_preview||!(/^[0-9a-f]{64}$/).test(draft.expected_preview))throw new Error("Kaynak kaydı veya çalışma dizini doğrulanamadı; önizlemeyi yenile.");
+    const expectedPreview=draft.expected_preview;
     const summary=h("textarea",{rows:9,maxLength:20000,ariaLabel:"Claude aktarım metni"});summary.value=draft.suggested_context;
     const reviewed=h("input",{type:"checkbox"});
     const save=h("button",{type:"button",class:"primary",textContent:"Yeni Claude kaydı oluştur",disabled:true});
@@ -834,7 +836,7 @@ function copilotHandoffForm(key:string,s:AgentSession,reload:()=>void,blocked=fa
     save.addEventListener("click",async()=>{if(!current(version)||save.disabled)return;saving=true;busy(true);summary.readOnly=true;reviewed.disabled=true;check();try{
       await fresh(version);
       if(!current(version))return;
-      await workspaceRequest({action:"handoff_create",key,source_id:s.id,context:summary.value,confirmed:reviewed.checked});
+      await workspaceRequest({action:"handoff_create",key,source_id:s.id,context:summary.value,confirmed:reviewed.checked,expected_preview:expectedPreview});
       if(current(version))reload();
     }catch(e){if(current(version)){if(guard)deny(version,e);else{showError(msg,e);saving=false;busy(false);summary.readOnly=false;reviewed.disabled=false;reviewed.checked=false;check();}}}});
     body.replaceChildren(h("p",{class:"muted small session-path",textContent:"Çalışma dizini: "+draft.cwd}),

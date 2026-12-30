@@ -53,9 +53,9 @@ const fs = require("node:fs"), path = require("node:path");
             handoffRequests.push(req.action);
             if(handoffRequests.length===1){previewStarted();await firstPreviewGate;}
           }
-          return respond({source_id:source.id,source_external_id:source.external_id,cwd:source.cwd,suggested_context:source.note,existing_claude_id:source===copilot&&sessions.includes(linked)?linked.id:null});
+          return respond({source_id:source.id,source_external_id:source.external_id,cwd:source.cwd,suggested_context:source.note,existing_claude_id:source===copilot&&sessions.includes(linked)?linked.id:null,expected_preview:source.cwd&&source.external_id?"a".repeat(64):null});
         }
-        case "handoff_create":assert.equal(req.source_id,copilot.id);assert.equal(req.confirmed,true);assert.equal(req.context,"Reviewed synthetic context – no credentials");handoffRequests.push(req.action);linked.handoff={source_provider:"copilot",source_record_id:copilot.id,source_external_id:copilot.external_id,context:req.context,launched:false};sessions.push(linked);return respond({id:linked.id});
+        case "handoff_create":assert.equal(req.source_id,copilot.id);assert.equal(req.confirmed,true);assert.equal(req.context,"Reviewed synthetic context – no credentials");assert.equal(req.expected_preview,"a".repeat(64));handoffRequests.push(req.action);linked.handoff={source_provider:"copilot",source_record_id:copilot.id,source_external_id:copilot.external_id,context:req.context,launched:false};sessions.push(linked);return respond({id:linked.id});
         case "session_attach":assert.equal(req.external_id,uuid);assert.equal(req.cwd,"C:/fixture/repo");return respond({id:"s7"});
         case "session_end":row.ended_at="2026-12-22T15:00:00+03:00";return respond({sessions:[row]});
         default:return respond({error:"unsupported fixture"},400);

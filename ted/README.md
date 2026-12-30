@@ -277,6 +277,9 @@ normal resume yapabilirsiniz. Copilot orijinal kaydı ve geçmişi silinmez.
 MCP'de `ted_workspace_copilot_attach` (isteğe bağlı eski TED `record_id`), `ted_workspace_handoff_preview`,
 `ted_workspace_handoff_create` ve `ted_workspace_handoff_retry` aynı yerel
 işlemleri sunar; oluşturma/yeniden hazırlama kullanıcı onayı gerektirir.
+
+**Copilot aktarım güncelliği:** Masaüstü `handoff_preview.expected_preview` özetini `handoff_create` isteğinde geri gönderir. Kaynak/analiz/paket/dizin değiştiyse kayıt oluşturulmaz. Eski CLI/MCP/HTTP çağrılarda alan isteğe bağlıdır; yokluğu aynı güncellik kanıtı değildir. Bu yalnız yerel metadata kontrolüdür, sahiplik veya otomatik çalıştırma yetkisi değildir.
+
 [Claude CLI seçenekleri](https://code.claude.com/docs/en/cli-reference).
 Kurumunuzun Claude/Copilot veri paylaşım politikasına uygun hareket edin.
 

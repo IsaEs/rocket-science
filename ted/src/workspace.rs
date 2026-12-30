@@ -429,6 +429,8 @@ pub enum Request {
         source_id: String,
         context: String,
         confirmed: bool,
+        #[serde(default)]
+        expected_preview: Option<String>,
     },
     HandoffRetry {
         key: String,
@@ -756,8 +758,13 @@ pub async fn execute(
             source_id,
             context,
             confirmed,
+            expected_preview,
         } => {
-            let (work, id) = store.handoff_create(&key, &source_id, &context, confirmed)?;
+            let (work, id) = if let Some(expected) = expected_preview.as_deref() {
+                store.handoff_create_bound(&key, &source_id, &context, confirmed, Some(expected))?
+            } else {
+                store.handoff_create(&key, &source_id, &context, confirmed)?
+            };
             Ok(json!({"id":id,"work":work}))
         }
         HandoffRetry {
@@ -1054,6 +1061,81 @@ mod tests {
                 .is_ok()
         );
     }
+    #[test]
+    fn guarded_handoff_rejects_stale_source_package_and_replaced_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("original");
+        std::fs::create_dir(&cwd).unwrap();
+        let store = Store::new(tmp.path());
+        let key = "DEMO-54";
+        let (_, source) = store
+            .attach_copilot(key, "opaque-source", &cwd, None)
+            .unwrap();
+        let preview = || {
+            store.handoff_preview(key, &source).unwrap()["expected_preview"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let token = preview();
+        assert_eq!(token.len(), 64);
+        // A fresh approval still needs explicit review; preview is not authority.
+        assert!(
+            store
+                .handoff_create_bound(key, &source, "summary", false, Some(&token))
+                .is_err()
+        );
+        let mut edited = store.load(key).unwrap();
+        edited.sessions[0].checkpoint = "new checkpoint".into();
+        store.save(&edited).unwrap();
+        assert!(
+            store
+                .handoff_create_bound(key, &source, "summary", true, Some(&token))
+                .is_err()
+        );
+        let token = preview();
+        let mut edited = store.load(key).unwrap();
+        edited.package_binding_revision += 1;
+        store.save(&edited).unwrap();
+        assert!(
+            store
+                .handoff_create_bound(key, &source, "summary", true, Some(&token))
+                .is_err()
+        );
+        let token = preview();
+        // Keep the old directory alive so the replacement cannot reuse its identity.
+        std::fs::rename(&cwd, tmp.path().join("old")).unwrap();
+        std::fs::create_dir(&cwd).unwrap();
+        assert!(
+            store
+                .handoff_create_bound(key, &source, "summary", true, Some(&token))
+                .is_err()
+        );
+        assert_eq!(store.load(key).unwrap().sessions.len(), 1);
+        let token = preview();
+        let (saved, id) = store
+            .handoff_create_bound(key, &source, "summary", true, Some(&token))
+            .unwrap();
+        assert_eq!(saved.sessions.len(), 2);
+        assert_eq!(saved.sessions[0].checkpoint, "new checkpoint");
+        let target = saved.sessions[1].handoff.as_ref().unwrap();
+        assert_eq!(target.approved_preview.as_deref(), Some(token.as_str()));
+        assert!(!target.launched);
+        assert_eq!(
+            store
+                .handoff_create_bound(key, &source, "summary", true, Some(&token))
+                .unwrap()
+                .1,
+            id
+        );
+        assert!(
+            store
+                .handoff_create_bound(key, &source, "different", true, Some(&token))
+                .is_err()
+        );
+        assert_eq!(store.load(key).unwrap(), saved);
+    }
+
     #[test]
     fn copilot_handoff_preserves_source_and_uses_distinct_uuid_and_exact_cwd() {
         let tmp = tempfile::tempdir().unwrap();

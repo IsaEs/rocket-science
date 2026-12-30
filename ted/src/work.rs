@@ -100,6 +100,10 @@ pub struct CopilotHandoff {
     pub source_record_id: String,
     pub source_external_id: String,
     pub context: String,
+    /// Immutable local source snapshot reviewed before guarded creation.
+    /// Absent on legacy records; not a live ownership or human-authentication proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_preview: Option<String>,
     /// Only means the first process was started, not that Claude saved a conversation.
     #[serde(default)]
     pub launched: bool,
@@ -1310,19 +1314,90 @@ impl Store {
         Ok((w, id))
     }
 
+    /// An optimistic snapshot of exactly the reviewed source record, current
+    /// analysis/package state and local directory identity. No provider calls,
+    /// Git operations, ownership claim, or authorization is implied.
+    fn handoff_snapshot(w: &Work, source: &AgentSession) -> Result<String> {
+        use cap_fs_ext::MetadataExt;
+        use sha2::{Digest, Sha256};
+        let cwd = source
+            .cwd
+            .as_ref()
+            .filter(|p| p.is_absolute())
+            .context("Özgün çalışma dizini eksik")?;
+        let canonical = cwd.canonicalize().context("Çalışma dizini doğrulanamadı")?;
+        let dir = cap_std::fs::Dir::open_ambient_dir(&canonical, cap_std::ambient_authority())
+            .context("Çalışma dizini okunamadı")?;
+        let metadata = dir.dir_metadata()?;
+        let identity = (metadata.dev(), metadata.ino());
+        if source.external_id.trim().is_empty()
+            || w.sessions
+                .iter()
+                .filter(|s| {
+                    s.is_copilot() && s.external_id.eq_ignore_ascii_case(&source.external_id)
+                })
+                .count()
+                != 1
+        {
+            bail!("Copilot sağlayıcı kimliği tekil değil");
+        }
+        // Never accept a mismatched approved development target on the guarded path.
+        if !source.package.is_empty()
+            && (!w.package_target_ready(&source.package)
+                || !w.packages.iter().any(|p| {
+                    p.id == source.package && p.repo == source.repo && p.branch == source.branch
+                }))
+        {
+            bail!("Güncel paket bağı doğrulanamadı");
+        }
+        if source
+            .analysis_session
+            .as_ref()
+            .is_some_and(|a| a.stage == crate::analysis_work::AnalysisStage::Development)
+            && !w.development_ready()
+        {
+            bail!("Development için güncel analiz ve paket onayı gerekli");
+        }
+        let snapshot = serde_json::to_vec(&(
+            "ted-handoff-preview-v1",
+            &w.key,
+            source,
+            canonical,
+            identity,
+            w.package_binding_digest(),
+            w.package_binding_pending,
+            &w.package_reviewed_identity,
+            &w.packages,
+            &w.analysis,
+        ))?;
+        Ok(format!("{:x}", Sha256::digest(snapshot)))
+    }
+
     /// Only read local work metadata; never scan provider files or fetch Jira.
     pub fn handoff_preview(&self, key: &str, source_id: &str) -> Result<serde_json::Value> {
         let w = self.load(key)?;
-        let s = w
-            .sessions
-            .iter()
-            .find(|s| s.id == source_id && s.is_copilot())
+        let mut matches = w.sessions.iter().filter(|s| s.id == source_id);
+        let s = matches
+            .next()
+            .filter(|s| s.is_copilot())
             .context("Copilot oturum kaydı bulunamadı")?;
-        let existing = w.sessions.iter().find(|row| {
+        if matches.next().is_some() {
+            bail!("Copilot oturum kaydı belirsiz; kayıt korunuyor");
+        }
+        let mut targets = w.sessions.iter().filter(|row| {
             row.handoff
                 .as_ref()
                 .is_some_and(|h| h.source_record_id == source_id)
         });
+        let existing = targets.next();
+        if targets.next().is_some() {
+            bail!("Birden fazla bağlı Claude kaydı var; kayıtlar korunuyor");
+        }
+        let expected_preview = if !s.external_id.trim().is_empty() {
+            Self::handoff_snapshot(&w, s).ok()
+        } else {
+            None
+        };
         let summary = format!(
             "{key} üzerinde Copilot ile başladığım işe devam et.\nÖnce mevcut kodu ve Git durumunu doğrula.\n{}{}{}{}{}\nYapılanlar / kararlar:\n{}\nSonraki adım:\n{}",
             if s.repo.is_empty() {
@@ -1370,7 +1445,8 @@ impl Store {
         Ok(
             json!({"source_id": s.id, "source_external_id":s.external_id, "cwd":s.cwd,
             "suggested_context": existing.and_then(|r|r.handoff.as_ref()).map_or(proposed, |h|h.context.clone()),
-            "existing_claude_id":existing.map(|r| &r.id), "existing_claude_uuid":existing.map(|r| &r.external_id)}),
+            "existing_claude_id":existing.map(|r| &r.id), "existing_claude_uuid":existing.map(|r| &r.external_id),
+            "expected_preview":expected_preview, "preview_authority":"local_snapshot_only_no_ownership_or_human_proof"}),
         )
     }
 
@@ -1381,6 +1457,19 @@ impl Store {
         source_id: &str,
         context: &str,
         confirmed: bool,
+    ) -> Result<(Work, String)> {
+        self.handoff_create_bound(key, source_id, context, confirmed, None)
+    }
+
+    /// Guarded callers must provide the preview they reviewed; old callers retain
+    /// the previous explicitly-confirmed local-record behavior, without this proof.
+    pub fn handoff_create_bound(
+        &self,
+        key: &str,
+        source_id: &str,
+        context: &str,
+        confirmed: bool,
+        expected_preview: Option<&str>,
     ) -> Result<(Work, String)> {
         if !confirmed {
             bail!("Aktarım metni için açık onay gerekli");
@@ -1395,12 +1484,20 @@ impl Store {
         }
         let _lock = self.lock(key)?;
         let mut w = self.load(key)?;
-        let source = w
-            .sessions
-            .iter()
-            .find(|r| r.id == source_id && r.is_copilot())
+        let mut sources = w.sessions.iter().filter(|s| s.id == source_id);
+        let source = sources
+            .next()
+            .filter(|s| s.is_copilot())
             .context("Copilot oturum kaydı bulunamadı")?
             .clone();
+        if sources.next().is_some() {
+            bail!("Copilot oturum kaydı belirsiz; kayıt korunuyor");
+        }
+        if let Some(expected) = expected_preview
+            && Self::handoff_snapshot(&w, &source)? != expected
+        {
+            bail!("Aktarım önizlemesi değişti; tekrar açıp inceleyin");
+        }
         let cwd = source
             .cwd
             .as_ref()
@@ -1409,16 +1506,20 @@ impl Store {
         if source.external_id.trim().is_empty() {
             bail!("Önce Copilot oturumunun harici ID'sini bağlayın");
         }
-        if let Some(existing) = w.sessions.iter().find(|s| {
+        let mut targets = w.sessions.iter().filter(|s| {
             s.handoff
                 .as_ref()
                 .is_some_and(|h| h.source_record_id == source_id)
-        }) {
-            if existing
-                .handoff
-                .as_ref()
-                .is_some_and(|h| h.context == context)
-            {
+        });
+        if let Some(existing) = targets.next() {
+            if targets.next().is_some() {
+                bail!("Birden fazla bağlı Claude kaydı var; kayıtlar korunuyor");
+            }
+            if existing.handoff.as_ref().is_some_and(|h| {
+                h.context == context
+                    && expected_preview
+                        .is_none_or(|token| h.approved_preview.as_deref() == Some(token))
+            }) {
                 return Ok((w.clone(), existing.id.clone()));
             }
             bail!(
@@ -1436,6 +1537,11 @@ impl Store {
                 break id;
             }
         };
+        if let Some(expected) = expected_preview
+            && Self::handoff_snapshot(&w, &source)? != expected
+        {
+            bail!("Çalışma dizini veya kaynak değişti; tekrar inceleyin");
+        }
         w.sessions.push(AgentSession {
             id: id.clone(),
             agent: "Claude".into(),
@@ -1457,6 +1563,7 @@ impl Store {
                 source_record_id: source_id.into(),
                 source_external_id: source.external_id,
                 context: context.into(),
+                approved_preview: expected_preview.map(str::to_owned),
                 launched: false,
             }),
             analysis_session: None,
