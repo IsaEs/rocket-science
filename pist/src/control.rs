@@ -67,10 +67,11 @@ pub fn serve(runner: Arc<Runner>) -> io::Result<()> {
     PORT.store(port, Ordering::SeqCst);
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            // Önce sayaç, sonra bayrak: `forget` bayrağı koyup sayacı okur; ikisinden biri bu isteği görür.
+            let flight = Flight::enter();
             if STOPPING.load(Ordering::SeqCst) {
                 break;
             }
-            let flight = Flight::enter();
             let runner = runner.clone();
             let key = key.clone();
             thread::spawn(move || {

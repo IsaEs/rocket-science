@@ -6,11 +6,12 @@ Bu, Pist'in GPUI pencereli **beta** sürümüdür. Normal sürüm değildir: Git
 
 ## Yan yana deneme
 
-* Ayar ve durum dosyaları `PIST_HOME` klasöründedir (varsayılan `%USERPROFILE%\.pist`). Beta'yı
-  mevcut Pist'ten ayrı denemek için ayrı bir klasör kullanın: önce `.pist` klasörünü kopyalayın, sonra
-  `set PIST_HOME=%USERPROFILE%\.pist-gpui-beta` ve `pist-gpui-beta-windows-x86_64.exe` çalıştırılır.
-* Aynı `PIST_HOME` için ikinci bir GPUI penceresi açılmaz (uyarı verir). Ama iki farklı pencere aynı
-  servisleri ve portları kullanmaya çalışırsa çakışır: ikisini aynı anda çalıştırmayın.
+* Beta kendi ev klasörünü kullanır: `PIST_HOME` verilmemişse `%USERPROFILE%\.pist-gpui-beta`. İlk açılışta
+  yalnız mevcut `.pist\pist.toml` ayar dosyası (varsa, hedef yoksa) oraya kopyalanır; durum, kilit ve komut
+  dosyaları paylaşılmaz. Böylece mevcut Pist'in dosyalarına ve komut sunucusuna karışmaz.
+* `PIST_HOME` elle verilirse onu kullanır; mevcut Pist ile aynı klasörü vermeyin.
+* Aynı beta klasörü için ikinci bir beta penceresi açılmaz. İki farklı pencere aynı servisleri ve portları
+  kullanmaya çalışırsa çakışır: mevcut Pist ile beta'yı aynı servisler için aynı anda çalıştırmayın.
 * Beta'yı mevcut `pist.exe`'nin üstüne kopyalamayın; ayrı bir klasörde tutun.
 
 ## Sınırlar (denenmedi)
@@ -18,12 +19,12 @@ Bu, Pist'in GPUI pencereli **beta** sürümüdür. Normal sürüm değildir: Git
 * Görünümün mevcut arayüzle karşılaştırılması yapılmadı.
 * Türkçe klavye (IME dahil) elle denenmedi; yalnızca başsız birim testleri var.
 * Kare süreleri ölçülmedi. Pist Tauri ile GPUI karşılaştırması [#241](https://github.com/IsaEs/rocket-science/pull/241) raporundadır ve görünür oturum ölçümü bekliyor.
-* Pencere içi CLI/MCP testi barındırılan Windows oturumunda bilgilendirme amaçlı çalıştırıldı; gerçek masaüstünde elle denenmedi.
+* Pencere açıkken CLI ve MCP testi (servis başlat/durum/durdur, MCP başlatma ve araç listesi) CI'de barındırılan Windows masaüstü oturumunda gerçek pencereyle koşar; gerçek masaüstünde elle denenmedi.
 * GPU (DirectX 11) gerekir. Windows dışında desteklenmez.
 
 ## Bu sürümde kapatılan inceleme maddeleri
 
-* "Portu boşalt": yalnız onaylanan PID'ler kapatılır (alt süreçlere dokunulmaz), onaylanan port ve liste
-  değiştiyse işlem yapılmaz, port boşalmadıysa servis başlatılmaz.
-* Kaydet ve yeniden başlat aynı sırada çalışır; kayıt sürerken yoklama değişikliği ezmez.
-* Aynı `PIST_HOME` için tek pencere.
+* "Portu boşalt" düğmesi bu betada **gizli** (süreç kimliği başlangıç zamanına bağlanıp sonuç doğrulanana
+  kadar). Port doluysa servis başlamaz ve uyarı görünür.
+* Kaydet ve yeniden başlat aynı sırada çalışır; durum değişikliğinden önce başlayan yoklama sonucu atılır.
+* Kendi ev klasörü ve tek pencere kilidi (yukarıda); komut sunucusu kapanırken geç gelen istek artık sayılır.

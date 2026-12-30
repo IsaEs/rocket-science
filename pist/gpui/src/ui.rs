@@ -46,6 +46,10 @@ pub(crate) fn state_turn<T>(ticket: u64, work: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Beta: "Portu boşalt" kapalı. Süreç kimliği başlangıç zamanına bağlanıp sonuç doğrulanana kadar
+/// başka bir sürecin kapatılması riski alınmaz (kod hazır, düğme gizli).
+const FREE_PORT_ENABLED: bool = false;
+
 pub(crate) const ROW_H: f32 = 35.0; // 32 px satır + 3 px boşluk (.row margin-bottom)
 pub(crate) const SANS: &str = "Segoe UI";
 const MONO: &str = "Cascadia Mono";
@@ -102,6 +106,8 @@ pub struct PistApp {
     pub(crate) refreshing: bool,
     /// Süren kayıt işleri; sürerken yoklama sonucu profil haritasını (iyimser değer) ezmez.
     pub(crate) state_busy: usize,
+    /// Her durum değişikliğinde artar; öncesinde başlayan yoklama sonucu atılır.
+    pub(crate) snap_gen: u64,
     pub(crate) ticks: u64,
     pub(crate) sections: BTreeMap<String, bool>,
     pub(crate) svc_search: Entity<TextInput>,
@@ -226,6 +232,7 @@ impl PistApp {
             banner: None,
             refreshing: false,
             state_busy: 0,
+            snap_gen: 0,
             ticks: 0,
             sections: crate::settings::load_pref("sections")
                 .and_then(|v| serde_json::from_value(v).ok())
@@ -355,6 +362,7 @@ impl PistApp {
             return;
         }
         self.refreshing = true;
+        let generation = self.snap_gen;
         let runner = self.runner.clone();
         let after = self.last_seq;
         cx.spawn(async move |this, cx| {
@@ -362,14 +370,25 @@ impl PistApp {
                 .background_executor()
                 .spawn(async move { (ui_api::snapshot(&runner), ui_api::lines(&runner, after)) })
                 .await;
-            let _ = this.update(cx, |t, cx| t.apply(fetched.0, fetched.1, cx));
+            let _ = this.update(cx, |t, cx| t.apply(fetched.0, fetched.1, generation, cx));
         })
         .detach();
     }
 
-    fn apply(&mut self, snap: Result<Value, String>, added: Vec<Line>, cx: &mut Context<Self>) {
+    fn apply(
+        &mut self,
+        snap: Result<Value, String>,
+        added: Vec<Line>,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
         self.refreshing = false;
+        let stale = generation != self.snap_gen;
         match snap {
+            _ if stale => {
+                // Bu yoklama bir durum değişikliğinden önce başladı: sonucu eski olabilir.
+                self.rendered.clear();
+            }
             Ok(v) => {
                 let json = v.to_string();
                 if json != self.rendered {
@@ -415,6 +434,9 @@ impl PistApp {
                 self.lines.pop_front();
             }
             self.rebuild_logs(cx, false);
+        }
+        if stale {
+            self.refresh(cx);
         }
     }
 
@@ -469,9 +491,11 @@ impl PistApp {
         work: impl FnOnce() -> Result<(), String> + Send + 'static,
         state_job: bool,
     ) {
+        self.snap_gen += 1;
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { work() }).await;
             let _ = this.update(cx, |t, cx| {
+                t.snap_gen += 1;
                 if state_job {
                     t.state_busy = t.state_busy.saturating_sub(1);
                 }
@@ -2109,7 +2133,7 @@ impl PistApp {
                 let (profile, service) = (restart_target.clone(), restart_name.clone());
                 this.run_bg(cx, move || ui_api::start(&runner, profile, service));
             }));
-        let free = free_who.map(|who| {
+        let free = free_who.filter(|_| FREE_PORT_ENABLED).map(|who| {
             let (free_target, free_name, port) = (target.clone(), name.clone(), service.port);
             pill(p, "Portu boşalt")
                 .id(SharedString::from(format!("fr:{name}")))

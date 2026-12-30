@@ -117,9 +117,19 @@ fn cli_and_mcp_work_while_the_window_is_open() {
         r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"t","version":"0"}}}}}}"#
     )
     .unwrap();
+    writeln!(
+        mcp.stdin.as_mut().unwrap(),
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#
+    )
+    .unwrap();
     drop(mcp.stdin.take());
     let out = mcp.wait_with_output().unwrap();
-    assert!(String::from_utf8_lossy(&out.stdout).contains("\"result\""));
+    let reply = String::from_utf8_lossy(&out.stdout);
+    assert!(reply.contains("\"result\""));
+    assert!(
+        reply.contains("\"inputSchema\""),
+        "tools/list gave no tools: {reply}"
+    );
 
     let stopped = pist(&home, &["stop", "shop"]);
     assert!(stopped.status.success(), "{}", text(&stopped));
