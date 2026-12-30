@@ -1,5 +1,6 @@
 pub mod agent_inventory;
 pub mod agent_live;
+pub mod agent_overlap;
 mod agent_resource;
 pub mod agent_run;
 pub mod analysis_work;

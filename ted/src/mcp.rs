@@ -307,6 +307,14 @@ fn workspace_tools() -> Vec<Value> {
         &["keys"],
         true,
     );
+    let overlap_selection = json!({"type":"object","properties":{"key":{"type":"string","pattern":"^[A-Z][A-Z0-9]*-[1-9][0-9]*$","maxLength":80},"session":{"type":"string","pattern":"^s[1-9][0-9]{0,9}$"}},"required":["key","session"],"additionalProperties":false});
+    tool(
+        "agent_overlap",
+        "Read-only advisory of two explicit recorded story/session bindings to exact configured linked worktrees. Compares only Git staged names versus HEAD, not unstaged, untracked, committed history, process state or exclusive ownership; incomplete evidence unknown. No paths, contents, credentials, network, writes, or takeover.",
+        json!({"left":overlap_selection.clone(),"right":overlap_selection}),
+        &["left", "right"],
+        true,
+    );
     tool(
         "development_preflight",
         "Read-only exact Jira development child plan for explicitly configured affected services; requires approved analysis revision and exact draft/package digests from work_get. Read Jira child inventory and create-screen metadata, validate required fields and exact option IDs. Optional require_complete_scope rejects omitted local services and unresolved planning-only rows before remote reads. Never write/create, bind packages, launch or authorize apply.",
@@ -1231,7 +1239,7 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 117);
+        assert_eq!(names.len(), 118);
         let doctor = tools()
             .into_iter()
             .find(|t| t["name"] == "ted_doctor_local")

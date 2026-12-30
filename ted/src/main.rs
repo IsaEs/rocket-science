@@ -1329,6 +1329,13 @@ enum WorkCommand {
         #[arg(required=true,num_args=1..)]
         keys: Vec<String>,
     },
+    /// Compare two exact recorded sessions: staged names and worktree/branch evidence only.
+    Overlap {
+        left_key: String,
+        left_session: String,
+        right_key: String,
+        right_session: String,
+    },
     /// Bounded, redacted local project-memory evidence for exactly one Jira issue (JSON).
     Memory {
         key: String,
@@ -3068,6 +3075,29 @@ async fn run(command: Command) -> Result<()> {
                 WorkCommand::TodayQueue { keys } => emit(
                     &ted::workspace::execute(
                         ted::workspace::Request::TodayQueue { keys },
+                        &settings,
+                        &cwd,
+                        &state_dir,
+                    )
+                    .await?,
+                )?,
+                WorkCommand::Overlap {
+                    left_key,
+                    left_session,
+                    right_key,
+                    right_session,
+                } => emit(
+                    &ted::workspace::execute(
+                        ted::workspace::Request::AgentOverlap {
+                            left: ted::agent_overlap::Selection {
+                                key: left_key,
+                                session: left_session,
+                            },
+                            right: ted::agent_overlap::Selection {
+                                key: right_key,
+                                session: right_session,
+                            },
+                        },
                         &settings,
                         &cwd,
                         &state_dir,
