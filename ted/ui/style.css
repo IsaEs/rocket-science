@@ -1098,6 +1098,8 @@ p.error[role="alert"] { padding: 10px 14px; border: 1px solid color-mix(in srgb,
 .cf-workspace .cf-local-document{max-width:75ch;margin:0 auto;line-height:1.6}
 .cf-workspace .cf-local-document pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .cf-workspace .cf-children button{white-space:normal}
+.cf-workspace .cf-controls select,.cf-workspace .cf-controls input,.cf-workspace .cf-controls button{min-width:0;max-width:100%}
+.cf-workspace .cf-controls button{white-space:normal;overflow-wrap:anywhere}
 @media(max-width:1150px){.cf-workspace .cf-local-layout{grid-template-columns:minmax(200px,28fr) minmax(0,72fr)}.cf-workspace .cf-context{grid-column:2;max-height:none;min-height:0}}
 @media(max-width:760px){.cf-workspace .cf-local-layout{grid-template-columns:minmax(0,1fr)}.cf-workspace .cf-context{grid-column:auto}.cf-workspace .cf-results{max-height:36vh}.cf-workspace .cf-detail{max-height:none}}
 /* Task-scoped local Deploy evidence: collapsed until explicitly opened. */

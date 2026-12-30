@@ -41,6 +41,14 @@ const path = require("node:path");
       const url = new URL(route.request().url());
       if (url.hostname !== "ted.test") return route.abort();
       if (url.pathname==="/api/workspace" && route.request().method()==="POST") return route.fulfill({json:{focus:[],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}}});
+      if (url.pathname === "/api/confluence" && route.request().method() === "POST") {
+        const request = route.request().postDataJSON();
+        if (request.action === "status" && request.remote === false) return route.fulfill({json:{
+          source:"local_mirror", remote_checked:false, complete:true, total:1, dirty:0, issue_count:0,
+          pages:[{id:"1", title:"Synthetic local document", space:"DEMO", path:"DEMO/Example/page.md",version:1,dirty:false}],
+        }});
+        return route.abort();
+      }
       if(route.request().method()!=="GET")return route.abort();
       const asset = ({ "/": ["index.html", "text/html"], "/app.js": ["dist/app.js", "text/javascript"], "/style.css": ["style.css", "text/css"] })[url.pathname];
       if (asset) return route.fulfill({ contentType: asset[1], body: fs.readFileSync(path.join(root, asset[0])) });
@@ -114,7 +122,30 @@ const path = require("node:path");
     await clickTab("Dosyalar");
     await shell("files").waitFor();
     await clickTab("Dokümanlar");
+    // The default local workspace intentionally uses a responsive three-pane grid;
+    // adjustable split remains available in the explicit advanced views.
+    const local = page.locator(".cf-workspace .cf-local-layout");
+    await local.getByText("Synthetic local document", { exact: true }).waitFor();
+    const panes = [local.locator(":scope > .cf-results"), local.locator(":scope > .cf-detail"), local.locator(":scope > .cf-context")];
+    const boxes = await Promise.all(panes.map(pane => pane.boundingBox()));
+    assert.ok(boxes.every(Boolean), "all local workspace panes remain visible");
+    assert.ok(boxes[1].y >= boxes[0].y + boxes[0].height - 1);
+    assert.ok(boxes[2].y >= boxes[1].y + boxes[1].height - 1);
+    assert.ok(boxes.every(box => Math.abs(box.x - boxes[0].x) <= 1), "compact local panes stack in one column");
+    assert.equal(await page.evaluate(() => {
+      const view = document.querySelector("#view");
+      return document.documentElement.scrollWidth > innerWidth || view.scrollWidth > view.clientWidth + 1;
+    }), false, "compact local workspace must not widen the page or the view");
+    await clickTab("Gelişmiş Graf & Wiki");
     await shell("confluence").waitFor();
+    assert.equal(await handle("confluence").isVisible(), false);
+    assert.ok((await detail("confluence").boundingBox()).y > (await list("confluence").boundingBox()).y);
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    assert.equal(await handle("confluence").isVisible(), true);
+    assert.equal(await ratio("confluence"), 40);
+    await handle("confluence").focus();
+    await page.keyboard.press("End");
+    assert.equal(await ratio("confluence"), 75);
     assert.deepEqual(errors, []);
     console.log("Verified drag, keyboard resizing, detail focus, independent persisted ratios, reset, file keyboard selection and compact stacking.");
   } finally {
