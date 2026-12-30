@@ -110,6 +110,17 @@ fn positive_id(s: &str) -> bool {
     s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s)
 }
 
+/// Check the same payload boundary in saved inventory and the actual
+/// preview. A locally eligible row still requires an explicit fresh proof.
+pub(super) fn proof_payload_json(payload: &Payload) -> Result<String> {
+    let payload_json = serde_json::to_string(payload)?;
+    ensure!(
+        payload_json.len() <= 32 * 1024,
+        "Stored worklog proof payload exceeds limit"
+    );
+    Ok(payload_json)
+}
+
 pub async fn recovery_preview(
     bridge: &RadarBridge<'_>,
     store: &Store,
@@ -171,11 +182,7 @@ pub async fn recovery_preview(
     // The snapshot decoder already verifies payload digest and entry/date
     // fields. The proof command also independently validates canonical facts,
     // authenticated account and the selected exact remote record.
-    let payload_json = serde_json::to_string(payload)?;
-    ensure!(
-        payload_json.len() <= 32 * 1024,
-        "Stored worklog proof payload exceeds limit"
-    );
+    let payload_json = proof_payload_json(payload)?;
     let context_digest = digest(&payload.context)?;
     let observation = bridge
         .worklog_proof(
