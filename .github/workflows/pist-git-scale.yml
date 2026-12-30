@@ -1,0 +1,61 @@
+# Report-only Pist Git scale measurement on a GitHub-hosted Windows runner.
+# Synthetic repos only; no secrets, no network services. Not a release/merge gate.
+name: Pist Git scale (report-only)
+on:
+  workflow_dispatch:
+  push:
+    branches: ["claude/project-thread-806tym"]
+    paths:
+      - "pist/benchmarks/git_scale.py"
+      - ".github/workflows/pist-git-scale.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: pist
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install psutil==7.2.2
+      - name: Pist slot/OOM unit tests
+        working-directory: pist
+        run: cargo test --locked --release git::tests::slots git::tests::queue_timeout git::tests::git_oom
+      - name: Build pist
+        working-directory: pist
+        run: cargo build --release --locked
+      - name: Environment
+        shell: pwsh
+        run: |
+          git --version
+          (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB
+          Get-CimInstance Win32_OperatingSystem | Select-Object TotalVirtualMemorySize,FreeVirtualMemory | Format-List
+          git config --system -l 2>$null
+      - name: Scale harness
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force $env:RUNNER_TEMP\gs | Out-Null
+          python pist/benchmarks/git_scale.py --temp-root $env:RUNNER_TEMP\gs `
+            --scales 1000,10000,50000,100000,200000,400000 `
+            --pist pist/target/release/pist.exe `
+            --out git-scale.json --md git-scale.md
+          Get-Content git-scale.md | Add-Content $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: pist-git-scale
+          path: |
+            git-scale.json
+            git-scale.md
