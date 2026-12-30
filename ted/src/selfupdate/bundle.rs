@@ -16,6 +16,11 @@ use std::{
     io::{ErrorKind, Read, Write},
 };
 
+mod prepared;
+pub(crate) use prepared::{
+    PreparedStatus, prepare as prepare_downloads, status as prepared_status,
+};
+
 type Id = (u64, u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1031,6 +1036,12 @@ fn run(
         ));
     }
     (approval.1)().map_err(Failure::refused)?;
+    let prepared_release = crate::update::ExpectedRelease {
+        tag: tag.into(),
+        manifest_sha256: manifest.digest.clone(),
+        source_id: source_id(source),
+        target_digest: approval.0.into(),
+    };
     // Establish every original tool version and exact candidate before any
     // rename. Download/verify sequentially, retaining only one bounded asset
     // buffer in memory while all target locks stay held.
@@ -1039,7 +1050,11 @@ fn run(
         t.verify_version(tag).map_err(Failure::refused)?;
         if !t.already_current() {
             let (digest, bytes) =
-                download_verified(source, t.tool, tag, manifest).map_err(Failure::refused)?;
+                match prepared::read_asset(state_dir, &prepared_release, t.tool, &t.expected) {
+                    Some(bytes) => (t.expected.clone(), bytes),
+                    None => download_verified(source, t.tool, tag, manifest)
+                        .map_err(Failure::refused)?,
+                };
             t.stage = Some(Stage::new(t, &bytes, &digest, tag).map_err(Failure::refused)?);
         }
     }

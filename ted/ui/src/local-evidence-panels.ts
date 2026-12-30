@@ -244,29 +244,3 @@ function renderDeployEvidence(value:unknown,expected:EvidenceDeployRequest):HTML
     localDetails("Kayıtlı tag ve build kanıtları",h("div",{},localFacts(localFact("Tag kanıtı",deployFactLabel(tag.evidence)),localFact("Build numarası",localRevision(tag.build_number)),localFact("Tag kimliği SHA256",localDigest(tag.observed_tag_sha256)),localFact("Çözümlenen commit SHA256 özeti",localDigest(tag.resolved_tag_sha256)),localFact("Kayıt zamanı",evidenceEpoch(tag.captured_at))),build("Bağlı build",linked),build("Exact izlenen build",watcher))),
     localDetails("Yerel önbellek kaynakları",h("div",{},source("Deploy kaydı",r.deploy_source),source("Jenkins kaydı",r.jenkins_source))));
 }
-function localDeployEvidencePanel(items:readonly DeployItem[]):HTMLElement{
-  const choices=evidenceDistinct(items.filter(i=>localKey(i.key)&&evidenceDeployName(i.env)&&evidenceDeployName(i.service,true)).map(i=>({env:i.env,key:i.key,service:i.service})),i=>i.env+"|"+i.key+"|"+i.service);
-  const select=evidenceSelect(choices,"Yerel kanıt için deploy görevi","Görev / ortam / servis seç",s=>s.key+" · "+s.env+" · "+s.service);
-  const sha=h("input",{type:"text",ariaLabel:"Beklenen tam commit SHA",placeholder:"Beklenen commit SHA (40 hex)",autocomplete:"off",spellcheck:false});
-  const confirmed=h("input",{type:"checkbox",ariaLabel:"Beklenen SHA doğrulandı"});
-  const button=h("button",{type:"button",textContent:"Yerel deploy kanıtını oku"});
-  const body=h("div",{class:"local-evidence-result"});
-  const request=():EvidenceDeployRequest|null=>{
-    const scope=evidenceChoice(select,choices),expected=sha.value;
-    return scope&&confirmed.checked&&/^[a-fA-F0-9]{40}$/.test(expected)?{...scope,expected_sha:expected.toLowerCase(),max_age_seconds:3600}:null;
-  };
-  const reader=evidenceReader(button,body,()=>!!request());
-  const changed=()=>{
-    const valid=/^[a-fA-F0-9]{40}$/.test(sha.value),invalid=sha.value!==""&&!valid;
-    sha.setAttribute("aria-invalid",String(invalid));
-    confirmed.checked=false;confirmed.disabled=!evidenceChoice(select,choices)||!valid;
-    reader.reset(invalid?"Geçersiz commit SHA: tam 40 onaltılık karakter gir; değer değiştirilmez.":"Exact görevi, 40 haneli SHA'yı ve doğrulama kutusunu seç.");
-  };
-  select.addEventListener("change",()=>{sha.value="";changed();});sha.addEventListener("input",changed);
-  confirmed.addEventListener("change",()=>reader.reset("Beklenen SHA'yı doğrula ve yerel kanıtı oku."));
-  button.addEventListener("click",()=>{const selected=request();if(selected)void reader.read("/deploy/evidence-summary",{...selected},v=>renderDeployEvidence(v,selected));});
-  changed();
-  return evidenceCard("Yerel deploy kanıt özeti",h("div",{},h("p",{class:"muted small",textContent:"Yalnız ekrandaki görevlerden birini seç. Tam beklenen SHA'yı kendin doğrula; kayıt penceresi 60 dakika. Uzak kontrol veya deploy yapılmaz."}),
-    h("div",{class:"bar"},select,sha),h("label",{class:"toggle"},confirmed," Beklenen commit SHA'yı doğruladım"),button,
-    !choices.length?h("p",{class:"muted small",textContent:"Bu kapsamda benzersiz ve geçerli deploy görevi yok."}):null,body));
-}

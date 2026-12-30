@@ -27,7 +27,7 @@ const clone=()=>structuredClone(fixture);
   await page.getByRole("button",{name:"Performans",exact:true}).click();
   const panel=page.getByRole("region",{name:"Performans raporu",exact:true});
   const input=panel.getByLabel("Normalize performans raporu seç");
-  await panel.getByText("Rapor seçilmedi. Canlı ölçüm yapılmıyor.",{exact:true}).waitFor();
+  await panel.getByText("Rapor seçilmedi. İçe aktarılan rapor yok.",{exact:true}).waitFor();
   assert.equal(await panel.locator(".performance-report").count(),0);
   const snapshot=()=>requests.filter(x=>!/^\/api\/(status|activity)$/.test(x.path));
   let before=snapshot().length;
@@ -106,7 +106,7 @@ const clone=()=>structuredClone(fixture);
   await page.waitForFunction(()=>typeof window.releaseSlowReport==="function");
   await panel.getByRole("button",{name:"Raporu temizle"}).click();
   await page.evaluate(()=>window.releaseSlowReport());
-  await panel.getByText("Rapor temizlendi. Canlı ölçüm yapılmıyor.",{exact:true}).waitFor();
+  await panel.getByText("Rapor temizlendi. İçe aktarılan rapor yok.",{exact:true}).waitFor();
   assert.equal(await panel.locator(".performance-report").count(),0);
   // Optional independent check against unmodified historical normalized native artifacts (not bundled).
   for(const [env,mode] of [["TED_PERF_AA_REPORT","A/A"],["TED_PERF_AB_REPORT","A/B"]]){

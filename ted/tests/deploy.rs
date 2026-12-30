@@ -74,6 +74,7 @@ async fn new_push_is_deployed_once_and_confirmed_from_jira() {
 
     // A push: pending, but only due after it settled.
     let head = "bbbbbbb111111111111111111111111111111111";
+    assert_eq!(head.len(), 40);
     file("deploy-head", head);
     let (mut state, _) = deploy::refresh(&bridge, &cfg, &state, 2000).await;
     let item = &state.items[0];
@@ -88,6 +89,11 @@ async fn new_push_is_deployed_once_and_confirmed_from_jira() {
     deploy::trigger(&bridge, &cfg, &mut state.items[0], true, 2060)
         .await
         .unwrap();
+    let binding = serde_json::to_value(&state.items[0].expected_commit_binding).unwrap();
+    assert_eq!(binding["expected_sha"], head);
+    assert_eq!(binding["accepted_at"], 2060);
+    assert_eq!(binding["repo"], "DEMO/payments");
+    assert_eq!(binding["branch"], "epic/DEMO-5_dev");
     let writes = std::fs::read_to_string(cwd.path().join("deploy-writes")).unwrap();
     let lines: Vec<_> = writes.lines().collect();
     assert_eq!(lines[0], "--transition-id 31 DEMO-5");
@@ -107,12 +113,14 @@ async fn new_push_is_deployed_once_and_confirmed_from_jira() {
     assert_eq!(state.items[0].build, Build::Running);
     assert!(state.items[0].attempt.as_ref().unwrap().saw_running);
     assert!(state.items[0].last.is_none());
+    assert!(state.items[0].expected_commit_binding.is_some());
     file("deploy-task-mode", "missing");
     let observed = deploy::read_task_status(&bridge, &cfg, &state, "dev", "DEMO-5", 2120)
         .await
         .unwrap();
     deploy::apply_task_status(&mut state, &observed);
     assert!(state.items[0].stale);
+    assert!(state.items[0].expected_commit_binding.is_none());
     assert_eq!(state.items[0].checked_at, Some(2100));
     assert!(state.items[0].attempt.as_ref().unwrap().saw_running);
     assert!(state.items[0].last.is_none());
@@ -133,6 +141,10 @@ async fn new_push_is_deployed_once_and_confirmed_from_jira() {
     let item = &state.items[0];
     assert_eq!(item.phase, Phase::UpToDate, "{item:?}");
     assert!(item.last.as_ref().unwrap().ok);
+    assert!(
+        item.expected_commit_binding.is_none(),
+        "stale binding must not resurrect"
+    );
     assert!(matches!(events.as_slice(), [Event::Deployed { .. }]));
     assert!(!item.auto_deploy_due(9999, 0));
     let (_, events) = deploy::refresh(&bridge, &cfg, &state, 2300).await;

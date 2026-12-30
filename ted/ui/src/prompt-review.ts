@@ -1,5 +1,5 @@
-// A local-only review workspace. No provider call, terminal dispatch, issue
-// context or persistence. The native host uses the same Rust preview core as CLI.
+// A local review workspace. The optional Windows-native send requires an OS
+// confirmation. No terminal dispatch, issue context or persistence.
 type AiReviewDraft = { original: string; protected: string[] };
 type AiReviewOccurrence = { kind: string; exact: string };
 type AiReviewPrepared = {
@@ -20,6 +20,7 @@ type AiReviewComparison = {
   count_changes: {anchor: AiReviewOccurrence; original_count: number; proposal_count: number}[];
   protected_sequence_changed: boolean | null; blocked_reasons: string[]; limitations: string[];
 };
+type AiReviewImprovement = { requested_model: string; comparison: AiReviewComparison };
 type AiReviewAction = "prepare" | "compare" | "target";
 type AiReviewInvoke = (command: string, args: Record<string, unknown>) => Promise<unknown>;
 
@@ -56,10 +57,11 @@ function aiReviewSameTarget(a: AiReviewTarget, b: AiReviewTarget): boolean {
 async function renderPromptReview(): Promise<void> {
   const mount = view;
   const invoke = aiReviewInvoke();
+  const nativeSendAvailable = !!invoke && /Windows/i.test(navigator.userAgent);
   const title = h("h2", {textContent:"AI · Yazılı prompt çalışma alanı"});
   const intro = h("p",{class:"muted",textContent:"Yalnız elle girilen metni incele. Jira, dosyalar, terminal geçmişi veya seçili oturum okunmaz. Model sonucu bir öneridir, onay veya komut değildir."});
   const availability = h("p", {class:"muted small",textContent:invoke
-    ? "Hazırlık, hedef önizleme ve karşılaştırma yerel çalışır. Bu ekrandan AI ağına gönderim yok; yalnız açık CLI adımı."
+    ? "Hazırlık, hedef önizleme ve karşılaştırma yerel çalışır. Windows masaüstünde yalnız bir yerel sistem onayıyla modele gönder; uzun metinlerde CLI yolunu kullan."
     : "Yerel önizleme için TED masaüstünü aç. Tarayıcıda bu işlemler ve ağ gönderimi kapalı."});
   const original = h("textarea", {rows:8, spellcheck:false, autocomplete:"off", ariaLabel:"Orijinal prompt", placeholder:"İyileştirmek istediğin metni buraya gir."});
   const anchors = h("textarea", {rows:3, spellcheck:false, autocomplete:"off", ariaLabel:"Korunacak ifadeler", placeholder:"Her satıra bir birebir korunacak ifade"});
@@ -74,13 +76,15 @@ async function renderPromptReview(): Promise<void> {
   const targetBtn = h("button", {type:"button",textContent:"Model hedefini önizle"});
   const compareBtn = h("button", {type:"button",textContent:"Yerel karşılaştır"});
   const exportBtn = h("button", {type:"button",textContent:"CLI istek JSON'unu hazırla"});
+  const improveBtn = h("button", {type:"button",class:"primary",textContent:"Modelden iyileştirme iste"});
   const cancel = h("button", {type:"button",textContent:"Önizlemeyi iptal et"});
   const clear = h("button", {type:"button",textContent:"Temizle"});
   const reviewed = h("input", {type:"checkbox"});
   const reviewLabel = h("label", {class:"ai-review-consent"}, reviewed,
-    "Tam gönderilecek metni ve bu model hedefini inceledim. CLI'de ayrıca kendim gönderirim.");
+    "Tam gönderilecek metni ve bu model hedefini inceledim. Gönderim ayrı onay gerektirir.");
   let epoch = 0;
   let pending = false;
+  let sending = false;
   let prepared: AiReviewPrepared | null = null;
   let target: AiReviewTarget | null = null;
   let draft: AiReviewDraft | null = null;
@@ -90,7 +94,7 @@ async function renderPromptReview(): Promise<void> {
   }
   function choice(): string | null { return model.value === "" ? null : model.value; }
   function statusText(message: string): void { status.textContent = message; }
-  function alive(ticket: number): boolean { return ticket === epoch && mount.isConnected; }
+  function alive(ticket: number): boolean { return ticket === epoch && status.isConnected && mount.contains(status); }
   function textLimit(text: string): boolean {
     return aiReviewBytes(text,AI_REVIEW_TEXT_LIMIT)<=AI_REVIEW_TEXT_LIMIT
       && text.split(/\r?\n/).length-(text.endsWith("\n")?1:0)<=512;
@@ -104,12 +108,18 @@ async function renderPromptReview(): Promise<void> {
   }
   function controls(): void {
     const valid = textLimit(original.value) && anchorsLimit() && original.value.trim() !== "";
-    prepare.disabled = !invoke || pending || !valid;
-    targetBtn.disabled = !invoke || pending || !prepared || prepared.possible_credential || aiReviewBytes(model.value,512)>512;
-    compareBtn.disabled = !invoke || pending || !prepared || !textLimit(proposal.value) || !proposal.value.trim();
-    reviewed.disabled = pending || !prepared || !target || prepared.possible_credential;
+    const busy = pending || sending;
+    prepare.disabled = !invoke || busy || !valid;
+    targetBtn.disabled = !invoke || busy || !prepared || prepared.possible_credential || aiReviewBytes(model.value,512)>512;
+    compareBtn.disabled = !invoke || busy || !prepared || !textLimit(proposal.value) || !proposal.value.trim();
+    reviewed.disabled = busy || !prepared || !target || prepared.possible_credential;
     exportBtn.disabled = reviewed.disabled || !reviewed.checked;
-    cancel.disabled = !pending;
+    // Backend repeats limits independently; UI gives a clear CLI fallback.
+    const compact = original.value.length <= 768 && original.value.split(/\r?\n/).length <= 10;
+    improveBtn.disabled = !nativeSendAvailable || exportBtn.disabled || !compact;
+    for(const field of [original, anchors, model, proposal]) field.disabled = sending;
+    clear.disabled = sending;
+    cancel.disabled = !pending || sending;
   }
   function resetExport(): void { reviewed.checked=false; exportOut.replaceChildren(); }
   function resetTarget(): void { target=null; targetOut.replaceChildren(); resetExport(); }
@@ -132,8 +142,8 @@ async function renderPromptReview(): Promise<void> {
       detailText("Taslak revizyonu",p.revision),
       detailText("Gönderim SHA256",p.outbound_sha256),
       p.possible_credential
-        ? h("p",{class:"warn",textContent:"Olası kimlik bilgisi tespit edildi. Model hedefi ve CLI gönderim isteği kapalı. Metinden çıkar."})
-        : h("p",{class:"muted small",textContent:"Bu tam içerik yalnız CLI'de açık --send ile gönderilebilir. Bilinmeyen hassas içerikleri de kendin kontrol et."}),
+        ? h("p",{class:"warn",textContent:"Olası kimlik bilgisi tespit edildi. Model hedefi ve gönderim kapalı. Metinden çıkar."})
+        : h("p",{class:"muted small",textContent:"Bu tam içerik yalnız açık gönderim onayıyla gönderilir. Bilinmeyen hassas içerikleri de kendin kontrol et."}),
       textBlock(p.outbound_text), occurrenceList(p.protected_occurrences),
       h("p",{class:"muted small",textContent:"Korunan sözdizimi anlam eşitliğini kanıtlamaz. Düz servis adlarını ayrıca belirt."}),
     );
@@ -145,7 +155,7 @@ async function renderPromptReview(): Promise<void> {
       detailText("Ortam değişkeni adı (değer değil)",t.token_env),
       detailText("Yapılandırma yolu kimliği",t.config_identity),
       detailText("Hedef SHA256",t.target_sha256),
-      h("p",{class:"muted small",textContent:"Model, hedef, yapılandırma yolu veya taslak değişirse CLI eski isteği reddeder. Gerçek bağlantı bu önizlemede doğrulanmaz."}),
+      h("p",{class:"muted small",textContent:"Model, hedef, yapılandırma yolu veya taslak değişirse eski gönderim reddedilir. Gerçek bağlantı bu önizlemede doğrulanmaz."}),
     );
   }
   function drawComparison(c: AiReviewComparison): void {
@@ -162,7 +172,7 @@ async function renderPromptReview(): Promise<void> {
       detailText("Korunan sıra",c.protected_sequence_changed===null?"Bilinmiyor":c.protected_sequence_changed?"Değişti":"Aynı"),
       ...c.count_changes.map(change=>h("p",{class:"small"},textBlock(change.anchor.exact),
         h("span",{textContent:`Orijinal ${change.original_count} → öneri ${change.proposal_count}` }))),
-      h("p",{class:"muted small",textContent:"Bu ekrandan öneri otomatik gönderilmez, kopyalanmaz veya terminale uygulanmaz."}),
+      h("p",{class:"muted small",textContent:"Bu model önerisi otomatik gönderilmez, kopyalanmaz veya terminale uygulanmaz."}),
     );
   }
   async function local<T>(action: AiReviewAction, value: unknown, selected: string | null = null): Promise<T> {
@@ -172,6 +182,7 @@ async function renderPromptReview(): Promise<void> {
     return await invoke("prompt_review_native", {action,input,model:selected}) as T;
   }
   async function run(work: (ticket: number)=>Promise<void>): Promise<void> {
+    if(sending)return;
     const ticket=++epoch;
     pending=true; statusText("Yerel inceleme sürüyor…"); controls();
     try { await work(ticket); }
@@ -220,6 +231,43 @@ async function renderPromptReview(): Promise<void> {
       ||!Array.isArray(c.blocked_reasons)||!Array.isArray(c.count_changes))throw new Error("Invalid comparison");
     drawComparison(c);statusText(c.decision==="blocked"?"Öneri bloke.":"Karşılaştırma hazır. İnsan incelemesi gerekli.");
   }));
+  improveBtn.addEventListener("click",()=>{
+    const p=prepared,d=draft,t=target,selected=choice();
+    if(sending || improveBtn.disabled || !p || !d || !t || !reviewed.checked || p.possible_credential)return;
+    sending=true;
+    const ticket=++epoch;
+    pending=true;
+    resetExport(); compareOut.replaceChildren();
+    statusText("Gönderim için hedef yeniden doğrulanıyor…");controls();
+    void (async()=>{
+      try{
+        const fresh=await local<AiReviewTarget>("target",d,selected);
+        if(!alive(ticket))return;
+        if(!aiReviewTargetMatches(p,fresh,selected)||!aiReviewSameTarget(t,fresh)){
+          resetTarget();statusText("Model hedefi değişti. Hedefi yeniden önizle ve incele.");return;
+        }
+        // Native independently derives all digests and the full original,
+        // displays the human OS confirmation, and rechecks config afterwards.
+        const input=JSON.stringify({draft:d,expected_revision:p.revision,expected_outbound_sha256:p.outbound_sha256,expected_target_sha256:t.target_sha256});
+        if(!invoke || aiReviewBytes(input,AI_REVIEW_JSON_LIMIT)>AI_REVIEW_JSON_LIMIT)throw new Error("Invalid native input");
+        statusText("Sistem onayını bekliyor; onaylanırsa tek model isteği gönderilir.");
+        const result=await invoke("prompt_improve_native",{input,model:selected}) as AiReviewImprovement;
+        if(!alive(ticket))return;
+        const c=result.comparison;
+        if(result.requested_model!==t.requested_model || !c || c.schema_version!==1 || c.human_review_required!==true
+          || c.revision!==p.revision || c.original!==d.original || typeof c.proposal!=="string" || !textLimit(c.proposal)
+          || !["blocked","review_required"].includes(c.decision) || !Array.isArray(c.blocked_reasons) || !Array.isArray(c.count_changes))
+          throw new Error("Invalid native proposal");
+        proposal.value=c.proposal;
+        drawComparison(c);
+        statusText(c.decision==="blocked"?"Model önerisi bloke; kullanma.":"Model önerisi hazır. İnsan incelemesi gerekli.");
+      }catch{
+        if(alive(ticket))statusText("Model isteği reddedildi, tamamlanamadı veya yanıt doğrulanamadı. Onay verildiyse veri ulaşmış olabilir. Otomatik yeniden deneme yok.");
+      }finally{
+        if(status.isConnected && mount.contains(status)){sending=false;pending=false;controls();}
+      }
+    })();
+  });
   exportBtn.addEventListener("click",()=>void run(async ticket=>{
     const p=prepared,d=draft,t=target,selected=choice();
     exportOut.replaceChildren();
@@ -260,11 +308,13 @@ async function renderPromptReview(): Promise<void> {
       h("div",{class:"bar"},prepare,cancel,clear),status,draftOut),
     h("section",{class:"card ai-review-card"},h("h3",{textContent:"2 · İsteğe bağlı model hedefi"}),
       h("label",{},h("span",{textContent:"Yapılandırılmış model adı (birebir)"}),model),
-      targetBtn,targetOut,reviewLabel,exportBtn,exportOut),
+      targetBtn,targetOut,reviewLabel,
+      h("div",{class:"bar"},improveBtn,exportBtn),
+      h("p",{class:"muted small",textContent:"Windows masaüstünde kısa metinler (en çok 768 karakter / 10 satır) için sistem onayı; daha uzun metinlerde açık CLI adımı. Bir istek, otomatik tekrar yok."}),exportOut),
     h("section",{class:"card ai-review-card"},h("h3",{textContent:"3 · Öneriyi karşılaştır (model gerekmez)"}),
       h("label",{},h("span",{textContent:"Önerilen prompt (16 KiB / 512 satır)"}),proposal),compareBtn,compareOut),
     h("details",{class:"card"},h("summary",{textContent:"Serbest metin sohbeti · mevcut CLI"}),
-      h("p",{textContent:"Yalnız kayıtlı HTTPS kurumsal model; varsayılan kapalı. Ağ çağrısı bu ekranda yok. Metnini kendin gözden geçirip UTF-8 dosyaya kaydet; aynı ayarı ve model adını seç."}),
+      h("p",{textContent:"Yalnız kayıtlı HTTPS kurumsal model; varsayılan kapalı. Serbest sohbet için metnini kendin gözden geçirip UTF-8 dosyaya kaydet; aynı ayarı ve model adını seç."}),
       textBlock('ted agent chat --config "<TED ayar dosyası>" --model <model> --send < reviewed-prompt.txt'),
       h("p",{class:"muted small",textContent:"Yanıt yalnız metin. Araç, terminal, Jira veya başka işlem otomatik çalışmaz."})));
   controls();

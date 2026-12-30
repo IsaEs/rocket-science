@@ -311,10 +311,10 @@ async function renderPerformance():Promise<void>{
   const mount=view;
   const input=h("input",{type:"file",accept:".json,application/json",ariaLabel:"Normalize performans raporu seç"});
   const clear=h("button",{type:"button",textContent:"Raporu temizle",disabled:true});
-  const status=h("p",{class:"muted",role:"status",textContent:"Rapor seçilmedi. Canlı ölçüm yapılmıyor."});
+  const status=h("p",{class:"muted",role:"status",textContent:"Rapor seçilmedi. İçe aktarılan rapor yok."});
   const body=h("div");let generation=0;
   clear.addEventListener("click",()=>{generation++;input.value="";clear.disabled=true;status.className="muted";
-    status.textContent="Rapor temizlendi. Canlı ölçüm yapılmıyor.";body.replaceChildren();});
+    status.textContent="Rapor temizlendi. İçe aktarılan rapor yok.";body.replaceChildren();});
   input.addEventListener("change",()=>{const file=input.files?.[0];const version=++generation;
     body.replaceChildren();clear.disabled=false;status.className="muted";status.textContent="Rapor okunuyor…";
     void (async()=>{
@@ -330,6 +330,7 @@ async function renderPerformance():Promise<void>{
       }finally{if(version===generation&&mount.isConnected)input.value="";}
     })();
   });
+  mount.append(livePerformancePanel());
   mount.append(h("section",{class:"performance-panel",ariaLabel:"Performans raporu"},
     h("h1",{textContent:"Performans raporu"}),h("p",{class:"muted",textContent:"Açıkça seçilen yerel normalize JSON'u yalnız bu ekranda önizler. Dosya yüklenmez, saklanmaz; ağ isteği veya benchmark başlatılmaz."}),
     h("p",{},h("code",{textContent:"python3 .github/scripts/performance-budget.py <artifact-directory> > report.json"})),

@@ -19,6 +19,7 @@ fn main() {
             "terminal_dock",
             "analysis_approve_native",
             "prompt_review_native",
+            "prompt_improve_native",
         ]),
     ))
     .expect("TED desktop build metadata");

@@ -359,7 +359,7 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
       auto_run: "Eski config uyumluluğu için okunur fakat yeni kokpit UI'si otomatik model başlatmaz; Claude MCP üzerinden yönetilir.",
       terminal: "Özel terminal başlatıcı argümanları; {dir} ve {script} çözülür. TED böyle bir pencerenin kapanışını izleyemez.",
       repos: "Servis adına göre klon kimliği (`[agent.repos.<servis>]`: origin_url, path). Development prompt'u katı `pist worktree --from ... --origin-url` için beklenen URL'yi buradan yazar. origin_url ayarda doğrulanmış sayılır (içindeki kimlik bilgisi atılır, asla gösterilmez); yoksa path klonunun `git remote get-url origin` değeri okunur ve prompt'ta \"ayarla doğrulanmadı\" diye işaretlenir. path yedeği yanlış klona karşı koruma sağlamaz; yalnız ayarlı origin_url sağlar.",
-      "ai.text_chat_enabled": "Yalnız açık izinle metin sohbeti CLI komutu; varsayılan kapalı.",
+      "ai.text_chat_enabled": "Açık izinle CLI metin sohbeti ve Windows yerel prompt iyileştirmesi; varsayılan kapalı.",
       "ai.base_url": "OpenAI uyumlu gateway URL'si, boşsa entegrasyon kapalı. Mevcut Claude kurulumu bunu gerektirmez.",
       "ai.model": "Varsayılan model; boşsa ilk [[agent.ai.models]] kaydı.",
       "ai.models.name": "Gateway'in gerçek model adı; elle listelenir.",

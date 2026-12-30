@@ -24,17 +24,32 @@ const overlap=(req,mode)=>{
    left:side(req.left),right:side(mode==="wrong"?{key:"DEMO-99",session:"s9"}:req.right),same_verified_worktree:false,same_verified_local_repository:true,same_branch_separate_worktrees:false,
    staged_overlap_count:state==="unknown"?null:state==="disjoint_observed"?0:1,staged_overlap_path_sha256:state==="possible_overlap"?[digest]:[],staged_overlap_examples_omitted:state==="unknown"?null:0};
 };
-const deployItem=(key,env,service)=>({key,env,service,summary:"Synthetic fixture",status:"Ready to Test",repo:"DEMO/service",branch:"epic/"+key+"_dev",head:otherSha,head_seen_at:1609300000,version:"fixture",build_status:"SUCCESS",build_url:null,deployed:sha,pending:[],pending_count:0,pending_more:false,phase:"up_to_date",attempt:null,last:null,error:null});
+const acceptedAt=Math.floor(Date.now()/1000)-30;
+const scopedRevision=key=>key==="DEMO-1"?"d".repeat(64):"e".repeat(64);
+const acceptedIntent={expected_sha:sha,accepted_at:acceptedAt,revision:"f".repeat(64)};
+const deployItem=(key,env,service)=>({key,env,service,summary:"Synthetic fixture",status:"Ready to Test",repo:"DEMO/service",branch:"epic/"+key+"_dev",head:otherSha,head_seen_at:1609300000,version:"fixture",build_status:"SUCCESS",build_url:null,deployed:sha,pending:[],pending_count:0,pending_more:false,phase:"up_to_date",attempt:null,last:null,error:null,evidence_scope_revision:key==="DEMO-4"?null:scopedRevision(key),expected_intent:key==="DEMO-1"?acceptedIntent:key==="DEMO-4"?{...acceptedIntent,accepted_at:acceptedAt-4000}:null});
 const deploy=(req,mode)=>{
  const unknown={state:"unknown",reason:"exact_link_not_observed"};
  const fact=(state,reason)=>({state,reason});
  const build={evidence:fact("verified","recorded_exact_numbered_build_observation_only"),build_number:12,outcome:"success",checked_at:1609300000};
+ const expired=mode==="expired"||req.key==="DEMO-4";
  const mismatched=mode==="mismatch",differentSha=req.expected_sha===otherSha?sha:otherSha;
- return {schema:"ted.deploy-evidence-summary",schema_version:1,authority:"local_recorded_advisory_only_no_deploy_test_or_release_authority",coverage:"selected_task_and_exact_numbered_build_local_snapshots_not_live_or_atomic",scope:mode==="wrong"?{...req,service:"other"}:req,release_readiness:"not_assessed",evaluated_at:1609300000,task_checked_at:1609300000,task_freshness:"within_requested_window",
+ const report={schema:"ted.deploy-evidence-summary",schema_version:1,authority:"local_recorded_advisory_only_no_deploy_test_or_release_authority",coverage:"selected_task_and_exact_numbered_build_local_snapshots_not_live_or_atomic",scope:mode==="wrong"?{...req,service:"other"}:req,release_readiness:"not_assessed",recorded_scope_revision:mode==="scope"?"1".repeat(64):scopedRevision(req.key),recorded_expected_intent:req.key==="DEMO-1"?(mode==="intent"?{...acceptedIntent,revision:"2".repeat(64)}:acceptedIntent):null,evaluated_at:1609300000,task_checked_at:1609300000,task_freshness:"within_requested_window",
    summary:fact(mismatched?"mismatch":"partial",mismatched?"recorded_deployment_mismatch_tests_and_runtime_unknown":"recorded_deployment_matches_but_tests_and_runtime_unknown"),
    deployment:{expected_sha:req.expected_sha,recorded_deployed_sha:mismatched?differentSha:req.expected_sha,recorded_head_sha:otherSha,deployed_relation:mismatched?"differs_from_expected":"matches_expected",head_relation:"differs_from_expected",pending_commit_count:1,evidence:fact(mismatched?"mismatch":"verified",mismatched?"verified_recorded_deployed_sha_differs_from_expected":"expected_sha_matches_recorded_exact_build_tag_commit_only"),note:"SECRET-RAW-DEPLOY"},
    tests:{evidence:mode==="bad-tests"?fact("verified","wrong"):unknown,run_id:null,total:null,passed:null,failed:null,skipped:null},runtime_health:unknown,recorded_tag:{evidence:fact("verified","recorded_exact_numbered_build_observation_only"),build_number:12,captured_at:1609300000,observed_tag_sha256:digest,resolved_tag_sha256:digest},
    recorded_linked_build:build,exact_jenkins_watcher_build:build,deploy_source:{state:"recorded",record_sha256:digest,checked_at:1609300000},jenkins_source:{state:"recorded",record_sha256:digest,checked_at:1609300000}};
+ if(expired){
+   report.recorded_scope_revision=null;
+   report.recorded_expected_intent=null;
+   report.task_freshness="stale";
+   report.summary=fact("unknown","task_observation_stale_missing_or_failed");
+   report.deployment={expected_sha:req.expected_sha,recorded_deployed_sha:null,recorded_head_sha:null,deployed_relation:"unknown",head_relation:"unknown",pending_commit_count:null,evidence:unknown};
+   report.recorded_tag={evidence:unknown,build_number:null,captured_at:null,observed_tag_sha256:null,resolved_tag_sha256:null};
+   report.recorded_linked_build=report.exact_jenkins_watcher_build={evidence:unknown,build_number:null,outcome:"unknown",checked_at:null};
+   report.jenkins_source=null;
+ }
+ return report;
 };
 (async()=>{
  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
@@ -79,7 +94,7 @@ const deploy=(req,mode)=>{
     if(u.searchParams.has("issue"))rows=rows.filter(row=>row.issue===u.searchParams.get("issue"));
     return reply({schema_version:2,latest_records_complete:true,rows,partial:false,warnings:[],coverage:[]});
    }
-   if(u.pathname==="/api/deploy")return reply({enabled:true,auto:false,interval_seconds:3600,settle_seconds:120,environments:[{name:"dev",label:"Dev",auto:false},{name:"test",label:"Test",auto:false}],state:{checked_at:1609300000,errors:[],items:[deployItem("DEMO-1","dev","API"),deployItem("DEMO-2","test","UI")]}});
+   if(u.pathname==="/api/deploy")return reply({enabled:true,auto:false,interval_seconds:3600,settle_seconds:120,environments:[{name:"dev",label:"Dev",auto:false},{name:"test",label:"Test",auto:false}],state:{checked_at:1609300000,errors:[],items:[deployItem("DEMO-1","dev","API"),deployItem("DEMO-2","test","UI"),deployItem("DEMO-3","dev","Alpha"),deployItem("DEMO-3","dev","Beta"),deployItem("DEMO-4","test","Expired")]}});
    if(u.pathname==="/api/config/fields")return reply({fields:[]});
    if(u.pathname==="/api/config")return reply({path:"C:/fixture/ted.toml",text:"version=1",sections:[],runtime_id:"fixture"});
    if(u.pathname==="/api/doctor")return reply({tools:[],radar_services:[]});
@@ -140,43 +155,113 @@ const deploy=(req,mode)=>{
   assert.equal(await overlapPanel.getByText("Olası çakışma",{exact:true}).count(),0);
 
   await page.getByRole("button",{name:"Servisler",exact:true}).click();
-  const deployPanel=page.getByRole("region",{name:"Yerel deploy kanıt özeti"});
-  const target=deployPanel.getByRole("combobox",{name:"Yerel kanıt için deploy görevi"}),shaInput=deployPanel.getByRole("textbox",{name:"Beklenen tam commit SHA"}),confirmed=deployPanel.getByRole("checkbox",{name:"Beklenen SHA doğrulandı"}),deployButton=deployPanel.getByRole("button",{name:"Yerel deploy kanıtını oku"});
-  await target.waitFor();
-  assert.equal(await shaInput.inputValue(),"");assert.equal(await deployButton.isDisabled(),true);
-  await target.selectOption({label:"DEMO-1 · dev · API"});await shaInput.fill("abc123");assert.equal(await confirmed.isDisabled(),true);
+  const card=name=>page.locator(".row.deploy").filter({has:page.getByText(name,{exact:true})});
+  const openEvidence=async name=>{
+    const row=card(name);
+    if(await row.locator(".deploy-compact-details").count())await row.locator(".deploy-compact-details > summary").click();
+    await row.getByText("Yerel deploy kanıtı",{exact:true}).click();
+    const panel=row.getByRole("region",{name:"Yerel deploy kanıt özeti"});
+    await panel.waitFor();return panel;
+  };
+  const countDeploy=()=>evidenceCalls().filter(c=>c.action==="deploy_evidence_summary").length;
+  const apiCard=card("API");await apiCard.waitFor();
+  assert.equal(await page.getByRole("combobox",{name:"Yerel kanıt için deploy görevi"}).count(),0);
+  assert.equal(await page.getByRole("region",{name:"Yerel deploy kanıt özeti"}).count(),0,"collapsed local proof");
+  assert.equal(countDeploy(),0,"no proof on page load");
+  let automatic=await openEvidence("API");
+  let autoInput=automatic.getByRole("textbox",{name:"Beklenen tam commit SHA"});
+  let autoButton=automatic.getByRole("button",{name:"Yerel deploy kanıtını oku"});
+  assert.equal(await autoInput.inputValue(),sha,"bound target, never observed HEAD");
+  assert.equal(await autoInput.evaluate(e=>e.readOnly),true);
+  assert.equal(await autoButton.isDisabled(),false);
+  assert.equal(await automatic.getByRole("checkbox",{name:"Beklenen SHA doğrulandı"}).count(),0);
+  assert.equal(countDeploy(),0,"opening card never reads");
+  const oldDeploy=hold("deploy_evidence_summary");
+  await autoButton.focus();await page.keyboard.press("Enter");await oldDeploy.entered;
+  await apiCard.getByText("Yerel deploy kanıtı",{exact:true}).click();
+  const compact=page.getByRole("checkbox",{name:"Küçük kartlar"});
+  await compact.check();
+  oldDeploy.release();await oldDeploy.done;
+  assert.equal(await page.getByText("Kayıtlı deploy SHA eşleşiyor; test ve canlı sağlık bilinmiyor",{exact:false}).count(),0,"detached response suppressed");
+
+  automatic=await openEvidence("API");
+  autoInput=automatic.getByRole("textbox",{name:"Beklenen tam commit SHA"});
+  autoButton=automatic.getByRole("button",{name:"Yerel deploy kanıtını oku"});
+  await autoButton.click();
+  await automatic.getByText("Kayıtlı deploy SHA eşleşiyor; test ve canlı sağlık bilinmiyor",{exact:false}).waitFor();
+  assert.equal(await automatic.locator(".pill.done").count(),0);
+  modeDeploy="intent";await autoButton.click();
+  await automatic.getByText("Yerel kanıt okunamadı veya kapsam doğrulanamadı.").waitFor();
+  modeDeploy="scope";await autoButton.click();
+  await automatic.getByText("Yerel kanıt okunamadı veya kapsam doğrulanamadı.").waitFor();
+  modeDeploy="expired";await autoButton.click();
+  await automatic.getByText("Yerel deploy kanıtı bilinmiyor. Kayıt eski veya kapsam artık doğrulanamıyor; kartı yenile.").waitFor();
+  assert.equal(await automatic.getByText("Kayıtlı deploy SHA eşleşiyor; test ve canlı sağlık bilinmiyor",{exact:false}).count(),0);
+  modeDeploy="normal";
+  await automatic.getByRole("button",{name:"Başka SHA karşılaştır"}).click();
+  assert.equal(await autoInput.inputValue(),"");
+  assert.equal(await autoButton.isDisabled(),true);
+  await automatic.getByRole("button",{name:"Kayıtlı hedefe dön"}).click();
+  assert.equal(await autoInput.inputValue(),sha);
+
+  const deployPanel=await openEvidence("UI");
+  const shaInput=deployPanel.getByRole("textbox",{name:"Beklenen tam commit SHA"}),confirmed=deployPanel.getByRole("checkbox",{name:"Beklenen SHA doğrulandı"}),deployButton=deployPanel.getByRole("button",{name:"Yerel deploy kanıtını oku"});
+  assert.equal(await shaInput.inputValue(),"","legacy/missing target must not use item.head or deployed");
+  assert.equal(await deployButton.isDisabled(),true);
+  const beforeInvalid=countDeploy();
+  await shaInput.fill("abc123");assert.equal(await confirmed.isDisabled(),true);
   await shaInput.fill("");await shaInput.focus();await page.keyboard.insertText("a".repeat(64));
   assert.equal(await shaInput.inputValue(),"a".repeat(64));assert.equal(await shaInput.getAttribute("aria-invalid"),"true");
   assert.equal(await confirmed.isDisabled(),true);assert.equal(await deployButton.isDisabled(),true);
   await deployPanel.getByText("Geçersiz commit SHA: tam 40 onaltılık karakter gir; değer değiştirilmez.").waitFor();
-  await page.keyboard.press("Enter");assert.equal(evidenceCalls().filter(c=>c.action==="deploy_evidence_summary").length,0);
-  await shaInput.fill(sha.toUpperCase());assert.equal(await shaInput.getAttribute("aria-invalid"),"false");assert.equal(await deployButton.isDisabled(),true);await confirmed.check();
-  assert.equal(evidenceCalls().filter(c=>c.action==="deploy_evidence_summary").length,0);
-  const oldDeploy=hold("deploy_evidence_summary");await deployButton.focus();await page.keyboard.press("Enter");await oldDeploy.entered;
-  await target.selectOption({label:"DEMO-2 · test · UI"});assert.equal(await shaInput.inputValue(),"");assert.equal(await confirmed.isChecked(),false);
-  await shaInput.fill(otherSha);await confirmed.check();await deployButton.click();
+  await page.keyboard.press("Enter");assert.equal(countDeploy(),beforeInvalid);
+  await shaInput.fill(otherSha.toUpperCase());assert.equal(await shaInput.getAttribute("aria-invalid"),"false");
+  assert.equal(await deployButton.isDisabled(),true);await confirmed.check();
+  assert.equal(countDeploy(),beforeInvalid);
+  await deployButton.focus();await page.keyboard.press("Enter");
   await deployPanel.getByText("Kayıtlı deploy SHA eşleşiyor; test ve canlı sağlık bilinmiyor",{exact:false}).waitFor();
-  oldDeploy.release();await oldDeploy.done;
   assert.match(await deployPanel.textContent(),/Seçilen görev \/ ortam \/ servisDEMO-2 · test · UI/);
   assert.match(await deployPanel.textContent(),/Test koşusu \/ sayılarıBilinmiyor/);
   assert.match(await deployPanel.textContent(),/Canlı sağlıkBilinmiyor/);
   assert.match(await deployPanel.textContent(),/Release hazır olmaDeğerlendirilmedi/);
   assert.equal(await deployPanel.locator(".pill.done").count(),0);
-  assert.deepEqual(evidenceCalls().filter(c=>c.action==="deploy_evidence_summary"),[
-   {action:"deploy_evidence_summary",env:"dev",key:"DEMO-1",service:"API",expected_sha:sha,max_age_seconds:3600},
-   {action:"deploy_evidence_summary",env:"test",key:"DEMO-2",service:"UI",expected_sha:otherSha,max_age_seconds:3600}]);
+  assert.deepEqual(evidenceCalls().filter(c=>c.action==="deploy_evidence_summary").at(-1),
+    {action:"deploy_evidence_summary",env:"test",key:"DEMO-2",service:"UI",expected_sha:otherSha,max_age_seconds:3600});
+  assert.deepEqual(evidenceCalls().filter(c=>c.action==="deploy_evidence_summary")[0],
+    {action:"deploy_evidence_summary",env:"dev",key:"DEMO-1",service:"API",expected_sha:sha,max_age_seconds:3600});
   modeDeploy="mismatch";await deployButton.click();
   await deployPanel.getByText("Kayıtlı deploy SHA farklı; test ve canlı sağlık bilinmiyor",{exact:false}).waitFor();
   assert.equal(await deployPanel.locator(".pill.done").count(),0);
-  const beforeEdit=evidenceCalls().length;await shaInput.fill(sha);assert.equal(await confirmed.isChecked(),false);assert.equal(await deployButton.isDisabled(),true);assert.equal(evidenceCalls().length,beforeEdit);
+  const oldManual=hold("deploy_evidence_summary");await deployButton.click();await oldManual.entered;
+  const beforeEdit=countDeploy();await shaInput.fill(sha);assert.equal(await confirmed.isChecked(),false);
+  assert.equal(await deployButton.isDisabled(),true);assert.equal(countDeploy(),beforeEdit);
+  oldManual.release();await oldManual.done;
+  assert.equal(await deployPanel.getByText("Kayıtlı deploy SHA farklı; test ve canlı sağlık bilinmiyor",{exact:false}).count(),0);
   await confirmed.check();
   modeDeploy="bad-tests";await deployButton.click();await deployPanel.getByText("Yerel kanıt okunamadı veya kapsam doğrulanamadı.").waitFor();
   modeDeploy="wrong";await deployButton.click();await deployPanel.getByText("Yerel kanıt okunamadı veya kapsam doğrulanamadı.").waitFor();
   modeDeploy="normal";await deployButton.click();
   await deployPanel.getByText("Kayıtlı deploy SHA eşleşiyor; test ve canlı sağlık bilinmiyor",{exact:false}).waitFor();
+  const beforeAmbiguous=countDeploy();
+  for(const name of ["Alpha","Beta"]){
+    const panel=await openEvidence(name);
+    await panel.getByText("Görev/ortam kaydı benzersiz veya geçerli değil. Kanıt okunamaz.").waitFor();
+    assert.equal(await panel.getByRole("button",{name:"Yerel deploy kanıtını oku"}).count(),0);
+  }
+  const expired=await openEvidence("Expired");
+  assert.equal(await expired.getByRole("textbox",{name:"Beklenen tam commit SHA"}).inputValue(),"","stale binding must be manual");
+  assert.equal(await expired.getByRole("button",{name:"Yerel deploy kanıtını oku"}).isDisabled(),true);
+  assert.equal(countDeploy(),beforeAmbiguous);
+  await expired.getByRole("textbox",{name:"Beklenen tam commit SHA"}).fill(sha);
+  await expired.getByRole("checkbox",{name:"Beklenen SHA doğrulandı"}).check();
+  await expired.getByRole("button",{name:"Yerel deploy kanıtını oku"}).click();
+  await expired.getByText("Bilinmiyor",{exact:true}).first().waitFor();
+  assert.equal(await expired.getByText("Yerel kanıt okunamadı veya kapsam doğrulanamadı.").count(),0);
+  assert.equal(await expired.getByText("Kayıtlı deploy SHA eşleşiyor; test ve canlı sağlık bilinmiyor",{exact:false}).count(),0);
+  assert.equal(countDeploy(),beforeAmbiguous+1);
   for(const width of [1440,823,390]){
    await page.setViewportSize({width,height:950});
-   assert.ok(await deployPanel.evaluate(el=>el.scrollWidth<=el.clientWidth+1),"deploy evidence panel overflow "+width);
+   assert.ok(await deployPanel.evaluate(el=>el.scrollWidth<=el.clientWidth+1),"deploy card evidence overflow "+width);
   }
   assert.ok(!(await deployPanel.textContent()).includes("SECRET-RAW"));
   assert.ok(calls.every(c=>["agent_audit_timeline","agent_overlap","deploy_evidence_summary"].includes(c.action)),"no automatic mutation or other POST "+JSON.stringify(calls.filter(c=>c.action==="unexpected")));

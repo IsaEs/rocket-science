@@ -37,7 +37,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
     const current=hold;if(current){hold=null;current.seen();await current.released;}
     try{return await send(snap);}finally{current?.done();}
    }
-   case "handoff_preview":assert.equal(req.source_id,development.id);return send({source_id:development.id,source_external_id:development.external_id,cwd:development.cwd,suggested_context:"Synthetic handoff summary",existing_claude_id:null});
+   case "handoff_preview":assert.equal(req.source_id,development.id);return send({source_id:development.id,source_external_id:development.external_id,cwd:development.cwd,suggested_context:"Synthetic handoff summary",existing_claude_id:null,expected_preview:"b".repeat(64)});
    case "handoff_create":return send({id:"s3"});
    default:return send({error:"Unsupported fixture"},400);
   }
@@ -72,7 +72,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
  // Recovery is an explicit fresh reload; legitimate reviewed local-only create still works.
  failWork=false;digest="a".repeat(64);await panel.getByRole("button",{name:"Analizi yenile"}).click();await open.click();await summary.waitFor();await card.getByRole("checkbox").check();
  const created=page.waitForResponse(r=>r.url().endsWith("/api/workspace")&&r.request().postDataJSON()?.action==="handoff_create");await save.click();await created;
- const writes=requests.filter(r=>r.action==="handoff_create");assert.equal(writes.length,1);assert.deepEqual(writes[0],{action:"handoff_create",key,source_id:"s2",context:"Synthetic handoff summary",confirmed:true});
+ const writes=requests.filter(r=>r.action==="handoff_create");assert.equal(writes.length,1);assert.deepEqual(writes[0],{action:"handoff_create",key,source_id:"s2",context:"Synthetic handoff summary",confirmed:true,expected_preview:"b".repeat(64)});
  assert.deepEqual(errors,[]);console.log("Development handoff current approval, delayed dirty/source drift, poll/reload failure and exact manual recovery PASS");
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1});

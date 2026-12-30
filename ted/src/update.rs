@@ -131,7 +131,7 @@ pub fn valid_digest(digest: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExpectedRelease {
     pub tag: String,
@@ -148,6 +148,39 @@ impl ExpectedRelease {
             && valid_digest(&self.source_id)
             && valid_digest(&self.target_digest)
     }
+}
+
+/// Explicitly download/checksum the last reviewed release, without touching
+/// installed tools, running terminals, approval status, or restarting TED.
+/// An install still requires its own current exact review and UpdateGuard.
+pub fn prepare(
+    config: &TedConfig,
+    state_dir: &Path,
+    expect: &ExpectedRelease,
+) -> Result<selfupdate::bundle::PreparedStatus> {
+    let source = source(config)?;
+    let recheck = || -> std::result::Result<(), String> {
+        selfupdate::bundle::intent_clear(state_dir)?;
+        if !expect.valid()
+            || selfupdate::source_id(&source) != expect.source_id
+            || recorded_status(state_dir).expected_release().as_ref() != Some(expect)
+        {
+            return Err("Onaylanan paket son denetimle eşleşmiyor".into());
+        }
+        Ok(())
+    };
+    recheck().map_err(|e| anyhow!(e))?;
+    let manifest = selfupdate::fetch_manifest(&source, &expect.tag).map_err(|e| anyhow!(e))?;
+    let entries = targets(config)?;
+    let actual: Vec<_> = entries
+        .iter()
+        .map(|(tool, path)| ((*tool).to_string(), path.clone()))
+        .collect();
+    if recorded_status(state_dir).target_paths != actual {
+        return Err(anyhow!("Paket hedefleri değişti; önce tekrar kontrol edin"));
+    }
+    selfupdate::bundle::prepare_downloads(&source, &manifest, expect, &entries, state_dir, &recheck)
+        .map_err(|e| anyhow!(e))
 }
 
 /// Check the latest release, or install only the previously checked exact
@@ -379,6 +412,9 @@ pub struct Status {
     /// Live state, never stored.
     #[serde(skip_deserializing)]
     pub terminal_host: Option<crate::terminal_host::HostStatus>,
+    /// Advisory receipt of a download-only preparation; never install authority.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub prepared_cache: Option<selfupdate::bundle::PreparedStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
@@ -532,6 +568,7 @@ pub fn record(config: &TedConfig, state_dir: &Path, report: &Report) -> Result<(
             .map(|t| (t.tool.into(), t.path.clone()))
             .collect(),
         terminal_host: None,
+        prepared_cache: None,
     };
     std::fs::create_dir_all(state_dir)?;
     let path = state_dir.join(STATUS_FILE);
@@ -574,6 +611,10 @@ pub fn status(state_dir: &Path) -> Status {
         selfupdate::current_tag(),
     );
     status.terminal_host = Some(crate::terminal_host::status(state_dir));
+    status.prepared_cache = status
+        .expected_release()
+        .as_ref()
+        .and_then(|expect| selfupdate::bundle::prepared_status(state_dir, expect));
     status
 }
 

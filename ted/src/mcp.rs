@@ -160,7 +160,7 @@ fn tools() -> Vec<Value> {
     entries.push(json!({"name":"ted_worklog_reconcile_preview","description":"Read fresh exact positive evidence for one uncertain/blocked saved receipt. Require its saved inventory revision and exact issue; Jira needs an explicit positive worklog ID, Tempo forbids an ID and uses the original marker. Returns a bounded diagnostic and a non-executable proposed local review only for an exact positive uncertain attempt. Never applies, sends or permits retry. No raw payload or remote diagnostics.",
         "inputSchema":{"type":"object","properties":{"date":string(),"issue":string(),"revision":string(),"jira_id":string()},"required":["date","issue","revision"],"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}}));
-    entries.push(json!({"name":"ted_update_status","description":"Read-only: installed TED version, the last recorded release check (latest tag, source/manifest/target digests and checked target paths, state available/up_to_date/deferred/installed_restart_needed/partial/failed, release notes link) and the terminal host state with running terminal count and authenticated spawn-admission capability (not proof of live update support). Makes no network request, writes nothing, never installs or restarts; installing an update is the user's own action in TED's Settings or `ted update`.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
+    entries.push(json!({"name":"ted_update_status","description":"Read-only: installed TED version, the last recorded release check (latest tag, source/manifest/target digests and checked target paths, state available/up_to_date/deferred/installed_restart_needed/partial/failed, release notes link) an advisory download-only preparation receipt (not proof of installability) and the terminal host state with running terminal count and authenticated spawn-admission capability (not proof of live update support). Makes no network request, writes nothing, never installs or restarts; installing an update is the user's own action in TED's Settings or `ted update`.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
     entries.extend(workspace_tools());
     entries.extend(project_tools());
     entries.extend(crate::mcp_workflow::tools());
@@ -380,15 +380,15 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "handoff_preview",
-        "Preview suggested handoff context from local work metadata only; review/edit before copying to Claude. Never fetch provider transcripts or start Claude.",
+        "Preview suggested handoff context from local work metadata only; review/edit before copying to Claude. Pass expected_preview to handoff_create for a stale-source/directory guard; it is not proof of human identity or ownership. Never fetch provider transcripts or start Claude.",
         json!({"key":strg(),"source_id":strg()}),
         &["key", "source_id"],
         true,
     );
     tool(
         "handoff_create",
-        "After explicit user review and approval, save handoff context and a separate fresh Claude UUID in the Copilot working directory. Does not launch an agent or transmit context; use TED desktop terminal or local command. Keep secrets out of summary.",
-        json!({"key":strg(),"source_id":strg(),"context":strg(),"confirmed":flag()}),
+        "After explicit user review and approval, save handoff context and a separate fresh Claude UUID in the Copilot working directory. Supply expected_preview from the reviewed preview to reject changed record, package, analysis or directory identity; omitted legacy callers have no snapshot guarantee. Does not launch an agent or transmit context. Keep secrets out of summary.",
+        json!({"key":strg(),"source_id":strg(),"context":strg(),"confirmed":flag(),"expected_preview":strg()}),
         &["key", "source_id", "context", "confirmed"],
         false,
     );
@@ -1216,6 +1216,16 @@ mod tests {
         .await;
         assert_eq!(preview["isError"], false);
         assert_eq!(payload(&preview)["source_external_id"], "opaque-id");
+        let token = payload(&preview)["expected_preview"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(token.len(), 64);
+        let stale = invoke(
+            "ted_workspace_handoff_create",
+            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":true,"expected_preview":"stale"}),
+        ).await;
+        assert_eq!(stale["isError"], true);
         let denied = invoke(
             "ted_workspace_handoff_create",
             json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":false}),
@@ -1224,7 +1234,7 @@ mod tests {
         assert_eq!(denied["isError"], true);
         let created = invoke(
             "ted_workspace_handoff_create",
-            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":true}),
+            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":true,"expected_preview":token}),
         )
         .await;
         assert_eq!(created["isError"], false);

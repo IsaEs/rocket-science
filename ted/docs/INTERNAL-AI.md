@@ -10,7 +10,8 @@ workflow, inspect a workspace, invoke tools, modify application state, or persis
 |---|---|
 | Rust `internal_ai::chat` | Explicit caller-approved text only |
 | CLI `ted agent chat --config PATH [--model NAME] --send` | Gated, default off; UTF-8 stdin, JSON stdout |
-| MCP/daemon HTTP/UI | Held: per-request explicit consent + immutable editor/session identity required before adding |
+| MCP/daemon HTTP | Held: no network dispatch surface |
+| Windows native UI (prompt improvement only) | Explicit compact original and target OS confirmation; shared digest-bound guarded text comparison |
 | Agent/terminal dispatch | Not available |
 
 This is **external data disclosure (POST)**, not a read-only operation. The CLI flag is the

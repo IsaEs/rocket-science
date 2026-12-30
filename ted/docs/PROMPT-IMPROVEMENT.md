@@ -1,10 +1,10 @@
-# Prompt improvement: text-only, review-only (first slice)
+# Prompt improvement: text-only, review-only
 
-This is a local draft/protected-syntax guard plus an optional explicit CLI call to the existing
+This is a local draft/protected-syntax guard plus an optional explicit CLI or Windows native call to the existing
 internal AI adapter. It does not read current UI, clipboard, editor, session transcript,
-repository, task state, or company data. Only the exact user-supplied stdin JSON is used.
+repository, task state, or company data. Only the exact user-supplied text/draft JSON is used.
 There is no session binding, MCP registration, daemon route, agent launch, PTY input,
-automatic send, or native send/approval path. The caller must manually review the resulting
+or automatic send. The native send confirmation is disclosure consent only, not approval of the returned prompt. The caller must manually review the resulting
 text before deciding what to copy/use. A review state is not an approval or a command.
 
 ## TED desktop review workspace
@@ -13,7 +13,7 @@ Open Ayarlar → AI · Prompt (or Ctrl+K and search AI · Prompt). Only explicit
 text and optional exact anchor lines entered in this workspace are processed.
 Desktop IPC is restricted to the exact main dashboard WebView/daemon URL.
 It calls the same bounded local Rust prepare, compare and target functions
-as the CLI; there is no HTTP/MCP route or model call. Browser mode is disabled
+as the CLI; there is no HTTP/MCP route, and the preview itself never contacts the model. Browser mode is disabled
 for these previews. Editing inputs invalidates the relevant preview; cancelling
 or leaving the view ignores late results. Prompt text/results are not persisted.
 
@@ -28,11 +28,21 @@ same TED configuration path; the CLI revalidates the draft, outbound and target
 digests before any explicit `--send`. A pasted proposal can be compared locally,
 whether or not a model was used. The comparison never dispatches the proposal.
 
-A native model-send dialog is intentionally not added: a full bounded outbound
-preview and exact per-request disclosure require a suitable trusted review and
-cancellation mechanism. Free text chat is currently the existing opt-in CLI.
-No public fallback, automatic AI/PTY/terminal dispatch, actual token access or
-corporate gateway validation is introduced by this workspace.
+Windows TED now additionally offers **Modelden iyileştirme iste**. It requires
+both exact previews, an explicit review checkbox, and a separate native OS
+confirmation. The OS displays the full compact original (not an arbitrary page
+summary), exact selected model/HTTPS destination, token reference name and
+outbound digest. Larger originals (over 768 UTF-16 units, 10 lines, or the native
+summary budget) fail closed and remain available via the reviewed CLI. The
+native command re-checks all three digests and reloads the selected config after
+the dialog; no token is read before approval. Exactly one in-flight model
+request is allowed; no retry or automatic terminal submission. Editing or
+leaving the view discards late results; consented data may already have reached
+the provider. The proposal is placed in the comparison editor only, never
+executed or auto-approved. Non-Windows and browser-only mode fail closed.
+Free text chat remains the existing opt-in CLI.
+No public fallback, automatic AI/PTY/terminal dispatch or corporate gateway
+validation is introduced by this workspace.
 
 ## CLI and preview flow
 
@@ -45,7 +55,7 @@ Errors and logs use fixed labels, not raw input/response or argv.
 1. Prepare explicitly selected text.
 
    ```json
-   {"original":"Metni düzenle.\nNDCUI-11914 için checkout\nMerge etme.","protected":["checkout"]}
+   {"original":"Metni düzenle.\nDEMO-101 için checkout\nMerge etme.","protected":["checkout"]}
    ```
 
    Save as draft.json, run:

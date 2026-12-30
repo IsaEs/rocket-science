@@ -507,6 +507,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exact_prompt_improvement_payload_and_proposal_guard_over_loopback() {
+        use crate::prompt_improvement::{CompareInput, Decision, DraftInput, compare, prepare};
+        for (proposal, decision) in [
+            (
+                "DEMO-101 için daha açık metin hazırla.",
+                Decision::ReviewRequired,
+            ),
+            ("DEMO-102 için daha açık metin hazırla.", Decision::Blocked),
+        ] {
+            let draft = DraftInput {
+                original: "DEMO-101 için metin hazırla.".into(),
+                protected: vec!["DEMO-101".into()],
+            };
+            let prepared = prepare(&draft).unwrap();
+            let response = serde_json::json!({
+                "choices":[{"index":0,"finish_reason":"stop","message":{
+                    "role":"assistant","content":proposal,"tool_calls":null
+                }}]
+            })
+            .to_string();
+            // Test-only literal loopback helper uses the actual system curl
+            // transport and asserts the full outbound text, one request and
+            // no token leakage in the JSON payload or tool definitions.
+            let output = exchange(http(200, &response), &prepared.outbound_text)
+                .await
+                .unwrap();
+            let compared = compare(CompareInput {
+                draft,
+                expected_revision: prepared.revision,
+                proposal: output.text,
+            })
+            .unwrap();
+            assert_eq!(compared.decision, decision);
+            assert!(compared.human_review_required);
+        }
+    }
+
+    #[tokio::test]
     async fn actual_refusals_never_emit_body_or_retry() {
         for code in [401, 429, 500] {
             let error = exchange(http(code, TEST_TOKEN), "hey")
