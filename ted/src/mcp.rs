@@ -1231,7 +1231,7 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 116);
+        assert_eq!(names.len(), 117);
         let doctor = tools()
             .into_iter()
             .find(|t| t["name"] == "ted_doctor_local")
