@@ -1017,3 +1017,19 @@ p.error[role="alert"] { padding: 10px 14px; border: 1px solid color-mix(in srgb,
 .cf-local-document pre {white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);padding:8px;border:1px solid var(--line)}
 .cf-local-document h1,.cf-local-document h2,.cf-local-document h3 {margin:12px 0 6px}
 .cf-excerpt {width:100%;min-height:12em;box-sizing:border-box;resize:vertical;font:inherit}
+
+/* Read-only local evidence panels. Keep unknown evidence visibly separate. */
+.local-work-panel{border:1px solid var(--line);border-radius:var(--r-card);padding:10px;margin:8px 0;min-width:0;overflow-wrap:anywhere}
+.local-work-heading{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;min-width:0}
+.local-work-heading h3{margin:0}
+.local-work-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;margin:8px 0}
+.local-work-fact{min-width:0;overflow-wrap:anywhere}
+.local-work-fact dt{font-size:12px;color:var(--muted);margin-bottom:2px}
+.local-work-fact dd{margin:0;white-space:normal;font-size:13px}
+.local-work-details{border-top:1px solid var(--line);padding:6px 0}
+.local-work-details summary{cursor:pointer;font-size:13px;overflow-wrap:anywhere}
+.local-work-row{border:1px solid var(--line);border-radius:var(--r-card);padding:8px;margin:8px 0;min-width:0;overflow-wrap:anywhere}
+.local-work-row p{margin:4px 0}
+.local-today-queue .local-work-heading .pill{white-space:normal;max-width:100%;overflow-wrap:anywhere}
+.local-today-scope{overflow-wrap:anywhere}
+@media(max-width:750px){.local-work-facts{grid-template-columns:minmax(0,1fr)}}

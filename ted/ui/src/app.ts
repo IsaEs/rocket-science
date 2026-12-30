@@ -5,6 +5,7 @@
 /// <reference path="trace-panel.ts" />
 /// <reference path="output-panel.ts" />
 /// <reference path="project-explorer.ts" />
+/// <reference path="local-work-panel.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
 
@@ -593,7 +594,7 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
   const focusMsg = h("span", {class:"muted small", role:"status"});
   focus.addEventListener("click", async()=>{focus.disabled=true;try{await workspaceRequest({action:"focus_add",key:task.key});focusMsg.textContent="Günüm'e eklendi";}catch(e){focusMsg.textContent=String(e);}finally{focus.disabled=false;}});
   const body = h("div", {}, h("p", { class: "muted", textContent: `${task.key} ayrıntıları yükleniyor…` }));
-  overview.append(workSummary,body);
+  overview.append(workSummary,localWorkEvidencePanel(task.key),body);
   const tabs = h("div",{class:"issue-section-tabs",role:"tablist",ariaLabel:"İş ayrıntıları"});
   const sections = [
     ["Özet",overview],["Analiz / Development",analysisBox],["PR'lar",prSection],["Deploy",deploySection],["Oturumlar",workBox],
@@ -4871,10 +4872,11 @@ async function renderDay():Promise<void>{
   const focus=h("section",{class:"day-card"});
   const sessions=h("section",{class:"day-card"});
   const signals=h("section",{class:"day-card",ariaLabel:"Bekleyen kararlar"});
+  const localQueue=h("section",{class:"day-card local-today-queue",ariaLabel:"Yerel öneri kuyruğu"});
   const msg=h("p",{class:"muted small",role:"status"});
   const refresh=h("button",{type:"button",textContent:"Yerel durumu yenile"});
   day.append(h("div",{class:"day-hero"},h("div",{},h("p",{class:"muted small",textContent:new Date().toLocaleDateString("tr-TR",{weekday:"long",day:"numeric",month:"long",year:"numeric"})}),h("h1",{textContent:"Günüm"}),h("p",{class:"muted",textContent:"Üç odak işi. Bekleyen kararlar. Kaldığın yerden devam."})),refresh),
-    h("div",{class:"day-grid"},focus,h("div",{class:"day-side"},signals,sessions)),morningPanel(),msg);
+    h("div",{class:"day-grid"},h("div",{class:"day-side"},focus,localQueue),h("div",{class:"day-side"},signals,sessions)),morningPanel(),msg);
   target.replaceChildren(day);
   const pin=h("input",{placeholder:"Jira anahtarı (örn. PROJ-123)",ariaLabel:"Odak Jira anahtarı",type:"text"});
   const add=h("button",{type:"button",textContent:"Sabitle",class:"primary"});
@@ -4897,12 +4899,16 @@ async function renderDay():Promise<void>{
   if(!cached.length){try{cached=(JSON.parse(localStorage.getItem(ISSUES_CACHE)||"{}").tasks??[]) as MainTask[];}catch{cached=[];}}
   const title=(key:string)=>cached.find(t=>t.key===key)?.summary||"Jira başlığı henüz okunmadı";
   const open=(key:string,label="İşi aç")=>{const b=h("button",{type:"button",class:"linkish",textContent:label});b.addEventListener("click",()=>openWorkspaceIssue(key));return b;};
-  let refreshing=false;
+  let refreshing=false,redrawPending=false;
   const draw=async()=>{
-    if(refreshing)return;refreshing=true;refresh.disabled=true;
+    // A focus mutation can complete while an older overview is in flight.
+    // Coalesce successful edits, but never render/enqueue the superseded scope.
+    if(refreshing){redrawPending=true;localTodayLoading(localQueue,true);return;}
+    refreshing=true;refresh.disabled=true;
+    localTodayLoading(localQueue);
     try{
       const data=await workspaceRequest<DayState>({action:"overview"});
-      if(!document.contains(day))return;
+      if(!day.isConnected||redrawPending)return;
       focus.replaceChildren(h("div",{class:"day-title"},h("h2",{textContent:"Odak işlerim"}),pill(data.focus.length+"/3")),
        h("p",{class:"muted small",textContent:"Sıralamayı sen belirlersin. TED başka bir işi sessizce öne almaz."}),
        ...data.focus.map((key,index)=>{
@@ -4930,7 +4936,12 @@ async function renderDay():Promise<void>{
        ...(dep.enabled&&dep.fresh&&!dep.items.length?[h("p",{class:"muted small",textContent:"Son önbellekte aksiyon gerektiren deploy yok."})]:[]),
        h("h3",{textContent:"Review / Build"}), fetchSignals,signalMsg,result);
       msg.textContent=data.warnings.join(" · ");
-    }catch(e){showError(msg,e);}finally{refreshing=false;refresh.disabled=false;}
+      void drawLocalToday(localQueue,data.focus,data.sessions.slice(0,5).map(s=>s.key),open);
+    }catch(e){if(day.isConnected&&!redrawPending){localTodayFailure(localQueue);showError(msg,e);}}
+    finally{
+      refreshing=false;refresh.disabled=false;
+      if(redrawPending){redrawPending=false;if(day.isConnected)void draw();}
+    }
   };
   add.addEventListener("click",async()=>{if(!pin.value.trim())return;try{await workspaceRequest({action:"focus_add",key:pin.value.trim().toUpperCase()});pin.value="";await draw();}catch(e){showError(msg,e);}});
   refresh.addEventListener("click",()=>void draw());await draw();
