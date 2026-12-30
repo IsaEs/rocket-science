@@ -1,0 +1,21 @@
+{
+  "schema": "ted.operation-contract",
+  "schema_version": 1,
+  "group": "agent_audit_timeline",
+  "http_auth": "daemon_token",
+  "fixture_tests": ["agent_audit_timeline_parity"],
+  "operations": [
+    {
+      "id": "work.agent_audit_timeline",
+      "http": "POST /api/workspace {action:agent_audit_timeline,key,session,limit}",
+      "cli": "work agent-audit-timeline",
+      "mcp": "ted_workspace_agent_audit_timeline",
+      "mcp_required": ["key", "session"],
+      "effect": "read",
+      "remote_read": false,
+      "availability": "available",
+      "confirmation": null
+    }
+  ],
+  "boundary": "Exact canonical story and local sN record; bounded stable work.json, at most 128 sessions before selecting; only directly linked valid native registration or legacy run metadata, checked against exact local issue/session/provider and recorded cwd where applicable. No OS probing or ownership, authority, transactional owner receipt, write, retention, replay, prompt/transcript/log/command/path/UUID/PID/token disclosure. Selected session events are historical record fields, not proof of a live/exited process or exclusive writer. Legacy JSONL event text is omitted; separate issue-only context is last bounded physical tail (256 KiB, up to 100 complete rows; sorted by recorded timestamp, never inferred session attribution); missing, unknown, malformed, partial and changed sources explicit. Per-source stable observations not a transaction; selected work bytes reobserved before output. No other issues or external services scanned."
+}

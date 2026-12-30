@@ -55,7 +55,7 @@ route/method and typed action recognition, and fixture registration. The
 normal TED Windows CI already runs it via `cargo test --locked`, along with
 the actual HTTP/CLI/MCP behavioral fixtures and UI smoke scripts. The new test
 is metadata drift detection, not a substitute for those actual fixtures or a
-new authority source. Local WorkReadModel and Today queue are explicit read
+new authority source. Local WorkReadModel, Today queue and Agent Audit Timeline are explicit read
 contracts; their advisory observations never authorize a mutation. It starts
 no corporate client; only local subprocesses
 using a disposable, credential-free profile.

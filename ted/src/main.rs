@@ -1324,6 +1324,13 @@ enum WorkCommand {
     Show { key: String },
     /// Canonical bounded local story/package facts; no remote, Git or process query.
     ReadModel { key: String },
+    /// Historical local metadata for one exact session; issue event context remains unbound.
+    AgentAuditTimeline {
+        key: String,
+        session: String,
+        #[arg(long, default_value_t = ted::agent_audit_timeline::DEFAULT_LIMIT)]
+        limit: usize,
+    },
     /// Advisory top-five local Today queue, explicit story keys only.
     TodayQueue {
         #[arg(required=true,num_args=1..)]
@@ -3059,6 +3066,23 @@ async fn run(command: Command) -> Result<()> {
                 WorkCommand::ReadModel { key } => emit(
                     &ted::workspace::execute(
                         ted::workspace::Request::ReadModel { key },
+                        &settings,
+                        &cwd,
+                        &state_dir,
+                    )
+                    .await?,
+                )?,
+                WorkCommand::AgentAuditTimeline {
+                    key,
+                    session,
+                    limit,
+                } => emit(
+                    &ted::workspace::execute(
+                        ted::workspace::Request::AgentAuditTimeline {
+                            key,
+                            session,
+                            limit,
+                        },
                         &settings,
                         &cwd,
                         &state_dir,
