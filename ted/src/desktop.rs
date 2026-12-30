@@ -366,6 +366,7 @@ pub fn run(
         tokio::sync::watch::channel(ted::statusbar::StatusSnapshot::default());
     let done = Arc::new(AtomicBool::new(false));
     let worker_done = WorkerDone(Arc::clone(&done));
+    let evidence_radar = settings.radar.clone();
     let options = Options {
         config: settings,
         config_path: config.clone(),
@@ -398,6 +399,8 @@ pub fn run(
                 port,
                 &state_dir,
                 &config,
+                &cwd,
+                evidence_radar,
                 Arc::clone(&hidden),
                 Arc::clone(&done),
                 Arc::clone(&explicit_quit),
@@ -433,6 +436,8 @@ fn run_gui(
     port: u16,
     state_dir: &Path,
     config_path: &Path,
+    radar_cwd: &Path,
+    radar: ted::config::RadarConfig,
     hidden: Arc<AtomicBool>,
     worker_done: Arc<AtomicBool>,
     explicit_quit: Arc<AtomicBool>,
@@ -445,6 +450,11 @@ fn run_gui(
     );
     let app = tauri::Builder::default()
         .manage(terminal_host.clone())
+        .manage(crate::desktop_terminal::WorklogEvidenceContext {
+            state_dir: state_dir.to_path_buf(),
+            radar_cwd: radar_cwd.to_path_buf(),
+            radar,
+        })
         .invoke_handler(tauri::generate_handler![
             crate::desktop_terminal::terminal_snapshot,
             crate::desktop_terminal::terminal_start,
@@ -458,6 +468,7 @@ fn run_gui(
             crate::desktop_terminal::analysis_approve_native,
             crate::desktop_terminal::prompt_review_native,
             crate::desktop_terminal::prompt_improve_native,
+            crate::desktop_terminal::worklog_record_evidence_native,
         ])
         .build(tauri::generate_context!())?;
     crate::desktop_terminal::set_dashboard_port(port);

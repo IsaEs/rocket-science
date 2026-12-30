@@ -888,7 +888,22 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
+/// True for the two "someone else holds the claim, nothing was done" fast-fails.
+fn is_busy(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let text = cause.to_string();
+        text == crate::approvals::APPROVAL_QUEUE_BUSY || text == crate::prs::DRAFTS_BUSY
+    })
+}
+
 fn failure(err: anyhow::Error) -> Response {
+    if is_busy(&err) {
+        let mut response = error(StatusCode::SERVICE_UNAVAILABLE, &format!("{err:#}"));
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return response;
+    }
     error(StatusCode::BAD_GATEWAY, &format!("{err:#}"))
 }
 
@@ -3460,6 +3475,23 @@ async fn jenkins_watcher(app: Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::running_version;
+
+    #[test]
+    fn busy_claims_answer_503_with_retry_after_and_other_errors_stay_502() {
+        use axum::http::{StatusCode, header};
+        for busy in [
+            anyhow::anyhow!(crate::approvals::APPROVAL_QUEUE_BUSY),
+            anyhow::anyhow!(crate::prs::DRAFTS_BUSY),
+            anyhow::anyhow!(crate::approvals::APPROVAL_QUEUE_BUSY).context("outer"),
+        ] {
+            let response = super::failure(busy);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        }
+        let other = super::failure(anyhow::anyhow!("Jira is down"));
+        assert_eq!(other.status(), StatusCode::BAD_GATEWAY);
+        assert!(other.headers().get(header::RETRY_AFTER).is_none());
+    }
     #[test]
     fn running_version_reads_the_status_of_a_listening_daemon() {
         use std::io::{Read, Write};

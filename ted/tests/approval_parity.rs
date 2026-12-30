@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// The approval queue claim (`approvals::CLAIM`) is one process-wide mutex, by design: a ted
 /// process serves one state directory. These tests run several daemons and stores with separate
 /// state directories inside ONE test process, so they would contend on that mutex and an
-/// in-process call (the HTTP daemon) can answer "Approval queue busy; retry" as HTTP 502. They
+/// in-process call (the HTTP daemon) can answer "Approval queue busy; retry" as HTTP 503 with Retry-After (was 502). They
 /// therefore run one at a time. (Spawned CLI and MCP processes have their own mutex.)
 async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
