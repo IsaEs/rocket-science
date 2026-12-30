@@ -380,6 +380,13 @@ const DEVELOPMENT_RULES_TEMPLATE: &str = "Development başlangıç kuralları (s
 6. Pist ayarında gerçekten [services] altında kayıtlı çalıştırılabilir servisi seç; yalnız [libs] altında tanımlı kütüphanenin katı worktree hazırlığı mümkündür, ama kütüphane doğrudan start hedefi değildir. Seçtiğin tek development paketinin servisini Pist ile çalıştırırken/derlerken her defasında güncel tam branch'i açıkça beklenen olarak ver: `pist start {KEY} <servis> --expect <servis>=<paketteki branch>` veya Pist MCP start profile={KEY}, services=[tam-servis], expect={tam-servis:tam-branch}. Beklenen branch'in bağlı/legacy kayıtla uyuşması gerekir; kayıt eksik/okunamaz/farklıysa dur, fallback veya boş expect kullanma; birden fazla servisi otomatik başlatma. TED bu komutu çalıştırmaz, Pist yerel kayıtları denetler; GUI'deki yerel branch kaydı TED'in güncel paket onayının kanıtı değildir. Kapsamındaki servisi geliştir/test et ve sonucu branch'e dokunmadan `ted work package set` ile yerel not/durum olarak kaydet. PR/merge, deploy ve Jira geçişini ayrıca istemedikçe yapma.\n\
 Bu komutlar (radar, ted, pist) veya MCP erişilemezse yetkiyi aşmaya çalışma; hangi adımın yapılamadığını söyle.\n";
 
+/// Added only when the user configured an `[epic_integration]` target. The feature branch stays
+/// based on the live version and independent of the epic; the epic only receives the reviewed PR.
+const EPIC_FLOW_RULES: &str = "Epic akışı (yalnız seçili, izinli bir DEV/TEST epic hedefi için):\n\
+a. Feature branch canlı sürümden türer ve epic'ten bağımsız kalır; epic branch'ini feature'a merge/rebase etme, feature HEAD'ini ve çalışma ağacını koru.\n\
+b. Sıra: önce kaynak branch'i it, sonra feature → seçili epic için PR'ı oluştur (production/release hedefi değil) ve kesin PR kimliği ile hedefini doğrula; PR'ı Jira alt görevine bağla. PR oluşturulmadan ve alt göreve bağlanmadan epic'e hiçbir entegrasyon/push yapma; görev ilerlemez. PR oluşturma 404/500 verirse atlama, tahmin etme; bunu kanıt hatası olarak bildir (çakışma veya push başarısızlığı kanıtı değildir).\n\
+c. Epic'e entegrasyon yalnız PR oluşup bağlandıktan sonra, kesin kaynak/hedef SHA ve uzak ref kanıtıyla ve benim açık onayımla yapılır; salt okunur epic gözlem raporu birleştirme izni değildir. Çakışma varsa yalnız epic hedefinin tam SHA'sındaki yalıtılmış yerel worktree'de feature'ı epic'in üstüne merge ederek çöz; POM/yapılandırma çözümü yalnız orada kalır. Force push, branch silme veya feature'a epic taşıma yok.\n";
+
 fn valid_pist_service(service: &str) -> bool {
     !service.is_empty()
         && !service.starts_with(['.', '-'])
@@ -477,8 +484,12 @@ fn development_prompt(
     approval: &AnalysisApproval,
     origins: &str,
     work: &Work,
+    epic_flow: bool,
 ) -> String {
-    let rules = DEVELOPMENT_RULES_TEMPLATE.replace("{KEY}", key);
+    let mut rules = DEVELOPMENT_RULES_TEMPLATE.replace("{KEY}", key);
+    if epic_flow {
+        rules.push_str(EPIC_FLOW_RULES);
+    }
     let mut prompt = format!(
         "Jira işi {key} için TED'de onayladığım analiz r{} sürümüne göre development'a geç. Aynı yerel çalışma dizinindeyiz. Bu TED iş klasörü ise önce ilgili kod deposunu iş bağlamından/config’ten doğrula; belirsizse sor, yanlış depoda işlem yapma. Önce mevcut Git durumunu doğrula. {baseline} TED MCP varsa ted_workspace_analysis_get ile güncel onaylı sürümü kontrol et. Revizyon onayı geçersizleştiyse dur ve bana sor. Aşağıdaki kapsam/kriterleri baz al, varsayımları ve açık soruların kabul gerekçesini göz önünde tut. Kapsam dışı değişiklik, PR/merge, deploy veya Jira geçişini ayrıca açıkça istemedikçe yapma. Test ve ilerleme sonuçlarını rapor et.\n\n{rules}\nOnaylanan analiz (r{}):\n",
         approval.revision,
@@ -720,7 +731,7 @@ impl Store {
             "development_session":development,
             "development_mode":if binding.is_some() { Some(DevelopmentMode::SameSession) } else if development.is_some() { Some(DevelopmentMode::NewSession) } else { None },
             "analysis_prompt":analysis_prompt(key,state.revision),
-            "development_prompt":state.recorded_approval().filter(|_|ready).map(|a|development_prompt(key,a,&self.origin_hints,&w)),
+            "development_prompt":state.recorded_approval().filter(|_|ready).map(|a|development_prompt(key,a,&self.origin_hints,&w,self.epic_flow)),
         }))
     }
 
@@ -1783,6 +1794,15 @@ mod tests {
         let prompt = info["development_prompt"].as_str().unwrap();
         assert!(prompt.contains(old));
         assert!(prompt.contains("pist start DEMO-71 svc-a --expect svc-a=feature/DEMO-72"));
+        // The epic flow text appears only when an epic target is configured.
+        assert!(!prompt.contains("Epic akışı"));
+        let epic = Store::new(temp.path()).with_epic_flow(true);
+        let epic_prompt = epic.analysis_get(key).unwrap()["development_prompt"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(epic_prompt.contains("Epic akışı"));
+        assert!(epic_prompt.contains("feature → seçili epic için PR"));
         store
             .set_package_guarded(
                 key,
