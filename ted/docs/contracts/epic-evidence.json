@@ -9,6 +9,7 @@
     "package_live_proof",
     "development_preflight_parity"
   ],
+  "ui_tests": ["workflow-readiness-panel-smoke.cjs"],
   "mcp_prefixes": ["ted_epic_"],
   "operations": [
     {"id":"epic.pr_check","http":"POST /api/epic-pr/check","cli":"pr epic-check","mcp":"ted_epic_pr_check","mcp_required":["environment","project","repo","deployment_key","epic_ref","pr"],"effect":"read","availability":"available","confirmation":null,"remote_read":true},
