@@ -116,6 +116,25 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(proofs.length,6);
   assert.equal(sends.length,1);
   assert.ok(await open.isDisabled());
+  // Browser cannot present native record button; simulate desktop IPC only
+  // for the rendering contract. This is not actual native OS authority.
+  const record=page.getByRole("button",{name:"Yerel kanıtı kaydet (native onay)",exact:true});
+  assert.equal(await record.count(),0);
+  invalidPlan=false;proofDiagnosis="exact_positive_observation";
+  await page.evaluate(()=>{window.mockRecords=[];window.__TAURI__={core:{invoke:(command,args)=>{window.mockRecords.push({command,args});return Promise.resolve();}}};});
+  await jiraProof.click();await record.waitFor();
+  await page.getByRole("textbox",{name:"Jira worklog ID"}).fill("99");assert.equal(await record.count(),0);
+  await page.getByRole("textbox",{name:"Jira worklog ID"}).fill("42");
+  await jiraProof.click();await record.waitFor();
+  await record.click();
+  await page.getByText("Yerel kanıt kaydedildi. Günün gönderim engeli korunuyor; yeniden gönderme yok.",{exact:true}).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.mockRecords),[{command:"worklog_record_evidence_native",args:{request:{date,issue:"DEMO-1",revision:"three",jira_id:"42"},expectedId:"42"}}]);
+  assert.ok(await open.isDisabled());assert.equal(sends.length,1);
+  draft.entries[0].receipt.local_observation={receipt_id:"42",reviewed_at:"2026-12-15T00:00:00Z"};
+  await page.reload();await page.getByRole("button",{name:"Worklog",exact:true}).click();
+  await page.getByText("Önceki yerel kanıt kaydı (ID 42)",{exact:false}).waitFor();
+  assert.equal(await record.count(),0);assert.ok(await open.isDisabled());
+  delete draft.entries[0].receipt.local_observation;
   // Reload a separate synthetic blocked draft (not an actual reset).
   observeMode=true;draft.entries[0].status="blocked";draft.entries[0].note="";draft.revision="blocked-fixture";
   draft.entries[0].receipt={payload:{backend:"tempo"},outcome:"blocked"};proofDiagnosis="exact_positive_preflight_blocked";
@@ -125,7 +144,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.getByRole("button",{name:"Kaydı doğrula (salt okuma)",exact:true}).click();
   await page.getByText("Ön kontrol engeli devam ediyor; mevcut kayıt ayrı incelenmeli.",{exact:true}).waitFor();
   assert.equal(await page.getByText("İnceleme önerisi:",{exact:false}).count(),0);
-  assert.equal(proofs.length,7);assert.equal(sends.length,1);
+  assert.equal(proofs.length,9);assert.equal(sends.length,1);
   const recheck=page.getByRole("button",{name:"Engelli kaydı yeniden kontrol et",exact:true});
   assert.ok(await recheck.isEnabled());
   assert.ok(await page.getByRole("button",{name:"Yeniden hazırla",exact:true}).isDisabled());

@@ -24,7 +24,10 @@ mod inventory;
 pub use inventory::{Inventory, InventoryRequest, inventory};
 mod recovery;
 pub(crate) use recovery::PositiveProof;
-pub use recovery::{RecoveryPreview, RecoveryRequest, recovery_preview};
+pub use recovery::{
+    RecoveryPreview, RecoveryRequest, native_evidence_prepare, native_evidence_record,
+    recovery_preview,
+};
 
 const COMMIT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
@@ -99,6 +102,8 @@ pub struct Receipt {
     id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_observation: Option<recovery::LocalObservation>,
 }
 #[derive(Debug, Serialize)]
 pub struct Preview {
@@ -501,6 +506,9 @@ impl Store {
                 {
                     bail!("Worklog receipt mismatch");
                 }
+                if let Some(observation) = &receipt.local_observation {
+                    observation.validate(receipt, entry.status)?;
+                }
                 match (entry.status, receipt.outcome.as_str()) {
                     (EntryStatus::Sent, "confirmed" | "observed")
                         if receipt
@@ -525,6 +533,52 @@ impl Store {
             } else if entry.status == EntryStatus::Failed {
                 entry.status = EntryStatus::Uncertain;
                 entry.error = Some("Legacy failure: remote write may have happened; reconcile before any further submission".into());
+            }
+        }
+        // Local observation IDs are never fresh authority, but duplicate
+        // associations still invalidate the recorded evidence. Preserve
+        // legacy receipt loading unless a new annotation is implicated.
+        let mut observed_ids = std::collections::HashMap::new();
+        if draft.entries.iter().any(|e| {
+            e.receipt
+                .as_ref()
+                .is_some_and(|r| r.local_observation.is_some())
+        }) {
+            let annotated_contexts: std::collections::HashSet<_> = draft
+                .entries
+                .iter()
+                .filter_map(|e| e.receipt.as_ref())
+                .filter_map(|r| {
+                    r.local_observation
+                        .as_ref()
+                        .map(|o| (&r.payload.backend, o.context_digest.clone()))
+                })
+                .collect();
+            for entry in &draft.entries {
+                if let Some(receipt) = &entry.receipt {
+                    let annotated = receipt.local_observation.is_some();
+                    if let Some(id) = receipt
+                        .local_observation
+                        .as_ref()
+                        .map(|o| o.receipt_id.as_str())
+                        .or(receipt.id.as_deref())
+                    {
+                        let context = digest(&receipt.payload.context)?;
+                        ensure!(
+                            recovery::positive_id(id)
+                                || !annotated_contexts
+                                    .contains(&(&receipt.payload.backend, context.clone())),
+                            "Noncanonical local worklog ID conflicts with recorded observation"
+                        );
+                        let key = (&receipt.payload.backend, context, id);
+                        if let Some(previous_annotated) = observed_ids.insert(key, annotated) {
+                            ensure!(
+                                !annotated && !previous_annotated,
+                                "Duplicate local worklog observation ID"
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(draft)
@@ -1297,6 +1351,15 @@ pub async fn preview(
     draft: &Draft,
 ) -> Result<Preview> {
     if draft.entries.iter().any(|e| {
+        e.receipt
+            .as_ref()
+            .is_some_and(|r| r.local_observation.is_some())
+    }) {
+        bail!(
+            "Local worklog evidence is recorded; day remains blocked pending separate reconciliation"
+        );
+    }
+    if draft.entries.iter().any(|e| {
         e.status == EntryStatus::Uncertain
             || (e.status == EntryStatus::Failed && e.receipt.is_none())
     }) {
@@ -1492,6 +1555,7 @@ pub async fn send(
                 outcome: "attempted".into(),
                 id: None,
                 blocked_reason: prior_reason.clone(),
+                local_observation: None,
             });
             store.save_claimed(draft, claim)?;
             claim.validate(store, &draft.date)?;
@@ -2112,6 +2176,7 @@ mod tests {
             outcome: "attempted".into(),
             id: None,
             blocked_reason: None,
+            local_observation: None,
         });
         store.save(&draft).unwrap();
         let claim = store.claim(&draft.date).unwrap();
