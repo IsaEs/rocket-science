@@ -9,7 +9,7 @@ use crate::{
     work::{AgentSession, Work},
 };
 use anyhow::{Result, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -226,7 +226,12 @@ fn serialize_at<S: serde::Serializer>(
     serializer.serialize_str(&at.to_rfc3339())
 }
 fn timestamp(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s).ok().map(|t| t.to_utc())
+    // Offsets can cross the four-digit RFC3339 year boundary during UTC
+    // normalization. Reject rather than emit an unparseable expanded date.
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|t| t.to_utc())
+        .filter(|t| (0..=9999).contains(&t.year()))
 }
 fn optional_time(s: Option<&str>) -> Option<Option<DateTime<Utc>>> {
     match s {
@@ -498,11 +503,18 @@ fn issue_context(state_dir: &Path, key: &str, limit: usize, cutoff: DateTime<Utc
         out.state = "partial_recorded";
     }
     let mut future_rows = 0;
+    let mut invalid_normalized = 0;
     out.events = history
         .events
         .into_iter()
         .filter_map(|e| {
-            let at = timestamp(&e.at)?;
+            let Some(at) = timestamp(&e.at) else {
+                // project_memory already normalized the legacy event. A
+                // boundary-crossing offset may yield an expanded UTC year.
+                // It must count as missing evidence, never silently disappear.
+                invalid_normalized += 1;
+                return None;
+            };
             if at > cutoff {
                 future_rows += 1;
                 return None;
@@ -517,7 +529,8 @@ fn issue_context(state_dir: &Path, key: &str, limit: usize, cutoff: DateTime<Utc
         })
         .collect();
     out.future_rows = Some(future_rows);
-    if future_rows > 0 {
+    out.invalid_rows = Some(history.invalid_rows + invalid_normalized);
+    if future_rows > 0 || invalid_normalized > 0 {
         out.state = "partial_recorded";
     }
     out.events.sort_by_key(|e| (e.at, e.byte_offset));
