@@ -2706,10 +2706,8 @@ mod adopt_dialog_tests {
         std::fs::create_dir_all(&dir).unwrap();
         // SAFETY: bu testler yalnız bu modülde env'e dokunur ve tek iş parçacığında koşar.
         unsafe { std::env::set_var("PIST_HOME", &dir) };
-        let window = cx.add_window(|window, cx| {
-            let mut app = PistApp::new(Arc::new(Runner::default()), window, cx);
-            app
-        });
+        let window =
+            cx.add_window(|window, cx| PistApp::new(Arc::new(Runner::default()), window, cx));
         let app = window.root(cx).unwrap();
         let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
         cx.run_until_parked();
