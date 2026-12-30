@@ -294,6 +294,13 @@ fn workspace_tools() -> Vec<Value> {
         true,
     );
     tool(
+        "read_model",
+        "WorkReadModelV1: bounded exact local story/package binding, recorded analysis, configured service/repository and PR address only, redacted session facts. External Jira/Git/build/deploy/health/test/ownership unknown; no network, process, write or authorization.",
+        json!({"key":{"type":"string","minLength":1,"maxLength":80,"pattern":"^[A-Z][A-Z0-9]*-[0-9]*[1-9][0-9]*$"}}),
+        &["key"],
+        true,
+    );
+    tool(
         "development_preflight",
         "Read-only exact Jira development child plan for explicitly configured affected services; requires approved analysis revision and exact draft/package digests from work_get. Read Jira child inventory and create-screen metadata, validate required fields and exact option IDs. Optional require_complete_scope rejects omitted local services and unresolved planning-only rows before remote reads. Never write/create, bind packages, launch or authorize apply.",
         json!({"key":strg(),"services":{"type":"array","items":strg(),"minItems":1,"maxItems":crate::development_preflight::MAX_SERVICES,"uniqueItems":true},"require_complete_scope":flag(),"expected_revision":{"type":"integer","minimum":0},"expected_draft_digest":strg(),"expected_binding":strg()}),
@@ -1217,7 +1224,7 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 115);
+        assert_eq!(names.len(), 116);
         let doctor = tools()
             .into_iter()
             .find(|t| t["name"] == "ted_doctor_local")

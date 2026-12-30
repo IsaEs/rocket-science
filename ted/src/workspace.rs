@@ -342,6 +342,9 @@ pub enum Request {
     WorkGet {
         key: String,
     },
+    ReadModel {
+        key: String,
+    },
     DevelopmentPreflight {
         key: String,
         services: Vec<String>,
@@ -533,7 +536,10 @@ pub async fn execute(
     // Exact proof uses only its one configured repository. Do not run origin
     // hint discovery in unrelated repositories before this read-only request.
     let store = Store::new(state_dir).with_session_root(&config.agent.session_root);
-    let store = if matches!(&req, PackageLiveProof { .. } | WorkflowReadiness { .. }) {
+    let store = if matches!(
+        &req,
+        PackageLiveProof { .. } | WorkflowReadiness { .. } | ReadModel { .. }
+    ) {
         store
     } else {
         store.with_origin_hints(crate::agent_run::origin_hints(&config.agent.repos))
@@ -575,6 +581,9 @@ pub async fn execute(
         FocusAdd { key } => focus_edit(state_dir, &key, true),
         FocusRemove { key } => focus_edit(state_dir, &key, false),
         WorkGet { key } => store.context(&key),
+        ReadModel { key } => Ok(serde_json::to_value(crate::work_read_model::read(
+            config, state_dir, &key,
+        )?)?),
         DevelopmentPreflight {
             key,
             services,

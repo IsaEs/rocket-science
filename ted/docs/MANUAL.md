@@ -406,6 +406,8 @@ Terminal düğmesinin yanındaki **Output**, TED daemon’ının son 500 tamamla
 
 Seçili Jira işinin sınırlandırılmış kayıt kanıtı: İşler → Oturumlar → Proje belleği. CLI: `ted work --config ted.toml memory KEY --limit 30`; MCP: `ted_workspace_project_memory(key,limit?)`. Serbest metin ve sağlayıcı kimliği çıkarılır; Git/PR/canlı süreç kanıtı veya onay değildir. [Ayrıntılar ve sınırlar](PROJECT-MEMORY.md).
 
+Yerel ortak iş durum modeli: CLI `ted work --config ted.toml read-model KEY`; MCP `ted_workspace_read_model(key)`. Jira, Git, build/deploy/test ve agent sahipliği henüz dış kanıt olarak okunmaz. [WorkReadModelV1](WORK-READ-MODEL.md).
+
 ### Birleşik branch-öncesi iş akışı kanıtı (salt okunur)
 
 Geliştirme alt görevi **zaten mevcut** ve paket/onay bağı güncelken
