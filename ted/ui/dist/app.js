@@ -2492,7 +2492,13 @@ function aiReviewInvoke() {
     return window.__TAURI__?.core?.invoke;
 }
 const aiReviewDigest = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-const aiReviewBytes = (value) => new TextEncoder().encode(value).byteLength;
+// UTF-8 always uses at least one byte per UTF-16 code unit. Refuse large
+// pasted data before allocating an encoded buffer; never silently truncate.
+const aiReviewBytes = (value, limit) => value.length > limit ? limit + 1 : new TextEncoder().encode(value).byteLength;
+const AI_REVIEW_TEXT_LIMIT = 16 * 1024;
+const AI_REVIEW_JSON_LIMIT = 192 * 1024;
+const AI_REVIEW_ANCHOR_LIMIT = 32;
+const AI_REVIEW_ANCHOR_BYTES = 256;
 function aiReviewTargetMatches(p, t, choice) {
     return t.schema_version === 1 && t.text_chat_enabled === true && aiReviewDigest(t.config_identity)
         && aiReviewDigest(t.target_sha256) && t.draft_revision === p.revision && t.outbound_sha256 === p.outbound_sha256
@@ -2517,7 +2523,7 @@ async function renderPromptReview() {
             : "Yerel önizleme için TED masaüstünü aç. Tarayıcıda bu işlemler ve ağ gönderimi kapalı." });
     const original = h("textarea", { rows: 8, spellcheck: false, autocomplete: "off", ariaLabel: "Orijinal prompt", placeholder: "İyileştirmek istediğin metni buraya gir." });
     const anchors = h("textarea", { rows: 3, spellcheck: false, autocomplete: "off", ariaLabel: "Korunacak ifadeler", placeholder: "Her satıra bir birebir korunacak ifade" });
-    const model = h("input", { type: "text", spellcheck: false, autocomplete: "off", ariaLabel: "Model adı", maxLength: 512, placeholder: "Boş: yapılandırılmış varsayılan model" });
+    const model = h("input", { type: "text", spellcheck: false, autocomplete: "off", ariaLabel: "Model adı", placeholder: "Boş: yapılandırılmış varsayılan model" });
     const proposal = h("textarea", { rows: 8, spellcheck: false, autocomplete: "off", ariaLabel: "Önerilen prompt", placeholder: "Herhangi bir kaynaktan aldığın öneriyi elle yapıştır." });
     const status = h("p", { role: "status", class: "muted small" });
     const draftOut = h("div", { class: "ai-review-result" });
@@ -2543,11 +2549,23 @@ async function renderPromptReview() {
     function choice() { return model.value === "" ? null : model.value; }
     function statusText(message) { status.textContent = message; }
     function alive(ticket) { return ticket === epoch && mount.isConnected; }
+    function textLimit(text) {
+        return aiReviewBytes(text, AI_REVIEW_TEXT_LIMIT) <= AI_REVIEW_TEXT_LIMIT
+            && text.split(/\r?\n/).length - (text.endsWith("\n") ? 1 : 0) <= 512;
+    }
+    function anchorsLimit() {
+        // Cheap whole-field bound precedes even splitting a huge pasted value.
+        if (anchors.value.length > AI_REVIEW_ANCHOR_LIMIT * (AI_REVIEW_ANCHOR_BYTES + 2))
+            return false;
+        const lines = anchors.value.split(/\r?\n/).filter(line => line.length > 0);
+        return lines.length <= AI_REVIEW_ANCHOR_LIMIT
+            && lines.every(line => aiReviewBytes(line, AI_REVIEW_ANCHOR_BYTES) <= AI_REVIEW_ANCHOR_BYTES);
+    }
     function controls() {
-        const valid = original.value.trim() !== "" && aiReviewBytes(original.value) <= 16 * 1024;
+        const valid = textLimit(original.value) && anchorsLimit() && original.value.trim() !== "";
         prepare.disabled = !invoke || pending || !valid;
-        targetBtn.disabled = !invoke || pending || !prepared || prepared.possible_credential;
-        compareBtn.disabled = !invoke || pending || !prepared || !proposal.value.trim() || aiReviewBytes(proposal.value) > 16 * 1024;
+        targetBtn.disabled = !invoke || pending || !prepared || prepared.possible_credential || aiReviewBytes(model.value, 512) > 512;
+        compareBtn.disabled = !invoke || pending || !prepared || !textLimit(proposal.value) || !proposal.value.trim();
         reviewed.disabled = pending || !prepared || !target || prepared.possible_credential;
         exportBtn.disabled = reviewed.disabled || !reviewed.checked;
         cancel.disabled = !pending;
@@ -2590,7 +2608,7 @@ async function renderPromptReview() {
         if (!invoke)
             throw new Error("Yerel masaüstü gerekli");
         const input = JSON.stringify(value);
-        if (aiReviewBytes(input) > 192 * 1024)
+        if (aiReviewBytes(input, AI_REVIEW_JSON_LIMIT) > AI_REVIEW_JSON_LIMIT)
             throw new Error("Girdi sınırı aşıldı");
         return await invoke("prompt_review_native", { action, input, model: selected });
     }
@@ -2613,10 +2631,10 @@ async function renderPromptReview() {
             }
         }
     }
-    original.addEventListener("input", () => { resetDraft(); invalidate("Taslak değişti. Yeniden önizle."); });
-    anchors.addEventListener("input", () => { resetDraft(); invalidate("Korunan ifadeler değişti. Yeniden önizle."); });
-    model.addEventListener("input", () => { resetTarget(); invalidate("Model değişti. Hedefi yeniden önizle."); });
-    proposal.addEventListener("input", () => { compareOut.replaceChildren(); invalidate("Öneri değişti. Yeniden karşılaştır."); });
+    original.addEventListener("input", () => { resetDraft(); invalidate(textLimit(original.value) ? "Taslak değişti. Yeniden önizle." : "Orijinal prompt sınırı aşıldı (16 KiB / 512 satır). Metin kesilmedi."); });
+    anchors.addEventListener("input", () => { resetDraft(); invalidate(anchorsLimit() ? "Korunan ifadeler değişti. Yeniden önizle." : "Korunan ifadeler sınırı aşıldı (32 satır, her biri 256 UTF-8 bayt). Metin kesilmedi."); });
+    model.addEventListener("input", () => { resetTarget(); invalidate(aiReviewBytes(model.value, 512) <= 512 ? "Model değişti. Hedefi yeniden önizle." : "Model adı 512 UTF-8 bayt sınırını aştı. Metin kesilmedi."); });
+    proposal.addEventListener("input", () => { compareOut.replaceChildren(); invalidate(textLimit(proposal.value) ? "Öneri değişti. Yeniden karşılaştır." : "Öneri sınırı aşıldı (16 KiB / 512 satır). Metin kesilmedi."); });
     reviewed.addEventListener("change", () => { exportOut.replaceChildren(); controls(); });
     cancel.addEventListener("click", () => { resetDraft(); invalidate("Önizleme iptal edildi. Geç sonuçlar gösterilmeyecek."); });
     clear.addEventListener("click", () => {
@@ -2633,7 +2651,7 @@ async function renderPromptReview() {
         if (p.schema_version !== 1 || p.human_review_required !== true || !aiReviewDigest(p.revision)
             || !aiReviewDigest(p.outbound_sha256) || p.original !== snapshot.original
             || JSON.stringify(p.explicit_protected) !== JSON.stringify(snapshot.protected)
-            || typeof p.outbound_text !== "string" || aiReviewBytes(p.outbound_text) > 64 * 1024
+            || typeof p.outbound_text !== "string" || aiReviewBytes(p.outbound_text, 64 * 1024) > 64 * 1024
             || typeof p.possible_credential !== "boolean" || !Array.isArray(p.protected_occurrences))
             throw new Error("Invalid local preview");
         draft = snapshot;
@@ -2708,7 +2726,7 @@ async function renderPromptReview() {
         exportOut.append(h("h3", { textContent: "Elle CLI adımı · gönderilmedi" }), h("p", { class: "muted small", textContent: "JSON'u UTF-8 improve.json olarak kaydet. Ayarlar ekranındaki aynı TED ayar dosyasının tam yolunu kullan. Bu dosya hassas olabilir; saklama/silme sana ait. Açık --send olmadan gönderim yok." }), json, copy, textBlock(`ted agent prompt improve --config "<aynı TED ayar dosyası>" --model=${t.requested_model} --send < improve.json`), h("p", { class: "small", textContent: "PowerShell'de UTF-8 dosya yönlendirmesi için cmd /d /c kullan veya cmd terminalinde çalıştır. Çıktıdaki comparison.proposal metnini elle yukarıya yapıştırıp karşılaştır. Hedef değişirse komut reddedilir; yeniden önizle." }));
         statusText("CLI JSON hazır. Hiçbir veri modele gönderilmedi.");
     }));
-    mount.replaceChildren(title, intro, availability, h("section", { class: "card ai-review-card" }, h("h3", { textContent: "1 · Taslak" }), h("label", {}, h("strong", { textContent: "Orijinal prompt" }), original), h("label", {}, h("span", { textContent: "Korunacak ifadeler (isteğe bağlı, satır başına bir tane)" }), anchors), h("div", { class: "bar" }, prepare, cancel, clear), status, draftOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "2 · İsteğe bağlı model hedefi" }), h("label", {}, h("span", { textContent: "Yapılandırılmış model adı (birebir)" }), model), targetBtn, targetOut, reviewLabel, exportBtn, exportOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "3 · Öneriyi karşılaştır (model gerekmez)" }), h("label", {}, h("span", { textContent: "Önerilen prompt" }), proposal), compareBtn, compareOut), h("details", { class: "card" }, h("summary", { textContent: "Serbest metin sohbeti · mevcut CLI" }), h("p", { textContent: "Yalnız kayıtlı HTTPS kurumsal model; varsayılan kapalı. Ağ çağrısı bu ekranda yok. Metnini kendin gözden geçirip UTF-8 dosyaya kaydet; aynı ayarı ve model adını seç." }), textBlock('ted agent chat --config "<TED ayar dosyası>" --model <model> --send < reviewed-prompt.txt'), h("p", { class: "muted small", textContent: "Yanıt yalnız metin. Araç, terminal, Jira veya başka işlem otomatik çalışmaz." })));
+    mount.replaceChildren(title, intro, availability, h("section", { class: "card ai-review-card" }, h("h3", { textContent: "1 · Taslak" }), h("label", {}, h("strong", { textContent: "Orijinal prompt" }), original), h("label", {}, h("span", { textContent: "Korunacak ifadeler (isteğe bağlı; en çok 32 satır, 256 UTF-8 bayt/satır)" }), anchors), h("div", { class: "bar" }, prepare, cancel, clear), status, draftOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "2 · İsteğe bağlı model hedefi" }), h("label", {}, h("span", { textContent: "Yapılandırılmış model adı (birebir)" }), model), targetBtn, targetOut, reviewLabel, exportBtn, exportOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "3 · Öneriyi karşılaştır (model gerekmez)" }), h("label", {}, h("span", { textContent: "Önerilen prompt (16 KiB / 512 satır)" }), proposal), compareBtn, compareOut), h("details", { class: "card" }, h("summary", { textContent: "Serbest metin sohbeti · mevcut CLI" }), h("p", { textContent: "Yalnız kayıtlı HTTPS kurumsal model; varsayılan kapalı. Ağ çağrısı bu ekranda yok. Metnini kendin gözden geçirip UTF-8 dosyaya kaydet; aynı ayarı ve model adını seç." }), textBlock('ted agent chat --config "<TED ayar dosyası>" --model <model> --send < reviewed-prompt.txt'), h("p", { class: "muted small", textContent: "Yanıt yalnız metin. Araç, terminal, Jira veya başka işlem otomatik çalışmaz." })));
     controls();
 }
 /// <reference path="config-guide.ts" />
