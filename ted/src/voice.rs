@@ -328,6 +328,9 @@ pub mod engine {
     pub struct Engine {
         root: PathBuf,
         loaded: Mutex<Option<(Duyu, Instant)>>,
+        /// ONNX Runtime is loaded once per process and never unloaded, so on
+        /// Windows its DLL stays locked until TED exits.
+        runtime_loaded: std::sync::atomic::AtomicBool,
     }
 
     fn registry(root: &Path) -> Result<ModelRegistry, String> {
@@ -437,9 +440,13 @@ pub mod engine {
 
         pub fn remove(&self) -> Result<(), String> {
             self.unload();
-            registry(&self.root)?
-                .remove()
-                .map_err(|e| format!("Ses modeli silinemedi: {} ({e})", e.code()))
+            registry(&self.root)?.remove().map_err(|e| {
+                if e.code() == "io" && self.runtime_loaded.load(std::sync::atomic::Ordering::SeqCst) {
+                    "Ses modeli silinemedi: çalışma kitaplığı bu oturumda yüklü. TED'i kapatıp yeniden açın, sonra silin.".to_string()
+                } else {
+                    format!("Ses modeli silinemedi: {} ({e})", e.code())
+                }
+            })
         }
 
         pub fn unload(&self) {
@@ -464,6 +471,8 @@ pub mod engine {
                 let model = registry(&self.root)?
                     .load()
                     .map_err(|e| format!("Ses modeli yüklenemedi: {} ({e})", e.code()))?;
+                self.runtime_loaded
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 *g = Some((model, Instant::now()));
             }
             let (model, at) = g.as_mut().ok_or("Ses modeli yok")?;
@@ -685,8 +694,15 @@ mod real_model {
                 "{text:?} !~ {expect:?}"
             );
         }
-        engine.remove().unwrap();
-        assert!(!engine.status().installed);
+        // On Windows the loaded onnxruntime.dll stays locked until the process
+        // exits (found by this very test on hosted Windows); elsewhere it goes.
+        match engine.remove() {
+            Ok(()) => assert!(!engine.status().installed),
+            Err(e) => {
+                assert!(cfg!(windows), "{e}");
+                assert!(e.contains("TED'i kapatıp"), "{e}");
+            }
+        }
     }
 }
 

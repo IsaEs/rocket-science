@@ -28,3 +28,9 @@ Elle deneme (gerçek model, sentetik konuşma): `TED_VOICE_TEST_WAV=konusma16k.w
 İndirme önce `.duyu-install-*` hazırlık klasörüne yapılır, boyut ve SHA-256 doğrulandıktan sonra tek hamlede yerine taşınır. Öldürülmüş indirmenin 10 dk'dan eski
 hazırlık klasörleri sonraki indirmede silinir. Dosyalar bozuksa veya kurulum yarımsa TED bir kez siler ve yeniden indirir; tanıma sırasında bozukluk görülürse
 `corrupt_digest` hatası çıkar ve panel "Modeli sil" ile temizlenebilir. Çöken bir indirme görevi `running` durumunu takılı bırakmaz.
+
+Bilinen sınır (Windows CI'da bulundu): ONNX Runtime bir süreçte bir kez yüklenir ve bırakılmaz; tanıma yapıldıysa `onnxruntime.dll` TED kapanana kadar kilitli kalır,
+"Modeli sil" bu durumda "TED'i kapatıp yeniden açın" der. Hiç tanıma yapılmadıysa silme çalışır.
+
+Test sesinin kaynağı: `tests/fixtures/voice-tr-16k.wav`, espeak-ng (`-v tr -s 130`, "merhaba dünya, bugün hava çok güzel") ile üretilip 16 kHz mono 16-bit'e çevrilmiş
+sentetik konuşmadır; gerçek kişi sesi içermez.
