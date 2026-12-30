@@ -34,7 +34,7 @@ type PerformancePhase={sample_count:number;coverage_fraction:number;maximum_samp
 type PerformanceRun={file:string;binary_sha256:string;issue_count:number;logical_processors:number;environment_metadata_sha256:string;
   started_epoch_ms:number|null;finished_epoch_ms:number|null;requested_idle_seconds:number;requested_soak_seconds:number;
   native_window_first_observed_ms:number;soak_actions:number;soak_actions_per_second:number;idle:PerformancePhase;soak:PerformancePhase;
-  blockP95:Record<string,number>;observations:Record<string,number>};
+  blockQuantiles:Record<string,PerformanceQuantiles>;observations:Record<string,number>};
 type PerformanceComparison={state:"incomplete";missing:string[]}|{state:"incomparable";reasons:PerformanceReason[]}
   |{state:"matched_artifact_metadata";identical:boolean;latencies:PerformancePair[];singles:PerformanceObservations[];native:{idle:PerformanceObservations[];soak:PerformanceObservations[]}};
 type PerformanceReport={context:{reference_commit:string;candidate_commit:string;reference_sha256:string;candidate_sha256:string;architecture:"X64"|"ARM64"};
@@ -72,12 +72,13 @@ function perfMemory(v:unknown):{peak:number;last:number}{
   const first=perfNumber(m.first_window_median_mib),last=perfNumber(m.last_window_median_mib),peak=perfNumber(m.peak_sampled_mib);
   perfRequire(first<=peak&&last<=peak);if(m.growth_percent!==null)perfNumber(m.growth_percent,-100);return {peak,last};
 }
-function perfPhase(v:unknown):PerformancePhase{
+function perfPhase(v:unknown,requestedSeconds:number):PerformancePhase{
   const o=perfKeys(v,["sample_count","coverage_fraction","maximum_sample_gap_ms","actual_seconds","sampled"]);
   const sample_count=perfInt(o.sample_count,0,4000),coverage_fraction=perfNumber(o.coverage_fraction,0,1);
   const maximum_sample_gap_ms=o.maximum_sample_gap_ms===null?null:perfInt(o.maximum_sample_gap_ms,1);
   const actual_seconds=perfNumber(o.actual_seconds,0,Number.MAX_SAFE_INTEGER/1000);
-  perfRequire((sample_count<2)===(maximum_sample_gap_ms===null)&&actual_seconds>0);
+  perfRequire((sample_count<2)===(maximum_sample_gap_ms===null)&&actual_seconds>=requestedSeconds-.1
+    &&(sample_count>=2||coverage_fraction===0));
   let sampled:PerformancePhase["sampled"]=null;
   if(o.sampled!==null){
     const s=perfKeys(o.sampled,["available","sample_count","covered_seconds","sampled_cpu_seconds_lower_bound",
@@ -85,7 +86,9 @@ function perfPhase(v:unknown):PerformancePhase{
       "peak_sampled_process_count","observed_process_exits","observer_p95_ms"]);
     perfRequire(s.available===true&&s.sample_count===sample_count&&sample_count>=2&&coverage_fraction>=.75
       &&maximum_sample_gap_ms!==null&&maximum_sample_gap_ms<=5000);
-    perfNumber(s.covered_seconds,0,actual_seconds+.01);
+    const covered=perfNumber(s.covered_seconds,0,actual_seconds+.01);
+    // The adapter rounds coverage to 4 decimals and covered seconds to 2.
+    perfRequire(covered>0&&Math.abs(covered-actual_seconds*coverage_fraction)<=.0051+actual_seconds*.0000501);
     perfNumber(s.sampled_cpu_seconds_lower_bound);perfNumber(s.machine_cpu_percent_lower_bound);
     perfInt(s.peak_sampled_process_count,1,128);perfInt(s.observed_process_exits);perfNumber(s.observer_p95_ms,0,3600000);
     const privateBytes=perfMemory(s.private_bytes_sum),workingSet=perfMemory(s.working_set_sum);
@@ -106,17 +109,19 @@ function perfRun(v:unknown,name:string,sha:string,count:number,extended:boolean)
   perfRequire(started_epoch_ms===null||(finished_epoch_ms!==null&&finished_epoch_ms>started_epoch_ms));
   const ui=perfKeys(r.ui_metrics,[...performanceSoakMetrics,...performanceSingleMetrics].map(([k])=>k));
   const soakActions=perfInt(r.soak_actions,7,7*16000);
-  const blockP95:Record<string,number>={},observations:Record<string,number>={};
-  for(const [k] of performanceSoakMetrics){const q=perfQuantiles(ui[k]);perfRequire(q.sample_count===soakActions/7);blockP95[k]=q.p95_ms;}
+  const blockQuantiles:Record<string,PerformanceQuantiles>={},observations:Record<string,number>={};
+  for(const [k] of performanceSoakMetrics){const q=perfQuantiles(ui[k]);perfRequire(q.sample_count===soakActions/7);blockQuantiles[k]=q;}
   for(const [k] of performanceSingleMetrics){
     const obs=perfKeys(ui[k],["sample_count","observation_ms","p50_ms","p95_ms"]);
     perfRequire(obs.sample_count===1&&obs.p50_ms===null&&obs.p95_ms===null);observations[k]=perfNumber(obs.observation_ms,0,3600000);
   }
+  const idle=perfPhase(r.idle,extended?60:10),soak=perfPhase(r.soak,extended?1800:15);
+  const soakRate=perfNumber(r.soak_actions_per_second);perfRequire(Math.abs(soakRate-soakActions/soak.actual_seconds)<=.00051);
   return {file:name,binary_sha256:sha,issue_count:count,logical_processors:perfInt(r.logical_processors,1,4096),
     environment_metadata_sha256:perfDigest(r.environment_metadata_sha256),started_epoch_ms,finished_epoch_ms,
     requested_idle_seconds:extended?60:10,requested_soak_seconds:extended?1800:15,
     native_window_first_observed_ms:perfNumber(r.native_window_first_observed_ms,0,3600000),soak_actions:soakActions,
-    soak_actions_per_second:perfNumber(r.soak_actions_per_second),idle:perfPhase(r.idle),soak:perfPhase(r.soak),blockP95,observations};
+    soak_actions_per_second:soakRate,idle,soak,blockQuantiles,observations};
 }
 function perfComparison(v:unknown,runs:PerformanceRun[],missing:string[],identical:boolean):PerformanceComparison{
   const raw=perfRecord(v);
@@ -146,7 +151,13 @@ function perfComparison(v:unknown,runs:PerformanceRun[],missing:string[],identic
     const A=perfQuantiles(a.pooled),B=perfQuantiles(b.pooled);
     perfRequire(A.sample_count===(runs[0].soak_actions+runs[3].soak_actions)/7&&B.sample_count===(runs[1].soak_actions+runs[2].soak_actions)/7);
     const av=perfTwo(a.block_p95_ms,3600000),bv=perfTwo(b.block_p95_ms,3600000);
-    perfRequire(av[0]===runs[0].blockP95[k]&&av[1]===runs[3].blockP95[k]&&bv[0]===runs[1].blockP95[k]&&bv[1]===runs[2].blockP95[k]);
+    const aq=[runs[0].blockQuantiles[k],runs[3].blockQuantiles[k]],bq=[runs[1].blockQuantiles[k],runs[2].blockQuantiles[k]];
+    perfRequire(av[0]===aq[0].p95_ms&&av[1]===aq[1].p95_ms&&bv[0]===bq[0].p95_ms&&bv[1]===bq[1].p95_ms);
+    // Nearest-rank quantiles of a union lie between the constituent quantiles.
+    for(const key of ["p50_ms","p95_ms"] as const){
+      perfRequire(A[key]>=Math.min(aq[0][key],aq[1][key])&&A[key]<=Math.max(aq[0][key],aq[1][key]));
+      perfRequire(B[key]>=Math.min(bq[0][key],bq[1][key])&&B[key]<=Math.max(bq[0][key],bq[1][key]));
+    }
     return {A,B,delta:perfDelta(m.B_minus_A_pooled_p95_ms,B.p95_ms-A.p95_ms,.011)};
   });
   const single=perfKeys(m.single_observations,performanceSingleMetrics.map(([k])=>k));
@@ -169,10 +180,34 @@ function perfComparison(v:unknown,runs:PerformanceRun[],missing:string[],identic
   };
   return {state:"matched_artifact_metadata",identical,latencies,singles,native:{idle:resources("idle"),soak:resources("soak")}};
 }
+// JSON.parse silently takes the last duplicate key. Match the adapter's refusal of ambiguous
+// objects, including escaped spellings of the same key, and bound nesting before parsing.
+function perfUnambiguousJson(text:string):unknown{
+  const containers:(Set<string>|null)[]=[];
+  for(let i=0;i<text.length;i++){
+    const c=text[i];
+    if(c==="{"||c==="["){containers.push(c==="{"?new Set<string>():null);perfRequire(containers.length<=32);}
+    else if(c==="}"||c==="]"){perfRequire(containers.length>0);containers.pop();}
+    else if(c==='"'){
+      const start=i++;
+      while(i<text.length&&text[i]!=='"'){if(text[i]==="\\")i++;i++;}
+      perfRequire(i<text.length);
+      let after=i+1;while(after<text.length&&/[ \r\n\t]/.test(text[after]))after++;
+      if(text[after]===":"){
+        const keys=containers[containers.length-1];perfRequire(keys instanceof Set);
+        const key:unknown=JSON.parse(text.slice(start,i+1));perfRequire(typeof key==="string"&&!keys.has(key));
+        keys.add(key);
+      }
+    }
+  }
+  perfRequire(containers.length===0);
+  // Full JSON grammar validation (scanner above only bounds shape and key identity).
+  return JSON.parse(text);
+}
 /** Format validation only: raw-file digests and producer claims are not authenticated here. */
 function parsePerformanceReport(text:string):PerformanceReport{
   perfRequire(text.length>0&&text.length<=performanceReportMaxBytes);
-  const report=perfKeys(JSON.parse(text),["schema_version","report_only","timing_gate","source_context","artifact_integrity","comparison","runs","extended_soak","limits"]);
+  const report=perfKeys(perfUnambiguousJson(text),["schema_version","report_only","timing_gate","source_context","artifact_integrity","comparison","runs","extended_soak","limits"]);
   perfRequire(report.schema_version===1&&report.report_only===true&&report.timing_gate===null);
   const c=perfKeys(report.source_context,["reference_commit","candidate_commit","reference_sha256","candidate_sha256","os","architecture"]);
   perfRequire(c.os==="Windows");
