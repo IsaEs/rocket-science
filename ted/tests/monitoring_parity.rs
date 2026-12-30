@@ -110,6 +110,44 @@ fn without_times(mut value: Value) -> Value {
     fn strip(v: &mut Value) {
         match v {
             Value::Object(map) => {
+                // Scope revisions bind the observation timestamp as well as
+                // all scope fields. Independently verify the complete hash
+                // before normalizing only its timestamp-dependent value.
+                if let Some(revision) = map.get("evidence_scope_revision") {
+                    use sha2::{Digest, Sha256};
+                    let marker = |field: &str| {
+                        let value = &map[field];
+                        if value.is_null() {
+                            Value::Null
+                        } else {
+                            json!([value["target"], value["at"]])
+                        }
+                    };
+                    let expected = format!(
+                        "{:x}",
+                        Sha256::digest(
+                            serde_json::to_vec(&json!([
+                                "deploy-card-scope-v1",
+                                map["env"],
+                                map["key"],
+                                map["service"],
+                                map["repo"],
+                                map["branch"],
+                                map["checked_at"],
+                                map["head"],
+                                map["deployed"],
+                                marker("attempt"),
+                                marker("last")
+                            ]))
+                            .unwrap()
+                        )
+                    );
+                    assert_eq!(revision, &json!(expected));
+                    map.insert(
+                        "evidence_scope_revision".into(),
+                        json!("verified_timestamp_bound_revision"),
+                    );
+                }
                 for name in ["checked_at", "verified_at", "head_seen_at"] {
                     map.remove(name);
                 }
@@ -852,7 +890,25 @@ jql="type = Deployment AND project = DEMO"
     assert_eq!(saved["errors"], original["errors"]);
     assert_eq!(saved["items"][1], original["items"][1]);
     assert_eq!(saved["items"][2], original["items"][2]);
-    assert_eq!(saved["items"][0], scoped["checked"]["items"][0]);
+    // The typed status projection includes advisory fields not persisted
+    // in the deployment state. Verify both views and original raw rows.
+    let projected = ted::deploy::status_projection(
+        &TedConfig::parse(&config).unwrap(),
+        &store.load(),
+        ted::deploy::now(),
+    );
+    assert_eq!(projected["items"][0], scoped["checked"]["items"][0]);
+    assert_eq!(projected["items"][0], scoped["state"]["items"][0]);
+    let mut checked_row = scoped["checked"]["items"][0].clone();
+    checked_row
+        .as_object_mut()
+        .unwrap()
+        .remove("evidence_scope_revision");
+    checked_row
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_intent");
+    assert_eq!(saved["items"][0], checked_row);
     // A missing/nonmember task is not a stale successful observation.
     std::fs::write(root.join("deploy-task-mode"), "missing").unwrap();
     reset();

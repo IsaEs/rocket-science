@@ -581,6 +581,44 @@ pub struct State {
     pub errors: Vec<String>,
 }
 
+/// A display-only projection of the typed deploy state shared by HTTP, CLI
+/// and MCP. Legacy/unbound rows omit unavailable optional metadata, and the
+/// private persisted binding is never returned directly.
+pub fn status_projection(config: &crate::config::TedConfig, state: &State, now: i64) -> Value {
+    let mut projected = serde_json::json!(state);
+    let mut counts = std::collections::BTreeMap::new();
+    for item in &state.items {
+        *counts.entry((&item.env, &item.key)).or_insert(0usize) += 1;
+    }
+    if let Some(rows) = projected["items"].as_array_mut() {
+        for (row, item) in rows.iter_mut().zip(&state.items) {
+            let exact = counts.get(&(&item.env, &item.key)) == Some(&1)
+                && item.repo.as_ref().is_some_and(|repo| {
+                    config
+                        .releases
+                        .repos
+                        .get(&item.service)
+                        .is_none_or(|r| r == repo)
+                });
+            let (scope, intent) = if exact {
+                intent::card_projection(&config.deploy, item, now)
+            } else {
+                (None, None)
+            };
+            if let Some(fields) = row.as_object_mut() {
+                fields.remove("expected_commit_binding");
+                if let Some(scope) = scope {
+                    fields.insert("evidence_scope_revision".into(), serde_json::json!(scope));
+                }
+                if let Some(intent) = intent {
+                    fields.insert("expected_intent".into(), serde_json::json!(intent));
+                }
+            }
+        }
+    }
+    projected
+}
+
 /// Something worth a notification.
 #[derive(Debug, Clone)]
 pub enum Event {

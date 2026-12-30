@@ -2432,7 +2432,14 @@ async fn run(command: Command) -> Result<()> {
                 DeployCommand::Status { json } => {
                     let state = ted::deploy::read_status(&bridge, cfg, &previous).await?;
                     if json {
-                        println!("{}", serde_json::to_string_pretty(&state)?);
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&ted::deploy::status_projection(
+                                &settings,
+                                &state,
+                                ted::deploy::now()
+                            ))?
+                        );
                     } else {
                         for e in &state.errors {
                             eprintln!("{e}");
@@ -2474,7 +2481,14 @@ async fn run(command: Command) -> Result<()> {
                     )
                     .await?;
                     if json {
-                        println!("{}", serde_json::to_string_pretty(&state)?);
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&ted::deploy::status_projection(
+                                &settings,
+                                &state,
+                                ted::deploy::now()
+                            ))?
+                        );
                     } else {
                         for error in &state.errors {
                             eprintln!("{error}");

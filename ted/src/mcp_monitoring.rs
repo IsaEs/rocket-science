@@ -87,22 +87,22 @@ pub async fn call(
         "ted_deploy_status" => {
             let _: Empty = serde_json::from_value(args)?;
             let previous = deploy::Store::new(state_dir).load();
-            serde_json::to_value(deploy::read_status(&bridge, &config.deploy, &previous).await?)?
+            let state = deploy::read_status(&bridge, &config.deploy, &previous).await?;
+            deploy::status_projection(config, &state, deploy::now())
         }
         "ted_deploy_check" => {
             let request: DeployCheck = serde_json::from_value(args)?;
             let previous = deploy::Store::new(state_dir).load();
-            serde_json::to_value(
-                deploy::read_task_status(
-                    &bridge,
-                    &config.deploy,
-                    &previous,
-                    &request.env,
-                    &request.key,
-                    deploy::now(),
-                )
-                .await?,
-            )?
+            let state = deploy::read_task_status(
+                &bridge,
+                &config.deploy,
+                &previous,
+                &request.env,
+                &request.key,
+                deploy::now(),
+            )
+            .await?;
+            deploy::status_projection(config, &state, deploy::now())
         }
         "ted_jenkins_status" => {
             let _: Empty = serde_json::from_value(args)?;
