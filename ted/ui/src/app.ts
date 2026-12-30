@@ -124,7 +124,15 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const tracked = !/^\/(status|activity|performance\/sample)(\?|\/|$)/.test(path);
   if (tracked) shellBusy(1);
   try {
-    const response = await fetch(`/api${path}`, { ...init, headers });
+    // A busy approval queue or drafts lock answers 503 + Retry-After. Only read requests are
+    // repeated automatically; a POST/PUT/DELETE is never resent (a repeated approval or send
+    // must be impossible), the message is shown and the user retries on purpose.
+    let response = await fetch(`/api${path}`, { ...init, headers });
+    const readOnly = (init.method ?? "GET").toUpperCase() === "GET";
+    for (let attempt = 0; readOnly && attempt < 3 && response.status === 503 && response.headers.has("Retry-After"); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+      response = await fetch(`/api${path}`, { ...init, headers });
+    }
     const body = await response.json().catch(() => ({}));
     if (!response.ok) {
       throw new ApiError(String(body.error ?? response.statusText), response.status);
