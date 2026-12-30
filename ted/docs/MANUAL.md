@@ -451,7 +451,7 @@ Yerel ortak iş durum modeli: CLI `ted work --config ted.toml read-model KEY`; M
 ### Birleşik branch-öncesi iş akışı kanıtı (salt okunur)
 
 Geliştirme alt görevi **zaten mevcut** ve paket/onay bağı güncelken
-İşler → Oturumlar → İş planı ve paketler → **Branch öncesi iş akışı kanıtı** kartında yalnız onaylı, benzersiz alt görev/servis/branch bağı olan ve PR kaydı olmayan paketi seçin. Live anahtarı, ortam ve tam Epic ref ayarlardaki değerler ile birebir girilir (önceki tam Epic SHA isteğe bağlıdır). Yalnız açık okuma düğmesi Jira/Git gözlemi yapar. Yerel bağ okuma öncesi ve sonrası tekrar kontrol edilir; değişirse kanıt gösterilmez. Content Type ID, live commit ve Epic SHA aynı gözlemde ayrı ayrı gösterilir; PR/merge/deploy yetkisi değildir.
+İşler → Oturumlar → İş planı ve paketler → **Branch öncesi iş akışı kanıtı** kartında yalnız onaylı, benzersiz alt görev/servis/branch bağı olan ve PR kaydı olmayan paketi seçin. Live anahtarı, ortam ve tam Epic ref ayarlardaki değerler ile birebir girilir (önceki tam Epic SHA isteğe bağlıdır). Yalnız açık okuma düğmesi Jira/Git gözlemi yapar. Yerel bağ okuma öncesi ve sonrası tekrar kontrol edilir; değişirse kanıt gösterilmez. Sonuç yalnız okuma anının tarihsel gözlemidir; analiz/branch düzenlemesi, paket durumu yazımı veya iş yenilemesi eski sonucu derhal kaldırır. Paket durum/bağ yazısından sonra yeni iş kaydı yüklenmeden tekrar okunmaz. Content Type ID, live commit ve Epic SHA aynı gözlemde ayrı ayrı gösterilir; PR/merge/deploy yetkisi değildir.
 
 CLI/MCP paritesi: `ted_workspace_workflow_readiness` ya da aynı JSON ile
 `ted workspace --config ted.toml --request readiness.json`

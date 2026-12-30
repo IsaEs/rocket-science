@@ -13,7 +13,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
  const planOnly={id:"p3",title:"Plan only",repo:"",subtask:"",branch:"",status:"todo",pr_url:"",note:""};
  const prOpen={...pkg,id:"p4",repo:"has-pr",subtask:"DEMO-33",branch:"feature/DEMO-33-old",pr_url:"https://fictional.invalid/pull/1"};
  const digest="a".repeat(64),initialBinding="b".repeat(64),epicSha="c".repeat(40),liveSha="d".repeat(40);
- let binding=initialBinding, mode="normal",hold=null;
+ let binding=initialBinding, mode="normal",hold=null,statusWrites=0;
  const snapshot=()=>({work:{packages:[pkg,second,planOnly,prOpen],sessions:[],analysis,plan_updated_at:null},plan:"",events:[],draft_digest:digest,package_binding_digest:binding,package_bindings_need_review:false,development_ready:true});
  const fixture=req=>({contract:1,scope:"pre_branch_read_only_evidence",status:"exact_observations_match",key:req.key,package:req.package,service:req.package==="p1"?"svc":"other",repo:"BT/fixture",subtask:req.package==="p1"?"DEMO-11":"DEMO-22",subtask_id:"123",feature_ref:"refs/heads/"+(req.package==="p1"?pkg.branch:second.branch),analysis_revision:req.expected_revision,draft_digest:req.expected_draft_digest,package_binding_digest:req.expected_binding,package_binding_revision:2,work_snapshot_digest:"e".repeat(64),jira_evidence_digest:"f".repeat(64),jira_development_type_id:"11",jira_content_type_id:"21",jira_parent_type_id_verified:true,jira_exact_child_rechecked:true,epic_environment:req.environment,epic_ref:req.epic_ref,epic_sha:epicSha,epic_target_configured:true,epic_local_object_verified:false,live_key:req.live_key,configured_live_ref:"release/fixture",remote_live_ref:"refs/heads/release/fixture",remote_live_object_sha:liveSha,live_commit_sha:liveSha,origin_verified:true,local_live_snapshot_matches:true,remote_refs_rechecked:true,task_branch_advertised:false,live_observed_at:"2026-12-30T12:00:00Z",evidence_complete:true,observation_consistency:"sequential_rechecked_not_atomic_or_reserved",pr_required_before_epic_integration:true,epic_conflict_checked:false,deployment_proven:false,jira_create_authorized:false,worktree_preparation_authorized:false,branch_creation_authorized:false,merge_authorized:false,deploy_authorized:false,push_authorized:false,provider_launch_authorized:false,write_authorized:false,apply_supported:false,note:"SECRET-RAW-FIXTURE"});
  await page.route("**/*",async route=>{
@@ -34,6 +34,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
     return reply(v);
    }
   }
+  if(u.pathname==="/api/work/DEMO-1/packages/p2"&&request.method()==="POST"){assert.deepEqual(request.postDataJSON(),{status:"blocked"});statusWrites++;second.status="blocked";return reply({});}
   if(request.method()!=="GET"){unexpected.push(u.pathname);return reply({},400);}
   if(u.pathname==="/api/status")return reply({today:"2026-12-30",backend:"tempo",run_at:"16:50",auto_send:false,notify:false});
   if(u.pathname==="/api/issues")return reply({tasks:[issue]});
@@ -51,18 +52,30 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
  await live.fill("svc");await env.fill("prod");await epic.fill("refs/heads/epic/DEMO-99_dev");assert.equal(await button.isDisabled(),true);
  await env.fill("dev");await epic.fill("refs/heads/main");assert.equal(await button.isDisabled(),true);
  await epic.fill("refs/heads/epic/DEMO-99_dev");await sha.fill("c".repeat(65));assert.equal(await sha.inputValue(),"c".repeat(65));assert.equal(await button.isDisabled(),true);assert.equal(reads.length,0);
- await sha.fill(epicSha);await button.click();await panel.getByText("Kesin gözlemler eşleşiyor (salt okunur)",{exact:true}).waitFor();
+ await sha.fill(epicSha);await button.click();await panel.getByText("Okuma anında kesin gözlemler eşleşti (salt okunur)",{exact:true}).waitFor();
  assert.deepEqual(reads[0],{action:"workflow_readiness",key:"DEMO-1",package:"p1",expected_revision:5,expected_draft_digest:digest,expected_binding:initialBinding,live_key:"svc",environment:"dev",epic_ref:"refs/heads/epic/DEMO-99_dev",expected_epic_sha:epicSha});
  assert.match(await panel.innerText(),/Content Type ID\s+21/);assert.match(await panel.innerText(),new RegExp(liveSha));assert.match(await panel.innerText(),/Epic öncesi PR gerekir/);assert.doesNotMatch(await panel.innerText(),/SECRET-RAW/);
+ // Completed successful evidence is invalidated by unsaved analysis edits, even while the panel is hidden.
+ const positive=panel.getByText("Okuma anında kesin gözlemler eşleşti (salt okunur)",{exact:true});
+ await page.getByRole("tab",{name:"Analiz / Development",exact:true}).click();await page.getByText("Analiz taslağı · r5",{exact:true}).click();await page.getByRole("button",{name:"Adım 1: Amaç / problem",exact:true}).click();
+ const problem=page.getByRole("textbox",{name:"Amaç / problem",exact:true});await problem.fill("Changed unsaved analysis");assert.equal(await page.locator("[data-dirty=true]").count(),1);
+ await page.getByRole("tab",{name:"Oturumlar",exact:true}).click();assert.equal(await positive.count(),0);assert.equal(await button.isDisabled(),true);assert.equal(reads.length,1);
+ await page.getByRole("tab",{name:"Analiz / Development",exact:true}).click();await problem.fill("P");await page.getByRole("tab",{name:"Oturumlar",exact:true}).click();assert.equal(await positive.count(),0);assert.equal(await button.isDisabled(),false);await button.click();await positive.waitFor();
+ // Unsaved branch field is a separate local mutation; clear old result and forbid reads until reverted.
+ await page.getByText("Branch bağı",{exact:true}).first().click();const branch=page.getByRole("textbox",{name:"Paket p1 branch"});await branch.fill("feature/DEMO-11-changed");assert.equal(await positive.count(),0);assert.equal(await button.isDisabled(),true);await branch.fill(pkg.branch);assert.equal(await button.isDisabled(),false);assert.equal(await positive.count(),0);await button.click();await positive.waitFor();
  const error=panel.getByText("Kanıt okunamadı veya kapsam değişti.",{exact:false});
- mode="bad-auth";await button.click();await error.waitFor();assert.equal(await panel.getByText("Kesin gözlemler eşleşiyor (salt okunur)").count(),0);
+ mode="bad-auth";await button.click();await error.waitFor();assert.equal(await panel.getByText("Okuma anında kesin gözlemler eşleşti (salt okunur)").count(),0);
  mode="bad-child";await button.click();await error.waitFor();mode="error";await button.click();await error.waitFor();assert.doesNotMatch(await panel.innerText(),/SECRET-RAW/);
  // Delayed old result must not reappear when the selected package changes.
- mode="normal";let start,release,finish;const entered=new Promise(r=>start=r),gate=new Promise(r=>release=r),done=new Promise(r=>finish=r);hold={start,gate,finish};await button.click();await entered;await select.selectOption("1");release();await done;assert.equal(await panel.getByText("Kesin gözlemler eşleşiyor (salt okunur)").count(),0);
- await live.fill("other");await sha.fill("");await button.click();await panel.getByText("Kesin gözlemler eşleşiyor (salt okunur)").waitFor();assert.equal(reads.at(-1).package,"p2");assert.equal(Object.hasOwn(reads.at(-1),"expected_epic_sha"),false);
+ mode="normal";let start,release,finish;const entered=new Promise(r=>start=r),gate=new Promise(r=>release=r),done=new Promise(r=>finish=r);hold={start,gate,finish};await button.click();await entered;await select.selectOption("1");release();await done;assert.equal(await panel.getByText("Okuma anında kesin gözlemler eşleşti (salt okunur)").count(),0);
+ await live.fill("other");await sha.fill("");await button.click();await panel.getByText("Okuma anında kesin gözlemler eşleşti (salt okunur)").waitFor();assert.equal(reads.at(-1).package,"p2");assert.equal(Object.hasOwn(reads.at(-1),"expected_epic_sha"),false);
  // Fetched evidence arriving after binding changes cannot render.
  mode="post-stale";await button.click();await error.waitFor();const count=reads.length;mode="normal";await button.click();await error.waitFor();assert.equal(reads.length,count,"fresh local check must reject stale revision before remote request");
+ // Fresh result cannot remain current-looking while package status is changed by its existing UI action.
+ binding=initialBinding;await button.click();await positive.waitFor();const beforeStatus=reads.length;
+ await Promise.all([page.waitForResponse(r=>r.url().endsWith("/api/work/DEMO-1/packages/p2")),page.getByRole("combobox",{name:"Durum",exact:true}).nth(1).selectOption("blocked")]);assert.equal(statusWrites,1);assert.equal(await positive.count(),0);assert.equal(await button.isDisabled(),true);
+ await live.fill("svc");assert.equal(await button.isDisabled(),true);assert.equal(reads.length,beforeStatus);
  assert.deepEqual(external,[]);assert.deepEqual(unexpected,[]);assert.deepEqual(errors,[]);
- console.log("Workflow readiness UI: manual exact scope/child/Content Type/live+epic, no authority, stale pre/post and canceled response, error redaction PASS");
+ console.log("Workflow readiness UI: manual exact scope/child/Content Type/live+epic, no authority, stale pre/post, dirty analysis, branch/status mutation, canceled response, error redaction PASS");
  } finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});
