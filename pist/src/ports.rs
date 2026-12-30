@@ -124,6 +124,9 @@ pub fn free(port: u16) -> Vec<Owner> {
 /// Yalnız kullanıcının onayladığı süreçleri kapatır: şu an portu tutanlar (pid ve ad) onaylanan
 /// listeyle aynı değilse hiçbir şey kapatılmaz.
 pub fn free_exact(port: u16, expected: &[Owner]) -> Result<Vec<Owner>, String> {
+    if expected.is_empty() {
+        return Err("Onaylanan süreç listesi boş; hiçbir şey kapatılmadı.".to_string());
+    }
     let now = owners(port);
     let same = now.len() == expected.len() && expected.iter().all(|e| now.contains(e));
     if !same {
@@ -131,16 +134,36 @@ pub fn free_exact(port: u16, expected: &[Owner]) -> Result<Vec<Owner>, String> {
             "{port} portunu tutan süreçler değişti; yeniden kontrol edip onaylayın."
         ));
     }
+    // Alt süreçlere dokunulmaz (/T yok): yalnız onaylanan PID'ler kapatılır.
     for owner in &now {
-        kill(owner.pid);
+        kill_only(owner.pid);
     }
     for _ in 0..50 {
         if owners(port).is_empty() {
-            break;
+            return Ok(now);
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Ok(now)
+    Err(format!(
+        "{port} portu kapatmadan sonra hâlâ dolu; servis başlatılmadı."
+    ))
+}
+
+fn kill_only(pid: u32) {
+    #[cfg(windows)]
+    let mut command = {
+        let mut c = Command::new("taskkill");
+        c.args(["/F", "/PID", &pid.to_string()]);
+        hide(&mut c);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut c = Command::new("kill");
+        c.args(["-KILL", &pid.to_string()]);
+        c
+    };
+    let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 fn kill(pid: u32) {
@@ -171,6 +194,16 @@ mod tests {
                     \x20 TCP    127.0.0.1:18080  0.0.0.0:0      LISTENING       1\n\
                     \x20 TCP    10.0.0.1:50000   10.0.0.2:8080  ESTABLISHED     7\n";
         assert_eq!(parse_netstat(text, 8080), vec![4242]);
+    }
+
+    #[test]
+    fn free_exact_refuses_empty_or_changed_approval() {
+        assert!(free_exact(1, &[]).is_err());
+        let stale = [Owner {
+            pid: u32::MAX,
+            name: "gone".into(),
+        }];
+        assert!(free_exact(1, &stale).is_err());
     }
 
     #[cfg(unix)]

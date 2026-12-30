@@ -46,3 +46,20 @@ jobs:
         run: |
           grep -c "PIST_UI_BACKEND=gpui" target/release/pist.exe
           ./target/release/pist.exe --version
+      - name: Window CLI and MCP test (needs a desktop session; informational)
+        continue-on-error: true
+        run: cargo test --locked --release --test window_cli -- --ignored --nocapture
+      - name: Stage beta binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/pist.exe dist/pist.exe
+          (cd dist && sha256sum pist.exe > SHA256SUMS)
+      # Not a release: a build of this exact commit, used by hand for the beta pre-release.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pist-gpui-windows-x86_64
+          path: |
+            pist/gpui/dist/pist.exe
+            pist/gpui/dist/SHA256SUMS
+          if-no-files-found: error

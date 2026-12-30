@@ -100,6 +100,8 @@ pub struct PistApp {
     pub(crate) trees: BTreeMap<String, Tree>,
     pub(crate) banner: Option<String>,
     pub(crate) refreshing: bool,
+    /// Süren kayıt işleri; sürerken yoklama sonucu profil haritasını (iyimser değer) ezmez.
+    pub(crate) state_busy: usize,
     pub(crate) ticks: u64,
     pub(crate) sections: BTreeMap<String, bool>,
     pub(crate) svc_search: Entity<TextInput>,
@@ -223,6 +225,7 @@ impl PistApp {
             trees: BTreeMap::new(),
             banner: None,
             refreshing: false,
+            state_busy: 0,
             ticks: 0,
             sections: crate::settings::load_pref("sections")
                 .and_then(|v| serde_json::from_value(v).ok())
@@ -370,7 +373,10 @@ impl PistApp {
             Ok(v) => {
                 let json = v.to_string();
                 if json != self.rendered {
-                    let next = Data::parse(&v);
+                    let mut next = Data::parse(&v);
+                    if self.state_busy > 0 {
+                        next.profiles = self.data.profiles.clone();
+                    }
                     if next.error != self.data.error {
                         self.banner = next.error.clone();
                     }
@@ -454,9 +460,21 @@ impl PistApp {
         cx: &mut Context<Self>,
         work: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) {
+        self.run_bg_done(cx, work, false);
+    }
+
+    fn run_bg_done(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> Result<(), String> + Send + 'static,
+        state_job: bool,
+    ) {
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { work() }).await;
             let _ = this.update(cx, |t, cx| {
+                if state_job {
+                    t.state_busy = t.state_busy.saturating_sub(1);
+                }
                 if let Err(e) = result {
                     t.banner = Some(e);
                     cx.notify();
@@ -469,7 +487,8 @@ impl PistApp {
         .detach();
     }
 
-    /// Durum değiştiren işi sıraya koyar; `then` yalnız `save` başarılıysa çalışır.
+    /// Durum değiştiren işi sıraya koyar; `then` yalnız `save` başarılıysa ve aynı sırada
+    /// (başka bir kayıt araya girmeden) çalışır.
     pub(crate) fn run_state(
         &mut self,
         cx: &mut Context<Self>,
@@ -477,10 +496,17 @@ impl PistApp {
         then: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
     ) {
         let ticket = state_ticket();
-        self.run_bg(cx, move || {
-            state_turn(ticket, save)?;
-            then.map_or(Ok(()), |f| f())
-        });
+        self.state_busy += 1;
+        self.run_bg_done(
+            cx,
+            move || {
+                state_turn(ticket, move || {
+                    save()?;
+                    then.map_or(Ok(()), |f| f())
+                })
+            },
+            true,
+        );
     }
 
     // ---- profil mantığı (app.js ile aynı kurallar) ----
@@ -2290,6 +2316,17 @@ fn trace_first_frame(window: &mut Window) {
 }
 
 pub fn run() -> io::Result<()> {
+    let _instance = match crate::instance::acquire() {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => {
+            eprintln!("pist: bu PIST_HOME için başka bir pist penceresi açık; ikincisi açılmadı.");
+            return Ok(());
+        }
+        Err(e) => {
+            eprintln!("pist: pencere kilidi alınamadı: {e}");
+            return Err(e);
+        }
+    };
     let runner = Arc::new(Runner::default());
     pist::background_update();
     if let Err(e) = pist::control::serve(runner.clone()) {

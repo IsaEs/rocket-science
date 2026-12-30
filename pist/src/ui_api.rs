@@ -89,6 +89,7 @@ pub fn free_confirmed_and_start(
     runner: &Arc<Runner>,
     profile: String,
     service: String,
+    approved_port: u64,
     expected: Vec<(u32, String)>,
 ) -> Result<()> {
     let runner = runner.clone();
@@ -97,6 +98,11 @@ pub fn free_confirmed_and_start(
         let state = State::load()?;
         Runner::preflight_start(&config, &state, &profile, &service, None)?;
         let port = config.service(&service)?.port;
+        if u64::from(port) != approved_port {
+            return Err(err(format!(
+                "{service} servisinin portu onaydan sonra değişti ({approved_port} → {port}); yeniden onaylayın."
+            )));
+        }
         let expected: Vec<crate::ports::Owner> = expected
             .into_iter()
             .map(|(pid, name)| crate::ports::Owner { pid, name })
