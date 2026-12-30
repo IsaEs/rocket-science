@@ -219,7 +219,7 @@ fn cli_and_mcp_work_while_the_window_is_open() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let _window = Window {
+    let mut window = Window {
         child,
         home: home.clone(),
     };
@@ -262,6 +262,12 @@ fn cli_and_mcp_work_while_the_window_is_open() {
         r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#
     )
     .unwrap();
+    // Gerçek bir araç çağrısı: `list`, açık pencereden (komut sunucusundan) çalışan servisleri getirir.
+    writeln!(
+        mcp.stdin.as_mut().unwrap(),
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"list","arguments":{{}}}}}}"#
+    )
+    .unwrap();
     drop(mcp.stdin.take());
     let out = mcp.wait_with_output().unwrap();
     let reply = String::from_utf8_lossy(&out.stdout);
@@ -270,7 +276,42 @@ fn cli_and_mcp_work_while_the_window_is_open() {
         reply.contains("\"inputSchema\""),
         "tools/list gave no tools: {reply}"
     );
+    let call = reply
+        .lines()
+        .find(|l| l.contains("\"id\":3"))
+        .unwrap_or_else(|| panic!("no tools/call reply: {reply}"));
+    assert!(
+        call.contains("\"isError\":false"),
+        "tools/call failed: {call}"
+    );
+    assert!(
+        call.contains("shop"),
+        "tools/call list did not see the running service: {call}"
+    );
 
     let stopped = pist(&home, &["stop", "shop"]);
     assert!(stopped.status.success(), "{}", text(&stopped));
+
+    // Temiz kapanış: pencereye kapat isteği (WM_CLOSE; /F yok) gönderilir, süreç kendi çıkmalı ve
+    // komut sunucusu dosyasını silmeli.
+    let closed = Command::new("taskkill")
+        .args(["/PID", &window.child.id().to_string()])
+        .output()
+        .unwrap();
+    assert!(closed.status.success(), "{}", text(&closed));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if window.child.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pencere kapat isteğinden sonra çıkmadı"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        !home.join("control.json").exists(),
+        "kapanışta control.json silinmedi"
+    );
 }
