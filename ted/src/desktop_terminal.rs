@@ -900,7 +900,7 @@ pub fn request_transition(app: &tauri::AppHandle, host: &TerminalHost, detach: b
     Ok(())
 }
 
-fn ensure_window(window: &Webview) -> Result<(), String> {
+pub(crate) fn ensure_window(window: &Webview) -> Result<(), String> {
     if window.label() != WINDOW
         || !matches!(window.window().label(), PARENT | DETACHED)
         || !window.url().is_ok_and(|url| asset_url(&url))
@@ -1426,25 +1426,53 @@ pub fn terminal_write(
     data: String,
 ) -> Result<(), String> {
     ensure_window(&window)?;
+    write_to_session(&host, &session_id, data)
+}
+
+/// Exactly the bytes of `terminal_write`, for in-process callers (voice input).
+pub(crate) fn write_to_session(
+    host: &TerminalHost,
+    session_id: &str,
+    data: String,
+) -> Result<(), String> {
     if data.len() > MAX_BYTES {
         return Err("Terminal girdisi çok uzun.".into());
     }
-    let inner = lock(&host)?;
-    if let Some(t) = inner.tabs.get(&session_id) {
+    let inner = lock(host)?;
+    if let Some(t) = inner.tabs.get(session_id) {
         return t
             .input
             .try_send(data.into_bytes())
             .map_err(|_| "Terminal girdi kuyruğu dolu veya kapalı.".into());
     }
-    match (inner.remote.get(&session_id), inner.client.clone()) {
+    match (inner.remote.get(session_id), inner.client.clone()) {
         (Some(tab), Some(client)) if tab.exit_code.is_none() => {
             let launch = tab.launch.clone();
             drop(inner);
-            client.write(&session_id, &launch, data.as_bytes())
+            client.write(session_id, &launch, data.as_bytes())
         }
         (Some(_), _) => Err("Terminal girdi kuyruğu dolu veya kapalı.".into()),
         _ => Err("Terminal bulunamadı".into()),
     }
+}
+
+/// True while this exact session id has a running terminal tab.
+pub(crate) fn session_is_running(host: &TerminalHost, session_id: &str) -> bool {
+    let Ok(inner) = lock(host) else { return false };
+    inner
+        .tabs
+        .get(session_id)
+        .is_some_and(|t| t.exit_code.is_none())
+        || inner
+            .remote
+            .get(session_id)
+            .is_some_and(|t| t.exit_code.is_none())
+}
+
+/// Folder for state that belongs to this app profile (voice model cache).
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+pub(crate) fn state_dir(host: &TerminalHost) -> &std::path::Path {
+    &host.state_dir
 }
 
 #[tauri::command]
