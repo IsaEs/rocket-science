@@ -566,3 +566,31 @@ fn exact_issue_directory_link_rejected() {
     std::fs::remove_dir(&link).unwrap();
     assert!(outside.join("work.json").is_file());
 }
+
+#[test]
+fn enabled_development_mapping_must_match_explicit_release_repository() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut cfg = TedConfig::parse(&config_text(12345)).unwrap();
+    install(temp.path(), &fixture());
+    cfg.jira.development.enabled = true;
+    cfg.jira.development.project = "DEMO".into();
+    let absent = snapshot(temp.path(), &cfg);
+    assert_eq!(absent["data"]["packages"][0]["binding"], "mismatch");
+    assert!(absent["data"]["packages"][0]["repository"].is_null());
+    cfg.jira.development.services.insert(
+        "alpha".into(),
+        ted::development_preflight::ServiceMapping {
+            repo: "CORE/beta".into(),
+            service_value: json!({"id":"1"}),
+            content_type_id: "2".into(),
+            additional_fields: Default::default(),
+        },
+    );
+    let mismatch = snapshot(temp.path(), &cfg);
+    assert_eq!(mismatch["data"]["packages"][0]["binding"], "mismatch");
+    assert!(mismatch["data"]["packages"][0]["repository"].is_null());
+    cfg.jira.development.services.get_mut("alpha").unwrap().repo = "CORE/alpha".into();
+    let exact = snapshot(temp.path(), &cfg);
+    assert_eq!(exact["data"]["packages"][0]["binding"], "current_recorded");
+    assert_eq!(exact["data"]["packages"][0]["repository"], "CORE/alpha");
+}

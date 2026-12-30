@@ -243,10 +243,9 @@ fn exact_repo<'a>(cfg: &'a TedConfig, service: &str) -> Option<&'a str> {
         .filter(|r| repo_identity(r))?;
     let d = &cfg.jira.development;
     if d.enabled
-        && !d
-            .services
+        && d.services
             .get(service)
-            .is_some_and(|mapping| mapping.repo == *repo)
+            .is_none_or(|mapping| mapping.repo != *repo)
     {
         return None;
     }
