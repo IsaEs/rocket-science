@@ -39,7 +39,7 @@ fn fake_radar(dir: &Path) -> PathBuf {
     radar
 }
 
-fn cli(cfg: &Path, cwd: &Path, key: &str, args: &[&str]) -> Result<Value, String> {
+fn cli_once(cfg: &Path, cwd: &Path, key: &str, args: &[&str]) -> Result<Value, String> {
     let p = Command::new(env!("CARGO_BIN_EXE_ted"))
         .args(["project", "--config"])
         .arg(cfg)
@@ -55,7 +55,7 @@ fn cli(cfg: &Path, cwd: &Path, key: &str, args: &[&str]) -> Result<Value, String
         Err(String::from_utf8_lossy(&p.stderr).into_owned())
     }
 }
-fn mcp(cfg: &Path, cwd: &Path, name: &str, args: Value) -> Result<Value, String> {
+fn mcp_once(cfg: &Path, cwd: &Path, name: &str, args: Value) -> Result<Value, String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ted"))
         .args(["mcp", "--config"])
         .arg(cfg)
@@ -82,6 +82,32 @@ fn mcp(cfg: &Path, cwd: &Path, name: &str, args: Value) -> Result<Value, String>
     } else {
         Ok(serde_json::from_str(body).unwrap())
     }
+}
+
+/// These tests compare entrypoints on tiny fixtures; they prove identical results, not latency.
+/// A freshly started CLI/MCP process on a loaded machine can spend the production two-second search
+/// budget before it finishes and then correctly reports a `time` partial result. Repeat such a
+/// run (each attempt is a full fresh run) until it is not time-limited; a result that is still
+/// time-limited after every attempt is returned unchanged and fails the comparison.
+fn time_limited(result: &Result<Value, String>) -> bool {
+    matches!(result, Ok(v) if v["partial_reasons"].to_string().contains("\"time\""))
+}
+fn settled(mut run: impl FnMut() -> Result<Value, String>) -> Result<Value, String> {
+    let mut last = run();
+    for _ in 0..7 {
+        if !time_limited(&last) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        last = run();
+    }
+    last
+}
+fn cli(cfg: &Path, cwd: &Path, key: &str, args: &[&str]) -> Result<Value, String> {
+    settled(|| cli_once(cfg, cwd, key, args))
+}
+fn mcp(cfg: &Path, cwd: &Path, name: &str, args: Value) -> Result<Value, String> {
+    settled(|| mcp_once(cfg, cwd, name, args.clone()))
 }
 
 async fn http(port: u16, token: &str, origin: &str, url: &str, body: Option<Value>) -> String {
