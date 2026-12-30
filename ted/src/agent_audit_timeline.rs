@@ -113,6 +113,8 @@ struct IssueContext {
     incomplete_last_line: Option<bool>,
     invalid_rows: Option<usize>,
     unknown_kinds: Option<usize>,
+    // Of the selected bounded complete-row set, not all older history.
+    future_rows: Option<usize>,
     omitted_rows: Option<usize>,
     events: Vec<IssueEvent>,
 }
@@ -130,6 +132,7 @@ impl IssueContext {
             incomplete_last_line: None,
             invalid_rows: None,
             unknown_kinds: None,
+            future_rows: None,
             omitted_rows: None,
             events: Vec::new(),
         }
@@ -261,11 +264,21 @@ fn native_identity(w: &Work, s: &AgentSession) -> &'static str {
     }
 }
 
-fn work_facts(w: &Work, s: &AgentSession, events: &mut Vec<SessionEvent>) -> SessionFacts {
+fn work_facts(
+    w: &Work,
+    s: &AgentSession,
+    cutoff: DateTime<Utc>,
+    events: &mut Vec<SessionEvent>,
+) -> SessionFacts {
     let start = timestamp(&s.started_at);
     let last = optional_time(s.last_seen_at.as_deref());
     let end = optional_time(s.ended_at.as_deref());
     let chronology = match (start, last, end) {
+        (Some(a), Some(b), Some(c))
+            if a > cutoff || b.is_some_and(|t| t > cutoff) || c.is_some_and(|t| t > cutoff) =>
+        {
+            "unknown_future_timestamps"
+        }
         (Some(a), Some(b), Some(c))
             if b.is_none_or(|b| a <= b) && c.is_none_or(|c| a <= c && b.is_none_or(|b| b <= c)) =>
         {
@@ -310,6 +323,7 @@ fn observe_native(
     key: &str,
     s: &AgentSession,
     identity: &'static str,
+    cutoff: DateTime<Utc>,
     events: &mut Vec<SessionEvent>,
 ) -> Source {
     let attribution = "exact_selected_registration_only";
@@ -350,6 +364,10 @@ fn observe_native(
         out.invalidate("invalid_timestamp");
         return out;
     };
+    if start > cutoff || end.is_some_and(|end| end > cutoff) {
+        out.invalidate("future_timestamp");
+        return out;
+    }
     if end.is_some_and(|end| end < start) {
         out.invalidate("contradictory_timestamps");
         return out;
@@ -375,6 +393,7 @@ fn observe_run(
     key: &str,
     w: &Work,
     s: &AgentSession,
+    cutoff: DateTime<Utc>,
     events: &mut Vec<SessionEvent>,
 ) -> Source {
     let attribution = "exact_bidirectional_legacy_run_only";
@@ -421,6 +440,10 @@ fn observe_run(
         out.invalidate("invalid_timestamp");
         return out;
     };
+    if start > cutoff || end.is_some_and(|end| end > cutoff) {
+        out.invalidate("future_timestamp");
+        return out;
+    }
     if end.is_some_and(|end| end < start)
         || matches!(run.status, RunStatus::Running) != end.is_none()
     {
@@ -450,7 +473,7 @@ fn observe_run(
     out
 }
 
-fn issue_context(state_dir: &Path, key: &str, limit: usize) -> IssueContext {
+fn issue_context(state_dir: &Path, key: &str, limit: usize, cutoff: DateTime<Utc>) -> IssueContext {
     let observed = project_memory::observe_history(state_dir, key, limit);
     let mut out = IssueContext::not_read();
     out.state = state(observed.state);
@@ -474,11 +497,17 @@ fn issue_context(state_dir: &Path, key: &str, limit: usize) -> IssueContext {
     {
         out.state = "partial_recorded";
     }
+    let mut future_rows = 0;
     out.events = history
         .events
         .into_iter()
         .filter_map(|e| {
-            timestamp(&e.at).map(|at| IssueEvent {
+            let at = timestamp(&e.at)?;
+            if at > cutoff {
+                future_rows += 1;
+                return None;
+            }
+            Some(IssueEvent {
                 at,
                 kind: e.kind,
                 byte_offset: e.byte_offset,
@@ -487,6 +516,10 @@ fn issue_context(state_dir: &Path, key: &str, limit: usize) -> IssueContext {
             })
         })
         .collect();
+    out.future_rows = Some(future_rows);
+    if future_rows > 0 {
+        out.state = "partial_recorded";
+    }
     out.events.sort_by_key(|e| (e.at, e.byte_offset));
     out
 }
@@ -541,23 +574,29 @@ fn read_with_recheck(
         return Ok(out);
     }
     out.selection_state = "exact_local_record";
-    let facts = work_facts(&w, s, &mut out.session_events);
+    // Every source is compared to the same initial observation cutoff.
+    // A timestamp later than that is unverified history, even if it might
+    // be attributable to concurrent updates or wall-clock adjustment.
+    let cutoff = out.observed_at;
+    let facts = work_facts(&w, s, cutoff, &mut out.session_events);
     out.native_registration = observe_native(
         state_dir,
         key,
         s,
         facts.native_identity,
+        cutoff,
         &mut out.session_events,
     );
-    out.legacy_run_receipt = observe_run(state_dir, key, &w, s, &mut out.session_events);
+    out.legacy_run_receipt = observe_run(state_dir, key, &w, s, cutoff, &mut out.session_events);
     out.session_facts = Some(facts);
-    out.issue_context = issue_context(state_dir, key, limit);
+    out.issue_context = issue_context(state_dir, key, limit, cutoff);
     // Do not attach separately read receipts to a record that changed while
     // assembling this view. Equal bytes only, not a transactional guarantee.
     before_recheck();
     let recheck = project_memory::observe_work(state_dir, key);
     if recheck.state != SourceState::Recorded || recheck.data.as_deref() != Some(bytes) {
         let mut changed = Timeline::new(key, session, limit);
+        changed.observed_at = cutoff;
         changed.selection_state = "work_changed_during_observation";
         changed.work_source.state = "changed";
         return Ok(changed);
@@ -580,7 +619,7 @@ mod tests {
         let dir = state.join("work/DEMO-1");
         std::fs::create_dir_all(&dir).unwrap();
         let work = dir.join("work.json");
-        std::fs::write(&work,json!({"key":"DEMO-1","sessions":[{"id":"s1","agent":"Claude","started_at":"2026-12-30T05:00:00Z"}]}).to_string()).unwrap();
+        std::fs::write(&work,json!({"key":"DEMO-1","sessions":[{"id":"s1","agent":"Claude","started_at":"2020-12-30T05:00:00Z"}]}).to_string()).unwrap();
         let v = read_with_recheck(&state, "DEMO-1", "s1", 5, || {
             std::fs::write(&work, json!({"key":"DEMO-1","sessions":[]}).to_string()).unwrap();
         })

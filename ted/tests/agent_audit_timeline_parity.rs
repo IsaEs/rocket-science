@@ -14,7 +14,7 @@ use ted::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const UUID: &str = "11111111-2222-3333-4444-555555555555";
-const RUN: &str = "20261230-080000-1";
+const RUN: &str = "20201230-080000-1";
 #[cfg(windows)]
 const CWD: &str = r"C:\SECRET-CWD";
 #[cfg(not(windows))]
@@ -39,11 +39,11 @@ fn work() -> Value {
     json!({
         "key":"DEMO-1","sessions":[
             {"id":"s1","agent":"Claude","external_id":UUID,"cwd":CWD,"url":"SECRET-URL","note":"SECRET-NOTE",
-             "started_at":"2026-12-30T08:00:00+03:00","last_seen_at":"2026-12-30T05:02:00Z","ended_at":"2026-12-30T05:04:00Z",
+             "started_at":"2020-12-30T08:00:00+03:00","last_seen_at":"2020-12-30T05:02:00Z","ended_at":"2020-12-30T05:04:00Z",
              "checkpoint":"SECRET-CHECKPOINT","next_action":"SECRET-PROMPT"},
-            {"id":"s2","agent":"Legacy","external_id":RUN,"cwd":CWD,"started_at":"2026-12-30T05:00:01Z",
-             "run_id":RUN,"note":"SECRET-LEGACY","ended_at":"2026-12-30T05:03:02Z"},
-            {"id":"s3","agent":"Other","started_at":"2026-12-30T05:01:00Z","note":"SECRET-LEGACY-UNBOUND"}
+            {"id":"s2","agent":"Legacy","external_id":RUN,"cwd":CWD,"started_at":"2020-12-30T05:00:01Z",
+             "run_id":RUN,"note":"SECRET-LEGACY","ended_at":"2020-12-30T05:03:02Z"},
+            {"id":"s3","agent":"Other","started_at":"2020-12-30T05:01:00Z","note":"SECRET-LEGACY-UNBOUND"}
         ]
     })
 }
@@ -51,13 +51,13 @@ fn native() -> Value {
     json!({
         "schema_version":1,"native_session_id":UUID,"provider":"claude","kind":"workspace_session",
         "record_id":"s1","issue":"DEMO-1","cwd":CWD,"pid":987654321,"process_token":876543210,
-        "registered_at":"2026-12-30T05:01:00Z","ended_at":"2026-12-30T05:03:00Z"
+        "registered_at":"2020-12-30T05:01:00Z","ended_at":"2020-12-30T05:03:00Z"
     })
 }
 fn legacy() -> Value {
     json!({
         "id":RUN,"name":"SECRET-RUNNAME","mode":"terminal","dir":CWD,"command":["SECRET-CMD"],
-        "status":"launched","started_at":"2026-12-30T05:00:00Z","finished_at":"2026-12-30T05:03:00Z",
+        "status":"launched","started_at":"2020-12-30T05:00:00Z","finished_at":"2020-12-30T05:03:00Z",
         "story":"DEMO-1","work_session_id":"s2","log":"SECRET-LOG","error":"SECRET-RUNERROR"
     })
 }
@@ -67,12 +67,12 @@ fn setup(state: &Path) {
     save(state, &run_file(), &legacy());
     // Deliberately out-of-order times and free text falsely claiming attribution.
     save_bytes(state,EVENTS,concat!(
-        "{\"at\":\"2026-12-30T05:09:00Z\",\"kind\":\"session\",\"text\":\"s2 SECRET-FAKE-OWNER\"}\n",
-        "{\"at\":\"2026-12-30T05:07:00Z\",\"kind\":\"checkpoint\",\"text\":\"s1 SECRET-CHECKPOINT\"}\n",
+        "{\"at\":\"2020-12-30T05:09:00Z\",\"kind\":\"session\",\"text\":\"s2 SECRET-FAKE-OWNER\"}\n",
+        "{\"at\":\"2020-12-30T05:07:00Z\",\"kind\":\"checkpoint\",\"text\":\"s1 SECRET-CHECKPOINT\"}\n",
         "not-json SECRET-INVALID\n",
-        "{\"at\":\"2026-12-30T05:06:00Z\",\"kind\":\"SECRET-UNKNOWN-KIND\",\"text\":\"SECRET-TEXT\"}\n",
-        "{\"at\":\"2026-12-30T05:08:00Z\",\"kind\":\"session\",\"text\":\"s1 SECRET-FAKE-EXIT\"}\n",
-        "{\"at\":\"2026-12-30T05:10:00Z\",\"kind\":\"session\",\"text\":\"SECRET-PARTIAL\""
+        "{\"at\":\"2020-12-30T05:06:00Z\",\"kind\":\"SECRET-UNKNOWN-KIND\",\"text\":\"SECRET-TEXT\"}\n",
+        "{\"at\":\"2020-12-30T05:08:00Z\",\"kind\":\"session\",\"text\":\"s1 SECRET-FAKE-EXIT\"}\n",
+        "{\"at\":\"2020-12-30T05:10:00Z\",\"kind\":\"session\",\"text\":\"SECRET-PARTIAL\""
     ).as_bytes());
     save_bytes(state, "work/DEMO-2/work.json", b"SECRET-OTHER-ISSUE");
     save_bytes(state, "work/DEMO-1/plan.md", b"SECRET-PLAN");
@@ -442,6 +442,69 @@ path='not-a-real-checkout'
     );
     assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     assert_eq!(tool["inputSchema"]["required"], json!(["key", "session"]));
+    // Future timestamps cannot be asserted as history, even if the source
+    // fields are internally ordered. One initial observation cutoff applies
+    // to all sources; unrelated future issue events are partial context only.
+    let mut future_work = work();
+    future_work["sessions"][0]["started_at"] = json!("2099-01-01T00:00:00Z");
+    future_work["sessions"][0]["last_seen_at"] = json!("2099-01-01T00:01:00Z");
+    future_work["sessions"][0]["ended_at"] = json!("2099-01-01T00:02:00Z");
+    future_work["sessions"][1]["ended_at"] = json!("2099-01-01T00:03:00Z");
+    save(&state, WORK, &future_work);
+    let mut future_native = native();
+    future_native["registered_at"] = json!("2099-01-01T00:00:00Z");
+    future_native["ended_at"] = json!("2099-01-01T00:02:00Z");
+    save(&state, &native_file(), &future_native);
+    let mut future_run = legacy();
+    future_run["finished_at"] = json!("2099-01-01T00:03:00Z");
+    save(&state, &run_file(), &future_run);
+    save_bytes(
+        &state,
+        EVENTS,
+        concat!(
+            "{\"at\":\"2020-12-30T05:00:00Z\",\"kind\":\"session\",\"text\":\"SECRET-PAST\"}\n",
+            "{\"at\":\"2099-01-01T00:04:00Z\",\"kind\":\"checkpoint\",\"text\":\"SECRET-FUTURE\"}\n"
+        )
+        .as_bytes(),
+    );
+    for session in ["s1", "s2"] {
+        let v = cli(&config, "DEMO-1", session, "2").unwrap();
+        safe(&v);
+        assert_eq!(v["session_facts"]["record_state"], "unknown");
+        assert_eq!(
+            v["session_facts"]["chronology"],
+            "unknown_future_timestamps"
+        );
+        assert!(kinds(&v).is_empty());
+        if session == "s1" {
+            assert_eq!(v["native_registration"]["state"], "future_timestamp");
+            assert!(v["native_registration"]["sha256"].is_null());
+        } else {
+            assert_eq!(v["legacy_run_receipt"]["state"], "future_timestamp");
+            assert!(v["legacy_run_receipt"]["sha256"].is_null());
+        }
+        assert_eq!(v["issue_context"]["state"], "partial_recorded");
+        assert_eq!(v["issue_context"]["future_rows"], 1);
+        assert_eq!(v["issue_context"]["events"].as_array().unwrap().len(), 1);
+        assert!(!v.to_string().contains("2099-01-01"));
+        assert_eq!(
+            mcp(&config, json!({"key":"DEMO-1","session":session,"limit":2})).unwrap(),
+            v
+        );
+        assert_eq!(
+            http(
+                port,
+                token,
+                json!({"action":"agent_audit_timeline","key":"DEMO-1","session":session,"limit":2})
+            )
+            .await,
+            (200, v)
+        );
+    }
+    // Restore the synthetic fixture written by this test before preservation check.
+    for (i, path) in paths.iter().enumerate() {
+        std::fs::write(state.join(path), &saved[i]).unwrap();
+    }
     stop_tx.send(()).unwrap();
     daemon.await.unwrap().unwrap();
     for (i, path) in paths.iter().enumerate() {
@@ -483,7 +546,7 @@ fn mismatched_duplicate_ambiguous_missing_and_contradictory_metadata() {
         assert!(v["native_registration"]["sha256"].is_null());
     }
     let mut e = native();
-    e["ended_at"] = json!("2026-12-30T04:59:00Z");
+    e["ended_at"] = json!("2020-12-30T04:59:00Z");
     save(&state, &native_file(), &e);
     assert_eq!(
         direct(&state, "DEMO-1", "s1", 5)["native_registration"]["state"],
@@ -535,8 +598,8 @@ fn mismatched_duplicate_ambiguous_missing_and_contradictory_metadata() {
         "ambiguous_or_invalid_link"
     );
     let mut w = work();
-    w["sessions"][2]["last_seen_at"] = json!("2026-12-30T05:01:00Z");
-    w["sessions"][2]["ended_at"] = json!("2026-12-30T05:01:00Z");
+    w["sessions"][2]["last_seen_at"] = json!("2020-12-30T05:01:00Z");
+    w["sessions"][2]["ended_at"] = json!("2020-12-30T05:01:00Z");
     save(&state, WORK, &w);
     assert_eq!(
         kinds(&direct(&state, "DEMO-1", "s3", 5)),
@@ -547,7 +610,7 @@ fn mismatched_duplicate_ambiguous_missing_and_contradictory_metadata() {
         ]
     );
     let mut w = work();
-    w["sessions"][0]["last_seen_at"] = json!("2026-12-30T04:59:00Z");
+    w["sessions"][0]["last_seen_at"] = json!("2020-12-30T04:59:00Z");
     save(&state, WORK, &w);
     let invalid = direct(&state, "DEMO-1", "s1", 5);
     safe(&invalid);
@@ -620,7 +683,7 @@ fn bounded_tail_and_linked_sources_fail_closed() {
     setup(&state);
     let mut huge = vec![b'x'; 270_000];
     huge.extend_from_slice(
-        b"\n{\"at\":\"2026-12-30T05:05:00Z\",\"kind\":\"checkpoint\",\"text\":\"SECRET-TAIL\"}\n",
+        b"\n{\"at\":\"2020-12-30T05:05:00Z\",\"kind\":\"checkpoint\",\"text\":\"SECRET-TAIL\"}\n",
     );
     save_bytes(&state, EVENTS, &huge);
     let v = direct(&state, "DEMO-1", "s1", 1);
