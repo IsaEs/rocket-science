@@ -16,6 +16,7 @@ pub mod ports;
 pub mod runner;
 pub mod scan;
 pub mod selfupdate;
+pub mod state_queue;
 pub mod ted_link;
 pub mod ui_api;
 

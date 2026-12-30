@@ -21,30 +21,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Durum yazan işlemler (profil, düzen, sürüm) gönderildiği sırayla çalışır; uzun süren start/stop
-/// bu sıraya girmez.
-static STATE_QUEUE: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) =
-    (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
-
-pub(crate) fn state_ticket() -> u64 {
-    let mut q = STATE_QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-    let t = q.0;
-    q.0 += 1;
-    t
-}
-
-pub(crate) fn state_turn<T>(ticket: u64, work: impl FnOnce() -> T) -> T {
-    let mut q = STATE_QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-    while q.1 != ticket {
-        q = STATE_QUEUE.1.wait(q).unwrap_or_else(|e| e.into_inner());
-    }
-    drop(q);
-    let out = work();
-    let mut q = STATE_QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-    q.1 += 1;
-    STATE_QUEUE.1.notify_all();
-    out
-}
+pub(crate) use pist::state_queue::{ticket as state_ticket, turn as state_turn};
 
 /// Beta: "Portu boşalt" kapalı. Süreç kimliği başlangıç zamanına bağlanıp sonuç doğrulanana kadar
 /// başka bir sürecin kapatılması riski alınmaz (kod hazır, düğme gizli).
@@ -2396,6 +2373,6 @@ pub fn run() -> io::Result<()> {
         cx.activate(true);
     });
     pist::control::forget();
-    runner.shutdown();
+    runner.close();
     Ok(())
 }

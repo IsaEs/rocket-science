@@ -249,6 +249,8 @@ pub struct Runner {
     /// Feature build'leri sırayla: paralel `mvn install` aynı target/ klasörünü ezer.
     // shortcut: kütüphane her servis için yeniden build edilir.
     building: Mutex<()>,
+    /// `close` ile kurulur; sonrasında hiçbir servis başlatılmaz. Kilit (`slots`) altında okunur/yazılır.
+    closed: std::sync::atomic::AtomicBool,
 }
 
 /// İşçinin bir başlatma boyunca taşıdığı bilgiler.
@@ -464,6 +466,9 @@ impl Runner {
         service: &str,
         expect: Option<String>,
     ) -> io::Result<()> {
+        if self.is_closed() {
+            return Err(err("pist kapanıyor; servis başlatılmadı"));
+        }
         let StartSelection {
             source,
             version,
@@ -472,6 +477,9 @@ impl Runner {
         self.activate(profile)?;
         let generation = {
             let mut slots = lock(&self.slots);
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(err("pist kapanıyor; servis başlatılmadı"));
+            }
             let status = Status {
                 profile: profile.to_string(),
                 log_profile: profile.to_string(),
@@ -545,6 +553,21 @@ impl Runner {
             }
             thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        let _slots = lock(&self.slots);
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Uygulama çıkarken: yeni başlatmaları kapatır (kilit altında), sonra `shutdown`. Kabul edilmiş ama
+    /// henüz süreç başlatmamış bir başlatma da süreç kurmadan iptal olur.
+    pub fn close(self: &Arc<Self>) {
+        {
+            let _slots = lock(&self.slots);
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.shutdown();
     }
 
     /// Uygulama kapanırken: hiçbir süreç arkada kalmasın.
@@ -654,6 +677,9 @@ impl Runner {
         let (mut child, pid) = {
             // Kilit altında başlat: araya giren "durdur" süreci kaçırmasın.
             let mut slots = lock(&self.slots);
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(err("iptal edildi (pist kapanıyor)"));
+            }
             let slot = slots
                 .get_mut(&job.service)
                 .filter(|s| s.generation == job.generation)
@@ -999,6 +1025,21 @@ mod tests {
             .unwrap()
             .ends_with("new.jar"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn closed_runner_starts_nothing() {
+        use super::*;
+        let runner = Arc::new(Runner::default());
+        runner.close();
+        let config =
+            Config::parse("workspace = 'w'\n[services.app]\nport = 1\nbuild = 'b'\n").unwrap();
+        let state = State::default();
+        let e = runner
+            .start(config, &state, crate::config::LIVE_PROFILE, "app")
+            .unwrap_err();
+        assert!(e.to_string().contains("kapanıyor"), "{e}");
+        assert!(runner.statuses().is_empty());
     }
 
     #[test]

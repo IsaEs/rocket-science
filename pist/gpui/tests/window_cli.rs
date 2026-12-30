@@ -78,6 +78,38 @@ fn update_is_blocked_in_the_beta() {
 }
 
 #[test]
+fn beta_refuses_the_normal_pist_paths() {
+    let user = synthetic_home("real");
+    let normal = user.join(".pist");
+    std::fs::create_dir_all(&normal).unwrap();
+    let run = |home: &Path, live: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_pist"))
+            .env("USERPROFILE", &user)
+            .env("HOME", &user)
+            .env("PIST_HOME", home)
+            .env("LIVE_VERSIONS_FILE", live)
+            .arg("status")
+            .output()
+            .unwrap()
+    };
+    let beta = user.join("beta");
+    let shared = user.join(".live-versions.toml");
+    let a = run(&normal, &beta.join("live.toml"));
+    assert!(
+        !a.status.success() && text(&a).contains(".pist"),
+        "{}",
+        text(&a)
+    );
+    let b = run(&beta, &shared);
+    assert!(
+        !b.status.success() && text(&b).contains("canlı sürüm"),
+        "{}",
+        text(&b)
+    );
+    let _ = std::fs::remove_dir_all(&user);
+}
+
+#[test]
 #[ignore = "needs an interactive desktop session"]
 fn cli_and_mcp_work_while_the_window_is_open() {
     let home = synthetic_home("win");

@@ -220,6 +220,15 @@ fn expectations(
 
 /// `start`, `stop`, `status` işlemleri; pencerede de `pist mcp`'nin kendi sürecinde de aynı.
 pub fn apply(runner: &Arc<Runner>, request: &Value) -> io::Result<Value> {
+    // Başlatma, yapılandırmayı ve durumu okur: sırada bekleyen kayıtlardan sonra çalışsın.
+    if request["op"].as_str() == Some("start") {
+        let ticket = crate::state_queue::ticket();
+        return crate::state_queue::turn(ticket, || apply_now(runner, request));
+    }
+    apply_now(runner, request)
+}
+
+fn apply_now(runner: &Arc<Runner>, request: &Value) -> io::Result<Value> {
     match request["op"].as_str() {
         Some("status") => Ok(json!(runner.statuses())),
         Some("start") => {
