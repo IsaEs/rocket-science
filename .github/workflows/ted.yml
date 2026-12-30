@@ -85,6 +85,33 @@ jobs:
           path: ted/dist/ted.exe
           if-no-files-found: error
 
+  voice-model:
+    # Proves the real speech model installs and recognises on hosted Windows (synthetic
+    # speech fixture, ~70 MB download). Separate job so the main gate stays offline.
+    name: ted voice model (windows-x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ted
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ted
+          cache-on-failure: true
+      - name: Install the model, recognise synthetic Turkish speech, remove it
+        shell: bash
+        env:
+          TED_VOICE_TEST_WAV: ${{ github.workspace }}/ted/tests/fixtures/voice-tr-16k.wav
+          TED_VOICE_TEST_EXPECT: merhaba
+        run: cargo test --locked --lib real_model -- --ignored --nocapture
+
   macos:
     # Disabled for now (Ted, 2026-12-18). To re-enable: delete the next line.
     if: ${{ false }}

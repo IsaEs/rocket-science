@@ -110,6 +110,10 @@
       take = null;
       say(String(e));
       cancelBtn.textContent = "Kapat"; cancelBtn.hidden = false; cancelBtn.onclick = close;
+      if (/corrupt_digest|incompatible_model|unsupported_runtime|invalid_pack/.test(String(e))) {
+        go.textContent = "Modeli sil (yeniden indirilebilir)"; go.hidden = false;
+        go.onclick = async () => { try { await invoke("voice_remove"); say("Model silindi. Konuş düğmesiyle yeniden indirebilirsiniz."); go.hidden = true; } catch (x) { say(String(x)); } };
+      }
     }
   }
 

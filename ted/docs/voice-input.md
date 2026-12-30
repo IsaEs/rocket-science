@@ -15,3 +15,16 @@ konuşulur, bırakılınca yerel Duyu-small modeli (cipetpet-native 0.1.0, Türk
 
 Elle deneme (gerçek model, sentetik konuşma): `TED_VOICE_TEST_WAV=konusma16k.wav cargo test --lib real_model -- --ignored --nocapture`
 (16 kHz mono WAV gerekir).
+
+## Lisanslar (2026-12-30 kontrolü)
+- Yeni bağımlılıklar (cipetpet-core/-native 0.1.0, ort 2.0.0-rc.14, reqwest, rustls, ring, zip, rustfft, hound, vb.; `cargo metadata` ile 51 yeni paket): hepsi izin verici lisans
+  (MIT, Apache-2.0, ISC, BSD-3-Clause, Unicode-3.0, Zlib). Yeni copyleft yok. `ring`: Apache-2.0 AND ISC.
+  Not: `ort` hâlâ sürüm adayı (rc.14); cipetpet-native sürümü `=0.1.0` ve `ort =2.0.0-rc.14` sabitler.
+- ONNX Runtime 1.30.0 (Microsoft, MIT): TED'e gömülmez; indirme anında PyPI tekerinden alınıp SHA-256 ile doğrulanır.
+- Model Duyu-small INT8: paket başlığı Apache-2.0 diyor (kaynak: Hugging Face KaanAydinli/Duyu-small). Üst kaynağın lisansını bu ortamdan
+  doğrulayamadım (huggingface.co kapalı); modeli TED'le birlikte dağıtmıyoruz, yalnızca kullanıcı isteyince indiriliyor.
+
+## Bozuk veya yarım indirme
+İndirme önce `.duyu-install-*` hazırlık klasörüne yapılır, boyut ve SHA-256 doğrulandıktan sonra tek hamlede yerine taşınır. Öldürülmüş indirmenin 10 dk'dan eski
+hazırlık klasörleri sonraki indirmede silinir. Dosyalar bozuksa veya kurulum yarımsa TED bir kez siler ve yeniden indirir; tanıma sırasında bozukluk görülürse
+`corrupt_digest` hatası çıkar ve panel "Modeli sil" ile temizlenebilir. Çöken bir indirme görevi `running` durumunu takılı bırakmaz.

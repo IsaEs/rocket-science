@@ -16,16 +16,7 @@ use tauri::{
     State, Webview,
     ipc::{InvokeBody, Request},
 };
-use ted::voice::{self, Voice};
-
-#[derive(Default, Clone, serde::Serialize)]
-struct Install {
-    running: bool,
-    artifact: String,
-    received: u64,
-    total: u64,
-    error: Option<String>,
-}
+use ted::voice::{self, Install, Voice};
 
 #[derive(Clone)]
 pub struct VoiceHost {
@@ -104,7 +95,7 @@ pub fn voice_install(
     #[cfg(feature = "voice")]
     {
         {
-            let mut g = voice.install.lock().map_err(|_| "Ses kilidi".to_string())?;
+            let mut g = voice.install.lock().unwrap_or_else(|p| p.into_inner());
             if g.running {
                 return Err("Ses modeli zaten indiriliyor.".into());
             }
@@ -117,19 +108,22 @@ pub fn voice_install(
         let engine = voice.engine(&host);
         let state = Arc::clone(&voice.install);
         let cancel = Arc::clone(&voice.cancel_install);
-        std::thread::spawn(move || {
-            let result = engine.install(&cancel, |p| {
-                if let Ok(mut g) = state.lock() {
-                    g.artifact = p.artifact.to_string();
-                    g.received = p.received;
-                    g.total = p.total;
+        let spawned = std::thread::Builder::new()
+            .name("ted-voice-install".into())
+            .spawn({
+                let state = Arc::clone(&state);
+                move || {
+                    voice::run_install(&state, |progress| {
+                        engine.install(&cancel, |p| progress(p.artifact, p.received, p.total))
+                    })
                 }
             });
+        if let Err(e) = spawned {
             if let Ok(mut g) = state.lock() {
                 g.running = false;
-                g.error = result.err();
             }
-        });
+            return Err(format!("İndirme başlatılamadı: {e}"));
+        }
         Ok(())
     }
     #[cfg(not(feature = "voice"))]

@@ -261,6 +261,35 @@ pub fn clean_text(text: &str) -> String {
     out
 }
 
+/// Progress of the on-demand model download, shared with the panel.
+#[derive(Default, Clone, serde::Serialize)]
+pub struct Install {
+    pub running: bool,
+    pub artifact: String,
+    pub received: u64,
+    pub total: u64,
+    pub error: Option<String>,
+}
+
+/// Run an install job and always leave `running == false` afterwards, also
+/// when the job panics (the person would otherwise be locked out of retrying).
+pub fn run_install(
+    state: &Mutex<Install>,
+    job: impl FnOnce(&mut dyn FnMut(&str, u64, u64)) -> Result<(), String>,
+) {
+    let mut progress = |artifact: &str, received: u64, total: u64| {
+        let mut g = state.lock().unwrap_or_else(|p| p.into_inner());
+        g.artifact = artifact.to_string();
+        g.received = received;
+        g.total = total;
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut progress)))
+        .unwrap_or_else(|_| Err("Ses modeli indirme görevi beklenmedik şekilde durdu.".into()));
+    let mut g = state.lock().unwrap_or_else(|p| p.into_inner());
+    g.running = false;
+    g.error = result.err();
+}
+
 /// Convert little-endian signed 16-bit samples, as sent by the terminal view.
 pub fn pcm16_to_f32(bytes: &[u8]) -> Result<Vec<f32>, VoiceError> {
     if !bytes.len().is_multiple_of(2) || bytes.len() / 2 > MAX_PUSH_SAMPLES {
@@ -305,6 +334,48 @@ pub mod engine {
         ModelRegistry::open(root).map_err(|e| format!("Ses modeli: {} ({e})", e.code()))
     }
 
+    /// Run `install`; on a digest failure (corrupt or half-finished files) run
+    /// `remove` and try once more. Never retries a cancelled or other failure.
+    pub(super) fn install_with_heal(
+        cancel: &AtomicBool,
+        mut install: impl FnMut() -> cipetpet_native::Result<()>,
+        remove: impl FnOnce(),
+    ) -> cipetpet_native::Result<()> {
+        match install() {
+            Err(e)
+                if e.code() == "corrupt_digest"
+                    && !cancel.load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                remove();
+                install()
+            }
+            other => other,
+        }
+    }
+
+    /// Staging folders of a download that was killed midway. Only old ones go,
+    /// so a download running in another TED process is left alone.
+    fn clean_stale_staging(root: &Path) {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(600));
+            if old
+                && name.to_string_lossy().starts_with(".duyu-install-")
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
     impl Engine {
         pub fn new(root: PathBuf) -> Self {
             Self {
@@ -338,15 +409,30 @@ pub mod engine {
         }
 
         /// Blocking download of the pinned model and runtime. Call only after
-        /// the person asked for it.
+        /// the person asked for it. A corrupt or half-finished installation
+        /// (digest mismatch, leftover files) is removed and installed again
+        /// once, so a bad download never needs manual cleanup.
         pub fn install(
             &self,
             cancel: &AtomicBool,
-            progress: impl FnMut(Progress),
+            mut progress: impl FnMut(Progress),
         ) -> Result<(), String> {
-            registry(&self.root)?
-                .install(cancel, progress)
-                .map_err(|e| format!("Ses modeli indirilemedi: {} ({e})", e.code()))
+            let reg = registry(&self.root)?;
+            clean_stale_staging(&self.root);
+            self.unload();
+            install_with_heal(
+                cancel,
+                || reg.install(cancel, &mut progress),
+                || {
+                    let _ = reg.remove();
+                },
+            )
+            .map_err(|e| format!("Ses modeli indirilemedi: {} ({e})", e.code()))
+        }
+
+        /// Folder a finished installation lives in (tests, diagnostics).
+        pub fn root(&self) -> &Path {
+            &self.root
         }
 
         pub fn remove(&self) -> Result<(), String> {
@@ -518,6 +604,38 @@ mod tests {
     }
 
     #[test]
+    fn install_state_is_never_left_running() {
+        let state = Mutex::new(Install {
+            running: true,
+            ..Install::default()
+        });
+        run_install(&state, |p| {
+            p("model", 5, 10);
+            Ok(())
+        });
+        let g = state.lock().unwrap();
+        assert!(!g.running && g.error.is_none());
+        assert_eq!((g.received, g.total), (5, 10));
+        drop(g);
+
+        *state.lock().unwrap() = Install {
+            running: true,
+            ..Install::default()
+        };
+        run_install(&state, |_| Err("indirilemedi".into()));
+        assert_eq!(state.lock().unwrap().error.as_deref(), Some("indirilemedi"));
+
+        *state.lock().unwrap() = Install {
+            running: true,
+            ..Install::default()
+        };
+        run_install(&state, |_| panic!("boom"));
+        let g = state.lock().unwrap();
+        assert!(!g.running, "a panicking install must not block a retry");
+        assert!(g.error.is_some());
+    }
+
+    #[test]
     fn text_can_never_press_enter_or_inject_escape_sequences() {
         assert_eq!(clean_text("ls\r\nrm -rf /\n"), "ls rm -rf /");
         assert_eq!(
@@ -561,7 +679,138 @@ mod real_model {
         println!("second transcribe {:?}: {again}", t.elapsed());
         assert_eq!(text, again);
         assert!(!text.trim().is_empty());
+        if let Ok(expect) = std::env::var("TED_VOICE_TEST_EXPECT") {
+            assert!(
+                text.to_lowercase().contains(&expect.to_lowercase()),
+                "{text:?} !~ {expect:?}"
+            );
+        }
         engine.remove().unwrap();
         assert!(!engine.status().installed);
+    }
+}
+
+#[cfg(all(test, feature = "voice"))]
+mod broken_downloads {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn runtime_file() -> &'static str {
+        if cfg!(windows) {
+            "onnxruntime.dll"
+        } else if cfg!(target_os = "macos") {
+            "libonnxruntime.1.30.0.dylib"
+        } else {
+            "libonnxruntime.so.1.30.0"
+        }
+    }
+
+    fn location(root: &std::path::Path) -> std::path::PathBuf {
+        let root = root.canonicalize().unwrap();
+        root.join(format!(
+            "duyu-small-int8-v0.2.0-{}-{}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            cipetpet_native::registry::PACK_SHA256
+        ))
+    }
+
+    fn engine() -> (tempfile::TempDir, engine::Engine) {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine::Engine::new(dir.path().join("voice"));
+        e.status(); // creates the private cache folder
+        (dir, e)
+    }
+
+    #[test]
+    fn a_corrupt_installation_is_refused_and_removable_without_panic() {
+        let (dir, e) = engine();
+        let loc = location(e.root());
+        std::fs::create_dir_all(&loc).unwrap();
+        std::fs::write(loc.join("duyu-small-int8.cpet"), b"not a model").unwrap();
+        std::fs::write(loc.join(runtime_file()), b"not a library").unwrap();
+        assert!(
+            e.status().installed,
+            "files are there, content is not checked yet"
+        );
+        let cancel = AtomicBool::new(false);
+        let err = e.transcribe(&vec![0.1; RATE], &cancel).unwrap_err();
+        assert!(err.contains("corrupt_digest"), "{err}");
+        e.remove().unwrap();
+        assert!(!e.status().installed);
+        drop(dir);
+    }
+
+    #[test]
+    fn a_digest_failure_removes_leftovers_and_retries_once() {
+        use cipetpet_native::Error;
+        use engine::install_with_heal;
+        let (_dir, e) = engine();
+        let loc = location(e.root());
+        std::fs::create_dir_all(&loc).unwrap();
+        std::fs::write(loc.join("duyu-small-int8.cpet"), b"half").unwrap();
+        assert!(!e.status().installed, "runtime file missing");
+        // The real installer refuses such a folder with a digest error.
+        let reg = cipetpet_native::ModelRegistry::open(e.root()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let first = reg.install(&cancel, |_| {}).unwrap_err();
+        assert_eq!(first.code(), "corrupt_digest");
+
+        let calls = std::cell::Cell::new(0);
+        let removed = std::cell::Cell::new(false);
+        let ok = install_with_heal(
+            &cancel,
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    Err(Error::Digest)
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                removed.set(true);
+                reg.remove().unwrap();
+            },
+        );
+        assert!(ok.is_ok() && removed.get() && calls.get() == 2);
+        assert!(!loc.exists(), "leftovers are gone");
+
+        // Other failures and cancellation are not retried or cleaned.
+        for (err, c) in [(Error::Download, false), (Error::Digest, true)] {
+            let tries = std::cell::Cell::new(0);
+            let cancel = AtomicBool::new(c);
+            let r = install_with_heal(
+                &cancel,
+                || {
+                    tries.set(tries.get() + 1);
+                    Err(match err {
+                        Error::Download => Error::Download,
+                        _ => Error::Digest,
+                    })
+                },
+                || panic!("must not remove"),
+            );
+            assert!(r.is_err() && tries.get() == 1);
+        }
+    }
+
+    #[test]
+    fn stale_staging_folders_of_a_killed_download_are_removed_fresh_ones_kept() {
+        let (_dir, e) = engine();
+        let root = e.root().to_path_buf();
+        let stale = root.join(".duyu-install-old");
+        let fresh = root.join(".duyu-install-new");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&fresh).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let cancel = AtomicBool::new(true);
+        let _ = e.install(&cancel, |_| {});
+        assert!(!stale.exists());
+        assert!(fresh.exists());
     }
 }
