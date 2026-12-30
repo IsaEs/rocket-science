@@ -501,6 +501,44 @@ path='not-a-real-checkout'
             (200, v)
         );
     }
+    // Legacy JSONL normalizes offsets before this read. Crossing a four-digit
+    // RFC3339 UTC year boundary must be invalid/partial, never dropped silently.
+    let mut edge_work = work();
+    edge_work["sessions"][0]["started_at"] = json!("0000-01-01T00:00:00+01:00");
+    edge_work["sessions"][0]["last_seen_at"] = Value::Null;
+    edge_work["sessions"][0]["ended_at"] = Value::Null;
+    save(&state, WORK, &edge_work);
+    let mut edge_native = native();
+    edge_native["registered_at"] = json!("9999-12-31T23:59:59-01:00");
+    edge_native["ended_at"] = Value::Null;
+    save(&state, &native_file(), &edge_native);
+    save_bytes(&state,EVENTS,concat!(
+        "{\"at\":\"9999-12-31T23:59:59-01:00\",\"kind\":\"session\",\"text\":\"SECRET-EDGE-A\"}\n",
+        "{\"at\":\"0000-01-01T00:00:00+01:00\",\"kind\":\"session\",\"text\":\"SECRET-EDGE-B\"}\n",
+        "{\"at\":\"2020-12-30T05:00:00Z\",\"kind\":\"checkpoint\",\"text\":\"SECRET-GOOD\"}\n"
+    ).as_bytes());
+    let edge = cli(&config, "DEMO-1", "s1", "3").unwrap();
+    safe(&edge);
+    assert_eq!(edge["session_facts"]["record_state"], "unknown");
+    assert_eq!(edge["native_registration"]["state"], "invalid_timestamp");
+    assert!(kinds(&edge).is_empty());
+    assert_eq!(edge["issue_context"]["state"], "partial_recorded");
+    assert_eq!(edge["issue_context"]["invalid_rows"], 2);
+    assert_eq!(edge["issue_context"]["future_rows"], 0);
+    assert_eq!(edge["issue_context"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        mcp(&config, json!({"key":"DEMO-1","session":"s1","limit":3})).unwrap(),
+        edge
+    );
+    assert_eq!(
+        http(
+            port,
+            token,
+            json!({"action":"agent_audit_timeline","key":"DEMO-1","session":"s1","limit":3})
+        )
+        .await,
+        (200, edge)
+    );
     // Restore the synthetic fixture written by this test before preservation check.
     for (i, path) in paths.iter().enumerate() {
         std::fs::write(state.join(path), &saved[i]).unwrap();
