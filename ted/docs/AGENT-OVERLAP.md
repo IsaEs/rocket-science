@@ -62,7 +62,11 @@ The local Git path uses fixed index-only commands without optional locks,
 network/lazy fetch, external diff or textconv; output and duration are capped.
 Conventional path components are opened no-follow, and linked admin files are
 bounded, single-link regular metadata. Marker and reciprocal pointer must
-bind the exact configured clone and checkout. Invalid/unsupported configs,
+bind the exact configured clone and checkout. For ordinary Windows Git, an
+ordinary DOS spelling may be derived from the **trusted** verbatim canonical
+path and used only after resolving that derived spelling to the same canonical
+object; untrusted markers are never canonicalized or case-folded.
+Invalid/unsupported configs,
 reparse aliases, object redirects, possible split index, non-ASCII or ambiguous
 filename encodings fail conservatively. Repository metadata/ref/index/record
 are rechecked, but this is not an atomic global snapshot and cannot rule out

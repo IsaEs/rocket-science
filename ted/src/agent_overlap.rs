@@ -280,6 +280,63 @@ fn marker_path(parent: &Path, s: &str) -> Result<PathBuf> {
     ensure!(plain(&path), "invalid marker path");
     Ok(path)
 }
+// Git for Windows writes ordinary DOS paths (often with forward slashes),
+// while std::fs::canonicalize returns a verbatim disk path. A configured
+// spelling may also differ from Git's canonical spelling (e.g. a short DOS
+// name in TEMP). Derive the ordinary alias only from the already trusted
+// canonical path, and independently validate that it resolves to that exact
+// canonical object. Never canonicalize an untrusted marker or case-fold it.
+#[cfg(windows)]
+fn ordinary_canonical_disk(canonical: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    let mut parts = canonical.components();
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
+    };
+    let Prefix::VerbatimDisk(drive) = prefix.kind() else {
+        return None;
+    };
+    if parts.next()? != Component::RootDir {
+        return None;
+    }
+    let mut alias = PathBuf::from(format!("{}:\\", char::from(drive)));
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return None;
+        };
+        let text = name.to_str()?;
+        if text == "."
+            || text == ".."
+            || text.contains(['/', '\\', ':'])
+            || text.ends_with(['.', ' '])
+        {
+            return None;
+        }
+        alias.push(name);
+    }
+    (alias.canonicalize().ok().as_deref() == Some(canonical)).then_some(alias)
+}
+
+fn trusted_spellings(recorded: &Path, canonical: &Path) -> Vec<PathBuf> {
+    let mut spellings = vec![recorded.to_path_buf(), canonical.to_path_buf()];
+    #[cfg(windows)]
+    if let Some(alias) = ordinary_canonical_disk(canonical) {
+        spellings.push(alias);
+    }
+    // Also keeps the vector mutable on non-Windows; exact duplicates are not
+    // distinct identity evidence.
+    spellings.dedup();
+    spellings
+}
+
+fn trusted_command_path(canonical: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(alias) = ordinary_canonical_disk(canonical) {
+        return alias;
+    }
+    canonical.to_path_buf()
+}
+
 struct Checkout {
     root: PathBuf,
     common: PathBuf,
@@ -296,10 +353,10 @@ struct Checkout {
     index_digest: String,
 }
 fn snapshot(b: &Bound) -> Result<Checkout> {
-    let root = ambient(&b.root)?;
-    let worktrees = dir_child(&root, ".worktrees")?;
-    let profile = dir_child(&worktrees, &b.profile)?;
-    let tree = dir_child(&profile, &b.service)?;
+    let root = ambient(&b.root).context("configured worktree root")?;
+    let worktrees = dir_child(&root, ".worktrees").context("conventional worktrees folder")?;
+    let profile = dir_child(&worktrees, &b.profile).context("conventional profile folder")?;
+    let tree = dir_child(&profile, &b.service).context("conventional service folder")?;
     let canonical_root = b.root.canonicalize()?;
     ensure!(canonical_root.parent().is_some(), "root");
     let canonical_tree = canonical_root
@@ -307,11 +364,11 @@ fn snapshot(b: &Bound) -> Result<Checkout> {
         .join(&b.profile)
         .join(&b.service);
     let tree_meta = tree.dir_metadata()?;
-    let clone = ambient(&b.clone)?;
-    let common = dir_child(&clone, ".git")?;
+    let clone = ambient(&b.clone).context("configured clone root")?;
+    let common = dir_child(&clone, ".git").context("configured clone Git directory")?;
     let canonical_common = b.clone.canonicalize()?.join(".git");
     let common_meta = common.dir_metadata()?;
-    let marker = file(&tree, ".git", MAX_META)?;
+    let marker = file(&tree, ".git", MAX_META).context("linked worktree Git marker")?;
     let marker_path = marker_path(
         &b.cwd,
         one_line(&marker)?
@@ -320,35 +377,44 @@ fn snapshot(b: &Bound) -> Result<Checkout> {
     )?;
     // Do not canonicalize the recorded/untrusted marker path: inspect only a
     // lexical child of the exact configured clone's already opened .git.
-    let ids = marker_path
-        .strip_prefix(b.clone.join(".git").join("worktrees"))
-        .or_else(|_| marker_path.strip_prefix(canonical_common.join("worktrees")))?;
+    let trusted_prefixes = trusted_spellings(
+        &b.clone.join(".git").join("worktrees"),
+        &canonical_common.join("worktrees"),
+    );
+    let ids = trusted_prefixes
+        .iter()
+        .find_map(|prefix| marker_path.strip_prefix(prefix).ok())
+        .context("marker outside exact configured clone spelling")?;
     let name = ids.to_str().context("marker name")?;
     ensure!(
         component(name) && ids.components().count() == 1,
         "marker outside configured clone"
     );
-    let links = dir_child(&common, "worktrees")?;
-    let linked = dir_child(&links, name)?;
+    let links = dir_child(&common, "worktrees").context("configured Git worktree registrations")?;
+    let linked = dir_child(&links, name).context("exact linked worktree registration")?;
     let git_meta = linked.dir_metadata()?;
+    let commondir = file(&linked, "commondir", MAX_META).context("common-directory marker")?;
+    let common_ref = one_line(&commondir)?;
     ensure!(
-        one_line(&file(&linked, "commondir", MAX_META)?)? == "../..",
+        common_ref == "../.." || (cfg!(windows) && common_ref == "..\\.."),
         "common redirect"
     );
-    let back = file(&linked, "gitdir", MAX_META)?;
+    let back = file(&linked, "gitdir", MAX_META).context("reciprocal worktree marker")?;
     let backpath = PathBuf::from(one_line(&back)?);
     ensure!(
-        backpath == b.cwd.join(".git") || backpath == canonical_tree.join(".git"),
+        trusted_spellings(&b.cwd.join(".git"), &canonical_tree.join(".git"))
+            .iter()
+            .any(|expected| expected == &backpath),
         "back pointer mismatch"
     );
-    let head = file(&linked, "HEAD", MAX_META)?;
+    let head = file(&linked, "HEAD", MAX_META).context("linked worktree HEAD")?;
     ensure!(
         one_line(&head)? == format!("ref: refs/heads/{}", b.branch),
         "record branch mismatch"
     );
     // Avoid config includes/worktree overrides, externally redirected objects and
     // Git's split index. Config contents are never exposed.
-    let config = file(&common, "config", MAX_META)?;
+    let config = file(&common, "config", MAX_META).context("configured clone metadata")?;
     let conf = std::str::from_utf8(&config)?;
     ensure!(
         conf.is_ascii()
@@ -374,13 +440,13 @@ fn snapshot(b: &Bound) -> Result<Checkout> {
             && absent(&linked, "config.worktree"),
         "unsupported config"
     );
-    let objects = dir_child(&common, "objects")?;
-    let info = dir_child(&objects, "info")?;
+    let objects = dir_child(&common, "objects").context("configured clone objects directory")?;
+    let info = dir_child(&objects, "info").context("configured clone object info directory")?;
     ensure!(
         absent(&info, "alternates") && absent(&info, "http-alternates"),
         "object redirect"
     );
-    let index = file(&linked, "index", MAX_INDEX)?;
+    let index = file(&linked, "index", MAX_INDEX).context("linked worktree index")?;
     // Split index extension can reference another index; reject it conservatively.
     ensure!(
         !index.windows(4).any(|w| w == b"link"),
@@ -450,10 +516,10 @@ async fn git(checkout: &Checkout, args: &[&str], limit: usize) -> Result<Vec<u8>
     cmd.arg("--no-optional-locks")
         .arg("--literal-pathspecs")
         .arg("--git-dir")
-        .arg(&checkout.gitdir)
+        .arg(trusted_command_path(&checkout.gitdir))
         .arg("--work-tree")
-        .arg(&checkout.tree)
-        .current_dir(&checkout.tree)
+        .arg(trusted_command_path(&checkout.tree))
+        .current_dir(trusted_command_path(&checkout.tree))
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -698,6 +764,145 @@ pub async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_git(path: &Path, args: &[&str]) -> String {
+        let mut cmd = std::process::Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+            {
+                cmd.env_remove(key);
+            }
+        }
+        let output = cmd
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "synthetic Git fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    // Positive native proof before the actual transport integration test:
+    // any failure reports the exact internal snapshot stage on this synthetic
+    // repository only, never on the user's real state or through the product.
+    #[tokio::test]
+    async fn native_linked_git_snapshot_and_canonical_marker_spellings() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        let clone = root.join("repos").join("alpha");
+        let cwd = root.join(".worktrees").join("DEMO-1").join("alpha");
+        std::fs::create_dir_all(&clone).unwrap();
+        std::fs::create_dir_all(cwd.parent().unwrap()).unwrap();
+        fixture_git(&clone, &["init"]);
+        fixture_git(&clone, &["config", "user.name", "Synthetic"]);
+        fixture_git(
+            &clone,
+            &["config", "user.email", "synthetic@example.invalid"],
+        );
+        std::fs::write(clone.join("base.txt"), b"synthetic").unwrap();
+        fixture_git(&clone, &["add", "base.txt"]);
+        fixture_git(&clone, &["commit", "-m", "synthetic"]);
+        fixture_git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/DEMO-10",
+                cwd.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(cwd.join("changed.txt"), b"synthetic staged").unwrap();
+        fixture_git(&cwd, &["add", "changed.txt"]);
+        let bound = Bound {
+            root,
+            clone,
+            cwd,
+            profile: "DEMO-1".into(),
+            service: "alpha".into(),
+            branch: "feature/DEMO-10".into(),
+        };
+        let checkout = snapshot(&bound)
+            .unwrap_or_else(|error| panic!("synthetic native worktree snapshot: {error:#}"));
+        async fn assert_staged(checkout: &Checkout) {
+            let head = sha(checkout).await.expect("synthetic exact HEAD");
+            let names = git(
+                checkout,
+                &[
+                    "diff",
+                    "--cached",
+                    "--name-only",
+                    "-z",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--ignore-submodules=dirty",
+                    &head,
+                    "--",
+                ],
+                MAX_DIFF,
+            )
+            .await
+            .expect("synthetic staged names");
+            assert_eq!(
+                paths(&names).unwrap(),
+                BTreeSet::from(["changed.txt".into()])
+            );
+        }
+        assert_staged(&checkout).await;
+        #[cfg(windows)]
+        {
+            // Force the real Windows compatibility case even if TEMP already
+            // uses a long ordinary spelling on this runner. Metadata points to
+            // the same verified objects using Git's C:/... spelling while the
+            // configured/recorded identities use Rust's verbatim canonical
+            // paths. These writes affect only disposable synthetic metadata.
+            let canonical = Bound {
+                root: checkout.root.clone(),
+                clone: bound.clone.canonicalize().unwrap(),
+                cwd: checkout.tree.clone(),
+                profile: bound.profile.clone(),
+                service: bound.service.clone(),
+                branch: bound.branch.clone(),
+            };
+            let admin =
+                ordinary_canonical_disk(&checkout.gitdir).expect("trusted ordinary admin path");
+            let marker = ordinary_canonical_disk(&checkout.tree.join(".git"))
+                .expect("trusted ordinary marker path");
+            let dos = |p: &Path| p.to_string_lossy().replace('\\', "/");
+            std::fs::write(
+                checkout.tree.join(".git"),
+                format!("gitdir: {}\n", dos(&admin)),
+            )
+            .unwrap();
+            std::fs::write(
+                checkout.gitdir.join("gitdir"),
+                format!("{}\n", dos(&marker)),
+            )
+            .unwrap();
+            let equivalent = snapshot(&canonical).unwrap_or_else(|error| {
+                panic!("synthetic DOS/verbatim spelling snapshot: {error:#}")
+            });
+            assert_eq!(equivalent.tree_id, checkout.tree_id);
+            assert_eq!(equivalent.git_identity, checkout.git_identity);
+            assert_eq!(equivalent.common_identity, checkout.common_identity);
+            assert_eq!(equivalent.tree_identity, checkout.tree_identity);
+            assert_staged(&equivalent).await;
+        }
+    }
 
     #[test]
     fn staged_name_parser_never_treats_partial_or_ambiguous_data_as_empty() {
