@@ -1206,3 +1206,6 @@ pub(crate) mod bundle;
 
 #[cfg(test)]
 mod bundle_regression;
+
+#[cfg(test)]
+mod native_lifecycle_report;
