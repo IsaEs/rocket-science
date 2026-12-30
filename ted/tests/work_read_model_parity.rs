@@ -379,6 +379,88 @@ async fn local_model_actual_entrypoints_and_negative_parity() {
     assert!(wrong["data"]["packages"][0]["pr"]["number"].is_null());
     assert_bounded_local(&wrong);
 
+    // Canonical lexical child identities: a leading-zero spelling may alias
+    // the parent or another child remotely. Never normalize either spelling.
+    let mut parent_alias = record.clone();
+    parent_alias["packages"][0]["subtask"] = json!("DEMO-01");
+    parent_alias["packages"][0]["branch"] = json!("feature/DEMO-01");
+    install(&state, &parent_alias);
+    let denied = cli(&config, "DEMO-1").unwrap();
+    assert_eq!(denied["data"]["packages"][0]["binding"], "mismatch");
+    assert!(denied["data"]["packages"][0]["child"].is_null());
+    assert!(denied["data"]["packages"][0]["branch"].is_null());
+    assert!(denied["data"]["packages"][0]["pr"]["number"].is_null());
+    assert_eq!(mcp(&config, json!({"key":"DEMO-1"})).unwrap(), denied);
+    assert_eq!(http(port, token, args.clone()).await, (200, denied));
+
+    let mut sibling_alias = record.clone();
+    let mut extra = sibling_alias["packages"][0].clone();
+    extra["id"] = json!("p3");
+    extra["repo"] = json!("beta");
+    extra["subtask"] = json!("DEMO-02");
+    extra["branch"] = json!("feature/DEMO-02");
+    extra["pr_url"] = json!("");
+    sibling_alias["packages"]
+        .as_array_mut()
+        .unwrap()
+        .push(extra);
+    install(&state, &sibling_alias);
+    let denied = cli(&config, "DEMO-1").unwrap();
+    assert_eq!(denied["data"]["binding_review_required"], true);
+    assert_eq!(denied["data"]["packages"][0]["binding"], "needs_review");
+    assert_eq!(denied["data"]["packages"][2]["binding"], "mismatch");
+    assert!(denied["data"]["packages"][2]["child"].is_null());
+    assert_eq!(mcp(&config, json!({"key":"DEMO-1"})).unwrap(), denied);
+    assert_eq!(http(port, token, args.clone()).await, (200, denied));
+
+    for bad_ref in [
+        "feature/.DEMO-2",
+        "feature/old.lock/DEMO-2",
+        "feature/old./DEMO-2",
+    ] {
+        let mut bad = record.clone();
+        bad["packages"][0]["branch"] = json!(bad_ref);
+        install(&state, &bad);
+        let denied = cli(&config, "DEMO-1").unwrap();
+        assert_eq!(denied["data"]["packages"][0]["binding"], "mismatch");
+        assert!(denied["data"]["packages"][0]["branch"].is_null());
+        assert!(denied["data"]["packages"][0]["pr"]["number"].is_null());
+        assert_eq!(mcp(&config, json!({"key":"DEMO-1"})).unwrap(), denied);
+        assert_eq!(http(port, token, args.clone()).await, (200, denied));
+    }
+    for (end, last) in [
+        (Some("2026-12-27T08:59:00Z"), None),
+        (None, Some("2026-12-27T10:59:00+02:00")),
+        (Some("2026-12-27T09:30:00Z"), Some("2026-12-27T09:31:00Z")),
+    ] {
+        let mut wrong_time = record.clone();
+        wrong_time["sessions"][0]["ended_at"] = json!(end);
+        wrong_time["sessions"][0]["last_seen_at"] = json!(last);
+        install(&state, &wrong_time);
+        let denied = cli(&config, "DEMO-1").unwrap();
+        assert_eq!(denied["data"]["sessions"][0]["record_state"], "unknown");
+        assert_eq!(
+            denied["data"]["sessions"][0]["time_state"],
+            "contradictory_chronology"
+        );
+        assert_eq!(denied["data"]["session_coverage"], "partial");
+        assert_eq!(mcp(&config, json!({"key":"DEMO-1"})).unwrap(), denied);
+        assert_eq!(http(port, token, args.clone()).await, (200, denied));
+    }
+    let mut older_review = record.clone();
+    // 08:00Z precedes 08:30Z despite the wall-clock display of 10:00.
+    older_review["analysis"]["approval"]["reviewed_at"] = json!("2026-12-27T10:00:00+02:00");
+    install(&state, &older_review);
+    let denied = cli(&config, "DEMO-1").unwrap();
+    assert_eq!(denied["data"]["analysis"]["state"], "invalid");
+    assert_eq!(
+        denied["data"]["analysis"]["reason"],
+        "approval_precedes_draft_update"
+    );
+    assert_eq!(mcp(&config, json!({"key":"DEMO-1"})).unwrap(), denied);
+    assert_eq!(http(port, token, args.clone()).await, (200, denied));
+
+    save(&state, "work/DEMO-01/work.json", b"{\"key\":\"DEMO-01\"}");
     save(&state, "work/DEMO-1/work.json", b"{\"key\":\"DEMO-9\"}");
     let invalid = cli(&config, "DEMO-1").unwrap();
     assert_eq!(invalid["source"]["state"], "invalid");
@@ -390,7 +472,7 @@ async fn local_model_actual_entrypoints_and_negative_parity() {
     assert!(absent["data"].is_null());
     assert!(!state.join("work/DEMO-404").exists());
 
-    for bad in ["../DEMO-1", "demo-1", "DEMO-0"] {
+    for bad in ["../DEMO-1", "demo-1", "DEMO-0", "DEMO-01"] {
         assert!(cli(&config, bad).is_err());
         assert!(mcp(&config, json!({"key":bad})).is_err());
         assert_eq!(

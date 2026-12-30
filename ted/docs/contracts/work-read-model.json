@@ -12,9 +12,10 @@
       "mcp": "ted_workspace_read_model",
       "mcp_required": ["key"],
       "effect": "read",
+      "remote_read": false,
       "availability": "available",
       "confirmation": null
     }
   ],
-  "boundary": "WorkReadModelV1 local-only projection of one exact work.json, bounded regular unlinked file with stable read and directory identity recheck. No network, Radar, process, Git, origin hints, cache, state mutation, or authorization. Explicit configured service-to-repo key with no default or alias inference; exact local child and branch syntax, ambiguous and missing bindings explicit. Recorded approval is not native authority. PR address only from configured exact base and matching repo, never live PR proof. Raw URLs, sessions' UUIDs, absolute paths and free-form records omitted. External facts are unknown. UI migration and live evidence aggregation are subsequent work; only shared existing authenticated HTTP transport is exposed in this slice."
+  "boundary": "WorkReadModelV1 local-only projection of one exact work.json, bounded regular unlinked file with stable read and directory identity recheck. No network, Radar, process, Git, origin hints, cache, state mutation, or authorization. Explicit configured service-to-repo key with no default or alias inference; canonical local child and conservative offline Git branch syntax, date chronology, ambiguous and missing bindings explicit. Recorded approval is not native authority. PR address only from configured exact base and matching repo, never live PR proof. Raw URLs, sessions' UUIDs, absolute paths and free-form records omitted. External facts are unknown. UI migration and live evidence aggregation are subsequent work; only shared existing authenticated HTTP transport is exposed in this slice."
 }

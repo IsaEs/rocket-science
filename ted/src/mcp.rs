@@ -296,7 +296,7 @@ fn workspace_tools() -> Vec<Value> {
     tool(
         "read_model",
         "WorkReadModelV1: bounded exact local story/package binding, recorded analysis, configured service/repository and PR address only, redacted session facts. External Jira/Git/build/deploy/health/test/ownership unknown; no network, process, write or authorization.",
-        json!({"key":{"type":"string","minLength":1,"maxLength":80,"pattern":"^[A-Z][A-Z0-9]*-[0-9]*[1-9][0-9]*$"}}),
+        json!({"key":{"type":"string","minLength":1,"maxLength":80,"pattern":"^[A-Z][A-Z0-9]*-[1-9][0-9]*$"}}),
         &["key"],
         true,
     );

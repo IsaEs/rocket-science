@@ -62,6 +62,7 @@ struct RecordedWork {
 #[derive(Debug, Serialize)]
 struct AnalysisFact {
     state: &'static str,
+    reason: &'static str,
     revision: Option<u64>,
     draft_digest: Option<String>,
     updated_at: Option<String>,
@@ -121,6 +122,7 @@ struct SessionFact {
     package: Option<String>,
     scope_state: &'static str,
     record_state: &'static str,
+    time_state: &'static str,
     started_at: Option<String>,
     ended_at: Option<String>,
     last_recorded_at: Option<String>,
@@ -165,6 +167,43 @@ impl ExternalFacts {
     }
 }
 
+// The local state path must use the canonical lexical key. Never resolve
+// leading-zero aliases or use them to infer a child or parent identity.
+fn canonical_key(s: &str) -> bool {
+    s.len() <= MAX_KEY
+        && valid_issue_key(s)
+        && s.split_once('-').is_some_and(|(_, n)| !n.starts_with('0'))
+}
+
+fn canonical_child(child: &str, story: &str) -> bool {
+    canonical_key(child)
+        && child != story
+        && child
+            .split_once('-')
+            .zip(story.split_once('-'))
+            .is_some_and(|((a, _), (b, _))| a == b)
+}
+
+// Offline conservative git-check-ref-format branch syntax; Work's legacy
+// naming helper alone does not reject a dot-prefixed or .lock component.
+// No shell or git probe is needed to reject these.
+fn recorded_branch(branch: &str, child: &str) -> bool {
+    branch.is_ascii()
+        && branch_matches_child(branch, child)
+        && branch.split('/').all(|part| {
+            !part.starts_with('.')
+                && !part.ends_with('.')
+                && !part.to_ascii_lowercase().ends_with(".lock")
+        })
+}
+
+fn ordered_timestamps(a: &str, b: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(a)
+        .ok()
+        .zip(chrono::DateTime::parse_from_rfc3339(b).ok())
+        .is_some_and(|(a, b)| a <= b)
+}
+
 fn stored_id(s: &str, prefix: char) -> bool {
     s.strip_prefix(prefix).is_some_and(|n| {
         !n.is_empty()
@@ -193,6 +232,7 @@ fn analysis_fact(w: &Work) -> AnalysisFact {
     let Some(a) = &w.analysis else {
         return AnalysisFact {
             state: "missing",
+            reason: "no_local_analysis_record",
             revision: None,
             draft_digest: None,
             updated_at: None,
@@ -205,21 +245,28 @@ fn analysis_fact(w: &Work) -> AnalysisFact {
     let approval = a.recorded_approval();
     let updated_at = a.updated_at.as_deref().and_then(timestamp);
     let reviewed_at = approval.and_then(|a| timestamp(&a.reviewed_at));
-    let state = if a.approval_conflict() {
-        "ambiguous"
+    let (state, reason) = if a.approval_conflict() {
+        ("ambiguous", "conflicting_approval_records")
     } else if approval.is_none() {
-        "unapproved"
+        ("unapproved", "no_approval_record")
     } else if reviewed_at.is_none() || (a.updated_at.is_some() && updated_at.is_none()) {
-        "invalid"
-    } else if a.ready() {
-        "current_recorded"
+        ("invalid", "invalid_recorded_timestamp")
     } else if approval.is_some_and(|v| v.revision != a.revision || v.draft != a.draft) {
-        "stale"
+        ("stale", "approval_revision_or_draft_changed")
+    } else if updated_at
+        .as_deref()
+        .zip(reviewed_at.as_deref())
+        .is_some_and(|(draft, review)| !ordered_timestamps(draft, review))
+    {
+        ("invalid", "approval_precedes_draft_update")
+    } else if a.ready() {
+        ("current_recorded", "exact_recorded_approval_only")
     } else {
-        "incomplete"
+        ("incomplete", "incomplete_draft_or_question_resolution")
     };
     AnalysisFact {
         state,
+        reason,
         revision: Some(a.revision),
         draft_digest: Some(analysis_work::draft_digest(a)),
         updated_at,
@@ -348,7 +395,19 @@ fn recorded_work(cfg: &TedConfig, w: &Work) -> RecordedWork {
     } else {
         "recorded_scope"
     };
-    let review_required = w.package_bindings_need_review();
+    // Keep the existing Work guard and add stricter local read-model syntax.
+    // If any row contains a noncanonical key, do not silently normalize it or
+    // bless another sibling whose remote identity might alias that key.
+    let mut review_required = w.package_bindings_need_review()
+        || w.packages.len() > MAX_PACKAGES
+        || w.packages.iter().any(|p| {
+            !stored_id(&p.id, 'p')
+                || (!p.is_planning_only()
+                    && (!canonical_child(&p.subtask, &w.key)
+                        || !recorded_branch(&p.branch, &p.subtask)
+                        || !identifier(&p.repo)
+                        || exact_repo(cfg, &p.repo).is_none()))
+        });
     // Never truncate the inputs then claim uniqueness: oversized collections
     // omit all projected rows, retain only the observed count and reason.
     if w.packages.len() <= MAX_PACKAGES {
@@ -364,6 +423,7 @@ fn recorded_work(cfg: &TedConfig, w: &Work) -> RecordedWork {
                 .iter()
                 .filter_map(|p| exact_repo(cfg, &p.repo).map(str::to_ascii_lowercase)),
         );
+        review_required |= repos.values().any(|n| *n > 1);
         let children = counts(
             w.packages
                 .iter()
@@ -375,13 +435,7 @@ fn recorded_work(cfg: &TedConfig, w: &Work) -> RecordedWork {
             let repo = exact_repo(cfg, &p.repo);
             let service_unique = services.get(&p.repo.to_ascii_lowercase()) == Some(&1);
             let repo_unique = repo.is_some_and(|r| repos.get(&r.to_ascii_lowercase()) == Some(&1));
-            let child_syntax = p.subtask.len() <= MAX_KEY
-                && valid_issue_key(&p.subtask)
-                && p.subtask != w.key
-                && p.subtask
-                    .split_once('-')
-                    .zip(w.key.split_once('-'))
-                    .is_some_and(|((a, _), (b, _))| a == b);
+            let child_syntax = canonical_child(&p.subtask, &w.key);
             let child_unique = children.get(&p.subtask.to_ascii_uppercase()) == Some(&1);
             let status_recorded = match p.status.as_str() {
                 "todo" => Some("todo"),
@@ -396,8 +450,7 @@ fn recorded_work(cfg: &TedConfig, w: &Work) -> RecordedWork {
                     || w.key
                         .split_once('-')
                         .is_some_and(|(project, _)| project == cfg.jira.development.project));
-            let branch_valid =
-                p.branch.is_ascii() && child_syntax && branch_matches_child(&p.branch, &p.subtask);
+            let branch_valid = child_syntax && recorded_branch(&p.branch, &p.subtask);
             let (binding, reason) = if !stored_id(&p.id, 'p') {
                 ("invalid", "invalid_package_id")
             } else if !unique_id {
@@ -494,21 +547,41 @@ fn recorded_work(cfg: &TedConfig, w: &Work) -> RecordedWork {
             let started_at = timestamp(&s.started_at);
             let ended_at = s.ended_at.as_deref().and_then(timestamp);
             let last_recorded_at = s.last_seen_at.as_deref().and_then(timestamp);
-            let valid_time = started_at.is_some()
+            let valid_timestamp = started_at.is_some()
                 && (s.ended_at.is_none() || ended_at.is_some())
                 && (s.last_seen_at.is_none() || last_recorded_at.is_some());
-            let record_state = if !valid_time || provider.is_none() || !unique_id || !unique_uuid {
-                "unknown"
-            } else if ended_at.is_some() {
-                "ended_recorded"
-            } else if s.cli_prepared == Some(false)
-                || s.analysis_session.as_ref().is_some_and(|m| !m.launched)
-                || s.handoff.as_ref().is_some_and(|m| !m.launched)
+            let time_state = if !valid_timestamp {
+                "invalid_timestamp"
+            } else if started_at
+                .as_deref()
+                .zip(ended_at.as_deref())
+                .is_some_and(|(a, b)| !ordered_timestamps(a, b))
+                || started_at
+                    .as_deref()
+                    .zip(last_recorded_at.as_deref())
+                    .is_some_and(|(a, b)| !ordered_timestamps(a, b))
+                || last_recorded_at
+                    .as_deref()
+                    .zip(ended_at.as_deref())
+                    .is_some_and(|(a, b)| !ordered_timestamps(a, b))
             {
-                "prepared_recorded"
+                "contradictory_chronology"
             } else {
-                "open_recorded"
+                "recorded"
             };
+            let record_state =
+                if time_state != "recorded" || provider.is_none() || !unique_id || !unique_uuid {
+                    "unknown"
+                } else if ended_at.is_some() {
+                    "ended_recorded"
+                } else if s.cli_prepared == Some(false)
+                    || s.analysis_session.as_ref().is_some_and(|m| !m.launched)
+                    || s.handoff.as_ref().is_some_and(|m| !m.launched)
+                {
+                    "prepared_recorded"
+                } else {
+                    "open_recorded"
+                };
             if record_state == "unknown"
                 || matches!(
                     scope_state,
@@ -525,6 +598,7 @@ fn recorded_work(cfg: &TedConfig, w: &Work) -> RecordedWork {
                 package,
                 scope_state,
                 record_state,
+                time_state,
                 started_at,
                 ended_at,
                 last_recorded_at,
@@ -546,10 +620,7 @@ fn recorded_work(cfg: &TedConfig, w: &Work) -> RecordedWork {
 }
 
 pub fn read(cfg: &TedConfig, state_dir: &Path, key: &str) -> Result<WorkReadModelV1> {
-    ensure!(
-        key.len() <= MAX_KEY && valid_issue_key(key),
-        "Invalid exact Jira story key"
-    );
+    ensure!(canonical_key(key), "Invalid exact canonical Jira story key");
     let raw = project_memory::observe_work(state_dir, key);
     let mut state = raw.state;
     let mut record_sha256 = None;
