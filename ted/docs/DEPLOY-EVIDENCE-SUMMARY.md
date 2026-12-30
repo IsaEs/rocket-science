@@ -31,6 +31,35 @@ repository identities, ambiguous configuration, unknown scope or invalid
 branch relation fail closed. The request may read historical records when
 watching is disabled, without enabling it.
 
+## Deploy card integration
+
+The Deploy screen embeds a collapsed **Yerel deploy kanıtı** reader in
+each existing task card (normal and compact). Expanding it does not query
+the network or read the proof. A click explicitly reads the selected card's
+local record; there is no second task picker. Duplicate task/environment
+records are not selectable for proof. Missing, invalid, expired or legacy
+expected-target data requires the user's own full SHA and confirmation.
+
+The existing successful deploy-trigger path may now persist an optional
+versioned `expected_commit_binding` **inside that same watcher row**. This
+is the full commit TED recorded as the target of the accepted request, bound
+to the exact environment/task/service/repository/branch and observation and
+attempt times. It does not prove which commit Jenkins actually built, a PR
+merge, ancestry, runtime health or tests. No new transition or external
+action is introduced. A short/stale/unbound target creates no metadata, a
+failed trigger clears it and scope drift or failed membership observation
+discard it. Legacy rows remain usable with explicit manual SHA confirmation.
+
+The local status view only exposes the validated `expected_intent` and
+opaque `evidence_scope_revision`; the shared summary returns
+`recorded_expected_intent` and `recorded_scope_revision` for the exact
+snapshot. They must agree before the card renders its automatically chosen
+target. Neither the observed HEAD nor the deployed result is used to choose
+that target. A newer push can therefore differ from the selected historical
+intent without rewriting it. A user may explicitly compare another full
+commit instead. These metadata digests are correlation values, not signed
+attestation, authorization or a deployment guarantee.
+
 ## Evidence levels
 
 - `deployment.evidence.state = verified` means only the expected full SHA

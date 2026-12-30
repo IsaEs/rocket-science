@@ -3062,6 +3062,39 @@ impl App {
 
 async fn deploy_view(app: &App, state: &deploy::State) -> Value {
     let cfg = &app.config.deploy;
+    // Attach display-only scope/intent metadata to the existing local status
+    // response, with ambiguity and current configured repo checks. No new
+    // queries, deploy writes, or authorization changes.
+    let mut projected = json!(state);
+    let mut counts = std::collections::BTreeMap::new();
+    for item in &state.items {
+        *counts.entry((&item.env, &item.key)).or_insert(0usize) += 1;
+    }
+    if let Some(rows) = projected["items"].as_array_mut() {
+        let now = deploy::now();
+        for (row, item) in rows.iter_mut().zip(&state.items) {
+            let exact = counts.get(&(&item.env, &item.key)) == Some(&1)
+                && item.repo.as_ref().is_some_and(|repo| {
+                    app.config
+                        .releases
+                        .repos
+                        .get(&item.service)
+                        .is_none_or(|r| r == repo)
+                });
+            let (scope, intent) = if exact {
+                deploy::intent::card_projection(cfg, item, now)
+            } else {
+                (None, None)
+            };
+            // Persisted implementation detail is not a UI input. Expose only
+            // the checked projection.
+            if let Some(fields) = row.as_object_mut() {
+                fields.remove("expected_commit_binding");
+                fields.insert("evidence_scope_revision".into(), json!(scope));
+                fields.insert("expected_intent".into(), json!(intent));
+            }
+        }
+    }
     json!({
         "enabled": cfg.enabled,
         "auto": app.auto_deploy().await,
@@ -3074,7 +3107,7 @@ async fn deploy_view(app: &App, state: &deploy::State) -> Value {
             "label": if e.label.is_empty() { e.name.to_uppercase() } else { e.label.clone() },
             "auto": e.auto,
         })).collect::<Vec<_>>(),
-        "state": state,
+        "state": projected,
     })
 }
 

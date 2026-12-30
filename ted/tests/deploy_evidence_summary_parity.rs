@@ -215,6 +215,11 @@ async fn actual_selected_deploy_summary_surfaces_and_denials() {
     assert_eq!(v["summary"]["state"], "partial", "{v}");
     assert_eq!(v["deployment"]["evidence"]["state"], "verified", "{v}");
     assert_eq!(v["deployment"]["recorded_deployed_sha"], SHA_A);
+    assert_eq!(v["recorded_scope_revision"].as_str().unwrap().len(), 64);
+    assert!(
+        v["recorded_expected_intent"].is_null(),
+        "legacy row must not infer a target"
+    );
     assert_eq!(v["recorded_tag"]["evidence"]["state"], "verified");
     assert_eq!(v["recorded_tag"]["base_binding"], "exact_configured_base");
     assert_eq!(v["recorded_tag"]["build_number"], 73);
@@ -261,6 +266,46 @@ async fn actual_selected_deploy_summary_surfaces_and_denials() {
     assert_eq!(v["deployment"]["evidence"]["state"], "verified");
     assert_eq!(v["deployment"]["head_relation"], "differs_from_expected");
     assert_eq!(v["deployment"]["pending_commit_count"], 1);
+    // Accepted target metadata is historical intent, not inferred from current
+    // branch HEAD, deployed SHA, a legacy outcome or a PR address. Its opaque
+    // revision is the same through all three actual entry points.
+    ahead["expected_commit_binding"] = json!({
+        "schema_version":1,"env":"test","key":"DEMO-10","service":"Alpha",
+        "repo":"DEMO/alpha","branch":"epic/DEMO-10_test","expected_sha":SHA_A,
+        "observed_at":now-40,"accepted_at":now-30
+    });
+    ahead["last"] = json!({"target":SHA_A,"at":now-20,"ok":true,"auto":false,"message":"SECRET-INTENT-MESSAGE"});
+    deploy_save(&state, now, vec![ahead.clone()]);
+    let bound = parity(&config, port, token, q.clone()).await;
+    assert_eq!(bound["recorded_expected_intent"]["expected_sha"], SHA_A);
+    assert_eq!(bound["recorded_expected_intent"]["accepted_at"], now - 30);
+    assert_eq!(
+        bound["recorded_expected_intent"]["revision"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(bound["deployment"]["recorded_head_sha"], SHA_B);
+    let mut remapped = ahead.clone();
+    remapped["branch"] = json!("epic/DEMO-10_other");
+    deploy_save(&state, now, vec![remapped]);
+    let changed = parity(&config, port, token, q.clone()).await;
+    assert_ne!(
+        changed["recorded_scope_revision"],
+        bound["recorded_scope_revision"]
+    );
+    assert!(changed["recorded_expected_intent"].is_null());
+    let mut malformed = ahead.clone();
+    malformed["expected_commit_binding"] = json!({"schema_version":99});
+    deploy_save(&state, now, vec![malformed]);
+    let fallback = parity(&config, port, token, q.clone()).await;
+    assert!(fallback["recorded_expected_intent"].is_null());
+    assert_eq!(fallback["deployment"]["evidence"]["state"], "verified");
+    deploy_save(&state, now, vec![ahead.clone(), ahead.clone()]);
+    let ambiguous = parity(&config, port, token, q.clone()).await;
+    assert!(ambiguous["recorded_expected_intent"].is_null());
+    assert!(ambiguous["recorded_scope_revision"].is_null());
     ahead["pending_more"] = json!(true);
     deploy_save(&state, now, vec![ahead]);
     let v = parity(&config, port, token, q.clone()).await;

@@ -16,5 +16,5 @@
     "availability": "available",
     "confirmation": null
   }],
-  "boundary": "Only bounded local recorded deploy/Jenkins snapshots. Exact configured environment, task, service, repo, branch, numbered Jenkins build and tag/commit linkage. Current live/runtime health/test/release readiness never proved; absent test/count evidence null. Historical matching recorded deployment only is verified; overall partial until test/health evidence. Stale/future/ambiguous/conflicting evidence unknown. No raw console, path, URL, author/note, remote calls, writes, triggers or authority."
+  "boundary": "Only bounded local recorded deploy/Jenkins snapshots. Exact configured environment, task, service, repo, branch, numbered Jenkins build and tag/commit linkage. Current live/runtime health/test/release readiness never proved; absent test/count evidence null. Optional historical accepted deploy intent and opaque card/snapshot revision are advisory and never inferred from HEAD/deployed or legacy outcomes; historical matching recorded deployment only is verified; overall partial until test/health evidence. Stale/future/ambiguous/conflicting evidence unknown. No raw console, path, URL, author/note, remote calls, writes, triggers or authority."
 }

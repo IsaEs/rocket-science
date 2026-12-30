@@ -7,6 +7,7 @@
 /// <reference path="project-explorer.ts" />
 /// <reference path="local-work-panel.ts" />
 /// <reference path="local-evidence-panels.ts" />
+/// <reference path="deploy-card-evidence.ts" />
 /// <reference path="worklog-inventory-panel.ts" />
 /// <reference path="performance-panel.ts" />
 /// <reference path="live-performance.ts" />
@@ -4354,6 +4355,8 @@ type DeployItem = {
   deployed: string | null;
   deploy_tag?: string | null;
   verification_required?: boolean;
+  evidence_scope_revision?: string | null;
+  expected_intent?: DeployExpectedIntent | null;
   verification_error?: string | null;
   pending: DeployCommit[];
   pending_count: number;
@@ -4481,19 +4484,22 @@ async function renderDeploy(): Promise<void> {
       return;
     }
     const out: (Node | string)[] = data.state.errors.map((e) => h("p", { class: "error", textContent: e }));
-    const envNames=new Set(data.environments.map(e=>e.name));
-    out.push(localDeployEvidencePanel(data.state.items.filter(i=>envNames.has(i.env)&&(!deployOnlyAction||i.phase!=="up_to_date"))));
+    // Ambiguity is determined before filtering, not just among visible cards.
+    const scopeCounts=new Map<string,number>();
+    for(const i of data.state.items){const scope=JSON.stringify([i.env,i.key]);scopeCounts.set(scope,(scopeCounts.get(scope)??0)+1);}
+    const envCounts=new Map<string,number>();
+    for(const env of data.environments)envCounts.set(env.name,(envCounts.get(env.name)??0)+1);
     for (const env of data.environments) {
       const items = data.state.items
         .filter((i) => i.env === env.name && (!deployOnlyAction || i.phase !== "up_to_date"))
         .sort((a, b) => PHASES[a.phase][2] - PHASES[b.phase][2] || b.pending_count - a.pending_count || a.service.localeCompare(b.service));
       out.push(h("div", { class: "grp", textContent: `${env.label} · ${items.length}${env.auto ? "" : " · otomatik deploy kapalı"}` }));
-      out.push(h("div", { class: deployCompact && items.length ? "deploy-compact-grid" : "list" }, ...(items.length ? items.map(card) : [h("p", { class: "muted pad", textContent: "Görev yok." })])));
+      out.push(h("div", { class: deployCompact && items.length ? "deploy-compact-grid" : "list" }, ...(items.length ? items.map(i=>card(i,scopeCounts.get(JSON.stringify([i.env,i.key]))===1&&envCounts.get(i.env)===1)) : [h("p", { class: "muted pad", textContent: "Görev yok." })])));
     }
     body.replaceChildren(...out);
   };
 
-  const card = (i: DeployItem): HTMLElement => {
+  const card = (i: DeployItem, unique: boolean): HTMLElement => {
     const id = `${i.env}/${i.key}`;
     const [label, kind] = deployDisplayPhase(i);
     const open = deployOpen.has(id);
@@ -4536,6 +4542,8 @@ async function renderDeploy(): Promise<void> {
         ),
       );
     }
+    const evidence = deployCardEvidence(i, unique);
+    lines.push(evidence);
     const actions: HTMLElement[] = [];
     const check = h("button", { type: "button", class: "ghost", disabled: busy(), textContent: checkingId === id ? "Kontrol ediliyor…" : "Görevi kontrol et" });
     check.addEventListener("click", async () => {
@@ -4580,7 +4588,7 @@ async function renderDeploy(): Promise<void> {
       details.addEventListener("toggle", () => {
         if (!details.isConnected) return;
         if (details.open) deployDetailsOpen.add(id);
-        else deployDetailsOpen.delete(id);
+        else { deployDetailsOpen.delete(id); evidence.open = false; }
       });
       return h("div", { class: "row deploy deploy-compact-card" },
         h("div", { class: "deploy-card-head" }, h("span", { class: "key", textContent: i.service }), pill(label, kind)),

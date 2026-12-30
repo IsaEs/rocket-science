@@ -110,7 +110,15 @@ struct SavedItem {
     pending: Option<Vec<SavedCommit>>,
     error: Option<IgnoredAny>,
     verification_error: Option<IgnoredAny>,
-    attempt: Option<IgnoredAny>,
+    attempt: Option<SavedIntentMarker>,
+    last: Option<SavedIntentMarker>,
+    #[serde(default, deserialize_with = "super::intent::deserialize_optional")]
+    expected_commit_binding: Option<super::intent::ExpectedCommitBinding>,
+}
+#[derive(Deserialize)]
+struct SavedIntentMarker {
+    target: String,
+    at: i64,
 }
 #[derive(Deserialize)]
 struct SavedCommit {
@@ -226,6 +234,10 @@ pub struct Report {
     jenkins_source: Option<Source>,
     task_checked_at: Option<i64>,
     task_freshness: &'static str,
+    // Additive v1 fields: opaque scope revision and a validated historical
+    // intended target, not branch HEAD or runtime/PR/authorization proof.
+    recorded_scope_revision: Option<String>,
+    recorded_expected_intent: Option<super::intent::ExpectedIntent>,
     jira_reported_build: Option<Build>,
     deployment: CommitFact,
     recorded_tag: TagFact,
@@ -249,6 +261,8 @@ impl Report {
             jenkins_source: None,
             task_checked_at: None,
             task_freshness: "unknown",
+            recorded_scope_revision: None,
+            recorded_expected_intent: None,
             jira_reported_build: None,
             deployment: CommitFact {
                 evidence: Fact::unknown("deployment_record_unavailable"),
@@ -681,6 +695,25 @@ pub fn read(config: &TedConfig, state: &Path, mut req: Request) -> Result<Report
         report.unknown("branch_binding_unverified");
         return Ok(report);
     }
+    let observation = super::intent::Observation {
+        env: &item.env,
+        key: &item.key,
+        service: &item.service,
+        repo: item.repo.as_deref(),
+        branch: item.branch.as_deref(),
+        checked_at: item.checked_at,
+        stale: item.stale != Some(false),
+        error: item.error.is_some(),
+        head: item.head.as_deref(),
+        deployed: item.deployed.as_deref(),
+        attempt: item.attempt.as_ref().map(|a| (a.target.as_str(), a.at)),
+        last: item.last.as_ref().map(|a| (a.target.as_str(), a.at)),
+    };
+    report.recorded_scope_revision = observation.scope_revision(deploy_cfg);
+    report.recorded_expected_intent = item
+        .expected_commit_binding
+        .as_ref()
+        .and_then(|b| b.projection(deploy_cfg, &observation, now, report.scope.max_age_seconds));
     report.deployment.recorded_head_sha = sha(item.head.as_deref());
     report.deployment.recorded_deployed_sha = sha(item.deployed.as_deref());
     report.deployment.head_relation = relation(

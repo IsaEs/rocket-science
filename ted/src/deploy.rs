@@ -14,6 +14,7 @@
 //! - never on first sight when the deployed commit is unknown (no surprise deploys
 //!   right after enabling it); a new push after that is deployed.
 
+pub mod intent;
 pub mod summary;
 
 use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
@@ -483,6 +484,13 @@ pub struct Item {
     pub phase: Phase,
     pub attempt: Option<Attempt>,
     pub last: Option<Outcome>,
+    /// Historical target captured on successful existing trigger; absent on legacy records.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "intent::deserialize_optional"
+    )]
+    pub expected_commit_binding: Option<intent::ExpectedCommitBinding>,
     pub error: Option<String>,
 }
 
@@ -1344,6 +1352,7 @@ fn stale_task_status(
             // deployment. checked_at still records the last successful observation.
             let mut stale = old.clone();
             stale.stale = true;
+            stale.expected_commit_binding = None;
             stale.error = Some(format!(
                 "Görev yeniden doğrulanamadı; durum eski: {}",
                 errors.join("; ")
@@ -1501,6 +1510,7 @@ pub async fn refresh(
                         .map(|mut i| {
                             // Stale rows must never trigger a deployment.
                             i.error = Some("Jira yenilenemedi; durum eski".into());
+                            i.expected_commit_binding = None;
                             i.linked_build = None;
                             if cfg.commit_source == CommitSource::JenkinsTag {
                                 i.verification_required = true;
@@ -1583,6 +1593,9 @@ async fn observe(
             .flatten(),
         attempt: old.and_then(|o| o.attempt.clone()),
         last: old.and_then(|o| o.last.clone()),
+        expected_commit_binding: old
+            .filter(|o| !o.stale && o.error.is_none())
+            .and_then(|o| o.expected_commit_binding.clone()),
         baseline_head: old.and_then(|o| o.baseline_head.clone()),
         verification_required: cfg.commit_source == CommitSource::JenkinsTag,
         jenkins_evidence: old.and_then(|o| o.jenkins_evidence.clone()),
@@ -1693,6 +1706,13 @@ async fn observe(
         // notification to the full scheduler. A scoped read never consumes it.
         attempt.saw_running = true;
     }
+    if item
+        .expected_commit_binding
+        .as_ref()
+        .is_some_and(|b| !b.retained(cfg, &item, now))
+    {
+        item.expected_commit_binding = None;
+    }
     item.phase = item.phase();
     item
 }
@@ -1795,6 +1815,8 @@ pub async fn trigger(
     let result = run_transitions(radar, cfg, env, &item.key).await;
     match result {
         Ok(name) => {
+            item.expected_commit_binding =
+                intent::ExpectedCommitBinding::accepted(cfg, item, &head, now);
             item.attempt = Some(Attempt {
                 target: head.clone(),
                 at: now,
@@ -1814,6 +1836,7 @@ pub async fn trigger(
             ))
         }
         Err(err) => {
+            item.expected_commit_binding = None;
             item.last = Some(Outcome {
                 at: now,
                 target: head,

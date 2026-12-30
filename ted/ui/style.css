@@ -1100,3 +1100,9 @@ p.error[role="alert"] { padding: 10px 14px; border: 1px solid color-mix(in srgb,
 .cf-workspace .cf-children button{white-space:normal}
 @media(max-width:1150px){.cf-workspace .cf-local-layout{grid-template-columns:minmax(200px,28fr) minmax(0,72fr)}.cf-workspace .cf-context{grid-column:2;max-height:none;min-height:0}}
 @media(max-width:760px){.cf-workspace .cf-local-layout{grid-template-columns:minmax(0,1fr)}.cf-workspace .cf-context{grid-column:auto}.cf-workspace .cf-results{max-height:36vh}.cf-workspace .cf-detail{max-height:none}}
+/* Task-scoped local Deploy evidence: collapsed until explicitly opened. */
+.deploy-local-evidence { min-width:0; overflow-wrap:anywhere; border-top:1px solid var(--line); padding-top:5px; }
+.deploy-local-evidence > summary { cursor:pointer; }
+.deploy-local-evidence-body { min-width:0; padding:6px 0 2px; }
+.deploy-local-evidence-body .local-work-facts { min-width:0; }
+.deploy-local-evidence-body .bar > button { max-width:100%; white-space:normal; }
