@@ -1,0 +1,85 @@
+{
+  "schema": "ted.operation-contract",
+  "schema_version": 1,
+  "group": "internal_ai_cli",
+  "http_auth": "none",
+  "fixture_tests": [
+    "internal_ai_cli",
+    "prompt_improvement_cli"
+  ],
+  "held_mcp_prefixes": [
+    "ted_agent_chat",
+    "ted_agent_prompt",
+    "ted_internal_ai",
+    "ted_prompt_improvement"
+  ],
+  "held_http_prefixes": [
+    "/api/agent/chat",
+    "/api/agent/prompt",
+    "/api/internal-ai",
+    "/api/prompt-improvement"
+  ],
+  "operations": [
+    {
+      "id": "agent.chat",
+      "cli": "agent chat",
+      "effect": "external_disclosure",
+      "availability": "cli_only",
+      "exception": "Default-off opt-in, explicit stdin send. MCP/HTTP/UI held pending reviewed integration.",
+      "refused_surfaces": [
+        "mcp",
+        "http"
+      ],
+      "cli_confirmation": "--send"
+    },
+    {
+      "id": "agent.prompt_prepare",
+      "cli": "agent prompt prepare",
+      "effect": "read",
+      "availability": "cli_only",
+      "exception": "Local stdout preview of explicit stdin. MCP/HTTP/UI held pending reviewed integration.",
+      "refused_surfaces": [
+        "mcp",
+        "http"
+      ],
+      "remote_read": false
+    },
+    {
+      "id": "agent.prompt_compare",
+      "cli": "agent prompt compare",
+      "effect": "read",
+      "availability": "cli_only",
+      "exception": "Offline comparison, exact revision, no action authority. MCP/HTTP/UI held pending reviewed integration.",
+      "refused_surfaces": [
+        "mcp",
+        "http"
+      ],
+      "remote_read": false
+    },
+    {
+      "id": "agent.prompt_target",
+      "cli": "agent prompt target",
+      "effect": "read",
+      "availability": "cli_only",
+      "exception": "Local target and digest; no credential values or provider call. MCP/HTTP/UI held pending reviewed integration.",
+      "refused_surfaces": [
+        "mcp",
+        "http"
+      ],
+      "remote_read": false
+    },
+    {
+      "id": "agent.prompt_improve",
+      "cli": "agent prompt improve",
+      "effect": "external_disclosure",
+      "availability": "cli_only",
+      "exception": "Explicit send plus draft, outbound and target digest equality and enabled gateway; local review-only result. MCP/HTTP/UI held pending reviewed integration.",
+      "refused_surfaces": [
+        "mcp",
+        "http"
+      ],
+      "cli_confirmation": "--send"
+    }
+  ],
+  "boundary": "CLI-only stateless text operations. No real gateway in fixtures, user data, auto dispatch, persisted text, native human consent claim, MCP or HTTP. Held prefixes guard reserved names, not arbitrary route discovery."
+}

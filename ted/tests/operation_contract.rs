@@ -26,6 +26,10 @@ struct Contract {
     ui_tests: Vec<String>,
     #[serde(default)]
     mcp_prefixes: Vec<String>,
+    #[serde(default)]
+    held_mcp_prefixes: Vec<String>,
+    #[serde(default)]
+    held_http_prefixes: Vec<String>,
     #[serde(rename = "boundary")]
     _boundary: Option<String>,
     operations: Vec<Operation>,
@@ -37,6 +41,7 @@ enum Effect {
     Read,
     LocalWrite,
     ExternalWrite,
+    ExternalDisclosure,
     ConfiguredRun,
     PreActionRecovery,
     NativePresentation,
@@ -47,6 +52,7 @@ enum Effect {
 enum Availability {
     Available,
     Gated,
+    CliOnly,
     Held,
     NativeOnly,
 }
@@ -73,6 +79,7 @@ struct Operation {
     effect: Effect,
     availability: Availability,
     confirmation: Option<Confirmation>,
+    cli_confirmation: Option<String>,
     exception: Option<String>,
     #[serde(default)]
     refused_surfaces: Vec<String>,
@@ -171,7 +178,17 @@ fn validate(contracts: &[Contract]) -> Result<(), String> {
     for c in contracts {
         if c.schema != "ted.operation-contract"
             || c.schema_version != 1
-            || c.http_auth != "daemon_token"
+            || !matches!(c.http_auth.as_str(), "daemon_token" | "none")
+            || (c.http_auth == "none")
+                != c.operations
+                    .iter()
+                    .all(|o| o.availability == Availability::CliOnly)
+            || c.held_mcp_prefixes
+                .iter()
+                .any(|p| !identifier(p) || !p.starts_with("ted_"))
+            || c.held_http_prefixes
+                .iter()
+                .any(|p| !p.starts_with("/api/") || p.ends_with('/'))
             || !identifier(&c.group)
             || !groups.insert(&c.group)
             || c.operations.is_empty()
@@ -217,6 +234,23 @@ fn validate(contracts: &[Contract]) -> Result<(), String> {
                                 && nonempty(Some(&x.mcp))
                                 && x.revision.as_deref().is_none_or(identifier)
                         }) => {}
+                Availability::CliOnly
+                    if cli_path.is_some()
+                        && h.is_none()
+                        && o.mcp.is_none()
+                        && o.confirmation.is_none()
+                        && nonempty(o.exception.as_deref())
+                        && o.refused_surfaces
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<BTreeSet<_>>()
+                            == BTreeSet::from(["mcp", "http"])
+                        && o.refused_surfaces.len() == 2
+                        && ((read
+                            && o.remote_read == Some(false)
+                            && o.cli_confirmation.is_none())
+                            || (matches!(o.effect, Effect::ExternalDisclosure)
+                                && o.cli_confirmation.as_deref() == Some("--send"))) => {}
                 Availability::Held
                     if !read
                         && cli_path.is_none()
@@ -260,7 +294,11 @@ fn validate(contracts: &[Contract]) -> Result<(), String> {
             {
                 return Err(format!("invalid HTTP-specific effect on {}", o.id));
             }
-            if o.availability != Availability::NativeOnly && !o.refused_surfaces.is_empty()
+            if !matches!(
+                o.availability,
+                Availability::NativeOnly | Availability::CliOnly
+            ) && !o.refused_surfaces.is_empty()
+                || o.availability != Availability::CliOnly && o.cli_confirmation.is_some()
                 || o.remote_read.is_some() && !read
                 || o.runner_enabled.is_some() && !matches!(o.effect, Effect::ConfiguredRun)
             {
@@ -394,6 +432,9 @@ fn manifest_registry_matches_real_cli_mcp_and_routes() {
         "configured_workflow",
         "worklog_inventory",
         "worklog_recovery_evidence",
+        "work_read_model",
+        "today_local_queue",
+        "internal_ai_cli",
     ] {
         assert!(
             groups.contains(required),
@@ -455,6 +496,18 @@ fn manifest_registry_matches_real_cli_mcp_and_routes() {
                 "unclassified MCP operation under {prefix}"
             );
         }
+        for prefix in &c.held_mcp_prefixes {
+            assert!(
+                !actual.keys().any(|name| name.starts_with(prefix)),
+                "held MCP prefix exposed: {prefix}"
+            );
+        }
+        for prefix in &c.held_http_prefixes {
+            assert!(
+                !route_set.iter().any(|(_, path)| path.starts_with(prefix)),
+                "held HTTP prefix exposed: {prefix}"
+            );
+        }
         for o in &c.operations {
             if let Some(http) = http_identity(c, o).unwrap() {
                 assert!(
@@ -512,6 +565,13 @@ fn manifest_registry_matches_real_cli_mcp_and_routes() {
                     assert!(
                         tokens.any(|s| s == segment),
                         "CLI usage drift {}: {usage}",
+                        o.id
+                    );
+                }
+                if let Some(flag) = &o.cli_confirmation {
+                    assert!(
+                        output.contains(flag),
+                        "missing CLI-only consent flag {flag}: {}",
                         o.id
                     );
                 }
@@ -621,4 +681,26 @@ fn rejects_unknown_effect_duplicate_identity_and_held_exposure() {
     let mut c: Contract = serde_json::from_str(raw).unwrap();
     c.operations[0].remote_read = None;
     assert!(validate(&[c]).is_err(), "no implicit remote-read hint");
+}
+
+#[test]
+fn cli_only_disclosure_cannot_lose_send_gate_or_gain_mcp_http() {
+    let raw = include_str!("../docs/contracts/internal-ai-cli.json");
+    let c: Contract = serde_json::from_str(raw).unwrap();
+    validate(&[c]).unwrap();
+    let mut c: Contract = serde_json::from_str(raw).unwrap();
+    c.operations[0].cli_confirmation = None;
+    assert!(validate(&[c]).is_err());
+    let mut c: Contract = serde_json::from_str(raw).unwrap();
+    c.operations[0].mcp = Some("ted_agent_chat".into());
+    assert!(validate(&[c]).is_err());
+    let mut c: Contract = serde_json::from_str(raw).unwrap();
+    c.operations[0].http = Some("POST /api/agent/chat".into());
+    assert!(validate(&[c]).is_err());
+    let mut c: Contract = serde_json::from_str(raw).unwrap();
+    c.operations[0].effect = Effect::Read;
+    assert!(validate(&[c]).is_err());
+    let mut c: Contract = serde_json::from_str(raw).unwrap();
+    c.operations[1].remote_read = None;
+    assert!(validate(&[c]).is_err());
 }

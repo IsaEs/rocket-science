@@ -9,17 +9,25 @@ deliberate and reviewed.
 
 - Stable `id` identifies a business operation independently of a CLI spelling.
 - `effect` is an explicit known class: `read`, `local_write`,
-  `external_write`, `configured_run`, `pre_action_recovery` or
+  `external_write`, `external_disclosure`, `configured_run`, `pre_action_recovery` or
   `native_presentation`. `remote_read` indicates whether a read can contact
   an external system; it is checked against the registered MCP hint. Ordinary
   read caches and scratch space may exist. On deploy/Jenkins refresh, the
   existing HTTP watcher additionally records local observations
   (`http_effect: local_observation_write`); CLI/MCP remain ephemeral.
 - `availability`: `available` (covered read), `gated` (explicit per-entry
-  confirmation), `held` (no exposed execution surface) or `native_only`
+  confirmation), `cli_only` (explicit local CLI preview or gated data disclosure),
+  `held` (no exposed execution surface) or `native_only`
   (native presentation or deliberately denied compatibility entry points).
   A native-only analysis approval rejects even `confirmed=true` over CLI,
   MCP and HTTP. A held observation never authorizes applying a mutation.
+- `cli_only` requires no HTTP/MCP route, explicit `refused_surfaces` for both,
+  an exception and `http_auth: none` for its CLI-only group. Local previews
+  have `remote_read: false`; an external disclosure requires `cli_confirmation:
+  --send`, distinct from native human consent. Reserved held MCP/HTTP prefixes
+  are checked against current registration, not asserted to detect arbitrary
+  new names. The actual explicit-send, opt-in, destination and digest checks
+  remain in the existing domain fixtures; no UI or remote authority is added.
 - `http_auth: daemon_token` identifies the existing authenticated loopback
   boundary. CLI and MCP use their existing local process/stdio and configured
   credentials; neither authenticates a human or authorizes a new action by
@@ -47,7 +55,9 @@ route/method and typed action recognition, and fixture registration. The
 normal TED Windows CI already runs it via `cargo test --locked`, along with
 the actual HTTP/CLI/MCP behavioral fixtures and UI smoke scripts. The new test
 is metadata drift detection, not a substitute for those actual fixtures or a
-new authority source. It starts no corporate client; only local subprocesses
+new authority source. Local WorkReadModel and Today queue are explicit read
+contracts; their advisory observations never authorize a mutation. It starts
+no corporate client; only local subprocesses
 using a disposable, credential-free profile.
 
 Radar's existing `capabilities` remains its registry, with mandatory typed
