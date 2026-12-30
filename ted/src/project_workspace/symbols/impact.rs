@@ -11,7 +11,7 @@
 //! comment or a string, and a real caller can be missing (other languages,
 //! reflection, generated code, multi-line imports). No source text is returned,
 //! only paths, lines and kinds of evidence.
-use super::{Found, MAX_NAME, Parsed, Query, SLOTS, parse_symbols};
+use super::{Found, MAX_NAME, Parsed, Query, SLOT_WAIT, SLOTS, parse_symbols};
 use crate::project_workspace::search::{
     Hit, Inventory, Limits, Loaded, Scan, Skipped, load, note, revalidate, run,
 };
@@ -26,7 +26,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tree_sitter::Parser;
 
@@ -547,7 +547,7 @@ pub(in crate::project_workspace) async fn impact_candidates(
         raw: symbol,
         kind: None,
     };
-    let permit = tokio::time::timeout(Duration::from_secs(2), SLOTS.acquire())
+    let permit = tokio::time::timeout(SLOT_WAIT, SLOTS.acquire())
         .await
         .ok()
         .and_then(Result::ok)

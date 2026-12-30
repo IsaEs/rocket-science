@@ -58,6 +58,15 @@ pub(super) struct Limits {
     #[cfg(test)]
     pub(super) ahead_read: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
+/// Production wall-clock budget for one search: two seconds.
+#[cfg(not(test))]
+const DEFAULT_BUDGET: Duration = Duration::from_secs(2);
+/// Unit tests establish semantics, not latency. Under a loaded machine (parallel
+/// test threads, other builds) two seconds is routinely exhausted and a search
+/// correctly reports `time`/empty, which made those tests flaky. Tests that prove the
+/// time rules set an explicit budget (zero, a few milliseconds), so they are unaffected.
+#[cfg(test)]
+const DEFAULT_BUDGET: Duration = Duration::from_secs(120);
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -66,7 +75,7 @@ impl Default for Limits {
             max_revalidate_bytes: 16 * 1024 * 1024,
             max_output: 128 * 1024,
             max_per_file: 20,
-            budget: Duration::from_secs(2),
+            budget: DEFAULT_BUDGET,
             read_workers: 1,
             #[cfg(test)]
             before_revalidate: None,
