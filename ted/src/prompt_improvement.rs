@@ -887,7 +887,7 @@ mod tests {
     const SHA64: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const ORIGINAL: &str = concat!(
         "Lütfen metni daha açık hale getir.\n",
-        "NDCUI-11914 ve feature/NDCUI-11914\n",
+        "DEMO-101 ve feature/DEMO-101\n",
         "Commit 0123456789abcdef0123456789abcdef01234567\n",
         "Digest 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
         "Servis billing\n",
@@ -925,7 +925,7 @@ mod tests {
         );
         assert!(prepared.human_review_required);
         for value in [
-            "NDCUI-11914",
+            "DEMO-101",
             SHA,
             SHA64,
             "Servis billing",
@@ -957,10 +957,10 @@ mod tests {
     #[test]
     fn critical_identifier_changes_drop_add_case_count_and_negation_block() {
         for proposal in [
-            ORIGINAL.replace("NDCUI-11914", "NDCUI-11915"),
-            ORIGINAL.replace("NDCUI-11914", "ndcui-11914"),
-            ORIGINAL.replace(" ve feature/NDCUI-11914", ""),
-            ORIGINAL.replace("NDCUI-11914 ve", "NDCUI-11914 NDCUI-11914 ve"),
+            ORIGINAL.replace("DEMO-101", "DEMO-102"),
+            ORIGINAL.replace("DEMO-101", "demo-101"),
+            ORIGINAL.replace(" ve feature/DEMO-101", ""),
+            ORIGINAL.replace("DEMO-101 ve", "DEMO-101 DEMO-101 ve"),
             ORIGINAL.replace(SHA, "1123456789abcdef0123456789abcdef01234567"),
             ORIGINAL.replace(
                 SHA64,
@@ -973,7 +973,7 @@ mod tests {
             ORIGINAL.replace("Merge etme", "Merge et"),
             ORIGINAL.replace("Sakın", "Hemen"),
             ORIGINAL.replace("v1.2.3", "v1.2.4"),
-            format!("{ORIGINAL}\nNDCUI-99"),
+            format!("{ORIGINAL}\nDEMO-99"),
         ] {
             let result = comparison(ORIGINAL, &proposal);
             assert_eq!(result.decision, Decision::Blocked);
@@ -1049,7 +1049,7 @@ mod tests {
 
     #[test]
     fn quoted_and_fenced_paths_and_malformed_proposal_are_not_guessed() {
-        let original = "Şunu 'src/my exact folder/file' incele.\n```sh\ngit status --short\n```\nNDCUI-11914'e bak.";
+        let original = "Şunu 'src/my exact folder/file' incele.\n```sh\ngit status --short\n```\nDEMO-101'e bak.";
         assert!(
             prepare(&draft(original)).is_ok(),
             "Turkish apostrophe suffix must not be treated as opening quotation"
@@ -1070,7 +1070,7 @@ mod tests {
         assert!(prepare(&draft("x\u{200b}y")).is_err());
         assert!(prepare(&draft("x\ry")).is_err());
         assert!(prepare(&draft(&"x".repeat(MAX_TEXT + 1))).is_err());
-        assert!(prepare(&draft(&"NDCUI-1 ".repeat(MAX_OCCURRENCES + 1))).is_err());
+        assert!(prepare(&draft(&"DEMO-1 ".repeat(MAX_OCCURRENCES + 1))).is_err());
         assert_eq!(
             comparison(
                 "Şunu src/my exact folder/file incele.",
@@ -1141,7 +1141,7 @@ mod tests {
     async fn model_called_only_for_exact_reviewed_outbound_no_context() {
         let calls = Cell::new(0usize);
         let exact_target = "synthetic-target-digest";
-        let original = draft("NDCUI-11914 için metni iyileştir.");
+        let original = draft("DEMO-101 için metni iyileştir.");
         let prepared = prepare(&original).unwrap();
         let make_input = |text: &str, rev: String, outbound: String| ImproveInput {
             draft: draft(text),
@@ -1152,7 +1152,7 @@ mod tests {
         let refused = [
             (
                 make_input(
-                    "NDCUI-11914 için metni iyileştir.",
+                    "DEMO-101 için metni iyileştir.",
                     prepared.revision.clone(),
                     prepared.outbound_sha256.clone(),
                 ),
@@ -1160,7 +1160,7 @@ mod tests {
             ),
             (
                 make_input(
-                    "NDCUI-11915 için metni iyileştir.",
+                    "DEMO-102 için metni iyileştir.",
                     prepared.revision.clone(),
                     prepared.outbound_sha256.clone(),
                 ),
@@ -1168,7 +1168,7 @@ mod tests {
             ),
             (
                 make_input(
-                    "NDCUI-11914 için metni iyileştir.",
+                    "DEMO-101 için metni iyileştir.",
                     prepared.revision.clone(),
                     "0".repeat(64),
                 ),
@@ -1211,7 +1211,7 @@ mod tests {
         );
         assert_eq!(calls.get(), 0);
         let input = make_input(
-            "NDCUI-11914 için metni iyileştir.",
+            "DEMO-101 için metni iyileştir.",
             prepared.revision.clone(),
             prepared.outbound_sha256.clone(),
         );
@@ -1228,7 +1228,7 @@ mod tests {
                 // instruction. Never return an accepted/dispatchable result.
                 Ok(internal_ai::TextReply {
                     requested_model: "synthetic".into(),
-                    text: "NDCUI-999 için metni iyileştir.".into(),
+                    text: "DEMO-999 için metni iyileştir.".into(),
                 })
             },
         )
@@ -1312,7 +1312,7 @@ token_env={token_ref:?}
     async fn loaded_target_a_to_b_refuses_old_preview_and_new_exact_mock_works() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("ted.toml");
-        let original = draft("NDCUI-11914 için metni düzenle.");
+        let original = draft("DEMO-101 için metni düzenle.");
         let prepared = prepare(&original).unwrap();
         let raw_a = config_text("https://a.example.invalid/v1", "model-a", "TEST_REF_A");
         std::fs::write(&path, &raw_a).unwrap();
@@ -1370,7 +1370,7 @@ token_env={token_ref:?}
                 assert_eq!(outbound, prepared.outbound_text);
                 Ok(internal_ai::TextReply {
                     requested_model: "model-a".into(),
-                    text: "NDCUI-11914 için metni daha açık düzenle.".into(),
+                    text: "DEMO-101 için metni daha açık düzenle.".into(),
                 })
             },
         )

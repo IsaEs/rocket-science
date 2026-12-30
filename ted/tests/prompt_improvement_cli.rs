@@ -113,7 +113,7 @@ token_env="TED_TEST_PROMPT_TOKEN"
 fn actual_prepare_compare_and_stale_revision() {
     let fixture = Fixture::new(false, "https://gateway.example.invalid/v1");
     let draft = json!({
-        "original": "Metni düzenle.\nNDCUI-11914 için checkout\nMerge etme.",
+        "original": "Metni düzenle.\nDEMO-101 için checkout\nMerge etme.",
         "protected": ["checkout"]
     });
     let prepared = fixture.json(&["prepare"], &draft);
@@ -126,7 +126,7 @@ fn actual_prepare_compare_and_stale_revision() {
         &json!({
             "draft": draft,
             "expected_revision": prepared["revision"],
-            "proposal":"Metni açık biçimde düzenle.\nNDCUI-11914 için checkout\nMerge etme."
+            "proposal":"Metni açık biçimde düzenle.\nDEMO-101 için checkout\nMerge etme."
         }),
     );
     assert_eq!(good["decision"], "review_required");
@@ -137,7 +137,7 @@ fn actual_prepare_compare_and_stale_revision() {
         &json!({
             "draft": draft,
             "expected_revision": prepared["revision"],
-            "proposal":"Metni açık biçimde düzenle.\nNDCUI-11915 için checkout\nMerge et."
+            "proposal":"Metni açık biçimde düzenle.\nDEMO-102 için checkout\nMerge et."
         }),
     );
     assert_eq!(bad["decision"], "blocked");

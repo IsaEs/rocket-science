@@ -55,7 +55,7 @@ Errors and logs use fixed labels, not raw input/response or argv.
 1. Prepare explicitly selected text.
 
    ```json
-   {"original":"Metni düzenle.\nNDCUI-11914 için checkout\nMerge etme.","protected":["checkout"]}
+   {"original":"Metni düzenle.\nDEMO-101 için checkout\nMerge etme.","protected":["checkout"]}
    ```
 
    Save as draft.json, run:

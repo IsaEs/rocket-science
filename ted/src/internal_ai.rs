@@ -511,17 +511,14 @@ mod tests {
         use crate::prompt_improvement::{CompareInput, Decision, DraftInput, compare, prepare};
         for (proposal, decision) in [
             (
-                "NDCUI-11914 için daha açık metin hazırla.",
+                "DEMO-101 için daha açık metin hazırla.",
                 Decision::ReviewRequired,
             ),
-            (
-                "NDCUI-11915 için daha açık metin hazırla.",
-                Decision::Blocked,
-            ),
+            ("DEMO-102 için daha açık metin hazırla.", Decision::Blocked),
         ] {
             let draft = DraftInput {
-                original: "NDCUI-11914 için metin hazırla.".into(),
-                protected: vec!["NDCUI-11914".into()],
+                original: "DEMO-101 için metin hazırla.".into(),
+                protected: vec!["DEMO-101".into()],
             };
             let prepared = prepare(&draft).unwrap();
             let response = serde_json::json!({
