@@ -147,6 +147,7 @@ auto_run = false
 terminal = []
 [agent.ai]
 base_url = ""
+text_chat_enabled = false
 model = ""
 [release_notes]
 key_pattern = ""
