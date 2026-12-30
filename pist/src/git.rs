@@ -346,7 +346,14 @@ pub fn is_unbound_error(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<UnboundWorktree>())
 }
 
-fn unbound_error(profile: &str, id: &str) -> io::Error {
+fn unbound_error(profile: &str, id: &str, adoptable: bool) -> io::Error {
+    if !adoptable {
+        // The conventional folder is absent, so selected adoption has nothing
+        // to inspect. Untyped on purpose: the UI must not offer a dead-end button.
+        return err(format!(
+            "{profile}/{id}: worktree branch kaydı yok ve geleneksel klasör yok; başka bir worktree bu profili anıyor ama otomatik seçilmedi. Katı doğrulama için `pist worktree --from <SHA> --origin-url <URL> --branch <branch>` kullanın."
+        ));
+    }
     io::Error::other(UnboundWorktree(format!(
         "{profile}/{id}: worktree branch kaydı yok; seçili worktree doğrulanmalı. CLI: `pist worktree-adopt --target {profile}/{id}`, ardından `--only {profile}/{id}=<branch> --confirm`. Katı doğrulama için `pist worktree --from <SHA> --origin-url <URL> --branch <branch>` kullanın."
     )))
@@ -404,8 +411,10 @@ pub fn feature_dir_expect(
     // A caller-supplied expectation is additional evidence, not authorization
     // to run an unbound candidate. A prior managed record cannot silently
     // become legacy if both of its markers disappear.
-    if expected.is_some() || path_present(&conventional)? {
-        return Err(unbound_error(profile, id));
+    let present = path_present(&conventional)?;
+    if expected.is_some() || present {
+        // Adoption inspects only the conventional folder; offer it only if it exists.
+        return Err(unbound_error(profile, id, present));
     }
     if !repo.is_dir() {
         return Ok(None);
@@ -416,7 +425,7 @@ pub fn feature_dir_expect(
         .into_iter()
         .any(|(dir, branch)| mentions(&branch, profile) && dir.is_dir())
     {
-        return Err(unbound_error(profile, id));
+        return Err(unbound_error(profile, id, false));
     }
     Ok(None)
 }
@@ -2015,6 +2024,25 @@ mod tests {
             "{refused}"
         );
         assert!(is_unbound_error(&refused));
+        // Conventional folder absent but another worktree mentions the profile:
+        // still refused, but never offered as selected adoption (dead end).
+        let elsewhere = root.join("elsewhere-svc-f");
+        git(
+            &config.repo("svc-f"),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature/STORY-9-other",
+                elsewhere.to_str().unwrap(),
+            ],
+        );
+        assert!(!config.worktree("STORY-9", "svc-f").exists());
+        let dead_end = feature_dir(&config, "STORY-9", "svc-f", &config.repo("svc-f")).unwrap_err();
+        assert!(!is_unbound_error(&dead_end), "{dead_end}");
+        assert!(selected_unbound(&config, "STORY-9", "svc-f").is_err());
+        assert!(!has_binding(&config, "STORY-9", "svc-f"));
         let selected = selected_unbound(&config, "STORY-9", "svc-a").unwrap();
         assert_eq!(selected.branch.as_deref(), Some("feature/CHILD-1"));
         assert_eq!(selected.path, a);
