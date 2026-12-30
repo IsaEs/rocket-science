@@ -109,6 +109,67 @@ fn beta_refuses_the_normal_pist_paths() {
     let _ = std::fs::remove_dir_all(&user);
 }
 
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[test]
+fn beta_writes_nothing_when_its_home_is_an_alias_of_the_real_one() {
+    let user = synthetic_home("alias");
+    let normal = user.join(".pist");
+    std::fs::create_dir_all(&normal).unwrap();
+    std::fs::write(normal.join("pist.toml"), "workspace = 'w'\n").unwrap();
+    std::fs::write(user.join(".live-versions.toml"), "app = 'v1'\n").unwrap();
+    // Gerçek bir takma ad: .pist-gpui-beta, normal .pist'e giden bir birleşme noktası.
+    let link = user.join(".pist-gpui-beta");
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&normal)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{}", text(&made));
+    let before = listing(&normal);
+    let out = Command::new(env!("CARGO_BIN_EXE_pist"))
+        .env("USERPROFILE", &user)
+        .env("HOME", &user)
+        .env_remove("PIST_HOME")
+        .env_remove("LIVE_VERSIONS_FILE")
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{}", text(&out));
+    assert_eq!(listing(&normal), before, "gerçek .pist'e bir şey yazıldı");
+    assert_eq!(
+        std::fs::read_to_string(user.join(".live-versions.toml")).unwrap(),
+        "app = 'v1'\n"
+    );
+    // Kaldırırken hedefi silmemek için önce bağlantının kendisi.
+    let _ = std::fs::remove_dir(&link);
+    let _ = std::fs::remove_dir_all(&user);
+}
+
+#[test]
+fn beta_stops_when_the_user_home_is_missing() {
+    let out = Command::new(env!("CARGO_BIN_EXE_pist"))
+        .env_remove("USERPROFILE")
+        .env_remove("HOME")
+        .env_remove("PIST_HOME")
+        .env_remove("LIVE_VERSIONS_FILE")
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{}", text(&out));
+}
+
 #[test]
 #[ignore = "needs an interactive desktop session"]
 fn cli_and_mcp_work_while_the_window_is_open() {
