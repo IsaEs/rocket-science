@@ -86,6 +86,23 @@ impl<'a> TempoClient<'a> {
             .await
     }
 
+    /// Tempo worklog kaydını siler (`tempoWorklogId`, `tempo_worklogs` çıktısından).
+    pub async fn delete_worklog(&self, id: &str, dry_run: bool) -> Result<Value> {
+        anyhow::ensure!(
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
+            "Tempo worklog id sayısal olmalı: {id}"
+        );
+        let path = format!("/rest/tempo-timesheets/4/worklogs/{id}");
+        if dry_run {
+            return Ok(json!({ "dry_run": true, "method": "DELETE", "path": path }));
+        }
+        let url = format!("{}{path}", self.site);
+        self.http
+            .send_json(self.http.delete(&url).bearer_auth(&*self.token), "Tempo")
+            .await?;
+        Ok(json!({ "deleted": true, "id": id }))
+    }
+
     /// Token sahibinin Jira kullanıcı anahtarı (Tempo `worker` alanı).
     pub async fn current_worker(&self) -> Result<String> {
         let me = self.get("/rest/api/2/myself").await?;
@@ -720,6 +737,19 @@ impl<'a> ServiceTool for TempoClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
+                name: "tempo_worklog_delete",
+                description: "Tempo Timesheets worklog kaydını siler (id: tempo_worklogs çıktısındaki tempoWorklogId). dry_run ile önizler.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "tempoWorklogId" },
+                        "dry_run": { "type": "boolean" }
+                    },
+                    "required": ["id"]
+                }),
+            },
+            McpToolSpec {
                 effect: crate::tools::McpEffect::RemoteRead,
                 name: "tempo_attributes",
                 description: "Tempo iş özniteliklerini (anahtar, ad, tip, zorunluluk) listeler.",
@@ -753,6 +783,10 @@ impl<'a> ServiceTool for TempoClient<'a> {
                     dry_run: opt_bool(args, "dry_run"),
                 })
                 .await
+            }
+            "tempo_worklog_delete" => {
+                self.delete_worklog(req_str(args, "id")?, opt_bool(args, "dry_run"))
+                    .await
             }
             "tempo_attributes" => self.attributes().await,
             _ => Err(anyhow!("Bilinmeyen Tempo aracı: {tool_name}")),

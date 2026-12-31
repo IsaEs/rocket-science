@@ -563,6 +563,36 @@ enum JiraAction {
         #[arg(long)]
         id: String,
     },
+    /// Mevcut worklog kaydını günceller (id: `jira worklogs` çıktısından); yalnız verilen alanlar değişir
+    WorklogUpdate {
+        key: String,
+        /// Worklog id
+        id: String,
+        /// Yeni gün (YYYY-MM-DD); verilirse başlangıç saati de yeniden yazılır
+        #[arg(long)]
+        date: Option<String>,
+        /// Başlangıç saati (HH:MM, --date ile)
+        #[arg(long, default_value = "09:00")]
+        start: String,
+        /// Başlangıç saatinin UTC farkı (örn. +03:00)
+        #[arg(long, default_value = "+00:00", allow_hyphen_values = true)]
+        utc_offset: String,
+        /// Yeni süre (örn. 90m, 1h30m)
+        #[arg(long)]
+        time: Option<String>,
+        #[arg(long)]
+        comment: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Worklog kaydını siler (kalan tahmin değişmez)
+    WorklogDelete {
+        key: String,
+        /// Worklog id
+        id: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Issue'ya worklog ekler (kalan tahmin değişmez)
     WorklogAdd {
         key: String,
@@ -635,6 +665,12 @@ enum TempoAction {
         /// Proje anahtarları (virgülle ayrılmış)
         #[arg(long, value_delimiter = ',')]
         project: Vec<String>,
+    },
+    /// Tempo worklog kaydını siler (id: `tempo worklogs` çıktısındaki tempoWorklogId)
+    WorklogDelete {
+        id: String,
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Tempo'ya worklog yazar
     WorklogAdd {
@@ -2830,6 +2866,45 @@ async fn execute_cli(
                         .await?,
                     )?;
                 }
+                JiraAction::WorklogUpdate {
+                    key,
+                    id,
+                    date,
+                    start,
+                    utc_offset,
+                    time,
+                    comment,
+                    dry_run,
+                } => {
+                    let started = date
+                        .as_deref()
+                        .map(|d| jira_started(d, &start, &utc_offset))
+                        .transpose()?;
+                    let seconds = time.as_deref().map(parse_duration_seconds).transpose()?;
+                    let data = jira
+                        .update_worklog(&tools::jira::UpdateWorklogRequest {
+                            key: &key,
+                            id: &id,
+                            started: started.as_deref(),
+                            time_spent_seconds: seconds,
+                            comment: comment.as_deref(),
+                            dry_run,
+                        })
+                        .await?;
+                    if cli.json || dry_run {
+                        print_json(&data)?;
+                    } else {
+                        println!("Worklog güncellendi: {key} (worklog id: {id})");
+                    }
+                }
+                JiraAction::WorklogDelete { key, id, dry_run } => {
+                    let data = jira.delete_worklog(&key, &id, dry_run).await?;
+                    if cli.json || dry_run {
+                        print_json(&data)?;
+                    } else {
+                        println!("Worklog silindi: {key} (worklog id: {id})");
+                    }
+                }
                 JiraAction::WorklogAdd {
                     key,
                     date,
@@ -3878,6 +3953,14 @@ async fn execute_cli(
                         )
                         .await?,
                     )?;
+                }
+                TempoAction::WorklogDelete { id, dry_run } => {
+                    let data = tempo.delete_worklog(&id, dry_run).await?;
+                    if cli.json || dry_run {
+                        print_json(&data)?;
+                    } else {
+                        println!("Tempo worklog silindi: {id}");
+                    }
                 }
                 TempoAction::WorklogAdd {
                     issue,

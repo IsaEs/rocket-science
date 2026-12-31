@@ -112,6 +112,10 @@ radar jira worklog-add PROJ-123 --date 2026-12-15 --start 09:30 --utc-offset +03
 # Tempo Timesheets (uses the Jira connection and token)
 radar tempo worklogs --from 2026-12-15
 radar tempo worklog-add PROJ-123 --date 2026-12-15 --time 90m --comment "Code review" --attr _Account_=ACC-1 --idempotency-key "[auto:2026-12-15:1]" --dry-run
+# Fix or delete an existing entry (id from `jira worklogs` / `tempo worklogs`)
+radar jira worklog-update PROJ-123 10042 --time 2h --comment "Fixed" --dry-run
+radar jira worklog-delete PROJ-123 10042 --dry-run
+radar tempo worklog-delete 55123 --dry-run
 radar tempo attributes
 
 # Confluence Data Center (XHTML-to-Markdown conversion)
@@ -412,7 +416,7 @@ updates the radar next to it.
 ## MCP Server Mode (`radar mcp`)
 
 `radar mcp` starts a JSON-RPC 2.0 Model Context Protocol server over STDIO and
-exposes 59 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
+exposes 62 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
 `graylog_search`, `graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`,
 `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, and `db_execute`).
 

@@ -1,0 +1,70 @@
+name: release-radar
+
+# Urgent radar-only package, built WITHOUT fmt/clippy/tests (explicit request, per release).
+# Creates a PRE-RELEASE draft so `releases/latest` (used by `ted update` / `pist update`) is untouched.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: New tag for a radar-only draft, e.g. v2026.12.31.3-radar
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: draft-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate source branch and new tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo 'Run this workflow on main.' >&2
+            exit 1
+          fi
+          if ! [[ "$TAG" =~ ^v[[:alnum:]][[:alnum:]._-]{0,63}$ ]] || ! git check-ref-format "refs/tags/$TAG"; then
+            echo 'Invalid release tag.' >&2
+            exit 1
+          fi
+
+  radar:
+    needs: validate
+    uses: ./.github/workflows/radar.yml
+    with:
+      release_tag: ${{ inputs.tag }}
+      skip_tests: true
+
+  draft:
+    needs: radar
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: radar-windows-x86_64
+          path: dist
+      - name: Create pre-release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq "any(.[]; .ref == \"refs/tags/$TAG\")")
+          if [[ "$existing" != false ]]; then
+            echo 'Refusing to create a release for an existing tag.' >&2
+            exit 1
+          fi
+          (cd dist && sha256sum radar.exe > SHA256SUMS)
+          gh release create "$TAG" dist/radar.exe dist/SHA256SUMS \
+            --draft --prerelease --target "$GITHUB_SHA" --title "$TAG (radar only)" --generate-notes
+          echo 'Draft pre-release, radar only, tests skipped. Publish manually.' >> "$GITHUB_STEP_SUMMARY"
