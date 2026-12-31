@@ -45,10 +45,15 @@ pub enum RadarError {
 
 impl RadarError {
     fn exit(status: ExitStatus, stderr: &str) -> Self {
+        let (http_status, message) = match split_envelope(stderr) {
+            Some((envelope, message)) => (envelope.http_status, message),
+            // A radar that predates the envelope.
+            None => (reported_http_status(stderr), stderr.trim()),
+        };
         Self::Exit {
             status,
-            http_status: reported_http_status(stderr),
-            stderr: stderr.trim().to_string(),
+            http_status,
+            stderr: message.to_string(),
         }
     }
 
@@ -102,6 +107,25 @@ impl std::error::Error for RadarError {
             Self::TimedOut { .. } | Self::Exit { .. } => None,
         }
     }
+}
+
+/// What radar says about a failed `--json` command in the last line of stderr.
+#[derive(serde::Deserialize)]
+struct ErrorEnvelope {
+    http_status: Option<u16>,
+}
+
+/// Splits radar's error envelope from the text for people. Only the last line counts: a quoted
+/// response body can only come before it.
+fn split_envelope(stderr: &str) -> Option<(ErrorEnvelope, &str)> {
+    #[derive(serde::Deserialize)]
+    struct Line {
+        radar_error: ErrorEnvelope,
+    }
+    let stderr = stderr.trim();
+    let (message, last) = stderr.rsplit_once('\n').unwrap_or(("", stderr));
+    let line: Line = serde_json::from_str(last).ok()?;
+    Some((line.radar_error, message.trim()))
 }
 
 /// The status of radar's own `<service> HTTP <status>` error (its `HttpStatusError`), read only
@@ -1837,7 +1861,40 @@ impl MockRadar {
 
 #[cfg(test)]
 mod error_tests {
-    use super::reported_http_status;
+    use super::{reported_http_status, split_envelope};
+
+    #[test]
+    fn the_envelope_on_the_last_line_decides() {
+        let split =
+            |stderr| split_envelope(stderr).map(|(envelope, text)| (envelope.http_status, text));
+        assert_eq!(
+            split(
+                "Error: a\n\nCaused by:\n    b\n{\"radar_error\":{\"message\":\"a: b\",\"http_status\":404}}\r\n"
+            ),
+            Some((Some(404), "Error: a\n\nCaused by:\n    b"))
+        );
+        // Radar knows of no status, whatever the text looks like.
+        assert_eq!(
+            split(
+                "Error: Jira HTTP 404\n{\"radar_error\":{\"message\":\"\",\"http_status\":null}}"
+            ),
+            Some((None, "Error: Jira HTTP 404"))
+        );
+        // A quoted body is not the last line of a radar that prints the envelope.
+        assert_eq!(
+            split("Error: x\n{\"radar_error\":{\"http_status\":404}}\n{\"radar_error\":{\"http_status\":500}}")
+                .unwrap()
+                .0,
+            Some(500)
+        );
+        for stderr in [
+            "",
+            "Error: Jira HTTP 404",
+            "{\"error\":{\"http_status\":404}}",
+        ] {
+            assert!(split(stderr).is_none(), "{stderr}");
+        }
+    }
 
     #[test]
     fn only_radars_own_error_line_gives_a_status() {

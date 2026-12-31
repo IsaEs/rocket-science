@@ -1266,7 +1266,7 @@ mod tests {
     #[test]
     fn only_the_transport_status_marks_a_page_as_deleted() {
         let http = |status, text: &str| {
-            anyhow::Error::from(crate::client::HttpStatusError::for_test(status, text))
+            anyhow::Error::from(crate::client::HttpStatusError::new(status, text))
         };
         assert!(is_not_found(&http(404, "Confluence HTTP 404 Not Found")));
         assert!(is_not_found(

@@ -1764,7 +1764,7 @@ fn summarize_section(key: &str, data: &Value) -> String {
 /// 1 MiB of stack (debug builds overflow it), so run it on a thread with a larger stack.
 fn main() -> Result<std::process::ExitCode> {
     errlog::install_panic_hook();
-    let result = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("radar-main".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
@@ -1774,17 +1774,47 @@ fn main() -> Result<std::process::ExitCode> {
                 .block_on(run())
         })?
         .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    if let Err(error) = &result {
-        errlog::record_error(&error.chain().map(|e| e.to_string()).collect::<Vec<_>>());
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// The machine-readable form of an error under `--json`. The status comes from the transport's
+/// own error type, never from text, so a quoted response body cannot pose as one.
+fn error_envelope(error: &anyhow::Error) -> Value {
+    let http_status = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<client::HttpStatusError>())
+        .map(|http| http.status);
+    serde_json::json!({
+        "radar_error": { "message": format!("{error:#}"), "http_status": http_status }
+    })
+}
+
+/// Prints a failed command's error, the same way with and without the daemon. Under `--json`
+/// the envelope follows as the last line of stderr; TED reads it (`RadarError::exit` in
+/// ted/src/radar_bridge.rs).
+fn report_error(error: &anyhow::Error, json: bool) {
+    let _ = output::stderr(format_args!("Error: {error:?}\n"));
+    if json {
+        let _ = output::stderr(format_args!("{}\n", error_envelope(error)));
     }
-    result
 }
 
 async fn run() -> Result<std::process::ExitCode> {
     let raw_args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let cli =
         Cli::parse_from(std::iter::once(std::ffi::OsString::from("radar")).chain(raw_args.clone()));
+    let json = cli.json;
+    Ok(run_command(cli, raw_args).await.unwrap_or_else(|error| {
+        errlog::record_error(&error.chain().map(|e| e.to_string()).collect::<Vec<_>>());
+        report_error(&error, json);
+        std::process::ExitCode::FAILURE
+    }))
+}
+
+async fn run_command(
+    cli: Cli,
+    raw_args: Vec<std::ffi::OsString>,
+) -> Result<std::process::ExitCode> {
     if let Commands::Mcp {
         cwd,
         allow_local_mirror,
@@ -2110,12 +2140,13 @@ pub(crate) async fn execute_request(
             return exit_code;
         }
     };
+    let json = cli.json;
     match execute_cli(cli, cwd, Some(settings_path), env_overrides).await {
         Ok(()) => 0,
         Err(error) => match error.downcast_ref::<ExitStatus>() {
             Some(status) => i32::from(status.0),
             None => {
-                let _ = output::stderr(format_args!("Error: {error}\n"));
+                report_error(&error, json);
                 1
             }
         },

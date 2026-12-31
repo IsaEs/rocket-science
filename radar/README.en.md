@@ -79,7 +79,9 @@ other profiles. Verify the result with `radar doctor`.
 
 All commands support the global `--json` (deterministic JSON output),
 `--profile <NAME>`, and `--fresh` (skip cache reads and fetch a current network
-response) flags:
+response) flags. When a `--json` command fails, the last line of stderr is
+`{"radar_error":{"message":"...","http_status":404}}`; `http_status` is `null` when
+no server answered with an HTTP error. Examples:
 
 ```bash
 # Jira Data Center

@@ -106,7 +106,10 @@ diğer profiller dahil, yeni yapılandırmayla değiştirir. Sonucu `radar docto
 ile doğrulayabilirsiniz.
 
 Tüm komutlar global `--json` (deterministik JSON çıktı), `--profile <NAME>` ve
-`--fresh` (cache okumalarını atlayıp ağdan güncel yanıt alma) bayraklarını destekler:
+`--fresh` (cache okumalarını atlayıp ağdan güncel yanıt alma) bayraklarını destekler.
+`--json` ile çalışan komut hata verirse stderr'in son satırı
+`{"radar_error":{"message":"...","http_status":404}}` biçimindedir; sunucudan HTTP
+hatası gelmediyse `http_status` `null` olur. Örnekler:
 
 ```bash
 # Jira Data Center
