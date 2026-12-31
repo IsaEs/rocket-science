@@ -1110,11 +1110,10 @@ p.error[role="alert"] { padding: 10px 14px; border: 1px solid color-mix(in srgb,
 .deploy-local-evidence-body .bar > button { max-width:100%; white-space:normal; }
 
 /* TED v0.2 — optional shared-renderer presentation. No rule in this section
-   except the hidden alternate SVGs affects classic UI; no additional request,
+   affects classic UI; no additional request,
    state model, authorization, dock implementation, or desktop executable. */
 .ted-v02-icon { display: none !important; }
 html[data-ui-variant="experimental"] .ted-v02-icon { display: inline-block !important; flex: none; vertical-align: middle; }
-html[data-ui-variant="experimental"] [data-classic-icon] { display: none !important; }
 .shell-appearance { display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; padding:0 0 10px; margin-bottom:12px; border-bottom:1px solid var(--line); }
 .shell-appearance label { font-weight:600; }
 .shell-appearance p { margin:0; min-width:180px; flex:1; }
@@ -1209,7 +1208,7 @@ html[data-ui-variant="experimental"] #command-palette { border-radius:var(--v-ra
   html[data-ui-variant="experimental"] #view:has(.issue-list-pane) { padding:8px; }
   html[data-ui-variant="experimental"] .adjustable-split:has(>.issue-list-pane)> .split-detail-pane.panel { padding:10px 4px; }
   html[data-ui-variant="experimental"] .issue-detail-head h2 { font-size:17px; }
-  html[data-ui-variant="experimental"] .utility-toolbar .ted-v02-icon { display:none!important; }
+  html[data-ui-variant="experimental"] .utility-toolbar button:is(#desktop-terminal,#output-toggle,#trace-toggle,#pods-toggle) .ted-v02-icon { display:none!important; }
 }
 html[data-ui-variant="experimental"] .issue-project-link { background:transparent; color:var(--fg); border:1px solid var(--line); }
 html[data-ui-variant="experimental"] .issue-comments-disclosure { border-top:1px solid var(--line); margin-top:16px; padding:8px 0; }

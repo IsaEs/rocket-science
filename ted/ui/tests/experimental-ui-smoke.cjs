@@ -49,7 +49,10 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.locator("#sidebar .tab").first().waitFor();
   assert.equal(await variant(),"classic");
   assert.equal(await nav("issues").locator(".ted-v02-icon").isVisible(),false);
-  assert.equal(await nav("issues").locator("[data-classic-icon]").isVisible(),true);
+  assert.equal(await nav("issues").locator("svg.ico").count(),1);
+  assert.equal(await page.locator("header button[data-view=config] svg").count(),1);
+  assert.equal(await page.locator("#output-toggle svg").count(),0);
+  const classicSettingsIcon=await page.locator("header button[data-view=config] svg").evaluate(el=>el.outerHTML);
   await openStory();await page.getByRole("tab",{name:"Analiz / Development",exact:true}).waitFor();
   await page.getByText("Optional synthetic comment",{exact:true}).waitFor();
   const classicBorder=await page.locator(".issue-list-pane .row.selected").evaluate(el=>getComputedStyle(el).borderLeftWidth);
@@ -59,7 +62,9 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await page.locator("#shell-info-level").inputValue(),"simple");
   assert.equal(await variant(),"experimental");
   assert.equal(await nav("issues").locator(".ted-v02-icon").isVisible(),true);
-  assert.equal(await nav("issues").locator("[data-classic-icon]").isVisible(),false);
+  assert.equal(await nav("issues").locator("svg").count(),1);
+  assert.equal(await page.locator("header button[data-view=config] svg").count(),1);
+  assert.equal(await page.locator("#output-toggle svg").count(),1);
   await openStory();
   await page.getByRole("tab",{name:"Refinement / Development",exact:true}).waitFor();
   await page.locator(".issue-comments-disclosure").waitFor();
@@ -106,6 +111,9 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await page.locator(".issue-list-pane .row.selected").evaluate(el=>getComputedStyle(el).borderLeftWidth),classicBorder);
   assert.equal(await nav("issues").locator(".ted-v02-icon").isVisible(),false);
   assert.equal(await nav("prs").isVisible(),true,"classic ignores experimental shortcut prefs");
+  assert.equal(await page.locator("header button[data-view=config] svg").count(),1);
+  assert.equal(await page.locator("header button[data-view=config] svg").evaluate(el=>el.outerHTML),classicSettingsIcon);
+  assert.equal(await page.locator("#output-toggle svg").count(),0);
   await page.reload();assert.equal(await variant(),"classic");
   await page.evaluate(()=>localStorage.setItem("ted.ui.variant","unrecognized"));
   await page.reload();assert.equal(await variant(),"classic","invalid preference falls back safely");
