@@ -142,6 +142,7 @@ radar tempo worklog-add PROJ-123 --date 2026-12-15 --time 90m --comment "Kod inc
 # Girilmiş kaydı düzeltme/silme (id: `jira worklogs` / `tempo worklogs` çıktısından)
 radar jira worklog-update PROJ-123 10042 --time 2h --comment "Düzeltildi" --dry-run
 radar jira worklog-delete PROJ-123 10042 --dry-run
+radar tempo worklog-update 55123 --time 2h --comment "Düzeltildi" --dry-run
 radar tempo worklog-delete 55123 --dry-run
 radar tempo attributes
 
@@ -529,7 +530,7 @@ mutlak dizinde `settings.json` aranır, yoksa Radar her zamanki kullanıcı
 ayarına düşer. Bu seçenek sunucu başlangıcında çalışma dizinini sabitler;
 verilmezse eski davranış korunur.
 
-`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 62 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, `db_execute`) dışarı açar.
+`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 63 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, `db_execute`) dışarı açar.
 
 Commit ve branch listeleme sayfalıdır; `--start` ve `--limit` ile sonraki
 sayfalar alınır. Yanıtta Bitbucket `values` ve sayfalama alanları korunur;

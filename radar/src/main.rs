@@ -666,6 +666,26 @@ enum TempoAction {
         #[arg(long, value_delimiter = ',')]
         project: Vec<String>,
     },
+    /// Mevcut Tempo worklog kaydını günceller (id: `tempo worklogs` çıktısındaki tempoWorklogId); yalnız verilen alanlar değişir
+    WorklogUpdate {
+        id: String,
+        /// Yeni gün (YYYY-MM-DD); verilirse başlangıç saati de yeniden yazılır
+        #[arg(long)]
+        date: Option<String>,
+        /// Başlangıç saati (HH:MM, --date ile)
+        #[arg(long, default_value = "09:00")]
+        start: String,
+        /// Yeni süre (örn. 90m, 1h30m)
+        #[arg(long)]
+        time: Option<String>,
+        #[arg(long)]
+        comment: Option<String>,
+        /// Değişecek Tempo iş özniteliği, anahtar=değer (tekrarlanabilir)
+        #[arg(long = "attr")]
+        attributes: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Tempo worklog kaydını siler (id: `tempo worklogs` çıktısındaki tempoWorklogId)
     WorklogDelete {
         id: String,
@@ -3953,6 +3973,33 @@ async fn execute_cli(
                         )
                         .await?,
                     )?;
+                }
+                TempoAction::WorklogUpdate {
+                    id,
+                    date,
+                    start,
+                    time,
+                    comment,
+                    attributes,
+                    dry_run,
+                } => {
+                    let seconds = time.as_deref().map(parse_duration_seconds).transpose()?;
+                    let data = tempo
+                        .update_worklog(&tools::tempo::UpdateTempoWorklog {
+                            id: &id,
+                            date: date.as_deref(),
+                            start: &start,
+                            time_spent_seconds: seconds,
+                            comment: comment.as_deref(),
+                            attributes: parse_attribute_pairs(&attributes)?,
+                            dry_run,
+                        })
+                        .await?;
+                    if cli.json || dry_run {
+                        print_json(&data)?;
+                    } else {
+                        println!("Tempo worklog güncellendi: {id}");
+                    }
                 }
                 TempoAction::WorklogDelete { id, dry_run } => {
                     let data = tempo.delete_worklog(&id, dry_run).await?;

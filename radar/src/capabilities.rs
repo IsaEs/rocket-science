@@ -110,6 +110,7 @@ const WRITE: &[&str] = &[
     "bb delete-pr-comment",
     "oc rollout-restart",
     "tempo worklog-add",
+    "tempo worklog-update",
     "tempo worklog-delete",
     "db exec",
     "live set",
