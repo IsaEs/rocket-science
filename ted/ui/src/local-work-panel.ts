@@ -98,7 +98,7 @@ function localFacts(...rows: HTMLElement[]): HTMLElement {
   return h("dl",{class:"local-work-facts"},...rows);
 }
 function localDetails(label: string, body: HTMLElement): HTMLElement {
-  return h("details",{class:"local-work-details"},h("summary",{textContent:label}),body);
+  return h("details",{class:"local-work-details",...(shellDetailedPresentation()?{open:true}:{})},h("summary",{textContent:label}),body);
 }
 function localProjectionHeader(value:unknown,schema:string,scope:string):LocalProjection {
   const r=localRecord(value);

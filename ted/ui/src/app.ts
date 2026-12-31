@@ -661,7 +661,7 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
       h("div", {},
         h("div", { class: "meta", textContent: `${c.author ?? "-"} · ${(c.created ?? "").slice(0, 16).replace("T", " ")}` }),
         wikiBlock(c.body)));
-    const commentsSection = experimental && comments.length ? [h("details", {class: "issue-comments-disclosure", open: true}, h("summary",{textContent: "Son yorumlar ("+comments.length+")"}), ...comments)] : [...(comments.length?[h("h3",{textContent:"Son yorumlar"})]:[]), ...comments];
+    const commentsSection = experimental && comments.length ? [h("details", {class: "issue-comments-disclosure", open: shellDetailedPresentation()}, h("summary",{textContent: "Son yorumlar ("+comments.length+")"}), ...comments)] : [...(comments.length?[h("h3",{textContent:"Son yorumlar"})]:[]), ...comments];
     body.replaceChildren(...compact([
       h(
         "div",

@@ -16,9 +16,28 @@ type ShellVariant = "classic" | "experimental";
 function shellVariantPref(): ShellVariant {
   return shellStored("ted.ui.variant") === "experimental" ? "experimental" : "classic";
 }
+const SHELL_OPTIONAL_SHORTCUTS: readonly (readonly [string, string])[] = [
+  ["prs", "PR'lar"], ["services", "Servisler"], ["confluence", "Dokümanlar"],
+  ["worklog", "Worklog"], ["approvals", "Onaylar"],
+];
 function shellIsExperimental(): boolean { return document.documentElement.dataset.uiVariant === "experimental"; }
+function shellDetailedPresentation(): boolean {
+  return shellIsExperimental() && document.documentElement.dataset.uiInfo === "detail";
+}
+function applyShellShortcut(id: string, visible: boolean): void {
+  // A visibility preference, never a navigation permission. The active view
+  // and approvals with pending badges remain visible via CSS.
+  document.querySelector<HTMLElement>('#sidebar button[data-view="' + id + '"]')?.setAttribute("data-v02-hide", String(!visible));
+}
 function applyShellVariant(variant: ShellVariant = shellVariantPref()): void {
   document.documentElement.dataset.uiVariant = variant;
+  if (!document.documentElement.dataset.uiInfo) {
+    document.documentElement.dataset.uiInfo = shellStored("ted.ui.info") === "detail" ? "detail" : "simple";
+  }
+  for (const [id] of SHELL_OPTIONAL_SHORTCUTS) {
+    const button = document.querySelector<HTMLElement>('#sidebar button[data-view="' + id + '"]');
+    if (!button?.hasAttribute("data-v02-hide")) applyShellShortcut(id, shellStored("ted.ui.shortcut." + id) !== "hidden");
+  }
 }
 function shellAppearancePanel(): HTMLElement {
   const panel = document.createElement("section");
@@ -40,7 +59,47 @@ function shellAppearancePanel(): HTMLElement {
     shellStore("ted.ui.variant", variant);
     applyShellVariant(variant);
   });
-  panel.append(label, select, note);
+  const options = document.createElement("fieldset");
+  options.className = "shell-experimental-options";
+  const legend = document.createElement("legend");
+  legend.textContent = "Deneysel arayüz tercihleri";
+  const densityLabel = document.createElement("label");
+  densityLabel.textContent = "Ayrıntı seviyesi";
+  const density = document.createElement("select");
+  density.id = "shell-info-level";
+  densityLabel.htmlFor = density.id;
+  density.append(new Option("Sade", "simple"), new Option("Detaylı", "detail"));
+  density.value = document.documentElement.dataset.uiInfo === "detail" ? "detail" : "simple";
+  density.addEventListener("change", () => {
+    const value = density.value === "detail" ? "detail" : "simple";
+    document.documentElement.dataset.uiInfo = value;
+    shellStore("ted.ui.info", value);
+  });
+  const shortcutTitle = document.createElement("div");
+  shortcutTitle.className = "shell-shortcut-title";
+  shortcutTitle.textContent = "Kenar çubuğu kısayolları";
+  const shortcuts = document.createElement("div");
+  shortcuts.className = "shell-shortcuts";
+  for (const [id, name] of SHELL_OPTIONAL_SHORTCUTS) {
+    const choice = document.createElement("input");
+    choice.type = "checkbox";
+    choice.id = "shell-shortcut-" + id;
+    const button = document.querySelector<HTMLElement>('#sidebar button[data-view="' + id + '"]');
+    choice.checked = button?.getAttribute("data-v02-hide") !== "true";
+    const item = document.createElement("label");
+    item.htmlFor = choice.id;
+    item.append(choice, name);
+    shortcuts.append(item);
+    choice.addEventListener("change", () => {
+      shellStore("ted.ui.shortcut." + id, choice.checked ? "shown" : "hidden");
+      applyShellShortcut(id, choice.checked);
+    });
+  }
+  const explanation = document.createElement("p");
+  explanation.className = "muted small";
+  explanation.textContent = "Gizlenen ekranlar Ctrl+K ile erişilebilir. Açık ekran ve bekleyen onaylar görünür kalır.";
+  options.append(legend, densityLabel, density, shortcutTitle, shortcuts, explanation);
+  panel.append(label, select, note, options);
   return panel;
 }
 

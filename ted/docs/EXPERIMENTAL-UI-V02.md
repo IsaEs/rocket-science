@@ -15,7 +15,7 @@ task-title and existing workflow tab hierarchy, shared Lucide icons and a visibl
 distinct project workbench. The local next-action and warning data are real
 existing records; the tabs do not invent a workflow stage or claim deployment.
 Refinement/Development remains one real production pane, rather than fabricating
-separate mocked transitions. Comments are open by default and can be collapsed;
+separate mocked transitions. Sade is the experimental default; Jira comments have an explicit count and can be opened on demand. Detaylı opens these and the explicitly fetched optional local evidence disclosures;
 warnings, actions, evidence and all actual controls remain discoverable.
 Project remains a verified worktree/editor workbench; a broader cross-service project
 overview or new workflow engine is not part of this pilot.
@@ -23,7 +23,7 @@ overview or new workflow engine is not part of this pilot.
 The existing classic theme, sidebar, dock, editor, status/model and context options
 remain available. The v0.2 palette respects resolved dark/light theme (Obsidian uses
 the graphite experimental palette); shell sizing and dock behavior remain shared.
-The only added classic control is the local appearance selector.
+The only added classic control is the local appearance selector. Experimental-only Sade/Detaylı and optional shortcut switches persist independently; classic ignores them. Hidden shortcuts remain accessible via Ctrl+K and keyboard navigation. A currently open module and any approval badge remain visible. This never disables the real module.
 
 ## Design language and assets
 

@@ -1218,3 +1218,15 @@ html[data-ui-variant="experimental"] .issue-comments-disclosure>div { padding:8p
 html[data-ui-variant="experimental"] .project-icon,
 html[data-ui-variant="experimental"] .project-editor-open,
 html[data-ui-variant="experimental"] .project-file-tab>button { display:inline-flex; align-items:center; gap:5px; }
+/* Preferences affect optional detail disclosures and navigation shortcuts only.
+   Never suppress an active view or a pending approval badge. */
+.shell-experimental-options { display:none; }
+html[data-ui-variant="experimental"] .shell-experimental-options {
+  display:flex; align-items:center; flex-wrap:wrap; gap:8px 12px; min-width:0; flex-basis:100%;
+  border:0; border-top:1px solid var(--line); padding:8px 0 0; margin:6px 0 0;
+}
+html[data-ui-variant="experimental"] .shell-experimental-options legend { color:var(--muted); padding:0 8px 0 0; font-size:12px; }
+html[data-ui-variant="experimental"] .shell-shortcut-title { flex-basis:100%; font-weight:600; }
+html[data-ui-variant="experimental"] .shell-shortcuts { display:flex; flex-wrap:wrap; gap:7px 16px; flex-basis:100%; }
+html[data-ui-variant="experimental"] .shell-shortcuts label { font-weight:400; display:flex; align-items:center; gap:6px; }
+html[data-ui-variant="experimental"] #sidebar button[data-v02-hide="true"]:not(.active):not(:has(.tab-badge)) { display:none; }

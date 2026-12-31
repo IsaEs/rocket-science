@@ -14,16 +14,16 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
    if(files[u.pathname]){const [f,mime]=files[u.pathname];return route.fulfill({contentType:mime,body:fs.readFileSync(path.join(shell,f))});}
    const send=(json,status=200)=>route.fulfill({json,status});
-   if(u.pathname==="/api/status")return send({today:"2026-12-31",backend:"tempo",run_at:"16:50",auto_send:false,notify:false});
+   if(u.pathname==="/api/status")return send({today:"2026-12-31",backend:"tempo",run_at:"16:50",auto_send:false,notify:false,pending_approvals:1});
    if(u.pathname==="/api/workspace")return send({focus:[],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}});
    if(u.pathname==="/api/issues")return send({tasks:[story]});
    if(u.pathname==="/api/issues/DEMO-21"){
-    reads.push(u.pathname);return send({assignee:"Tester",updated:"2026-12-29",description:"Synthetic description",comments:[],subtasks:[]});
+    reads.push(u.pathname);return send({assignee:"Tester",updated:"2026-12-29",description:"Synthetic description",comments:[{author:"Fixture",created:"2026-12-29T10:00:00Z",body:"Optional synthetic comment"}],subtasks:[]});
    }
    if(u.pathname==="/api/issues/DEMO-21/dev"){reads.push(u.pathname);return send({prs:[],warnings:["Synthetic warning must stay visible"]});}
    if(u.pathname==="/api/work/DEMO-21")return send({work:{sessions:[session],packages:[],plan_updated_at:null},events:[],plan:"Synthetic plan"});
    if(u.pathname==="/api/project"){
-    const req=route.request().postDataJSON();if(req.action==="list"){reads.push("project:"+req.key);return send({trees:[],skipped:0,configured:false});}
+    const req=route.request().postDataJSON();if(req.action==="list"){reads.push("project:"+req.key);return send({trees:[],skipped:0,configured:true});}
     writes.push(req.action);return send({},404);
    }
    if(u.pathname==="/api/config"){
@@ -51,14 +51,21 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await nav("issues").locator(".ted-v02-icon").isVisible(),false);
   assert.equal(await nav("issues").locator("[data-classic-icon]").isVisible(),true);
   await openStory();await page.getByRole("tab",{name:"Analiz / Development",exact:true}).waitFor();
+  await page.getByText("Optional synthetic comment",{exact:true}).waitFor();
   const classicBorder=await page.locator(".issue-list-pane .row.selected").evaluate(el=>getComputedStyle(el).borderLeftWidth);
   assert.equal(classicBorder,"3px");
-  await openSettings();await page.locator("#shell-variant").selectOption("experimental");
+  await openSettings();assert.equal(await page.locator("#shell-info-level").isVisible(),false);
+  await page.locator("#shell-variant").selectOption("experimental");
+  assert.equal(await page.locator("#shell-info-level").inputValue(),"simple");
   assert.equal(await variant(),"experimental");
   assert.equal(await nav("issues").locator(".ted-v02-icon").isVisible(),true);
   assert.equal(await nav("issues").locator("[data-classic-icon]").isVisible(),false);
   await openStory();
   await page.getByRole("tab",{name:"Refinement / Development",exact:true}).waitFor();
+  await page.locator(".issue-comments-disclosure").waitFor();
+  assert.equal(await page.locator(".issue-comments-disclosure").getAttribute("open"),null,"Sade keeps comments disclosed on demand");
+  await page.locator(".issue-comments-disclosure summary").click();
+  await page.getByText("Optional synthetic comment",{exact:true}).waitFor();
   assert.equal(await page.locator(".issue-list-pane .row.selected").evaluate(el=>getComputedStyle(el).borderLeftWidth),"0px");
   assert.equal(await nav("issues").evaluate(el=>getComputedStyle(el,"::before").content),"none");
   assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue("--v-surface").trim()),"#1e2024");
@@ -69,15 +76,36 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.locator(".project-title strong").getByText("Proje",{exact:true}).waitFor();
   await page.getByText("Bu iş için doğrulanmış worktree yok. Pist'te iş worktree'sini hazırlayın.",{exact:true}).waitFor();
   assert.ok(reads.includes("project:DEMO-21"),"same verified project worktree path");
+  await openSettings();
+  await page.locator("#shell-info-level").selectOption("detail");
+  await page.locator("#shell-shortcut-prs").uncheck();
+  assert.equal(await nav("prs").isVisible(),false,"optional shortcut hidden, not its screen");
+  await nav("approvals").locator(".tab-badge").waitFor();
+  await page.locator("#shell-shortcut-approvals").uncheck();
+  assert.equal(await nav("approvals").isVisible(),true,"pending approval signal cannot be hidden");
+  // The same command palette entry stays accessible independently of shortcut visibility.
+  await page.keyboard.press("Control+k");
+  await page.locator("#command-query").fill("PR'lar");
+  await page.locator("#command-results .pk-item.active").waitFor();
+  assert.ok((await page.locator("#command-results .pk-item.active").textContent()).includes("PR'lar"));
+  await page.keyboard.press("Enter");assert.equal(await nav("prs").isVisible(),true,"active module remains visible");
+  await openStory();
+  await page.locator(".issue-comments-disclosure").waitFor();
+  assert.notEqual(await page.locator(".issue-comments-disclosure").getAttribute("open"),null,"Detaylı opens optional comments");
+  assert.equal(await nav("prs").isVisible(),false);
+
   await page.locator("#output-toggle").click();await page.locator("#output-panel").waitFor();
   await page.locator("#output-toggle").click();await page.locator("#output-panel").waitFor({state:"hidden"});
   await page.reload();assert.equal(await variant(),"experimental","reload retains opt-in");
   await openSettings();assert.equal(await page.locator("#shell-variant").inputValue(),"experimental");
+  assert.equal(await page.locator("#shell-info-level").inputValue(),"detail");
+  assert.equal(await page.locator("#shell-shortcut-prs").isChecked(),false);
   await page.locator("#shell-variant").selectOption("classic");assert.equal(await variant(),"classic");
   await openStory();
   await page.getByRole("tab",{name:"Analiz / Development",exact:true}).waitFor();
   assert.equal(await page.locator(".issue-list-pane .row.selected").evaluate(el=>getComputedStyle(el).borderLeftWidth),classicBorder);
   assert.equal(await nav("issues").locator(".ted-v02-icon").isVisible(),false);
+  assert.equal(await nav("prs").isVisible(),true,"classic ignores experimental shortcut prefs");
   await page.reload();assert.equal(await variant(),"classic");
   await page.evaluate(()=>localStorage.setItem("ted.ui.variant","unrecognized"));
   await page.reload();assert.equal(await variant(),"classic","invalid preference falls back safely");
