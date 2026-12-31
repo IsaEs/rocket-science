@@ -140,12 +140,12 @@ class ProjectExplorer {
     this.identity=h("div",{class:"project-identity"});
     this.editorAction=h("div",{class:"project-editor-action"});
     const tabbar=h("div",{class:"project-editor-tabbar"},this.tabs,this.editorAction);
-    const left=h("section",{class:"project-explorer"},this.header,this.treePane);
+    const left=h("section",{class:"project-explorer"},...(shellIsWorkspace()?[this.treePane]:[this.header,this.treePane]));
     const right=h("section",{class:"project-detail"},tabbar,this.editorPane);
     const split=adjustableSplit("project","split",left,right,0.24);
     const tools=split.querySelector(".split-tools");
     if(tools)tabbar.append(tools);
-    target.replaceChildren(h("div",{class:"project-workbench"},split,
+    target.replaceChildren(h("div",{class:"project-workbench"},...(shellIsWorkspace()?[this.header]:[]),split,
       h("div",{class:"project-statusbar"},this.identity,this.status)));
     this.drawHeader();this.drawTree();this.renderEmpty();
     if(key)void this.loadTrees();
@@ -191,7 +191,19 @@ class ProjectExplorer {
       const tree=this.data?.trees.find(t=>t.id===select.value);
       if(tree)void this.selectTree(tree);
     });
-    this.header.append(h("div",{class:"project-worktree"},select));
+    if(shellIsWorkspace()){
+      const rows=(this.data?.trees??[]).map(tree=>{
+        const choose=h("button",{type:"button",class:"v3-repo-choice",ariaPressed:String(this.selected?.id===tree.id),title:tree.path},
+          h("strong",{textContent:tree.service}),h("span",{class:"muted small",textContent:tree.profile}),h("code",{textContent:tree.branch}),h("span",{class:"muted small mono",title:tree.head,textContent:tree.head.slice(0,10)}));
+        choose.addEventListener("click",()=>{if(this.selected?.id!==tree.id)void this.selectTree(tree);});return choose;
+      });
+      this.header.append(h("section",{class:"v3-repos",ariaLabel:"Doğrulanmış repo ve worktree kayıtları"},
+        h("div",{class:"v3-repo-caption",textContent:"Repo / worktree · "+(this.key||"İş seçilmedi")}),
+        rows.length?h("div",{class:"v3-repo-cols",ariaHidden:"true"},...['Servis','Profil','Branch','HEAD'].map(textContent=>h("span",{textContent}))):null,
+        ...rows,
+        !rows.length?h("p",{class:"muted small",textContent:this.key?"Doğrulanmış repo kaydı bekleniyor.":"Jira işi seçin."}):null,
+        this.data?.skipped?h("p",{class:"warn small",textContent:this.data.skipped+" worktree doğrulanamadı."}):null));
+    }else this.header.append(h("div",{class:"project-worktree"},select));
     this.drawIdentity();
   }
   private drawIdentity():void{

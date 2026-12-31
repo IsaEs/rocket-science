@@ -335,7 +335,7 @@ async function renderIssues(): Promise<void> {
     scopeTabs,
     h("div",{class:"bar issue-list-filter"},filter,sort),
     h("div",{class:"issue-list-status"},note,sprintNote),list);
-  const split = adjustableSplit("issues","split",listPane,panel,0.32);
+  const split = adjustableSplit(shellIsWorkspace()?"issues-v3":"issues","split",listPane,panel,shellIsWorkspace()?0.26:0.32);
   split.querySelector(".split-tools")!.append(closeDetail);
   split.classList.add("no-selection");
   filter.value=localStorage.getItem("ted.issues.filter")??"";
@@ -681,9 +681,48 @@ function jiraTitleLink(label:string,key:string,url?:string|null):HTMLElement {
   return h("span",{textContent:label});
 }
 
+// Map only explicit workflow labels. An unfamiliar status is not a completed
+// step or permission to proceed. The stage indicator is navigation, not a gate.
+function workspaceStage(status: string): number | null {
+  const value=status.trim().toLowerCase();
+  if (["open","backlog","to do","analysis","refinement","ready for refinement","ready for development"].includes(value)) return 0;
+  if (["development","in development"].includes(value)) return 1;
+  if (["code review","review","in review"].includes(value)) return 2;
+  if (["development done","ready for deploy","deploy"].includes(value)) return 3;
+  if (["ready to test","ready for test","test","testing","in test"].includes(value)) return 4;
+  return null;
+}
+const WORKSPACE_STAGES = ["Refinement","Development","Review","Deploy","Test"] as const;
+function workspaceStageOverview(task: MainTask, navigate: (index:number)=>void, openTest:()=>void): {element:HTMLElement; refresh:(status:string,source:string)=>void} {
+  const row=h("ol",{class:"v3-stages",ariaLabel:"Jira iş akışı"});
+  const title=h("h3",{class:"v3-stage-title"});
+  const note=h("p",{class:"muted small",role:"status"});
+  const action=h("button",{type:"button",class:"primary v3-main-action"});
+  let next=0, test=false;
+  action.addEventListener("click",()=>test?openTest():navigate(next));
+  const refresh=(status:string,source:string)=>{
+    const stage=workspaceStage(status);
+    row.replaceChildren(...WORKSPACE_STAGES.map((name,index)=>{
+      const button=h("button",{type:"button",textContent:name,title:name+" kapsamını incele"});
+      button.addEventListener("click",()=>index===4?openTest():navigate(index<2?1:index===2?2:3));
+      return h("li",{class:index===stage?"current":"",...(index===stage?{ariaCurrent:"step"}:{} )},button);
+    }));
+    title.textContent=stage===null?"Aşama doğrulanmadı":WORKSPACE_STAGES[stage];
+    note.textContent=source+": "+(status||"Bilinmiyor")+" · Bu etiket deploy veya test kanıtı değildir.";
+    next=stage===2?2:stage===3?3:stage===4?0:stage===null?4:1;
+    action.textContent=stage===0?"Refinement’i aç":stage===1?"Development’ı aç":stage===2?"PR’ları incele":stage===3?"Deploy durumunu incele":stage===4?"Test kapsamını incele":"Yerel kayıtları incele";
+    // The test stage links to the existing Jira details/child test tasks, not a fabricated test runner.
+    test=stage===4;
+  };
+  refresh(task.status,"Jira liste durumu");
+  const records=h("button",{type:"button",class:"ghost v3-records",textContent:"Oturumlar / paketler"});
+  records.addEventListener("click",()=>navigate(4));
+  return {element:h("section",{class:"v3-current-stage"},h("div",{class:"v3-stage-navigation"},row,records),h("div",{class:"v3-current-heading"},h("div",{},title,note),action)),refresh};
+}
 async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): Promise<void> {
   projectIssueKey=task.key;
   const experimental = shellIsExperimental();
+  const v3 = shellIsWorkspace();
   // What the list already knows is shown immediately; Jira's full detail fills in below.
   const backLink = back ? h("button", { type: "button", textContent: `← ${back.key}` }) : null;
   backLink?.addEventListener("click", () => {if(canLeaveIssue())void showDetail(panel, back as MainTask);});
@@ -707,10 +746,15 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
   const focusMsg = h("span", {class:"muted small", role:"status"});
   focus.addEventListener("click", async()=>{focus.disabled=true;try{await workspaceRequest({action:"focus_add",key:task.key});focusMsg.textContent="Günüm'e eklendi";}catch(e){focusMsg.textContent=String(e);}finally{focus.disabled=false;}});
   const body = h("div", {}, h("p", { class: "muted", textContent: `${task.key} ayrıntıları yükleniyor…` }));
-  overview.append(workSummary,localWorkEvidencePanel(task.key),body);
+  const workEvidence=localWorkEvidencePanel(task.key);
+  const detailDisclosure=h("details",{class:"v3-disclosure",open:!v3},h("summary",{textContent:"Jira açıklaması, alt görevler ve yorumlar"}),body);
+  const evidenceDisclosure=h("details",{class:"v3-disclosure"},h("summary",{textContent:"Yerel iş kanıtı"}),workEvidence);
+  const stageOverview=v3?workspaceStageOverview(task,index=>select(index),()=>{detailDisclosure.open=true;detailDisclosure.querySelector("summary")?.focus();}):null;
+  if(v3) overview.append(stageOverview!.element,workSummary,detailDisclosure,evidenceDisclosure);
+  else overview.append(workSummary,workEvidence,body);
   const tabs = h("div",{class:"issue-section-tabs",role:"tablist",ariaLabel:"İş ayrıntıları"});
   const sections = [
-    ["Özet",overview],[experimental?"Refinement / Development":"Analiz / Development",analysisBox],["PR'lar",prSection],["Deploy",deploySection],["Oturumlar",workBox],
+    [v3?"İş durumu":"Özet",overview],[experimental?"Refinement / Development":"Analiz / Development",analysisBox],[v3?"Review":"PR'lar",prSection],["Deploy",deploySection],[v3?"Oturumlar / paketler":"Oturumlar",workBox],
   ] as const;
   let devRequest:Promise<DevReport|null>|null=null;
   const getDev=()=>devRequest??(devRequest=loadDev(devBox,task).then(report=>{if(!report)devRequest=null;return report;}));
@@ -752,6 +796,11 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
   try {
     const d = await api<Detail>(`/issues/${encodeURIComponent(task.key)}`);
     if (selectedKey !== (back ?? task).key || !body.isConnected) return;
+    if(v3){
+      stageOverview?.refresh(d.status??"","Jira ayrıntısı");
+      // Test work is visible directly; no claim or mutation of test state.
+      if(workspaceStage(d.status??"")===4)detailDisclosure.open=true;
+    }
     if(d.browse_url){keyHead.replaceChildren(jiraTitleLink(task.key,task.key,d.browse_url));titleHead.replaceChildren(jiraTitleLink(task.summary,task.key,d.browse_url));}
     const mine = new Set(task.children.map((c) => c.key));
     const comments = d.comments.map((c) =>
@@ -810,6 +859,7 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
     ]));
   } catch (error) {
     showError(body, error);
+    if(v3){detailDisclosure.open=true;stageOverview?.refresh("","Jira ayrıntısı okunamadı");}
   }
 }
 
@@ -1007,6 +1057,16 @@ function sessionCard(key:string,s:AgentSession,reload:()=>void,analysisReady=tru
    s.analysis_session?analysisRetry(key,s,reload):s.cli_prepared===true?cliRetry(key,s,reload):null,
    blocked?h("p",{class:"muted small",textContent:"Güncel analizi onaylayana kadar development yeniden açılamaz."}):null,
    h("div",{class:"bar"},launchable?resume:null,handoff?.button,copy,close,s.url&&/^https?:\/\//i.test(s.url)?h("a",{href:s.url,target:"_blank",rel:"noopener noreferrer",textContent:"Oturumu aç"}):null),handoff?.panel,handoff?.notice,msg]));
+ if(shellIsWorkspace()){
+   // The exact session identity and recovery controls remain inspectable, while
+   // the primary terminal operation and any warning stay in the main flow.
+   const tech=h("details",{class:"v3-disclosure"},h("summary",{textContent:"Oturum kimliği ve kayıt işlemleri"}));
+   const identity=Array.from(shell.querySelectorAll<HTMLElement>(":scope > .session-id, :scope > .meta"));
+   for(const node of identity)tech.append(node);
+   if(s.cwd){const cwdInfo=shell.querySelector(":scope > .session-path");if(cwdInfo)tech.append(cwdInfo);}
+   const recordActions=h("div",{class:"bar"},copy,close);tech.append(recordActions);
+   shell.insertBefore(tech,msg);
+ }
  return shell;
 }
 type WorkEvent = { at: string; kind: string; text: string };
@@ -1229,7 +1289,10 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
   section.append(h("div",{class:"bar analysis-start"},provider,start,h("span",{class:"muted small",textContent:"Varsayılan: ayarlardaki ortak proje kökü; yoksa kayıtlı dizin veya Jira iş klasörü."})),
     h("details",{},h("summary",{textContent:"Farklı çalışma dizini seç (isteğe bağlı)"}),input,suggestions));
  }else {
-   section.append(h("h4",{textContent:source.agent+" analiz oturumu"}),analysisPrompt(key,"analysis",source.agent),sessionCard(key,source,reload));
+   const sourceLabel=source.agent+" analiz oturumu";
+   const sourcePrompt=analysisPrompt(key,"analysis",source.agent),sourceCard=sessionCard(key,source,reload);
+   if(shellIsWorkspace()&&approved&&!same) section.append(h("details",{class:"v3-disclosure"},h("summary",{textContent:"Önceki "+sourceLabel}),sourcePrompt,sourceCard));
+   else section.append(h("h4",{textContent:sourceLabel}),sourcePrompt,sourceCard);
  }
  if(source||work.analysis){
   const fields=new Map<keyof AnalysisDraft,HTMLTextAreaElement>();
@@ -1473,7 +1536,19 @@ async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement,
     const latestSession=[...work.sessions].reverse().find(s=>!s.ended_at&&s.next_action?.trim());
     const resumeLatest=h("button",{type:"button",class:"primary",textContent:"Oturumları aç"});
     resumeLatest.addEventListener("click",()=>box.parentElement?.querySelector<HTMLButtonElement>('[role=tab][aria-controls="'+box.id+'"]')?.click());
-    summary.replaceChildren(
+    if(shellIsWorkspace()){
+      const blocked=work.packages.filter(p=>p.status==="blocked");
+      const packages=h("details",{class:"v3-disclosure"},h("summary",{textContent:`İş paketleri (${work.packages.length})`}),
+        ...work.packages.map(p=>h("div",{class:"v3-package-row"},h("strong",{textContent:p.title}),h("span",{class:"muted small",textContent:[p.repo,p.branch].filter(Boolean).join(" · ")||"Repo / branch kayıtlı değil"}),pill(PACKAGE_STATUSES.find(([status])=>status===p.status)?.[1]??p.status,p.status==="blocked"?"blocked":p.status==="done"?"done":""))));
+      summary.replaceChildren(h("section",{class:"v3-work-checks",ariaLabel:"Yerel çalışma kaydı"},
+        h("div",{class:"v3-check-row"},h("strong",{textContent:"Refinement"}),h("span",{class:bindingPending?"warn":"",textContent:readiness})),
+        h("div",{class:"v3-check-row"},h("strong",{textContent:"İş paketleri"}),h("span",{textContent:`${work.packages.length} kayıt · ${blocked.length} engelli`})),
+        h("div",{class:"v3-check-row"},h("strong",{textContent:"Oturumlar"}),h("span",{textContent:`${sessionCount} kayıt`}),sessionCount?resumeLatest:null),
+        latestSession?h("p",{class:"v3-next-record",textContent:"Sonraki adım ("+latestSession.agent+" kaydı): "+latestSession.next_action}):null,
+        development_error?h("p",{class:"warn",role:"status",textContent:development_error}):null,
+        ...blocked.map(p=>h("p",{class:"warn",textContent:"Engelli paket: "+p.title+(p.note?" · "+p.note:"")}))),packages);
+      resumeLatest.classList.remove("primary");
+    }else summary.replaceChildren(
       latestSession?h("div",{class:"issue-next-action"},h("strong",{textContent:"Sıradaki adım"}),h("span",{textContent:latestSession.next_action??""}),h("span",{class:"muted small",textContent:"· "+latestSession.agent+" kaydı"})):h("div",{class:"issue-next-action muted"},h("strong",{textContent:"Sıradaki adım"}),h("span",{textContent:"Yerel kayıtta belirtilmedi."})),
       h("div",{class:"issue-summary-line"},pill(readiness),h("span",{textContent:`${work.packages.length} iş paketi · ${sessionCount} oturum kaydı`}),sessionCount?resumeLatest:null),
       ...(work.packages.length?[h("table",{class:"issue-package-table"},h("thead",{},h("tr",{},...["Paket / repo","Branch","Durum","PR"].map(textContent=>h("th",{textContent})))),h("tbody",{},...work.packages.map(p=>h("tr",{},
@@ -1523,7 +1598,7 @@ async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement,
       h("details",{class:"session-attach"},h("summary",{textContent:"Mevcut Copilot oturumunu bağla / eski dizini tamamla"}),h("div",{class:"bar"},copilotId,copilotCwd,copilotAttach)));
     const readinessCard=workflowReadinessPanel(key,state,()=>!analysisBox.querySelector("[data-readiness-blocked=true], [data-dirty=true]")&&!box.querySelector("[data-readiness-dirty=true]"));
     workReadinessInvalidators.set(box,readinessCard.invalidate);
-    const advanced = h("details", { class: "adv", open: work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }),
+    const advanced = h("details", { class: "adv", open: shellIsWorkspace() ? true : work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }),
       sessions,localSessionAuditPanel(key,work.sessions),
       h("h3", { textContent: "İş planı ve paketler" }),
       readinessCard.element,
@@ -5436,7 +5511,7 @@ if(nativeStatus){
 }
 void refreshStatus();
 setInterval(() => void refreshStatus(), 60_000);
-show("today");
+show(shellIsWorkspace()?"issues":"today");
 
 // ---------- Graylog analyzer ----------
 // Scans several days of Graylog (a daemon job, so the screen stays responsive), groups errors
