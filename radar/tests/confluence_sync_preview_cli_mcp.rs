@@ -481,7 +481,7 @@ fn actual_mcp_requires_separate_endpoint_and_same_evidence() {
     let results = f.mcp(Some(&s.endpoint), &[list, call, bad]);
     assert!(results[0].to_string().contains(TOOL));
     let remote_names = names(&results[0]);
-    assert_eq!(remote_names.len(), 66);
+    assert_eq!(remote_names.len(), 70);
     assert!(local_names.is_subset(&remote_names));
     assert_eq!(
         remote_names
