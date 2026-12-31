@@ -8,7 +8,20 @@ let profile = LIVE;
 let rendered = "";
 let lines = [];
 let trees = {}; // servis -> feature worktree'si { found, dir, branch }
-const pendingAdoptions = new Set();
+const pendingAdoptions = new Map();
+let profileEpoch = 0;
+let treeRequest = 0;
+function selectProfile(name) {
+  profileEpoch++;
+  treeRequest++;
+  profile = name;
+  trees = {};
+}
+function invalidateAdoptions(targetProfile, next) {
+  for (const attempt of pendingAdoptions.values()) {
+    if (attempt.profile === targetProfile && next?.[attempt.service] !== "feature") attempt.cancelled = true;
+  }
+}
 let lastSeq = 0;
 const sections = JSON.parse(localStorage.getItem("sections") || "{}"); // bölüm -> açık mı
 
@@ -42,6 +55,7 @@ function members() {
 }
 
 async function save(services, targetProfile = profile) {
+  invalidateAdoptions(targetProfile, services);
   await call("save_profile", { name: targetProfile, services });
   await refresh();
   await loadTrees();
@@ -126,26 +140,36 @@ function row(service) {
   action.onclick = async () => {
     if (canAdopt) {
       if (pendingAdoptions.has(adoptionKey)) return;
-      pendingAdoptions.add(adoptionKey);
+      const attempt = { profile: targetProfile, service: name, epoch: profileEpoch, cancelled: false };
+      pendingAdoptions.set(adoptionKey, attempt);
+      // Polling may replace the DOM row without changing the user's target.
+      // Explicit navigation (even away and back) or source/status changes
+      // invalidate the attempt; the native operation rechecks exact Git identity.
+      const selectedStill = () => pendingAdoptions.get(adoptionKey) === attempt && !attempt.cancelled &&
+        attempt.epoch === profileEpoch && profile === targetProfile && members()[name] === "feature" &&
+        !busy(data.status[name]);
       action.disabled = true;
       action.textContent = "doğrulanıyor…";
       try {
         const candidate = await call("inspect_worktree_adoption", { profile: targetProfile, service: name });
-        if (!action.isConnected || profile !== targetProfile || members()[name] !== "feature" || candidate.profile !== targetProfile ||
-            candidate.service !== name || candidate.skip || !candidate.branch || !candidate.path) return;
+        if (!selectedStill()) return;
+        if (candidate.profile !== targetProfile || candidate.service !== name || candidate.skip || !candidate.branch || !candidate.path) {
+          banner("Seçili worktree doğrulanamadı; hiçbir kayıt yazılmadı.");
+          return;
+        }
         if (!confirm(`${targetProfile} / ${name}
 Branch: ${candidate.branch}
 Yol: ${candidate.path}
 Repo: ${candidate.repository || "bilinmiyor"}
 Bu mevcut worktree kaydedilsin mi? Kod veya branch değişmez; canlı tabanı kanıtlanmış sayılmaz.`)) return;
-        if (!action.isConnected || profile !== targetProfile || members()[name] !== "feature") return;
+        if (!selectedStill()) return;
         await call("adopt_selected_worktree", { profile: targetProfile, service: name,
           branch: candidate.branch, path: candidate.path, repository: candidate.repository ?? null });
         await loadTrees();
       } catch (_) {
         // The banner shows the native failure. Never fall back to another tree.
       } finally {
-        pendingAdoptions.delete(adoptionKey);
+        if (pendingAdoptions.get(adoptionKey) === attempt) pendingAdoptions.delete(adoptionKey);
         render();
       }
       return;
@@ -276,8 +300,11 @@ function libraries() {
 
 async function loadTrees() {
   const wanted = profile;
-  const found = wanted === LIVE ? {} : await invoke("worktrees", { profile: wanted }).catch((e) => { banner(String(e)); return {}; });
-  if (wanted !== profile || JSON.stringify(found) === JSON.stringify(trees)) return;
+  const epoch = profileEpoch;
+  const request = ++treeRequest;
+  const current = () => wanted === profile && epoch === profileEpoch && request === treeRequest;
+  const found = wanted === LIVE ? {} : await invoke("worktrees", { profile: wanted }).catch((e) => { if (current()) banner(String(e)); return null; });
+  if (!current() || found === null || JSON.stringify(found) === JSON.stringify(trees)) return;
   trees = found;
   render();
 }
@@ -334,7 +361,7 @@ function render() {
   $("profiles").replaceChildren(...names.map((name) => {
     const button = el("button", { className: `ghost ${name === profile ? "active" : ""}`, textContent: name === LIVE ? "Canlı" : name });
     if (name !== LIVE) hoverIssue(button, name);
-    button.onclick = () => { profile = name; trees = {}; render(); loadTrees(); };
+    button.onclick = () => { selectProfile(name); render(); loadTrees(); };
     return button;
   }));
   $("title").textContent = profile === LIVE ? "Canlı" : profile;
@@ -361,6 +388,9 @@ async function refresh() {
   if (json === rendered) return; // değişmediyse çizme: tıklama kaybolmasın
   if (next.error !== data.error) banner(next.error);
   rendered = json;
+  for (const attempt of pendingAdoptions.values()) {
+    if (next.profiles[attempt.profile]?.[attempt.service] !== "feature" || busy(next.status[attempt.service])) attempt.cancelled = true;
+  }
   data = next;
   render();
 }
@@ -550,7 +580,7 @@ $("newProfile").onsubmit = async (event) => {
   const name = $("newName").value.trim();
   if (!name) return;
   if (!data.profiles[name]) await call("save_profile", { name, services: {} });
-  profile = name;
+  selectProfile(name);
   $("newName").value = "";
   rendered = "";
   await refresh();
@@ -568,7 +598,7 @@ $("deleteProfile").onclick = async () => {
   if (!confirmed(button)) return;
   button.textContent = "Profili sil";
   await call("delete_profile", { name: profile });
-  profile = LIVE;
+  selectProfile(LIVE);
   rendered = "";
   await refresh();
 };
