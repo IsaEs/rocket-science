@@ -364,7 +364,7 @@ async function renderIssues(): Promise<void> {
     void showDetail(panel, t);
   };
   openMountedIssueTab = (key: string) => {
-    if (!split.isConnected || activeScreen !== "issues") return false;
+    if (!split.isConnected || activeScreen !== "issues" || !activeFilter) return false;
     if (!key) { closeDetail.click(); return true; }
     if (selectedKey === key) return true;
     // A pinned task outside the chosen scope remains directly addressable by

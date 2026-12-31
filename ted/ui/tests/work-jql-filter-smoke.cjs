@@ -5,6 +5,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
  try{
   const page=await browser.newPage({viewport:{width:1280,height:900}}),root=path.join(__dirname,".."),errors=[],named=[];
+  let draft="version = 1\n", fields=[], changes=[];
   const task=(key,summary)=>({key,summary,status:"Open",status_category:"new",issue_type:"Task",priority:"",updated:"2026-12-25",children:[]});
   const base=[task("DEMO-1","Default task")], scoped=[task("DEMO-2","Filtered parent")], filters=[{id:"test-work",label:"Testteki işlerim"},{id:"partial",label:"Kısmi"}];
   page.on("pageerror",e=>errors.push(e.message));
@@ -20,11 +21,21 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
     if(filter){named.push(filter);return filter==="partial"?reply({error:"Incomplete fixture"},502):reply({filter,tasks:scoped});}
     return reply({tasks:base,filters});
    }
+   if(u.pathname==="/api/config")return reply({path:"fixture.toml",text:draft,sections:[],runtime_id:"fixture"});
+   if(u.pathname==="/api/config/fields")return reply({fields});
+   if(u.pathname==="/api/config/apply"){
+    const c=route.request().postDataJSON().changes[0];changes.push(c);
+    const make=(key,kind,value)=>({path:["jira","filters","0",key],section:"jira.filters[0]",key,kind,value,default:false,comment:""});
+    if(c.path.at(-1)==="+"){assert.match(c.value.$table,/label = "My view"/);fields=[make("id","string","filter-1"),make("label","string","My view"),make("jql","string","assignee = currentUser()"),make("parent_jql","string",""),make("enabled","bool",true)];}
+    else if(c.value===null){assert.deepEqual(c.path,["jira","filters","0"]);fields=[];}
+    else {const field=fields.find(f=>f.key===c.path.at(-1));assert.ok(field);field.value=c.value;}
+    draft+="# draft fixture edit\n";return reply({text:draft});
+   }
    if(u.pathname==="/api/activity")return reply({active:[]});
    if(u.pathname==="/api/releases/check")return reply(null);
    return reply({},404);
   });
-  await page.goto("http://ted.test/#token=fixture");
+  await page.goto("http://ted.test/#token=0123456789abcdef0123456789abcdef");
   await page.locator('button[data-view="issues"]').click();
   const pane=page.locator(".issue-list-pane");
   await pane.getByText("Default task",{exact:true}).waitFor();
@@ -44,6 +55,16 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await pane.getByRole("button",{name:"Tümü",exact:true}).click();
   await pane.getByText("Default task",{exact:true}).waitFor();
   assert.deepEqual(named,["test-work","test-work","partial"]);
+  await page.getByRole("button",{name:"Ayarlar",exact:true}).click();
+  const manager=page.getByRole("group",{name:"İşler filtreleri",exact:true});
+  await manager.getByRole("textbox",{name:"Yeni filtre adı"}).fill("My view");
+  await manager.getByRole("textbox",{name:"Yeni iş / alt görev JQL"}).fill("assignee = currentUser()");
+  await manager.getByRole("button",{name:"Filtreyi taslağa ekle"}).click();
+  await manager.getByRole("group",{name:"My view"}).waitFor();
+  page.once("dialog",dialog=>dialog.accept());
+  await manager.getByRole("button",{name:"Filtreyi taslaktan kaldır"}).click();
+  await manager.getByRole("group",{name:"My view"}).waitFor({state:"detached"});
+  assert.equal(changes.length,2);
   assert.deepEqual(errors,[]);
   console.log("Named issue scope, default cache, refresh, explicit partial error PASS");
  }finally{await browser.close();}
