@@ -85,6 +85,8 @@ pub struct JiraListConfig {
     /// Jira field that holds the sprint (usually customfield_10020 or similar); empty hides sprint info.
     pub sprint_field: String,
     pub development: crate::development_preflight::DevelopmentPreflightConfig,
+    /// Optional named read-only views; selecting a view never changes the base JQL.
+    pub filters: Vec<JiraListFilter>,
 }
 
 impl Default for JiraListConfig {
@@ -95,8 +97,118 @@ impl Default for JiraListConfig {
             limit: 50,
             sprint_field: "customfield_10020".into(),
             development: Default::default(),
+            filters: Vec::new(),
         }
     }
+}
+
+/// A named issue-list view. The optional parent predicate is evaluated only
+/// against exact parent keys returned by the child search.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct JiraListFilter {
+    pub id: String,
+    pub label: String,
+    pub jql: String,
+    #[serde(default)]
+    pub parent_jql: String,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl JiraListConfig {
+    pub const MAX_FILTERS: usize = 12;
+
+    pub(crate) fn validate_filters(&self) -> Result<()> {
+        if self.filters.len() > Self::MAX_FILTERS {
+            bail!("jira.filters accepts at most {} entries", Self::MAX_FILTERS);
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut labels = std::collections::HashSet::new();
+        for filter in &self.filters {
+            if !filter.valid_id()
+                || !ids.insert(filter.id.as_str())
+                || filter.label.trim() != filter.label
+                || filter.label.is_empty()
+                || filter.label.len() > 80
+                || filter.label.chars().any(char::is_control)
+                || filter.label.to_lowercase() == "tümü"
+                || !labels.insert(filter.label.to_lowercase())
+            {
+                bail!("jira.filters requires unique valid IDs and nonempty unique labels");
+            }
+            if !valid_filter_jql(&filter.jql, false)
+                || !valid_filter_jql(&filter.parent_jql, true)
+                || !valid_parent_predicate(&filter.parent_jql)
+            {
+                bail!("jira.filters JQL must be a bounded single line (child JQL required)");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl JiraListFilter {
+    fn valid_id(&self) -> bool {
+        let id = self.id.as_bytes();
+        (1..=40).contains(&id.len())
+            && id[0].is_ascii_lowercase()
+            && id
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'-' | b'_'))
+            && self.id != "all"
+    }
+}
+
+fn valid_filter_jql(jql: &str, optional: bool) -> bool {
+    jql.len() <= 2048 && (optional || !jql.trim().is_empty()) && !jql.chars().any(char::is_control)
+}
+
+/// Ensure the exact scope conjunction cannot be escaped by unmatched
+/// parentheses; ORDER BY belongs only to the child search. Jira itself
+/// validates the actual predicate grammar and site-specific fields.
+fn valid_parent_predicate(query: &str) -> bool {
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut words = String::new();
+    for ch in query.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                words.push(' ');
+            }
+            '(' => {
+                depth += 1;
+                words.push(' ');
+            }
+            ')' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+                words.push(' ');
+            }
+            c if c.is_ascii_alphanumeric() || c == '_' => words.push(c),
+            _ => words.push(' '),
+        }
+    }
+    let words = words.split_whitespace().collect::<Vec<_>>();
+    quote.is_none()
+        && depth == 0
+        && !words
+            .windows(2)
+            .any(|pair| pair[0].eq_ignore_ascii_case("order") && pair[1].eq_ignore_ascii_case("by"))
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -477,6 +589,7 @@ impl TedConfig {
         if self.jira.jql.trim().is_empty() || !(1..=100).contains(&self.jira.limit) {
             bail!("jira.jql must not be empty and jira.limit must be between 1 and 100");
         }
+        self.jira.validate_filters()?;
         self.worklog.validate()?;
         self.trace.validate()?;
         self.analyzer.validate()?;

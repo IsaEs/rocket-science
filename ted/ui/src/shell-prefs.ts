@@ -10,6 +10,146 @@ function shellStored(key: string): string | null {
 function shellStore(key: string, value: string): void {
   try { localStorage.setItem(key, value); } catch { /* optional preference */ }
 }
+// Independent of the TOML, theme and application state. Classic remains the
+// default, and switching changes only presentation (not navigation or sessions).
+type ShellVariant = "classic" | "experimental";
+function shellVariantPref(): ShellVariant {
+  return shellStored("ted.ui.variant") === "experimental" ? "experimental" : "classic";
+}
+const SHELL_OPTIONAL_SHORTCUTS: readonly (readonly [string, string])[] = [
+  ["prs", "PR'lar"], ["services", "Servisler"], ["confluence", "Dokümanlar"],
+  ["worklog", "Worklog"], ["approvals", "Onaylar"],
+];
+function shellIsExperimental(): boolean { return document.documentElement.dataset.uiVariant === "experimental"; }
+function shellDetailedPresentation(): boolean {
+  return shellIsExperimental() && document.documentElement.dataset.uiInfo === "detail";
+}
+function applyShellShortcut(id: string, visible: boolean): void {
+  // A visibility preference, never a navigation permission. The active view
+  // and approvals with pending badges remain visible via CSS.
+  document.querySelector<HTMLElement>('#sidebar button[data-view="' + id + '"]')?.setAttribute("data-v02-hide", String(!visible));
+}
+// The original shell controls remain mounted; only their icon child changes.
+// Alternate SVGs live in inert templates, never beside classic glyphs in the DOM.
+const shellIconOriginals = new Map<HTMLElement, { classic: ChildNode | null; alternate: Element }>();
+function applyShellIcons(variant: ShellVariant): void {
+  if (variant === "experimental") {
+    for (const source of Array.from(document.querySelectorAll<HTMLTemplateElement>("template[data-shell-icon]"))) {
+      const button = document.querySelector<HTMLElement>(source.dataset.shellIcon!);
+      if (!button || shellIconOriginals.has(button)) continue;
+      const alternate = source.content.firstElementChild?.cloneNode(true) as Element | undefined;
+      if (!alternate) continue;
+      let classic: ChildNode | null = button.querySelector(":scope > svg");
+      if (button.id === "command-toggle" || button.id === "command-close") classic = button.firstChild;
+      // Text-only utility tabs retain their text nodes, adding a decorative icon.
+      if (classic) classic.replaceWith(alternate);
+      else button.prepend(alternate);
+      shellIconOriginals.set(button, { classic, alternate });
+    }
+  } else {
+    for (const { classic, alternate } of shellIconOriginals.values()) {
+      if (classic) alternate.replaceWith(classic);
+      else alternate.remove();
+    }
+    shellIconOriginals.clear();
+  }
+}
+function applyShellVariant(variant: ShellVariant = shellVariantPref()): void {
+  document.documentElement.dataset.uiVariant = variant;
+  applyShellIcons(variant);
+  if (!document.documentElement.dataset.uiInfo) {
+    document.documentElement.dataset.uiInfo = shellStored("ted.ui.info") === "detail" ? "detail" : "simple";
+  }
+  for (const [id] of SHELL_OPTIONAL_SHORTCUTS) {
+    const button = document.querySelector<HTMLElement>('#sidebar button[data-view="' + id + '"]');
+    if (!button?.hasAttribute("data-v02-hide")) applyShellShortcut(id, shellStored("ted.ui.shortcut." + id) !== "hidden");
+  }
+}
+function shellAppearancePanel(): HTMLElement {
+  const panel = document.createElement("section");
+  panel.className = "shell-appearance";
+  panel.setAttribute("aria-label", "Arayüz görünümü");
+  const label = document.createElement("label");
+  label.textContent = "Arayüz";
+  const select = document.createElement("select");
+  select.id = "shell-variant";
+  label.htmlFor = select.id;
+  select.append(new Option("Klasik", "classic"), new Option("Deneysel (v0.2)", "experimental"));
+  // The running variant is authoritative even if browser storage is unavailable.
+  select.value = shellIsExperimental() ? "experimental" : "classic";
+  const note = document.createElement("p");
+  note.className = "muted small";
+  note.textContent = "Yalnız görünüm değişir. İşler ve açık oturumlar korunur.";
+  select.addEventListener("change", () => {
+    const variant: ShellVariant = select.value === "experimental" ? "experimental" : "classic";
+    shellStore("ted.ui.variant", variant);
+    applyShellVariant(variant);
+  });
+  const options = document.createElement("fieldset");
+  options.className = "shell-experimental-options";
+  const legend = document.createElement("legend");
+  legend.textContent = "Deneysel arayüz tercihleri";
+  const densityLabel = document.createElement("label");
+  densityLabel.textContent = "Ayrıntı seviyesi";
+  const density = document.createElement("select");
+  density.id = "shell-info-level";
+  densityLabel.htmlFor = density.id;
+  density.append(new Option("Sade", "simple"), new Option("Detaylı", "detail"));
+  density.value = document.documentElement.dataset.uiInfo === "detail" ? "detail" : "simple";
+  density.addEventListener("change", () => {
+    const value = density.value === "detail" ? "detail" : "simple";
+    document.documentElement.dataset.uiInfo = value;
+    shellStore("ted.ui.info", value);
+  });
+  const shortcutTitle = document.createElement("div");
+  shortcutTitle.className = "shell-shortcut-title";
+  shortcutTitle.textContent = "Kenar çubuğu kısayolları";
+  const shortcuts = document.createElement("div");
+  shortcuts.className = "shell-shortcuts";
+  for (const [id, name] of SHELL_OPTIONAL_SHORTCUTS) {
+    const choice = document.createElement("input");
+    choice.type = "checkbox";
+    choice.id = "shell-shortcut-" + id;
+    const button = document.querySelector<HTMLElement>('#sidebar button[data-view="' + id + '"]');
+    choice.checked = button?.getAttribute("data-v02-hide") !== "true";
+    const item = document.createElement("label");
+    item.htmlFor = choice.id;
+    item.append(choice, name);
+    shortcuts.append(item);
+    choice.addEventListener("change", () => {
+      shellStore("ted.ui.shortcut." + id, choice.checked ? "shown" : "hidden");
+      applyShellShortcut(id, choice.checked);
+    });
+  }
+  const explanation = document.createElement("p");
+  explanation.className = "muted small";
+  explanation.textContent = "Gizlenen ekranlar Ctrl+K ile erişilebilir. Açık ekran ve bekleyen onaylar görünür kalır.";
+  options.append(legend, densityLabel, density, shortcutTitle, shortcuts, explanation);
+  panel.append(label, select, note, options);
+  return panel;
+}
+
+// Lucide Static 1.97.0 subset, ISC (LICENSE-lucide.txt). Trusted fixed SVG
+// source only; no user supplied icon names/markup. Classic text is unchanged.
+const SHELL_ACTION_ICONS = {"plus": "<path d=\"M5 12h14\" />\n  <path d=\"M12 5v14\" />", "refresh-cw": "<path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\" />\n  <path d=\"M21 3v5h-5\" />\n  <path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\" />\n  <path d=\"M8 16H3v5\" />", "external-link": "<path d=\"M15 3h6v6\" />\n  <path d=\"M10 14 21 3\" />\n  <path d=\"M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6\" />", "x": "<path d=\"M18 6 6 18\" />\n  <path d=\"m6 6 12 12\" />"} as const;
+function shellIconLabel(button: HTMLButtonElement, kind: keyof typeof SHELL_ACTION_ICONS, text: string, experimentalText = ""): void {
+  if (!shellIsExperimental()) return;
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "ted-v02-icon");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.75");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.innerHTML = SHELL_ACTION_ICONS[kind];
+  button.replaceChildren(svg, ...(experimentalText ? [experimentalText] : []));
+  if (!button.getAttribute("aria-label")) button.setAttribute("aria-label", text);
+}
+
 function shellThemePref(): ShellTheme {
   const saved = shellStored("ted.theme");
   return SHELL_THEMES.some(([id]) => id === saved) ? saved as ShellTheme : "auto";
@@ -49,6 +189,7 @@ function toggleShellSidebar(): void {
   setShellSidebar(!document.body.classList.contains("sb-collapsed"));
 }
 function initShellPrefs(): void {
+  applyShellVariant();
   applyShellTheme();
   shellDarkQuery.addEventListener("change", applyShellTheme);
   document.getElementById("theme-toggle")?.addEventListener("click", cycleShellTheme);

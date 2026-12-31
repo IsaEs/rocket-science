@@ -1,8 +1,8 @@
 name: pist-gpui-release
 
-# Called by release.yml: builds the pist.exe that ships (GPUI interface, release flavour: normal PIST_HOME,
-# normal live-versions file, `pist update` open). The Tauri build of the same source is still checked by
-# pist.yml as a fallback but is not shipped. Needs only read permission (a reusable workflow cannot ask for more).
+# Optional GPUI release-flavour build (normal PIST_HOME and live-versions, `pist update` open).
+# Not called by the stable release workflow. The classic Tauri build ships; GPUI beta is separate.
+# Needs only read permission (a reusable workflow cannot ask for more).
 on:
   workflow_call:
     inputs:

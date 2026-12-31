@@ -31,10 +31,18 @@ const test = `
  assert(count('adopt_selected_worktree')===0,'cancel no write');
  assert(confirmations[0].includes(candidate.branch)&&confirmations[0].includes(candidate.path)&&confirmations[0].includes(candidate.repository),'shows selected identity');
  hold=new Promise(r=>release=r);action('shop').click();await wait(()=>count('inspect_worktree_adoption')===2);
- tab('Canlı').click();release();hold=null;await new Promise(r=>setTimeout(r,100));
- assert(confirmations.length===1&&count('adopt_selected_worktree')===0,'profile switch drops old preview');
- tab(key).click();await wait(()=>action('shop')?.textContent==='Worktree doğrula'&&!action('shop').disabled);
- approved=true;action('shop').click();await wait(()=>recorded&&action('shop')?.textContent==='Başlat');
+ tab('Canlı').click();tab(key).click();release();hold=null;
+ await wait(()=>action('shop')?.textContent==='Worktree doğrula'&&!action('shop').disabled);
+ assert(confirmations.length===1&&count('adopt_selected_worktree')===0,'profile switch away and back drops old preview');
+ // A polling snapshot changes an unrelated service while Git checks the selected tree.
+ // The old row is replaced, but the user's explicit selection has not changed.
+ approved=true;hold=new Promise(r=>release=r);const original=action('shop');original.click();
+ await wait(()=>count('inspect_worktree_adoption')===3);
+ dataFixture.status.other={state:'stopped',detail:'synthetic update'};
+ await wait(()=>!original.isConnected);
+ release();hold=null;
+ await wait(()=>recorded&&action('shop')?.textContent==='Başlat');
+ assert(confirmations.length===2,'unrelated polling render still offers exactly one confirmation');
  const writes=calls.filter(c=>c.command==='adopt_selected_worktree');
  assert(writes.length===1&&writes[0].args.profile===key&&writes[0].args.service==='shop'&&writes[0].args.branch===candidate.branch&&writes[0].args.path===candidate.path&&writes[0].args.repository===candidate.repository,'exact selected identity');
  assert(count('start')===0&&count('prepare_worktree')===0,'no automatic start, checkout or unrelated work');

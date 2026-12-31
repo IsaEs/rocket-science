@@ -358,6 +358,27 @@ fn main() {
         println!(r#"{{"issue":"{key}","commits":{commits}}}"#);
         return;
     }
+    if args.windows(2).any(|a| a == ["jira", "search"]) && std::path::Path::new("named-filter-fixture").exists() {
+        let jql = &args[args.iter().position(|a| a == "--jql").unwrap()+1];
+        let mut audit=fs::OpenOptions::new().create(true).append(true).open("named-filter-queries").unwrap();
+        writeln!(audit,"{jql}").unwrap();
+        match jql.as_str() {
+            "project = FILTERDEMO" => {
+                println!(r#"{{"complete":true,"total":3,"issues":[{{"key":"DEMO-3","fields":{{"summary":"Child A","status":{{"name":"Development"}},"issuetype":{{"name":"Development Task","subtask":true}},"parent":{{"key":"DEMO-1"}}}}}},{{"key":"DEMO-4","fields":{{"summary":"Child B","status":{{"name":"Development"}},"issuetype":{{"name":"Development Task","subtask":true}},"parent":{{"key":"DEMO-8"}}}}}},{{"key":"DEMO-6","fields":{{"summary":"Not a subtask","issuetype":{{"name":"Story","subtask":false}},"parent":{{"key":"DEMO-9"}}}}}}]}}"#);
+                return;
+            }
+            "key in (DEMO-1,DEMO-8) AND (status = Test)" => {
+                println!(r#"{{"complete":true,"total":1,"issues":[{{"key":"DEMO-1","fields":{{"summary":"Parent in Test","status":{{"name":"Test"}},"issuetype":{{"name":"Story","subtask":false}}}}}}]}}"#);
+                return;
+            }
+            "project = PARTIALDEMO" => {
+                println!(r#"{{"complete":false,"total":300,"issues":[]}}"#);
+                return;
+            }
+            _ if jql.starts_with("key in (") => panic!("Unexpected parent scope"),
+            _ => {}
+        }
+    }
     if args.first().map(String::as_str) == Some("--json") && args.iter().any(|arg| arg == "search") {
         assert!(args.windows(2).any(|p| p[0] == "--jql"));
         let parent = r#"{"key":"DEMO-1","fields":{"summary":"Parent","status":{"name":"In Progress"}}}"#;

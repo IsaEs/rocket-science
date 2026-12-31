@@ -378,6 +378,12 @@ enum Command {
         /// Directory from which radar resolves its settings.
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
+        /// Select one enabled named Jira list filter (JSON).
+        #[arg(long, conflicts_with = "list_filters")]
+        filter: Option<String>,
+        /// List enabled named views (JSON, no Jira request).
+        #[arg(long)]
+        list_filters: bool,
     },
     /// Deploy tasks: what is deployed, what waits, and start a deploy (see `[deploy]`).
     #[command(
@@ -2382,9 +2388,25 @@ async fn run(command: Command) -> Result<()> {
                 anyhow::bail!("Some updates failed");
             }
         }
-        Command::Issues { config, cwd } => {
+        Command::Issues {
+            config,
+            cwd,
+            filter,
+            list_filters,
+        } => {
             let (settings, _) = load_config(&config)?;
             let bridge = RadarBridge::new(&settings.radar, &cwd);
+            if list_filters || filter.is_some() {
+                let value = if let Some(id) = filter {
+                    serde_json::to_value(
+                        ted::issues::list_filtered(&bridge, &settings.jira, &id).await?,
+                    )?
+                } else {
+                    ted::issues::filters(&settings.jira)
+                };
+                println!("{}", serde_json::to_string_pretty(&value)?);
+                return Ok(());
+            }
             for task in ted::issues::list(&bridge, &settings.jira).await? {
                 println!("{:<12} {:<18} {}", task.key, task.status, task.summary);
                 for child in task.children {

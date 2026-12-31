@@ -242,6 +242,8 @@ function sprintLine(sprint: MainTask["sprint"]): string {
 let tasks: MainTask[] = [];
 let triage: TriageScores | null = null;
 let selectedKey = "";
+// Scoped issue tab navigation belongs to the mounted issue view, not the default cache.
+let openMountedIssueTab: ((key: string) => boolean) | null = null;
 let requestedIssue = "";
 const ISSUES_CACHE = "ted.issues.cache";
 
@@ -319,8 +321,18 @@ async function renderIssues(): Promise<void> {
   const sprintNote = h("span", { class: "sprint" });
   const closeDetail = h("button", { type: "button", class: "ghost", textContent: "Detayı kapat", hidden: true });
   const shownCount=h("span",{class:"muted small"});
+  type NamedFilter = { id: string; label: string };
+  let namedFilters: NamedFilter[] = [];
+  let activeFilter = "";
+  let scopedTasks: MainTask[] = [];
+  let scopeState: "loading" | "ready" | "error" = "ready";
+  let scopeError = "";
+  let requestEpoch = 0;
+  const scopeTabs = h("div", { class: "subtabs issue-scope-tabs", hidden: true, role: "group", ariaLabel: "İş görünümü" });
+  const visibleTasks = () => activeFilter ? scopedTasks : tasks;
   const listPane=h("section",{class:"issue-list-pane"},
     h("div",{class:"issue-list-heading"},h("h2",{textContent:"İşlerim"}),shownCount,refresh),
+    scopeTabs,
     h("div",{class:"bar issue-list-filter"},filter,sort),
     h("div",{class:"issue-list-status"},note,sprintNote),list);
   const split = adjustableSplit("issues","split",listPane,panel,0.32);
@@ -339,7 +351,7 @@ async function renderIssues(): Promise<void> {
   });
   const drawSprint = () => {
     const seen = new Map<string, NonNullable<MainTask["sprint"]>>();
-    for (const t of tasks) if (t.sprint && (t.sprint.state === "ACTIVE" || !t.sprint.state)) seen.set(t.sprint.name, t.sprint);
+    for (const t of visibleTasks()) if (t.sprint && (t.sprint.state === "ACTIVE" || !t.sprint.state)) seen.set(t.sprint.name, t.sprint);
     sprintNote.replaceChildren(...[...seen.values()].map((sp) => h("span", { class: "pill sprint-pill", textContent: sprintLine(sp), title: "Jira sprint bitiş zamanı" })));
   };
 
@@ -350,6 +362,15 @@ async function renderIssues(): Promise<void> {
     closeDetail.hidden = false;
     draw();
     void showDetail(panel, t);
+  };
+  openMountedIssueTab = (key: string) => {
+    if (!split.isConnected || activeScreen !== "issues" || !activeFilter) return false;
+    if (!key) { closeDetail.click(); return true; }
+    if (selectedKey === key) return true;
+    // A pinned task outside the chosen scope remains directly addressable by
+    // Jira key, without treating it as a member of the scoped list.
+    openIssue(visibleTasks().find(t => t.key === key) ?? {key,summary:key,status:"Jira durumu bilinmiyor",status_category:"",issue_type:"",priority:"",updated:"",children:[]});
+    return true;
   };
   // The list container survives filter/sort/refresh draws. Keep just two
   // handlers here, not one closure pair per displayed issue. Bind each actual
@@ -379,8 +400,18 @@ async function renderIssues(): Promise<void> {
   const draw = () => {
     rowTasks = new WeakMap<HTMLElement, MainTask>();
     const q = filter.value.trim().toLowerCase();
+    if (activeFilter && scopeState !== "ready") {
+      shownCount.textContent = "";
+      sprintNote.replaceChildren();
+      list.replaceChildren(h("p", {
+        class: scopeState === "error" ? "error" : "muted",
+        role: "status",
+        textContent: scopeState === "loading" ? "Filtre yükleniyor…" : scopeError,
+      }));
+      return;
+    }
     const shown = sortTasks(
-      tasks.filter((t) => !q || [t.key, t.summary, t.status, t.issue_type].some((v) => v.toLowerCase().includes(q))),
+      visibleTasks().filter((t) => !q || [t.key, t.summary, t.status, t.issue_type].some((v) => v.toLowerCase().includes(q))),
       sort.value,
     );
     drawSprint();
@@ -399,7 +430,7 @@ async function renderIssues(): Promise<void> {
           h("span", { class: `type ${typeClass(t.issue_type)}`, textContent: t.issue_type || "-", title: t.issue_type }),
           h("span", { class: "summary", textContent: t.summary || "(başlık yok)" }),
           pill(t.status, t.status_category),
-          scoreBadge(t.key),
+          !activeFilter && scoreBadge(t.key),
           t.children.length > 0 &&
             h("span", {
               class: "sub",
@@ -420,16 +451,77 @@ async function renderIssues(): Promise<void> {
     );
   };
 
-  // The last list is shown at once (memory, then this browser's copy); the daemon's cached
-  // or live lookup follows and replaces it.
+  function drawScopeTabs(): void {
+    scopeTabs.hidden = namedFilters.length === 0;
+    scopeTabs.replaceChildren(...[{ id: "", label: "Tümü" }, ...namedFilters].map(f => {
+      const b = h("button", { type: "button", class: `chip${activeFilter === f.id ? " on" : ""}`,
+        textContent: f.label, disabled: refresh.disabled });
+      b.setAttribute("aria-pressed", String(activeFilter === f.id));
+      b.addEventListener("click", () => {
+        if (activeFilter === f.id || refresh.disabled || !canLeaveIssue()) return;
+        issueTabs.clearSelection();
+        renderIssueTabs();
+        split.classList.add("no-selection");
+        selectedKey = "";
+        closeDetail.hidden = true;
+        panel.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir işe tıklayın." }));
+        activeFilter = f.id;
+        // Custom views have no persisted/cache fallback; never substitute Tümü.
+        scopedTasks = [];
+        scopeState = activeFilter ? "loading" : "ready";
+        draw();
+        void load();
+      });
+      return b;
+    }));
+  }
+  function setNamedFilters(value: unknown): void {
+    if (!Array.isArray(value)) return;
+    namedFilters = value.filter((f): f is NamedFilter => Boolean(f) &&
+      typeof f.id === "string" && /^[a-z][a-z0-9_-]{0,39}$/.test(f.id) &&
+      typeof f.label === "string" && f.label.length > 0).slice(0, 12);
+    drawScopeTabs();
+  }
+
+  // The last default list is shown at once. Named filters never use this
+  // cache or the global task/triage state, including when a query fails.
   const load = async (fresh = false) => {
+    const epoch = ++requestEpoch;
+    const scope = activeFilter;
     refresh.disabled = true;
+    drawScopeTabs();
+    if (scope) {
+      scopeState = "loading";
+      scopedTasks = [];
+      note.textContent = "";
+      draw();
+      try {
+        const got = await api<{ filter: string; tasks: MainTask[] }>(
+          "/issues?filter=" + encodeURIComponent(scope));
+        if (!split.isConnected || epoch !== requestEpoch || scope !== activeFilter) return;
+        if (got.filter !== scope || !Array.isArray(got.tasks)) throw new Error("Filtre yanıtının kapsamı doğrulanamadı.");
+        scopedTasks = got.tasks;
+        scopeState = "ready";
+        draw();
+        note.textContent = `Güncellendi ${new Date().toTimeString().slice(0, 5)}`;
+      } catch (error) {
+        if (!split.isConnected || epoch !== requestEpoch || scope !== activeFilter) return;
+        scopeState = "error";
+        scopeError = `Filtre alınamadı: ${error instanceof Error ? error.message : String(error)}`;
+        scopedTasks = [];
+        draw();
+      } finally {
+        if (epoch === requestEpoch) { refresh.disabled = false; drawScopeTabs(); }
+      }
+      return;
+    }
     note.textContent = tasks.length > 0 ? "Güncelleniyor…" : "";
     try {
-      const got = await api<{ tasks: MainTask[]; triage?: TriageScores }>(fresh ? "/issues?refresh=1" : "/issues");
-      if(!target.isConnected)return;
+      const got = await api<{ tasks: MainTask[]; triage?: TriageScores; filters?: NamedFilter[] }>(fresh ? "/issues?refresh=1" : "/issues");
+      if(!target.isConnected || !split.isConnected || epoch !== requestEpoch || activeFilter)return;
       tasks = got.tasks;
       triage = got.triage ?? null;
+      setNamedFilters(got.filters ?? []);
       localStorage.setItem(ISSUES_CACHE, JSON.stringify({ tasks }));
       draw();
       const selected=tasks.find(t=>t.key===selectedKey);
@@ -439,8 +531,13 @@ async function renderIssues(): Promise<void> {
     } catch (error) {
       if (tasks.length === 0) showError(list, error);
       else note.textContent = `Güncellenemedi: ${error instanceof Error ? error.message : String(error)}`;
+      // Even if the base Jira query fails, configured view names are local.
+      try {
+        const names = await api<{ filters: NamedFilter[] }>("/issues?list_filters=1");
+        if (split.isConnected && epoch === requestEpoch && !activeFilter) setNamedFilters(names.filters);
+      } catch { /* keep the base query's actionable error */ }
     } finally {
-      refresh.disabled = false;
+      if (epoch === requestEpoch) { refresh.disabled = false; drawScopeTabs(); }
     }
   };
   if (tasks.length === 0) {
@@ -586,6 +683,7 @@ function jiraTitleLink(label:string,key:string,url?:string|null):HTMLElement {
 
 async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): Promise<void> {
   projectIssueKey=task.key;
+  const experimental = shellIsExperimental();
   // What the list already knows is shown immediately; Jira's full detail fills in below.
   const backLink = back ? h("button", { type: "button", textContent: `← ${back.key}` }) : null;
   backLink?.addEventListener("click", () => {if(canLeaveIssue())void showDetail(panel, back as MainTask);});
@@ -612,7 +710,7 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
   overview.append(workSummary,localWorkEvidencePanel(task.key),body);
   const tabs = h("div",{class:"issue-section-tabs",role:"tablist",ariaLabel:"İş ayrıntıları"});
   const sections = [
-    ["Özet",overview],["Analiz / Development",analysisBox],["PR'lar",prSection],["Deploy",deploySection],["Oturumlar",workBox],
+    ["Özet",overview],[experimental?"Refinement / Development":"Analiz / Development",analysisBox],["PR'lar",prSection],["Deploy",deploySection],["Oturumlar",workBox],
   ] as const;
   let devRequest:Promise<DevReport|null>|null=null;
   const getDev=()=>devRequest??(devRequest=loadDev(devBox,task).then(report=>{if(!report)devRequest=null;return report;}));
@@ -645,7 +743,7 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
     });
     tabs.append(button);buttons.push(button);
   });
-  const project=h("button",{type:"button",class:"primary",textContent:"Projeyi aç"});
+  const project=h("button",{type:"button",class:experimental?"issue-project-link":"primary",textContent:"Projeyi aç"});
   project.addEventListener("click",()=>{if(canLeaveIssue()){projectIssueKey=task.key;show("project",true);}});
   const headerActions=h("div",{class:"issue-header-actions"},project,focus,focusMsg);
   panel.replaceChildren(h("div",{class:"issue-detail-head"},h("div",{},...head),headerActions),tabs,...sections.map(([,section])=>section));
@@ -656,6 +754,11 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
     if (selectedKey !== (back ?? task).key || !body.isConnected) return;
     if(d.browse_url){keyHead.replaceChildren(jiraTitleLink(task.key,task.key,d.browse_url));titleHead.replaceChildren(jiraTitleLink(task.summary,task.key,d.browse_url));}
     const mine = new Set(task.children.map((c) => c.key));
+    const comments = d.comments.map((c) =>
+      h("div", {},
+        h("div", { class: "meta", textContent: `${c.author ?? "-"} · ${(c.created ?? "").slice(0, 16).replace("T", " ")}` }),
+        wikiBlock(c.body)));
+    const commentsSection = experimental && comments.length ? [h("details", {class: "issue-comments-disclosure", open: shellDetailedPresentation()}, h("summary",{textContent: "Son yorumlar ("+comments.length+")"}), ...comments)] : [...(comments.length?[h("h3",{textContent:"Son yorumlar"})]:[]), ...comments];
     body.replaceChildren(...compact([
       h(
         "div",
@@ -703,15 +806,7 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
         ),
       h("h3", { textContent: "Açıklama" }),
       wikiBlock(d.description, "Açıklama yok."),
-      d.comments.length > 0 && h("h3", { textContent: "Son yorumlar" }),
-      ...d.comments.map((c) =>
-        h(
-          "div",
-          {},
-          h("div", { class: "meta", textContent: `${c.author ?? "-"} · ${(c.created ?? "").slice(0, 16).replace("T", " ")}` }),
-          wikiBlock(c.body),
-        ),
-      ),
+      ...commentsSection,
     ]));
   } catch (error) {
     showError(body, error);
@@ -5088,12 +5183,12 @@ function renderIssueTabs(): void {
   issueTabsElement.replaceChildren(...issueTabs.entries().map(key => {
     const selected = key === issueTabs.current();
     const open = h("button", {type:"button",textContent:key, ariaPressed:String(selected),title:key});
-    open.addEventListener("click",()=>{if(activeScreen==="project"){projectIssueKey=key;issueTabs.open(key);show("project",true);}else openWorkspaceIssue(key);});
+    open.addEventListener("click",()=>{if(activeScreen==="project"){projectIssueKey=key;issueTabs.open(key);show("project",true);}else if(!openMountedIssueTab?.(key)) openWorkspaceIssue(key);});
     const close = h("button",{type:"button",textContent:"×",ariaLabel:key+" sekmesini kapat"});
     close.addEventListener("click",()=>{
       if (selected && !canLeaveIssue()) return;
       issueTabs.close(key);
-      if (selected) { if(activeScreen==="project"){projectIssueKey=issueTabs.current();show("project",true);}else{requestedIssue=issueTabs.current();show("issues", true);} }
+      if (selected) { if(activeScreen==="project"){projectIssueKey=issueTabs.current();show("project",true);}else if(!openMountedIssueTab?.(issueTabs.current())){requestedIssue=issueTabs.current();show("issues", true);} }
       else renderIssueTabs();
     });
     const tabElement = h("div",{class:"issue-tab"+(selected?" active":"")},open,close);
@@ -6414,13 +6509,15 @@ function claudeMcpPanel():HTMLElement {
 async function renderConfig(): Promise<void> {
   if(activeScreen!=='config')return;
   const target=view;
-  target.replaceChildren(h("p", { class: "muted", textContent: "Yükleniyor…" }));
+  const appearance = shellAppearancePanel();
+  target.replaceChildren(appearance,h("p", { class: "muted", textContent: "Yükleniyor…" }));
   let file: ConfigFile;
   try {
     file = await api<ConfigFile>("/config");
     if(!target.isConnected)return;
   } catch (error) {
     showError(target,error);
+    target.prepend(appearance);
     return;
   }
   let saved = "";
@@ -6751,12 +6848,76 @@ async function renderConfig(): Promise<void> {
       h("label",{class:"cfgrow"},h("span",{textContent:"build_url_field"}),field),
       h("details",{open:!!base.value},h("summary",{textContent:"Eski Jenkins adresi kısıtı (isteğe bağlı)"}),h("label",{class:"cfgrow"},h("span",{textContent:"jenkins_base_url"}),base)),notice);
   };
+  const jiraFilterField = (f: CfgField) => f.path[0] === "jira" && f.path[1] === "filters";
+  const jiraFilterManager = (): HTMLElement => {
+    const section = h("fieldset", { ariaLabel: "İşler filtreleri" },
+      h("legend", { textContent: "İşler filtreleri" }),
+      h("p", { class: "muted small", textContent: "Tümü korunur. Etkin filtreler yalnız İşler ekranında seçilince sorgulanır; Kaydet ve yeniden başlat ile uygulanır." }));
+    const keys = [...new Set(formFields.filter(f => jiraFilterField(f) && !f.default).map(f => f.path[2]))];
+    const labels: Record<string,string> = {
+      id:"Filtre kimliği", label:"Filtre adı", jql:"İş / alt görev JQL",
+      parent_jql:"Üst iş JQL (isteğe bağlı, ORDER BY olmadan)", enabled:"Etkin",
+    };
+    for (const index of keys) {
+      const field = (key:string) => formFields.find(f => f.path.join(".") === `jira.filters.${index}.${key}`);
+      const group = h("fieldset", {}, h("legend", { textContent: String(field("label")?.value ?? "Filtre") }));
+      for (const key of ["id","label","jql","parent_jql","enabled"]) {
+        const current = field(key);
+        const f: CfgField = current ?? { path:["jira","filters",index,key], section:`jira.filters[${index}]`, key,
+          kind:key === "enabled" ? "bool" : "string", value:key === "enabled" ? false : "", default:true, comment:"" };
+        const input = key === "enabled" ? h("input", { type:"checkbox", checked:f.value === true })
+          : h("input", { type:"text", class:"grow", value:String(f.value ?? ""), spellcheck:false, ariaLabel:labels[key],
+              maxLength:key === "jql" || key === "parent_jql" ? 2048 : key === "id" ? 40 : 80 });
+        input.addEventListener("change", async () => {
+          await edit(f, key === "enabled" ? input.checked : input.value);
+          if (!f.default && !current && !formFields.some(old => old.path.join(".") === f.path.join("."))) formFields.push(f);
+        });
+        group.append(h("label", { class:"cfgrow" }, h("span", { class:"k", textContent:labels[key] }), input));
+      }
+      const remove = h("button", { type:"button", class:"ghost", textContent:"Filtreyi taslaktan kaldır" });
+      remove.addEventListener("click", async () => {
+        if (!confirm("Bu filtreyi ayar taslağından kaldırın mı?")) return;
+        remove.disabled=true;
+        if (await applyChanges([{path:["jira","filters",index],value:null}])) await loadForm();
+        else remove.disabled=false;
+      });
+      group.append(remove);
+      section.append(group);
+    }
+    const newName=h("input", { type:"text", ariaLabel:"Yeni filtre adı", placeholder:"Örn. Testteki işlerim", maxLength:80 });
+    const usedIds = new Set(formFields.filter(f=>jiraFilterField(f) && f.key==="id" && !f.default).map(f=>String(f.value)));
+    let n=1; while(usedIds.has("filter-"+n))n++;
+    const newId=h("input",{type:"text",ariaLabel:"Yeni filtre kimliği",value:"filter-"+n,maxLength:40,spellcheck:false});
+    const child=h("input",{type:"text",ariaLabel:"Yeni iş / alt görev JQL",placeholder:'assignee = currentUser() AND issuetype = "Development Task"',maxLength:2048,spellcheck:false});
+    const parent=h("input",{type:"text",ariaLabel:"Yeni üst iş JQL",placeholder:'issuetype = Story AND status = "Test" AND (assignee != currentUser() OR assignee IS EMPTY)',maxLength:2048,spellcheck:false});
+    const enabled=h("input",{type:"checkbox",checked:true});
+    const add=h("button",{type:"button",textContent:"Filtreyi taslağa ekle"});
+    add.addEventListener("click",async()=>{
+      if(!newName.value.trim()||!newId.value.trim()||!child.value.trim()) { say("Filtre adı, kimliği ve iş JQL gerekli.","error");return; }
+      const raw = ["id = "+JSON.stringify(newId.value.trim()),"label = "+JSON.stringify(newName.value.trim()),
+        "jql = "+JSON.stringify(child.value),"parent_jql = "+JSON.stringify(parent.value), "enabled = "+String(enabled.checked)].join("\n");
+      add.disabled=true;
+      if(await applyChanges([{path:["jira","filters","+"],value:{$table:raw}}])) {
+        await loadForm();say("Filtre taslağa eklendi; kaydedilmedi.","ok small");
+      } else add.disabled=false;
+    });
+    section.append(h("fieldset",{},h("legend",{textContent:"Yeni filtre"}),
+      h("label",{class:"cfgrow"},h("span",{class:"k",textContent:"Filtre adı"}),newName),
+      h("label",{class:"cfgrow"},h("span",{class:"k",textContent:"Filtre kimliği"}),newId),
+      h("label",{class:"cfgrow"},h("span",{class:"k",textContent:"İş / alt görev JQL"}),child),
+      h("label",{class:"cfgrow"},h("span",{class:"k",textContent:"Üst iş JQL (isteğe bağlı, ORDER BY olmadan)"}),parent),
+      h("label",{class:"cfgrow"},h("span",{class:"k",textContent:"Etkin"}),enabled),add));
+    return section;
+  };
   const drawForm = () => {
     const q = cfgSearchText(formFind.value.trim());
-    const shown = formFields.filter((f) => (!f.default || deploySourceField(f)) && (!q || cfgSearchText(`${f.section} ${f.key} ${f.comment} ${configGuideField(f.path) ?? ""}`).includes(q)));
+    const shown = formFields.filter((f) => !jiraFilterField(f) && (!f.default || deploySourceField(f)) && (!q || cfgSearchText(`${f.section} ${f.key} ${f.comment} ${configGuideField(f.path) ?? ""}`).includes(q)));
     const sections = [...new Set(shown.map((f) => f.section))];
+    const showJiraFilters = !q || cfgSearchText("jira filters İşler filtreleri JQL üst görev alt görev").includes(q)
+      || formFields.some(f => jiraFilterField(f) && cfgSearchText(String(f.value ?? "")).includes(q));
     formBox.replaceChildren(
-      ...(shown.length === 0 ? [h("div",{class:"bar"},h("p", { class: "muted", textContent: "Tanımlı eşleşen ayar yok." }),h("button",{type:"button",class:"ghost",textContent:"+ Eksik ayarlarda ara",onclick:()=>{addPanel.hidden=false;addToggle.setAttribute("aria-expanded","true");addSearch.value=formFind.value;drawAddChoices();addSearch.focus();}}))] : []),
+      ...(showJiraFilters ? [jiraFilterManager()] : []),
+      ...(shown.length === 0 && !showJiraFilters ? [h("div",{class:"bar"},h("p", { class: "muted", textContent: "Tanımlı eşleşen ayar yok." }),h("button",{type:"button",class:"ghost",textContent:"+ Eksik ayarlarda ara",onclick:()=>{addPanel.hidden=false;addToggle.setAttribute("aria-expanded","true");addSearch.value=formFind.value;drawAddChoices();addSearch.focus();}}))] : []),
       ...sections.map((sec) =>
         h(
           "fieldset",
@@ -6881,6 +7042,7 @@ async function renderConfig(): Promise<void> {
 
   const hint = h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10). Ctrl+S kaydeder." });
   target.replaceChildren(
+    appearance,
     h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support),
     msg,
     formIntro,

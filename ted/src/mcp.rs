@@ -261,8 +261,8 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "issues",
-        "List Jira issues configured for TED, using Radar.",
-        json!({}),
+        "Read Jira issues using the default view; optional enabled named filter ID or list_filters=true to discover IDs. Named filters are bounded and fail on incomplete results.",
+        json!({"filter":{"type":"string","minLength":1,"maxLength":40},"list_filters":{"type":"boolean"}}),
         &[],
         true,
     );

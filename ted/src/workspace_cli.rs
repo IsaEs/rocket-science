@@ -37,7 +37,7 @@ pub fn request(path: &Path, yes: bool) -> Result<Request> {
         | Request::LiveVersions
         | Request::PackageLiveProof { .. }
         | Request::WorkflowReadiness { .. }
-        | Request::Issues
+        | Request::Issues { .. }
         | Request::Morning
         | Request::WorkGet { .. }
         | Request::ReadModel { .. }

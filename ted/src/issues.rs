@@ -1,7 +1,7 @@
 //! A short Jira list for the daemon UI: only main tasks, with sub-tasks folded
 //! into their parent so the parent's status is what the user sees.
 
-use crate::config::JiraListConfig;
+use crate::config::{JiraListConfig, JiraListFilter};
 use crate::radar_bridge::{RadarBridge, ReadRequest, valid_identifier, valid_issue_key};
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
@@ -240,6 +240,214 @@ pub async fn list(bridge: &RadarBridge<'_>, cfg: &JiraListConfig) -> Result<Vec<
     Ok(main_tasks(&data, &cfg.sprint_field))
 }
 
+/// Only enabled labels/IDs are exposed in the work-list selector, never the JQL.
+pub fn filters(cfg: &JiraListConfig) -> Value {
+    json!({"filters": cfg.filters.iter().filter(|f| f.enabled).map(|f|
+        json!({"id": f.id, "label": f.label})).collect::<Vec<_>>()})
+}
+
+#[derive(Debug, Serialize)]
+pub struct FilteredTasks {
+    /// Echo the selected stable view ID; clients can reject mismatched responses.
+    pub filter: String,
+    pub tasks: Vec<MainTask>,
+}
+
+fn filter_by_id<'a>(cfg: &'a JiraListConfig, id: &str) -> Result<&'a JiraListFilter> {
+    cfg.validate_filters()?;
+    cfg.filters
+        .iter()
+        .find(|f| f.id == id && f.enabled)
+        .ok_or_else(|| anyhow::anyhow!("Unknown or disabled Jira list filter"))
+}
+
+/// Never interpret incomplete or unverifiable evidence as an empty match.
+/// Current Radar returns explicit completeness; older Radar may supply an
+/// exact total. Malformed/duplicate keys are a protocol failure, too.
+fn complete_filter_search(data: &Value, limit: u32) -> Result<&Vec<Value>> {
+    let rows = data["issues"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("Invalid Jira filter response"))?;
+    let count = rows.len() as u64;
+    let total = data["total"].as_u64();
+    if count > u64::from(limit)
+        || data["complete"].as_bool() == Some(false)
+        || !data["error"].is_null()
+        || data["startAt"].as_u64().is_some_and(|n| n != 0)
+        || total.is_some_and(|n| n != count)
+        || (data["complete"].as_bool() != Some(true) && total != Some(count))
+    {
+        bail!("Jira filter results are incomplete or unknown; narrow the JQL or refresh Radar");
+    }
+    let mut keys = std::collections::HashSet::new();
+    for issue in rows {
+        if !issue["key"]
+            .as_str()
+            .is_some_and(|key| key.len() <= 80 && valid_issue_key(key) && keys.insert(key))
+            || !issue["fields"].is_object()
+        {
+            bail!("Invalid or duplicate Jira filter issue");
+        }
+    }
+    Ok(rows)
+}
+
+/// An exact, valid direct relation is needed for the parent predicate. A
+/// genuinely standalone issue has no parent; a malformed sub-task relation is
+/// not evidence of an absent parent.
+fn parent_key(issue: &Value) -> Result<Option<&str>> {
+    match issue["fields"]["issuetype"]["subtask"].as_bool() {
+        Some(false) => return Ok(None),
+        Some(true) => {}
+        None => bail!("Jira filter child subtask status is unknown"),
+    }
+    let parent = &issue["fields"]["parent"];
+    let key = parent["key"]
+        .as_str()
+        .filter(|k| k.len() <= 80 && valid_issue_key(k))
+        .ok_or_else(|| anyhow::anyhow!("Invalid Jira filter parent key"))?;
+    if issue["key"] == key {
+        bail!("Jira filter self-parent relation");
+    }
+    Ok(Some(key))
+}
+
+fn parent_search_jql(predicate: &str, keys: &[&str]) -> Result<String> {
+    if keys.is_empty()
+        || keys.len() > 100
+        || keys
+            .iter()
+            .any(|key| key.len() > 80 || !valid_issue_key(key))
+    {
+        bail!("Invalid Jira filter parent scope");
+    }
+    // The configured parent expression is a predicate, not an ORDER BY clause.
+    // Jira parses it; exact parent key membership is independently checked.
+    Ok(format!("key in ({}) AND ({})", keys.join(","), predicate))
+}
+
+fn filtered_main_tasks(
+    children: &[Value],
+    parents: &[Value],
+    sprint_field: &str,
+) -> Result<Vec<MainTask>> {
+    let scope: std::collections::HashSet<_> = children
+        .iter()
+        .map(parent_key)
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut parent_map = std::collections::HashMap::new();
+    for parent in parents {
+        let key = parent["key"]
+            .as_str()
+            .filter(|k| valid_issue_key(k))
+            .ok_or_else(|| anyhow::anyhow!("Invalid Jira filter parent result"))?;
+        if !scope.contains(key) || parent_map.insert(key, parent).is_some() {
+            bail!("Jira filter parent result is outside the exact requested scope");
+        }
+    }
+    let mut result: Vec<MainTask> = Vec::new();
+    for child in children {
+        let Some(key) = parent_key(child)? else {
+            continue;
+        };
+        let Some(parent) = parent_map.get(key) else {
+            continue;
+        };
+        let fields = &child["fields"];
+        let entry = if let Some(i) = result.iter().position(|item| item.key == key) {
+            &mut result[i]
+        } else {
+            result.push(task_from(
+                key,
+                &parent["fields"],
+                &parent["self"],
+                sprint_field,
+            ));
+            result.last_mut().expect("just inserted parent task")
+        };
+        touch(entry, fields["updated"].as_str().unwrap_or_default());
+        let child_key = child["key"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Invalid Jira filter child key"))?;
+        entry.children.push(Child {
+            key: child_key.to_owned(),
+            browse_url: browse_url(&child["self"], child_key),
+            summary: text(&fields["summary"]),
+            status: text(&fields["status"]["name"]),
+        });
+    }
+    Ok(result)
+}
+
+/// Bounded, read-only named list. Two searches at most, both using the same
+/// configured Radar bridge. The parent query runs only after a complete child
+/// result, and only for exact keys observed in that result. No automatic writes.
+pub async fn list_filtered(
+    bridge: &RadarBridge<'_>,
+    cfg: &JiraListConfig,
+    id: &str,
+) -> Result<FilteredTasks> {
+    let view = filter_by_id(cfg, id)?;
+    let fields = if cfg.sprint_field.is_empty() {
+        LIST_FIELDS.to_owned()
+    } else {
+        format!("{LIST_FIELDS},{}", cfg.sprint_field)
+    };
+    let tasks = tokio::time::timeout(std::time::Duration::from_secs(75), async {
+        let child_data = bridge
+            .read(ReadRequest::JiraSearch {
+                jql: &view.jql,
+                fields: &fields,
+                limit: cfg.limit,
+            })
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("Jira child filter query failed; check its JQL and access")
+            })?;
+        let children = complete_filter_search(&child_data, cfg.limit)?;
+        if view.parent_jql.trim().is_empty() {
+            return Ok::<_, anyhow::Error>(main_tasks(&child_data, &cfg.sprint_field));
+        }
+        let keys: Vec<_> = children
+            .iter()
+            .map(parent_key)
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let jql = parent_search_jql(&view.parent_jql, &keys)?;
+        let parent_limit = keys.len() as u32;
+        let parent_data = bridge
+            .read(ReadRequest::JiraSearch {
+                jql: &jql,
+                fields: &fields,
+                limit: parent_limit,
+            })
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Jira parent filter query failed; use a parent predicate without ORDER BY"
+                )
+            })?;
+        let parents = complete_filter_search(&parent_data, parent_limit)?;
+        filtered_main_tasks(children, parents, &cfg.sprint_field)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Jira list filter exceeded its bounded deadline"))??;
+    Ok(FilteredTasks {
+        filter: id.to_owned(),
+        tasks,
+    })
+}
+
 /// Details of one issue, trimmed to what the UI shows.
 pub async fn detail(bridge: &RadarBridge<'_>, key: &str) -> Result<Value> {
     if !valid_issue_key(key) {
@@ -429,6 +637,73 @@ pub fn trim_detail(data: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn filtered_child(key: &str, parent: &str, subtask: bool) -> Value {
+        json!({"key":key,"fields":{"summary":"Child","issuetype":{"subtask":subtask},
+            "parent":{"key":parent},"status":{"name":"Development"}}})
+    }
+
+    #[test]
+    fn named_parent_query_joins_only_exact_subtask_parents_in_child_order() {
+        let children = vec![
+            filtered_child("DEMO-3", "DEMO-1", true),
+            filtered_child("DEMO-4", "DEMO-2", true),
+            filtered_child("DEMO-5", "DEMO-1", true),
+            filtered_child("DEMO-6", "DEMO-1", false),
+        ];
+        let parents = vec![json!({"key":"DEMO-1","fields":{"summary":"Story in Test",
+            "status":{"name":"Test"},"issuetype":{"name":"Story"}}})];
+        let tasks = filtered_main_tasks(&children, &parents, "").unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, "Test");
+        assert_eq!(
+            tasks[0]
+                .children
+                .iter()
+                .map(|c| c.key.as_str())
+                .collect::<Vec<_>>(),
+            ["DEMO-3", "DEMO-5"]
+        );
+        assert!(
+            filtered_main_tasks(&children, &[json!({"key":"DEMO-9","fields":{}})], "").is_err()
+        );
+        assert!(parent_search_jql("status=Test", &["DEMO-1) OR project=OTHER"]).is_err());
+        assert_eq!(
+            parent_search_jql("status=Test", &["DEMO-1", "DEMO-2"]).unwrap(),
+            "key in (DEMO-1,DEMO-2) AND (status=Test)"
+        );
+        assert!(parent_key(&filtered_child("DEMO-3", "../../private", true)).is_err());
+        assert!(
+            parent_key(&json!({"key":"DEMO-3","fields":{"issuetype":{"subtask":true}}})).is_err()
+        );
+        assert!(parent_key(&json!({"key":"DEMO-3","fields":{"parent":{"key":"DEMO-1"}}})).is_err());
+    }
+
+    #[test]
+    fn unknown_partial_or_malformed_results_are_not_empty_matches() {
+        assert!(complete_filter_search(&json!({"issues":[]}), 2).is_err());
+        assert!(
+            complete_filter_search(&json!({"issues":[],"complete":false,"total":4}), 2).is_err()
+        );
+        assert!(
+            complete_filter_search(&json!({"issues":[],"complete":true,"total":4}), 2).is_err()
+        );
+        assert!(
+            complete_filter_search(&json!({"issues":[],"error":"page failed","total":0}), 2)
+                .is_err()
+        );
+        assert!(complete_filter_search(&json!({"issues":[{"key":"DEMO-1","fields":{}},{"key":"DEMO-1","fields":{}}],"complete":true}),2).is_err());
+        assert!(
+            complete_filter_search(&json!({"issues":[],"complete":true,"total":0}), 2)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            complete_filter_search(&json!({"issues":[],"total":0}), 2)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn jira_browse_url_preserves_context_and_refuses_unsafe_urls() {

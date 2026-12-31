@@ -326,6 +326,31 @@ fn set_in(table: &mut toml_edit::Table, path: &[String], value: &serde_json::Val
 pub fn apply(text: &str, changes: &[Change]) -> Result<String> {
     let mut doc: toml_edit::DocumentMut = text.parse().context("Cannot parse ted.toml")?;
     for change in changes {
+        // Deleting a saved filter row is a narrow, local draft edit. Other
+        // arrays keep their existing edit semantics.
+        if change.value.is_null()
+            && change.path.len() == 3
+            && change.path[0] == "jira"
+            && change.path[1] == "filters"
+            && let Ok(index) = change.path[2].parse::<usize>()
+        {
+            let jira = doc
+                .get_mut("jira")
+                .and_then(toml_edit::Item::as_table_mut)
+                .context("No Jira filter table")?;
+            let arr = jira
+                .get_mut("filters")
+                .and_then(toml_edit::Item::as_array_of_tables_mut)
+                .context("No Jira filter array")?;
+            if index >= arr.len() {
+                anyhow::bail!("No such Jira filter");
+            }
+            arr.remove(index);
+            if arr.is_empty() {
+                jira.remove("filters");
+            }
+            continue;
+        }
         set_in(doc.as_table_mut(), &change.path, &change.value)?;
     }
     let out = doc.to_string();
@@ -437,6 +462,89 @@ mod tests {
             "https://jenkins.example.invalid"
         );
         assert!(output.contains("# optional legacy override"));
+    }
+
+    #[test]
+    fn named_filter_draft_add_edit_disable_remove_and_validate() {
+        let path = |entry: &str| vec!["jira".to_string(), "filters".to_string(), entry.to_owned()];
+        let raw = r#"id = "test"
+label = "Testteki işlerim"
+enabled = true
+jql = 'assignee = currentUser() AND issuetype = "Development Task"'
+parent_jql = 'issuetype = Story AND status = "Test" AND (assignee != currentUser() OR assignee IS EMPTY)'"#;
+        let text = apply(
+            GOOD,
+            &[Change {
+                path: path("+"),
+                value: serde_json::json!({"$table":raw}),
+            }],
+        )
+        .unwrap();
+        let cfg = TedConfig::parse(&text).unwrap();
+        assert_eq!(cfg.jira.filters.len(), 1);
+        assert_eq!(cfg.jira.jql, TedConfig::parse(GOOD).unwrap().jira.jql);
+        assert_eq!(
+            crate::issues::filters(&cfg.jira),
+            serde_json::json!({"filters":[{"id":"test","label":"Testteki işlerim"}]})
+        );
+        assert!(
+            apply(
+                &text,
+                &[Change {
+                    path: path("+"),
+                    value: serde_json::json!({"$table":raw})
+                }]
+            )
+            .is_err()
+        );
+        let field = |name: &str| [path("0"), vec![name.to_owned()]].concat();
+        for invalid in [
+            "status = Test) OR (project = DEMO",
+            "status = Test ORDER BY updated",
+            "status = 'unterminated",
+        ] {
+            assert!(
+                apply(
+                    &text,
+                    &[Change {
+                        path: field("parent_jql"),
+                        value: serde_json::json!(invalid)
+                    }]
+                )
+                .is_err()
+            );
+        }
+        let text = apply(
+            &text,
+            &[Change {
+                path: field("enabled"),
+                value: serde_json::json!(false),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            crate::issues::filters(&TedConfig::parse(&text).unwrap().jira),
+            serde_json::json!({"filters":[]})
+        );
+        assert!(
+            apply(
+                &text,
+                &[Change {
+                    path: path("9"),
+                    value: serde_json::Value::Null
+                }]
+            )
+            .is_err()
+        );
+        let text = apply(
+            &text,
+            &[Change {
+                path: path("0"),
+                value: serde_json::Value::Null,
+            }],
+        )
+        .unwrap();
+        assert!(TedConfig::parse(&text).unwrap().jira.filters.is_empty());
     }
 
     #[test]

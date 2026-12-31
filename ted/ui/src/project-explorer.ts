@@ -152,6 +152,7 @@ class ProjectExplorer {
   }
   private drawHeader():void{
     const pick=h("button",{type:"button",class:"project-icon",textContent:"+",ariaLabel:"Jira işi seç",title:"Jira işi seç"});
+    shellIconLabel(pick,"plus","Jira işi seç");
     pick.addEventListener("click",()=>{
       const dialog=h("dialog",{class:"project-issue-dialog",ariaLabel:"Jira işi seç"});
       const input=h("input",{type:"search",value:this.key,placeholder:"Jira anahtarı",ariaLabel:"Proje Jira anahtarı"});
@@ -170,8 +171,10 @@ class ProjectExplorer {
       document.body.append(dialog);dialog.showModal();input.focus();
     });
     const reload=h("button",{type:"button",class:"project-icon",textContent:"⟳",ariaLabel:"Yenile",title:"Worktree ve dosyaları yenile",disabled:!this.key});
+    shellIconLabel(reload,"refresh-cw","Yenile");
     reload.addEventListener("click",()=>void this.loadTrees());
     const editor=h("button",{type:"button",class:"project-editor-open",textContent:"↗ VS Code",ariaLabel:"VS Code'da aç",title:"Seçili worktree'yi VS Code'da aç",disabled:!this.selected});
+    shellIconLabel(editor,"external-link","VS Code'da aç","VS Code");
     editor.addEventListener("click",async()=>{
       const tree=this.selected;if(!tree)return;
       try{await this.request({action:"open_editor",tree:tree.id},tree.profile);this.message("Doğrulanmış worktree VS Code'a gönderildi.");}
@@ -179,7 +182,7 @@ class ProjectExplorer {
     });
     this.editorAction.replaceChildren(editor);
     this.header.replaceChildren(
-      h("div",{class:"project-title"},h("strong",{textContent:"EXPLORER"}),h("span",{class:"grow"}),pick,reload));
+      h("div",{class:"project-title"},h("strong",{textContent:shellIsExperimental()?"Proje":"EXPLORER"}),h("span",{class:"grow"}),pick,reload));
     const select=h("select",{ariaLabel:"Worktree seç",disabled:!this.data?.trees.length},
       h("option",{value:"",textContent:this.key?"Worktree seç…":"Jira işi seç…"}),
       ...(this.data?.trees??[]).map(t=>h("option",{value:t.id,textContent:t.service+" · "+t.profile})));
@@ -684,6 +687,7 @@ class ProjectExplorer {
       const open=h("button",{type:"button",textContent:(b.path.split("/").pop()??b.path)+(b.draft!==b.base?" ●":""),title:b.path,ariaLabel:"Dosya sekmesi: "+b.path,ariaPressed:String(b.path===this.activeFile)});
       open.addEventListener("click",()=>void this.openFile(b.path));
       const close=h("button",{type:"button",textContent:"×",ariaLabel:"Dosyayı kapat: "+b.path});
+      shellIconLabel(close,"x","Dosyayı kapat: "+b.path);
       close.addEventListener("click",()=>{
         if(b.busy)return;
         if(b.draft!==b.base&&!confirm("Bu dosyanın kaydedilmemiş değişiklikleri bırakılacak. Kapatılsın mı?"))return;
