@@ -1295,3 +1295,11 @@ html[data-ui-variant="workspace"] .v3-stages li button {border:0;border-radius:0
 html[data-ui-variant="workspace"] .v3-stages li.current button {color:var(--fg);font-weight:650;border-bottom-color:var(--v-primary)}
 html[data-ui-variant="workspace"] .v3-stages li button:hover {color:var(--fg);background:var(--v-hover)}
 html[data-ui-variant="workspace"] .v3-records {color:var(--muted);font-size:12px}
+
+/* V3 follow-up: keep the selected tool explicit, package details legible,
+   and return/close controls recognizable in the compact layout. */
+html[data-ui-variant="workspace"] .v3-package-row:focus {outline:2px solid var(--accent);outline-offset:2px}
+html[data-ui-variant="workspace"] .v3-package-note {grid-column:1/-1;margin:0;overflow-wrap:anywhere}
+html[data-ui-variant="workspace"] .project-explorer {padding:8px}
+html[data-ui-variant="workspace"] button.issue-close-detail {border-color:var(--line);color:var(--fg);padding:4px 9px}
+html[data-ui-variant="workspace"] header .settings-icon.active {background:var(--v-selected);border-color:var(--line);color:var(--fg)}

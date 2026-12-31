@@ -1017,6 +1017,15 @@ function applyShellIcons(variant) {
 // current destination are preserved. Reversing the choice restores the original order.
 let workspaceTools = null;
 const workspaceNavOrigins = new Map();
+function refreshWorkspaceNavigationLabel() {
+    if (!workspaceTools)
+        return;
+    const summary = workspaceTools.querySelector("summary");
+    const active = workspaceTools.querySelector("button.tab.active");
+    const label = document.querySelector("#workspace-nav .chip.on")?.textContent?.trim() || active?.querySelector(".lbl")?.textContent?.trim();
+    if (summary)
+        summary.textContent = active && label ? "Araçlar · " + label : "Araçlar";
+}
 function applyWorkspaceNavigation(enabled) {
     const nav = document.querySelector("#sidebar nav");
     if (!nav)
@@ -1039,6 +1048,7 @@ function applyWorkspaceNavigation(enabled) {
         }
         nav.append(tools);
         workspaceTools = tools;
+        refreshWorkspaceNavigationLabel();
         items.addEventListener("click", e => { if (e.target.closest("button.tab"))
             tools.open = false; });
         tools.addEventListener("keydown", e => { if (e.key === "Escape") {
@@ -4599,7 +4609,7 @@ async function renderIssues() {
     const panel = h("div", { class: "panel" }, h("p", { class: "muted", textContent: "Detay için bir işe tıklayın." }));
     const note = h("span", { class: "muted" });
     const sprintNote = h("span", { class: "sprint" });
-    const closeDetail = h("button", { type: "button", class: "ghost", textContent: "Detayı kapat", hidden: true });
+    const closeDetail = h("button", { type: "button", class: "ghost issue-close-detail", textContent: "Detayı kapat", hidden: true });
     const shownCount = h("span", { class: "muted small" });
     let namedFilters = [];
     let activeFilter = "";
@@ -4984,8 +4994,24 @@ function workspaceStageOverview(task, navigate, openTest) {
     const title = h("h3", { class: "v3-stage-title" });
     const note = h("p", { class: "muted small", role: "status" });
     const action = h("button", { type: "button", class: "primary v3-main-action" });
-    let next = 0, test = false;
-    action.addEventListener("click", () => test ? openTest() : navigate(next));
+    let next = 0, test = false, packages = null;
+    let stageTitle = "", stageAction = "";
+    const refreshAction = () => {
+        // Package counts describe recorded statuses, never per-package executable readiness.
+        title.textContent = stageTitle + (packages?.counts ? " · " + packages.counts : packages ? "" : " · Paket durumu doğrulanmadı");
+        action.textContent = packages?.allBlocked ? "Engeli incele" : packages?.needsInspection ? "Paketleri incele" : packages ? stageAction : "Yerel kayıtları incele";
+    };
+    action.addEventListener("click", () => {
+        if (packages?.allBlocked || packages?.needsInspection)
+            packages.inspect();
+        else if (!packages)
+            navigate(4);
+        else if (test)
+            openTest();
+        else
+            navigate(next);
+    });
+    const refreshPackages = (value) => { packages = value; refreshAction(); };
     const refresh = (status, source) => {
         const stage = workspaceStage(status);
         row.replaceChildren(...WORKSPACE_STAGES.map((name, index) => {
@@ -4993,17 +5019,18 @@ function workspaceStageOverview(task, navigate, openTest) {
             button.addEventListener("click", () => index === 4 ? openTest() : navigate(index < 2 ? 1 : index === 2 ? 2 : 3));
             return h("li", { class: index === stage ? "current" : "", ...(index === stage ? { ariaCurrent: "step" } : {}) }, button);
         }));
-        title.textContent = stage === null ? "Aşama doğrulanmadı" : WORKSPACE_STAGES[stage];
+        stageTitle = stage === null ? "Aşama doğrulanmadı" : WORKSPACE_STAGES[stage];
         note.textContent = source + ": " + (status || "Bilinmiyor") + " · Bu etiket deploy veya test kanıtı değildir.";
         next = stage === 2 ? 2 : stage === 3 ? 3 : stage === 4 ? 0 : stage === null ? 4 : 1;
-        action.textContent = stage === 0 ? "Refinement’i aç" : stage === 1 ? "Development’ı aç" : stage === 2 ? "PR’ları incele" : stage === 3 ? "Deploy durumunu incele" : stage === 4 ? "Test kapsamını incele" : "Yerel kayıtları incele";
+        stageAction = stage === 0 ? "Refinement’i aç" : stage === 1 ? "Development’ı aç" : stage === 2 ? "PR’ları incele" : stage === 3 ? "Deploy durumunu incele" : stage === 4 ? "Test kapsamını incele" : "Yerel kayıtları incele";
         // The test stage links to the existing Jira details/child test tasks, not a fabricated test runner.
         test = stage === 4;
+        refreshAction();
     };
     refresh(task.status, "Jira liste durumu");
     const records = h("button", { type: "button", class: "ghost v3-records", textContent: "Oturumlar / paketler" });
     records.addEventListener("click", () => navigate(4));
-    return { element: h("section", { class: "v3-current-stage" }, h("div", { class: "v3-stage-navigation" }, row, records), h("div", { class: "v3-current-heading" }, h("div", {}, title, note), action)), refresh };
+    return { element: h("section", { class: "v3-current-stage" }, h("div", { class: "v3-stage-navigation" }, row, records), h("div", { class: "v3-current-heading" }, h("div", {}, title, note), action)), refresh, refreshPackages };
 }
 async function showDetail(panel, task, back) {
     projectIssueKey = task.key;
@@ -5099,7 +5126,7 @@ async function showDetail(panel, task, back) {
     const headerActions = h("div", { class: "issue-header-actions" }, project, focus, focusMsg);
     panel.replaceChildren(h("div", { class: "issue-detail-head" }, h("div", {}, ...head), headerActions), tabs, ...sections.map(([, section]) => section));
     select(0);
-    void drawWork(task.key, workBox, analysisBox, workSummary);
+    void drawWork(task.key, workBox, analysisBox, workSummary, false, stageOverview?.refreshPackages);
     try {
         const d = await api(`/issues/${encodeURIComponent(task.key)}`);
         if (selectedKey !== (back ?? task).key || !body.isConnected)
@@ -6127,16 +6154,22 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
 // A work box is the lifetime of one issue tab; WeakMap avoids accumulating
 // listeners when analysis/work are re-rendered independently.
 const workReadinessInvalidators = new WeakMap();
+const workspacePackageRefreshGeneration = new WeakMap();
 const PACKAGE_STATUSES = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
 /// Plan, work packages and agent sessions of a story (recorded with `ted work ...`).
-async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = false) {
-    const reload = (discardDraft = false) => drawWork(key, box, analysisBox, summary, discardDraft);
+async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = false, refreshPackages) {
+    const reload = (discardDraft = false) => drawWork(key, box, analysisBox, summary, discardDraft, refreshPackages);
+    const generation = (workspacePackageRefreshGeneration.get(box) ?? 0) + 1;
+    if (refreshPackages)
+        workspacePackageRefreshGeneration.set(box, generation);
+    const currentPackageRead = () => !refreshPackages || workspacePackageRefreshGeneration.get(box) === generation;
+    refreshPackages?.(null);
     const invalidateReadiness = (message, hard = false) => workReadinessInvalidators.get(box)?.(message, hard);
     invalidateReadiness("İş kaydı yenileniyor.", true);
     try {
         const state = await api(`/work/${encodeURIComponent(key)}`);
         const { work, plan, events, draft_digest: draftDigest, content_review_digest: contentReviewDigest, package_binding_digest: bindingDigest, package_bindings_need_review: bindingPending, development_ready, development_error, same_session_candidate } = state;
-        if (!box.isConnected)
+        if (!box.isConnected || !currentPackageRead())
             return;
         // A session refresh must not replace edits in the other visible section.
         if (discardAnalysisDraft || !analysisBox.querySelector("[data-dirty=true]")) {
@@ -6147,14 +6180,31 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
         const latestSession = [...work.sessions].reverse().find(s => !s.ended_at && s.next_action?.trim());
         const resumeLatest = h("button", { type: "button", class: "primary", textContent: "Oturumları aç" });
         resumeLatest.addEventListener("click", () => box.parentElement?.querySelector('[role=tab][aria-controls="' + box.id + '"]')?.click());
-        if (shellIsWorkspace()) {
+        const renderV3PackageSummary = () => {
             const blocked = work.packages.filter(p => p.status === "blocked");
-            const packages = h("details", { class: "v3-disclosure" }, h("summary", { textContent: `İş paketleri (${work.packages.length})` }), ...work.packages.map(p => h("div", { class: "v3-package-row" }, h("strong", { textContent: p.title }), h("span", { class: "muted small", textContent: [p.repo, p.branch].filter(Boolean).join(" · ") || "Repo / branch kayıtlı değil" }), pill(PACKAGE_STATUSES.find(([status]) => status === p.status)?.[1] ?? p.status, p.status === "blocked" ? "blocked" : p.status === "done" ? "done" : ""))));
-            summary.replaceChildren(h("section", { class: "v3-work-checks", ariaLabel: "Yerel çalışma kaydı" }, h("div", { class: "v3-check-row" }, h("strong", { textContent: "Refinement" }), h("span", { class: bindingPending ? "warn" : "", textContent: readiness })), h("div", { class: "v3-check-row" }, h("strong", { textContent: "İş paketleri" }), h("span", { textContent: `${work.packages.length} kayıt · ${blocked.length} engelli` })), h("div", { class: "v3-check-row" }, h("strong", { textContent: "Oturumlar" }), h("span", { textContent: `${sessionCount} kayıt` }), sessionCount ? resumeLatest : null), latestSession ? h("p", { class: "v3-next-record", textContent: "Sonraki adım (" + latestSession.agent + " kaydı): " + latestSession.next_action }) : null, development_error ? h("p", { class: "warn", role: "status", textContent: development_error }) : null, ...blocked.map(p => h("p", { class: "warn", textContent: "Engelli paket: " + p.title + (p.note ? " · " + p.note : "") }))), packages);
+            const todo = work.packages.filter(p => p.status === "todo").length;
+            const doing = work.packages.filter(p => p.status === "doing").length;
+            const done = work.packages.filter(p => p.status === "done").length;
+            const unknown = work.packages.length - blocked.length - todo - doing - done;
+            const counts = [todo ? todo + " yapılacak" : "", doing ? doing + " sürüyor" : "", done ? done + " bitti" : "", blocked.length ? blocked.length + " paket engelli" : "", unknown ? unknown + " durumu bilinmiyor" : ""].filter(Boolean).join(" · ");
+            const allBlocked = work.packages.length > 0 && blocked.length === work.packages.length;
+            const rows = work.packages.map(p => h("div", { class: "v3-package-row", role: "group", tabIndex: -1, ariaLabel: "Paket " + p.id + " · " + p.title }, h("strong", { textContent: p.title }), h("span", { class: "muted small", textContent: [p.repo, p.branch].filter(Boolean).join(" · ") || "Repo / branch kayıtlı değil" }), pill(PACKAGE_STATUSES.find(([status]) => status === p.status)?.[1] ?? "Bilinmiyor", p.status === "blocked" ? "blocked" : p.status === "done" ? "done" : ""), p.note ? h("p", { class: "v3-package-note " + (p.status === "blocked" ? "warn" : "muted small"), textContent: p.note }) : null));
+            const packages = h("details", { class: "v3-disclosure", open: summary.querySelector("details.v3-disclosure")?.open ?? false }, h("summary", { textContent: `İş paketleri (${work.packages.length})` }), ...rows);
+            summary.replaceChildren(h("section", { class: "v3-work-checks", ariaLabel: "Yerel çalışma kaydı" }, h("div", { class: "v3-check-row" }, h("strong", { textContent: "Refinement" }), h("span", { class: bindingPending ? "warn" : "", textContent: readiness })), h("div", { class: "v3-check-row" }, h("strong", { textContent: "İş paketleri" }), h("span", { textContent: `${work.packages.length} kayıt${counts ? " · " + counts : ""}` })), h("p", { class: "muted small", textContent: "Paket durumları yerel kayıt; development hazırlığı veya çalıştırma yetkisi değildir." }), h("div", { class: "v3-check-row" }, h("strong", { textContent: "Oturumlar" }), h("span", { textContent: `${sessionCount} kayıt` }), sessionCount ? resumeLatest : null), latestSession ? h("p", { class: "v3-next-record", textContent: "Sonraki adım (" + latestSession.agent + " kaydı): " + latestSession.next_action }) : null, development_error ? h("p", { class: "warn", role: "status", textContent: development_error }) : null, ...blocked.map(p => h("p", { class: "warn", textContent: "Engelli paket: " + p.title + (p.note ? " · " + p.note : "") }))), packages);
+            refreshPackages?.({ counts, allBlocked, needsInspection: unknown > 0 && todo + doing === 0, inspect: () => {
+                    if (!packages.isConnected)
+                        return;
+                    packages.open = true;
+                    const index = work.packages.findIndex(p => allBlocked ? p.status === "blocked" : !PACKAGE_STATUSES.some(([status]) => status === p.status));
+                    (rows[index] ?? packages.querySelector("summary"))?.focus();
+                } });
             resumeLatest.classList.remove("primary");
-        }
+        };
+        if (shellIsWorkspace())
+            renderV3PackageSummary();
         else
             summary.replaceChildren(latestSession ? h("div", { class: "issue-next-action" }, h("strong", { textContent: "Sıradaki adım" }), h("span", { textContent: latestSession.next_action ?? "" }), h("span", { class: "muted small", textContent: "· " + latestSession.agent + " kaydı" })) : h("div", { class: "issue-next-action muted" }, h("strong", { textContent: "Sıradaki adım" }), h("span", { textContent: "Yerel kayıtta belirtilmedi." })), h("div", { class: "issue-summary-line" }, pill(readiness), h("span", { textContent: `${work.packages.length} iş paketi · ${sessionCount} oturum kaydı` }), sessionCount ? resumeLatest : null), ...(work.packages.length ? [h("table", { class: "issue-package-table" }, h("thead", {}, h("tr", {}, ...["Paket / repo", "Branch", "Durum", "PR"].map(textContent => h("th", { textContent })))), h("tbody", {}, ...work.packages.map(p => h("tr", {}, h("td", {}, h("b", { textContent: p.title }), h("div", { class: "muted small", textContent: p.repo || "Repo kayıtlı değil" })), h("td", { class: "mono", textContent: p.branch || "—" }), h("td", {}, pill(PACKAGE_STATUSES.find(([status]) => status === p.status)?.[1] ?? p.status, p.status === "done" ? "done" : "")), h("td", {}, p.pr_url && /^https?:\/\//i.test(p.pr_url) ? h("a", { href: p.pr_url, target: "_blank", rel: "noopener noreferrer", textContent: "PR" }) : "—")))))] : []));
+        let pendingStatusWrites = 0, statusWriteFailed = false;
         const msg = h("div");
         const note = h("input", { type: "text", placeholder: "Not ekle…", ariaLabel: "Not" });
         const addNote = h("button", { type: "button", textContent: "Ekle" });
@@ -6238,12 +6288,36 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
             })()] : []), ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []), ...(work.packages.length
             ? [
                 h("table", {}, ...work.packages.map((p) => {
-                    const sel = h("select", { ariaLabel: "Durum" }, ...PACKAGE_STATUSES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === p.status })));
+                    const sel = h("select", { ariaLabel: "Durum" }, ...(shellIsWorkspace() && !PACKAGE_STATUSES.some(([status]) => status === p.status) ? [h("option", { value: "", textContent: "Bilinmiyor", selected: true, disabled: true })] : []), ...PACKAGE_STATUSES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === p.status })));
                     sel.addEventListener("change", () => {
                         // The status write is asynchronous and existing UI does not reload.
                         // Prior branch-absence/readiness evidence must not survive it.
                         invalidateReadiness("Paket durumu değişti.", true);
-                        api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ status: sel.value }) }).catch((e) => showError(msg, e));
+                        const status = sel.value;
+                        if (refreshPackages) {
+                            pendingStatusWrites++;
+                            refreshPackages(null);
+                            sel.disabled = true;
+                        }
+                        api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ status }) }).then(() => {
+                            if (refreshPackages && sel.isConnected && currentPackageRead()) {
+                                p.status = status;
+                                sel.disabled = false;
+                                pendingStatusWrites--;
+                                if (!pendingStatusWrites && !statusWriteFailed)
+                                    renderV3PackageSummary();
+                            }
+                        }).catch((e) => {
+                            showError(msg, e);
+                            if (refreshPackages && sel.isConnected && currentPackageRead()) {
+                                pendingStatusWrites--;
+                                statusWriteFailed = true;
+                                sel.disabled = false;
+                                sel.value = p.status;
+                                summary.replaceChildren(h("p", { class: "warn", textContent: "Paket durum değişikliği doğrulanamadı; kaydı yenileyin." }));
+                                refreshPackages(null);
+                            }
+                        });
                     });
                     const branch = h("input", { type: "text", value: p.branch, ariaLabel: `Paket ${p.id} branch`, placeholder: "Alt görev anahtarını içeren branch" });
                     const unique = work.packages.filter(q => q.repo.toLowerCase() === p.repo.toLowerCase()).length === 1 && work.packages.filter(q => q.subtask?.toLowerCase() === p.subtask?.toLowerCase()).length === 1;
@@ -6276,6 +6350,9 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
         box.replaceChildren(projectMemoryCard(key), advanced, msg);
     }
     catch (error) {
+        if (!currentPackageRead())
+            return;
+        refreshPackages?.(null);
         showError(box, error);
         const existingAnalysis = analysisBox.querySelector(".analysis-workspace");
         if (existingAnalysis) {
@@ -9560,6 +9637,7 @@ function show(name, leaveConfirmed = false) {
         return btn;
     }));
     secondary.hidden = navGroups[group].length === 0;
+    refreshWorkspaceNavigationLabel();
     renderIssueTabs();
     const views = { project: async () => projectExplorer.mount(view, projectIssueKey || issueTabs.current()), today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig, performance: renderPerformance, "prompt-review": renderPromptReview, "ai-ui-actions": renderAiUiActions };
     view = h("div", { class: "screen-view" });
