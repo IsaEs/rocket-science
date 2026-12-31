@@ -238,6 +238,11 @@ const CONFIG_GUIDE = [
             jql: "İşler ekranı ve ted issues için Jira sorgusu. Varsayılan atanan, çözümlenmemiş işler (güncellenme sırası). Boş olamaz.",
             limit: "Jira'dan çekilecek iş sınırı; 1–100, varsayılan 50.",
             sprint_field: "Sprint değerini taşıyan custom field ID; varsayılan customfield_10020. Boş bırakırsanız sprint gizlenir.",
+            "filters.id": "İşler görünümü için kalıcı, benzersiz küçük harfli ID (örn. test-bekliyor).",
+            "filters.label": "Tümü yanında gösterilen filtre adı.",
+            "filters.enabled": "Etkin görünüm yalnız seçildiğinde Jira'yı okur; arka planda sorgulanmaz.",
+            "filters.jql": "İş veya alt görev JQL; varsayılan Tümü JQL'den bağımsız.",
+            "filters.parent_jql": "İsteğe bağlı üst görev koşulu (ORDER BY olmadan); yalnız kesin alt görevlerin üst Jira anahtarlarında sorgulanır. Boşsa normal gruplama.",
             "development.enabled": "Varsayılan false. Yalnız onaylı analiz ve kesin servis/repo eşlemeleriyle salt okunur development-preflight çalışır; Jira oluşturma, yerel bağlama ve Git işlemi yapmaz.",
             "development.site": "Radar aktif Jira profilinin tam normalize edilmiş API adresi, örn. https://jira.example.invalid/rest/api/2; kimlik bilgisi, query veya fragment içermez.",
             "development.project": "Kesin Jira proje anahtarı (varsayılan yok). Bu proje için legacy generic subtasks --approve da engellenir.",
@@ -249,7 +254,7 @@ const CONFIG_GUIDE = [
             "development.content_type_field": "Jira Content Type alanının kesin customfield_ ID'si; metadata'daki adı doğrulanır.",
             "development.services": "Her tam servis için açık eşleme tablosu. Repo releases.repos içindeki PROJECT/repo ile aynı; service_value doğrulanmış metin veya { id = sayısal metin }, content_type_id sayısal option ID, additional_fields isteğe bağlı tür/option doğrulamalı alanlar. Aynı repo/değer iki servise atanamaz.",
         },
-        example: `[jira]\njql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"\nlimit = 50\n\n[releases.repos]\nalpha = "BT/alpha"\n\n[jira.development]\nenabled = false\nsite = "https://jira.example.invalid/rest/api/2"\nproject = "DEMO"\nissue_type = "Development Task"\nissue_type_id = "101"\nparent_types = ["Story", "Bug"]\nparent_type_ids = { Story = "1", Bug = "2" }\nservice_field = "customfield_12345"\ncontent_type_field = "customfield_12346"\n\n[jira.development.services.alpha]\nrepo = "BT/alpha"\nservice_value = { id = "10" }\ncontent_type_id = "20"`,
+        example: `[jira]\njql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"\nlimit = 50\n\n[[jira.filters]]\nid = "test-bekliyor"\nlabel = "Testteki işlerim"\nenabled = false\njql = 'assignee = currentUser() AND issuetype = "Development Task"'\nparent_jql = 'issuetype = Story AND status = "Test" AND (assignee != currentUser() OR assignee IS EMPTY)'\n\n[releases.repos]\nalpha = "BT/alpha"\n\n[jira.development]\nenabled = false\nsite = "https://jira.example.invalid/rest/api/2"\nproject = "DEMO"\nissue_type = "Development Task"\nissue_type_id = "101"\nparent_types = ["Story", "Bug"]\nparent_type_ids = { Story = "1", Bug = "2" }\nservice_field = "customfield_12345"\ncontent_type_field = "customfield_12346"\n\n[jira.development.services.alpha]\nrepo = "BT/alpha"\nservice_value = { id = "10" }\ncontent_type_id = "20"`,
         note: "Development örneği sentetiktir ve kapalıdır. Gerçek alan/option kimliklerini ve tam repo eşlemesini kullanıcı doğrulamadan etkinleştirmeyin. Plan çıktısı yazma/onay yetkisi vermez.",
     },
     {
@@ -957,6 +962,118 @@ function shellStore(key, value) {
     }
     catch { /* optional preference */ }
 }
+function shellVariantPref() {
+    return shellStored("ted.ui.variant") === "experimental" ? "experimental" : "classic";
+}
+const SHELL_OPTIONAL_SHORTCUTS = [
+    ["prs", "PR'lar"], ["services", "Servisler"], ["confluence", "Dokümanlar"],
+    ["worklog", "Worklog"], ["approvals", "Onaylar"],
+];
+function shellIsExperimental() { return document.documentElement.dataset.uiVariant === "experimental"; }
+function shellDetailedPresentation() {
+    return shellIsExperimental() && document.documentElement.dataset.uiInfo === "detail";
+}
+function applyShellShortcut(id, visible) {
+    // A visibility preference, never a navigation permission. The active view
+    // and approvals with pending badges remain visible via CSS.
+    document.querySelector('#sidebar button[data-view="' + id + '"]')?.setAttribute("data-v02-hide", String(!visible));
+}
+function applyShellVariant(variant = shellVariantPref()) {
+    document.documentElement.dataset.uiVariant = variant;
+    if (!document.documentElement.dataset.uiInfo) {
+        document.documentElement.dataset.uiInfo = shellStored("ted.ui.info") === "detail" ? "detail" : "simple";
+    }
+    for (const [id] of SHELL_OPTIONAL_SHORTCUTS) {
+        const button = document.querySelector('#sidebar button[data-view="' + id + '"]');
+        if (!button?.hasAttribute("data-v02-hide"))
+            applyShellShortcut(id, shellStored("ted.ui.shortcut." + id) !== "hidden");
+    }
+}
+function shellAppearancePanel() {
+    const panel = document.createElement("section");
+    panel.className = "shell-appearance";
+    panel.setAttribute("aria-label", "Arayüz görünümü");
+    const label = document.createElement("label");
+    label.textContent = "Arayüz";
+    const select = document.createElement("select");
+    select.id = "shell-variant";
+    label.htmlFor = select.id;
+    select.append(new Option("Klasik", "classic"), new Option("Deneysel (v0.2)", "experimental"));
+    // The running variant is authoritative even if browser storage is unavailable.
+    select.value = shellIsExperimental() ? "experimental" : "classic";
+    const note = document.createElement("p");
+    note.className = "muted small";
+    note.textContent = "Yalnız görünüm değişir. İşler ve açık oturumlar korunur.";
+    select.addEventListener("change", () => {
+        const variant = select.value === "experimental" ? "experimental" : "classic";
+        shellStore("ted.ui.variant", variant);
+        applyShellVariant(variant);
+    });
+    const options = document.createElement("fieldset");
+    options.className = "shell-experimental-options";
+    const legend = document.createElement("legend");
+    legend.textContent = "Deneysel arayüz tercihleri";
+    const densityLabel = document.createElement("label");
+    densityLabel.textContent = "Ayrıntı seviyesi";
+    const density = document.createElement("select");
+    density.id = "shell-info-level";
+    densityLabel.htmlFor = density.id;
+    density.append(new Option("Sade", "simple"), new Option("Detaylı", "detail"));
+    density.value = document.documentElement.dataset.uiInfo === "detail" ? "detail" : "simple";
+    density.addEventListener("change", () => {
+        const value = density.value === "detail" ? "detail" : "simple";
+        document.documentElement.dataset.uiInfo = value;
+        shellStore("ted.ui.info", value);
+    });
+    const shortcutTitle = document.createElement("div");
+    shortcutTitle.className = "shell-shortcut-title";
+    shortcutTitle.textContent = "Kenar çubuğu kısayolları";
+    const shortcuts = document.createElement("div");
+    shortcuts.className = "shell-shortcuts";
+    for (const [id, name] of SHELL_OPTIONAL_SHORTCUTS) {
+        const choice = document.createElement("input");
+        choice.type = "checkbox";
+        choice.id = "shell-shortcut-" + id;
+        const button = document.querySelector('#sidebar button[data-view="' + id + '"]');
+        choice.checked = button?.getAttribute("data-v02-hide") !== "true";
+        const item = document.createElement("label");
+        item.htmlFor = choice.id;
+        item.append(choice, name);
+        shortcuts.append(item);
+        choice.addEventListener("change", () => {
+            shellStore("ted.ui.shortcut." + id, choice.checked ? "shown" : "hidden");
+            applyShellShortcut(id, choice.checked);
+        });
+    }
+    const explanation = document.createElement("p");
+    explanation.className = "muted small";
+    explanation.textContent = "Gizlenen ekranlar Ctrl+K ile erişilebilir. Açık ekran ve bekleyen onaylar görünür kalır.";
+    options.append(legend, densityLabel, density, shortcutTitle, shortcuts, explanation);
+    panel.append(label, select, note, options);
+    return panel;
+}
+// Lucide Static 1.97.0 subset, ISC (LICENSE-lucide.txt). Trusted fixed SVG
+// source only; no user supplied icon names/markup. Classic text is unchanged.
+const SHELL_ACTION_ICONS = { "plus": "<path d=\"M5 12h14\" />\n  <path d=\"M12 5v14\" />", "refresh-cw": "<path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\" />\n  <path d=\"M21 3v5h-5\" />\n  <path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\" />\n  <path d=\"M8 16H3v5\" />", "external-link": "<path d=\"M15 3h6v6\" />\n  <path d=\"M10 14 21 3\" />\n  <path d=\"M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6\" />", "x": "<path d=\"M18 6 6 18\" />\n  <path d=\"m6 6 12 12\" />" };
+function shellIconLabel(button, kind, text, experimentalText = "") {
+    if (!shellIsExperimental())
+        return;
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "ted-v02-icon");
+    svg.setAttribute("width", "16");
+    svg.setAttribute("height", "16");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.75");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    svg.innerHTML = SHELL_ACTION_ICONS[kind];
+    button.replaceChildren(svg, ...(experimentalText ? [experimentalText] : []));
+    if (!button.getAttribute("aria-label"))
+        button.setAttribute("aria-label", text);
+}
 function shellThemePref() {
     const saved = shellStored("ted.theme");
     return SHELL_THEMES.some(([id]) => id === saved) ? saved : "auto";
@@ -996,6 +1113,7 @@ function toggleShellSidebar() {
     setShellSidebar(!document.body.classList.contains("sb-collapsed"));
 }
 function initShellPrefs() {
+    applyShellVariant();
     applyShellTheme();
     shellDarkQuery.addEventListener("change", applyShellTheme);
     document.getElementById("theme-toggle")?.addEventListener("click", cycleShellTheme);
@@ -1720,6 +1838,7 @@ class ProjectExplorer {
     }
     drawHeader() {
         const pick = h("button", { type: "button", class: "project-icon", textContent: "+", ariaLabel: "Jira işi seç", title: "Jira işi seç" });
+        shellIconLabel(pick, "plus", "Jira işi seç");
         pick.addEventListener("click", () => {
             const dialog = h("dialog", { class: "project-issue-dialog", ariaLabel: "Jira işi seç" });
             const input = h("input", { type: "search", value: this.key, placeholder: "Jira anahtarı", ariaLabel: "Proje Jira anahtarı" });
@@ -1748,8 +1867,10 @@ class ProjectExplorer {
             input.focus();
         });
         const reload = h("button", { type: "button", class: "project-icon", textContent: "⟳", ariaLabel: "Yenile", title: "Worktree ve dosyaları yenile", disabled: !this.key });
+        shellIconLabel(reload, "refresh-cw", "Yenile");
         reload.addEventListener("click", () => void this.loadTrees());
         const editor = h("button", { type: "button", class: "project-editor-open", textContent: "↗ VS Code", ariaLabel: "VS Code'da aç", title: "Seçili worktree'yi VS Code'da aç", disabled: !this.selected });
+        shellIconLabel(editor, "external-link", "VS Code'da aç", "VS Code");
         editor.addEventListener("click", async () => {
             const tree = this.selected;
             if (!tree)
@@ -1763,7 +1884,7 @@ class ProjectExplorer {
             }
         });
         this.editorAction.replaceChildren(editor);
-        this.header.replaceChildren(h("div", { class: "project-title" }, h("strong", { textContent: "EXPLORER" }), h("span", { class: "grow" }), pick, reload));
+        this.header.replaceChildren(h("div", { class: "project-title" }, h("strong", { textContent: shellIsExperimental() ? "Proje" : "EXPLORER" }), h("span", { class: "grow" }), pick, reload));
         const select = h("select", { ariaLabel: "Worktree seç", disabled: !this.data?.trees.length }, h("option", { value: "", textContent: this.key ? "Worktree seç…" : "Jira işi seç…" }), ...(this.data?.trees ?? []).map(t => h("option", { value: t.id, textContent: t.service + " · " + t.profile })));
         select.value = this.selected?.id ?? "";
         select.addEventListener("change", () => {
@@ -2501,6 +2622,7 @@ class ProjectExplorer {
             const open = h("button", { type: "button", textContent: (b.path.split("/").pop() ?? b.path) + (b.draft !== b.base ? " ●" : ""), title: b.path, ariaLabel: "Dosya sekmesi: " + b.path, ariaPressed: String(b.path === this.activeFile) });
             open.addEventListener("click", () => void this.openFile(b.path));
             const close = h("button", { type: "button", textContent: "×", ariaLabel: "Dosyayı kapat: " + b.path });
+            shellIconLabel(close, "x", "Dosyayı kapat: " + b.path);
             close.addEventListener("click", () => {
                 if (b.busy)
                     return;
@@ -2797,7 +2919,7 @@ function localFacts(...rows) {
     return h("dl", { class: "local-work-facts" }, ...rows);
 }
 function localDetails(label, body) {
-    return h("details", { class: "local-work-details" }, h("summary", { textContent: label }), body);
+    return h("details", { class: "local-work-details", ...(shellDetailedPresentation() ? { open: true } : {}) }, h("summary", { textContent: label }), body);
 }
 function localProjectionHeader(value, schema, scope) {
     const r = localRecord(value);
@@ -4331,6 +4453,8 @@ function sprintLine(sprint) {
 let tasks = [];
 let triage = null;
 let selectedKey = "";
+// Scoped issue tab navigation belongs to the mounted issue view, not the default cache.
+let openMountedIssueTab = null;
 let requestedIssue = "";
 const ISSUES_CACHE = "ted.issues.cache";
 function morningPanel() {
@@ -4389,7 +4513,15 @@ async function renderIssues() {
     const sprintNote = h("span", { class: "sprint" });
     const closeDetail = h("button", { type: "button", class: "ghost", textContent: "Detayı kapat", hidden: true });
     const shownCount = h("span", { class: "muted small" });
-    const listPane = h("section", { class: "issue-list-pane" }, h("div", { class: "issue-list-heading" }, h("h2", { textContent: "İşlerim" }), shownCount, refresh), h("div", { class: "bar issue-list-filter" }, filter, sort), h("div", { class: "issue-list-status" }, note, sprintNote), list);
+    let namedFilters = [];
+    let activeFilter = "";
+    let scopedTasks = [];
+    let scopeState = "ready";
+    let scopeError = "";
+    let requestEpoch = 0;
+    const scopeTabs = h("div", { class: "subtabs issue-scope-tabs", hidden: true, role: "group", ariaLabel: "İş görünümü" });
+    const visibleTasks = () => activeFilter ? scopedTasks : tasks;
+    const listPane = h("section", { class: "issue-list-pane" }, h("div", { class: "issue-list-heading" }, h("h2", { textContent: "İşlerim" }), shownCount, refresh), scopeTabs, h("div", { class: "bar issue-list-filter" }, filter, sort), h("div", { class: "issue-list-status" }, note, sprintNote), list);
     const split = adjustableSplit("issues", "split", listPane, panel, 0.32);
     split.querySelector(".split-tools").append(closeDetail);
     split.classList.add("no-selection");
@@ -4409,7 +4541,7 @@ async function renderIssues() {
     });
     const drawSprint = () => {
         const seen = new Map();
-        for (const t of tasks)
+        for (const t of visibleTasks())
             if (t.sprint && (t.sprint.state === "ACTIVE" || !t.sprint.state))
                 seen.set(t.sprint.name, t.sprint);
         sprintNote.replaceChildren(...[...seen.values()].map((sp) => h("span", { class: "pill sprint-pill", textContent: sprintLine(sp), title: "Jira sprint bitiş zamanı" })));
@@ -4424,6 +4556,20 @@ async function renderIssues() {
         closeDetail.hidden = false;
         draw();
         void showDetail(panel, t);
+    };
+    openMountedIssueTab = (key) => {
+        if (!split.isConnected || activeScreen !== "issues" || !activeFilter)
+            return false;
+        if (!key) {
+            closeDetail.click();
+            return true;
+        }
+        if (selectedKey === key)
+            return true;
+        // A pinned task outside the chosen scope remains directly addressable by
+        // Jira key, without treating it as a member of the scoped list.
+        openIssue(visibleTasks().find(t => t.key === key) ?? { key, summary: key, status: "Jira durumu bilinmiyor", status_category: "", issue_type: "", priority: "", updated: "", children: [] });
+        return true;
     };
     // The list container survives filter/sort/refresh draws. Keep just two
     // handlers here, not one closure pair per displayed issue. Bind each actual
@@ -4458,7 +4604,17 @@ async function renderIssues() {
     const draw = () => {
         rowTasks = new WeakMap();
         const q = filter.value.trim().toLowerCase();
-        const shown = sortTasks(tasks.filter((t) => !q || [t.key, t.summary, t.status, t.issue_type].some((v) => v.toLowerCase().includes(q))), sort.value);
+        if (activeFilter && scopeState !== "ready") {
+            shownCount.textContent = "";
+            sprintNote.replaceChildren();
+            list.replaceChildren(h("p", {
+                class: scopeState === "error" ? "error" : "muted",
+                role: "status",
+                textContent: scopeState === "loading" ? "Filtre yükleniyor…" : scopeError,
+            }));
+            return;
+        }
+        const shown = sortTasks(visibleTasks().filter((t) => !q || [t.key, t.summary, t.status, t.issue_type].some((v) => v.toLowerCase().includes(q))), sort.value);
         drawSprint();
         shownCount.textContent = String(shown.length) + " iş";
         if (shown.length === 0) {
@@ -4467,7 +4623,7 @@ async function renderIssues() {
         }
         let group = "";
         list.replaceChildren(...shown.flatMap((t) => {
-            const row = h("div", { class: `row${t.key === selectedKey ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: t.key }), h("span", { class: `type ${typeClass(t.issue_type)}`, textContent: t.issue_type || "-", title: t.issue_type }), h("span", { class: "summary", textContent: t.summary || "(başlık yok)" }), pill(t.status, t.status_category), scoreBadge(t.key), t.children.length > 0 &&
+            const row = h("div", { class: `row${t.key === selectedKey ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: t.key }), h("span", { class: `type ${typeClass(t.issue_type)}`, textContent: t.issue_type || "-", title: t.issue_type }), h("span", { class: "summary", textContent: t.summary || "(başlık yok)" }), pill(t.status, t.status_category), !activeFilter && scoreBadge(t.key), t.children.length > 0 &&
                 h("span", {
                     class: "sub",
                     textContent: t.children.map((c) => `${c.key} · ${c.status}`).join("   "),
@@ -4484,17 +4640,86 @@ async function renderIssues() {
             return [row];
         }));
     };
-    // The last list is shown at once (memory, then this browser's copy); the daemon's cached
-    // or live lookup follows and replaces it.
+    function drawScopeTabs() {
+        scopeTabs.hidden = namedFilters.length === 0;
+        scopeTabs.replaceChildren(...[{ id: "", label: "Tümü" }, ...namedFilters].map(f => {
+            const b = h("button", { type: "button", class: `chip${activeFilter === f.id ? " on" : ""}`,
+                textContent: f.label, disabled: refresh.disabled });
+            b.setAttribute("aria-pressed", String(activeFilter === f.id));
+            b.addEventListener("click", () => {
+                if (activeFilter === f.id || refresh.disabled || !canLeaveIssue())
+                    return;
+                issueTabs.clearSelection();
+                renderIssueTabs();
+                split.classList.add("no-selection");
+                selectedKey = "";
+                closeDetail.hidden = true;
+                panel.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir işe tıklayın." }));
+                activeFilter = f.id;
+                // Custom views have no persisted/cache fallback; never substitute Tümü.
+                scopedTasks = [];
+                scopeState = activeFilter ? "loading" : "ready";
+                draw();
+                void load();
+            });
+            return b;
+        }));
+    }
+    function setNamedFilters(value) {
+        if (!Array.isArray(value))
+            return;
+        namedFilters = value.filter((f) => Boolean(f) &&
+            typeof f.id === "string" && /^[a-z][a-z0-9_-]{0,39}$/.test(f.id) &&
+            typeof f.label === "string" && f.label.length > 0).slice(0, 12);
+        drawScopeTabs();
+    }
+    // The last default list is shown at once. Named filters never use this
+    // cache or the global task/triage state, including when a query fails.
     const load = async (fresh = false) => {
+        const epoch = ++requestEpoch;
+        const scope = activeFilter;
         refresh.disabled = true;
+        drawScopeTabs();
+        if (scope) {
+            scopeState = "loading";
+            scopedTasks = [];
+            note.textContent = "";
+            draw();
+            try {
+                const got = await api("/issues?filter=" + encodeURIComponent(scope));
+                if (!split.isConnected || epoch !== requestEpoch || scope !== activeFilter)
+                    return;
+                if (got.filter !== scope || !Array.isArray(got.tasks))
+                    throw new Error("Filtre yanıtının kapsamı doğrulanamadı.");
+                scopedTasks = got.tasks;
+                scopeState = "ready";
+                draw();
+                note.textContent = `Güncellendi ${new Date().toTimeString().slice(0, 5)}`;
+            }
+            catch (error) {
+                if (!split.isConnected || epoch !== requestEpoch || scope !== activeFilter)
+                    return;
+                scopeState = "error";
+                scopeError = `Filtre alınamadı: ${error instanceof Error ? error.message : String(error)}`;
+                scopedTasks = [];
+                draw();
+            }
+            finally {
+                if (epoch === requestEpoch) {
+                    refresh.disabled = false;
+                    drawScopeTabs();
+                }
+            }
+            return;
+        }
         note.textContent = tasks.length > 0 ? "Güncelleniyor…" : "";
         try {
             const got = await api(fresh ? "/issues?refresh=1" : "/issues");
-            if (!target.isConnected)
+            if (!target.isConnected || !split.isConnected || epoch !== requestEpoch || activeFilter)
                 return;
             tasks = got.tasks;
             triage = got.triage ?? null;
+            setNamedFilters(got.filters ?? []);
             localStorage.setItem(ISSUES_CACHE, JSON.stringify({ tasks }));
             draw();
             const selected = tasks.find(t => t.key === selectedKey);
@@ -4508,9 +4733,19 @@ async function renderIssues() {
                 showError(list, error);
             else
                 note.textContent = `Güncellenemedi: ${error instanceof Error ? error.message : String(error)}`;
+            // Even if the base Jira query fails, configured view names are local.
+            try {
+                const names = await api("/issues?list_filters=1");
+                if (split.isConnected && epoch === requestEpoch && !activeFilter)
+                    setNamedFilters(names.filters);
+            }
+            catch { /* keep the base query's actionable error */ }
         }
         finally {
-            refresh.disabled = false;
+            if (epoch === requestEpoch) {
+                refresh.disabled = false;
+                drawScopeTabs();
+            }
         }
     };
     if (tasks.length === 0) {
@@ -4641,6 +4876,7 @@ function jiraTitleLink(label, key, url) {
 }
 async function showDetail(panel, task, back) {
     projectIssueKey = task.key;
+    const experimental = shellIsExperimental();
     // What the list already knows is shown immediately; Jira's full detail fills in below.
     const backLink = back ? h("button", { type: "button", textContent: `← ${back.key}` }) : null;
     backLink?.addEventListener("click", () => { if (canLeaveIssue())
@@ -4677,7 +4913,7 @@ async function showDetail(panel, task, back) {
     overview.append(workSummary, localWorkEvidencePanel(task.key), body);
     const tabs = h("div", { class: "issue-section-tabs", role: "tablist", ariaLabel: "İş ayrıntıları" });
     const sections = [
-        ["Özet", overview], ["Analiz / Development", analysisBox], ["PR'lar", prSection], ["Deploy", deploySection], ["Oturumlar", workBox],
+        ["Özet", overview], [experimental ? "Refinement / Development" : "Analiz / Development", analysisBox], ["PR'lar", prSection], ["Deploy", deploySection], ["Oturumlar", workBox],
     ];
     let devRequest = null;
     const getDev = () => devRequest ?? (devRequest = loadDev(devBox, task).then(report => { if (!report)
@@ -4716,7 +4952,7 @@ async function showDetail(panel, task, back) {
         tabs.append(button);
         buttons.push(button);
     });
-    const project = h("button", { type: "button", class: "primary", textContent: "Projeyi aç" });
+    const project = h("button", { type: "button", class: experimental ? "issue-project-link" : "primary", textContent: "Projeyi aç" });
     project.addEventListener("click", () => { if (canLeaveIssue()) {
         projectIssueKey = task.key;
         show("project", true);
@@ -4734,6 +4970,8 @@ async function showDetail(panel, task, back) {
             titleHead.replaceChildren(jiraTitleLink(task.summary, task.key, d.browse_url));
         }
         const mine = new Set(task.children.map((c) => c.key));
+        const comments = d.comments.map((c) => h("div", {}, h("div", { class: "meta", textContent: `${c.author ?? "-"} · ${(c.created ?? "").slice(0, 16).replace("T", " ")}` }), wikiBlock(c.body)));
+        const commentsSection = experimental && comments.length ? [h("details", { class: "issue-comments-disclosure", open: shellDetailedPresentation() }, h("summary", { textContent: "Son yorumlar (" + comments.length + ")" }), ...comments)] : [...(comments.length ? [h("h3", { textContent: "Son yorumlar" })] : []), ...comments];
         body.replaceChildren(...compact([
             h("div", { class: "meta" }, d.assignee && h("span", { textContent: `Atanan: ${d.assignee}` }), d.updated && h("span", { textContent: `Güncellendi: ${d.updated.slice(0, 16).replace("T", " ")}` })),
             d.parent &&
@@ -4768,8 +5006,7 @@ async function showDetail(panel, task, back) {
                 })),
             h("h3", { textContent: "Açıklama" }),
             wikiBlock(d.description, "Açıklama yok."),
-            d.comments.length > 0 && h("h3", { textContent: "Son yorumlar" }),
-            ...d.comments.map((c) => h("div", {}, h("div", { class: "meta", textContent: `${c.author ?? "-"} · ${(c.created ?? "").slice(0, 16).replace("T", " ")}` }), wikiBlock(c.body))),
+            ...commentsSection,
         ]));
     }
     catch (error) {
@@ -9046,7 +9283,7 @@ function renderIssueTabs() {
             issueTabs.open(key);
             show("project", true);
         }
-        else
+        else if (!openMountedIssueTab?.(key))
             openWorkspaceIssue(key); });
         const close = h("button", { type: "button", textContent: "×", ariaLabel: key + " sekmesini kapat" });
         close.addEventListener("click", () => {
@@ -9058,7 +9295,7 @@ function renderIssueTabs() {
                     projectIssueKey = issueTabs.current();
                     show("project", true);
                 }
-                else {
+                else if (!openMountedIssueTab?.(issueTabs.current())) {
                     requestedIssue = issueTabs.current();
                     show("issues", true);
                 }
@@ -10357,7 +10594,8 @@ async function renderConfig() {
     if (activeScreen !== 'config')
         return;
     const target = view;
-    target.replaceChildren(h("p", { class: "muted", textContent: "Yükleniyor…" }));
+    const appearance = shellAppearancePanel();
+    target.replaceChildren(appearance, h("p", { class: "muted", textContent: "Yükleniyor…" }));
     let file;
     try {
         file = await api("/config");
@@ -10366,6 +10604,7 @@ async function renderConfig() {
     }
     catch (error) {
         showError(target, error);
+        target.prepend(appearance);
         return;
     }
     let saved = "";
@@ -10750,11 +10989,79 @@ async function renderConfig() {
         update();
         return h("div", { class: "card", ariaLabel: "Deploy commit kaynağı" }, h("label", { class: "cfgrow" }, h("span", { textContent: "commit_source" }), source), h("label", { class: "cfgrow" }, h("span", { textContent: "build_url_field" }), field), h("details", { open: !!base.value }, h("summary", { textContent: "Eski Jenkins adresi kısıtı (isteğe bağlı)" }), h("label", { class: "cfgrow" }, h("span", { textContent: "jenkins_base_url" }), base)), notice);
     };
+    const jiraFilterField = (f) => f.path[0] === "jira" && f.path[1] === "filters";
+    const jiraFilterManager = () => {
+        const section = h("fieldset", { ariaLabel: "İşler filtreleri" }, h("legend", { textContent: "İşler filtreleri" }), h("p", { class: "muted small", textContent: "Tümü korunur. Etkin filtreler yalnız İşler ekranında seçilince sorgulanır; Kaydet ve yeniden başlat ile uygulanır." }));
+        const keys = [...new Set(formFields.filter(f => jiraFilterField(f) && !f.default).map(f => f.path[2]))];
+        const labels = {
+            id: "Filtre kimliği", label: "Filtre adı", jql: "İş / alt görev JQL",
+            parent_jql: "Üst iş JQL (isteğe bağlı, ORDER BY olmadan)", enabled: "Etkin",
+        };
+        for (const index of keys) {
+            const field = (key) => formFields.find(f => f.path.join(".") === `jira.filters.${index}.${key}`);
+            const group = h("fieldset", {}, h("legend", { textContent: String(field("label")?.value ?? "Filtre") }));
+            for (const key of ["id", "label", "jql", "parent_jql", "enabled"]) {
+                const current = field(key);
+                const f = current ?? { path: ["jira", "filters", index, key], section: `jira.filters[${index}]`, key,
+                    kind: key === "enabled" ? "bool" : "string", value: key === "enabled" ? false : "", default: true, comment: "" };
+                const input = key === "enabled" ? h("input", { type: "checkbox", checked: f.value === true })
+                    : h("input", { type: "text", class: "grow", value: String(f.value ?? ""), spellcheck: false, ariaLabel: labels[key],
+                        maxLength: key === "jql" || key === "parent_jql" ? 2048 : key === "id" ? 40 : 80 });
+                input.addEventListener("change", async () => {
+                    await edit(f, key === "enabled" ? input.checked : input.value);
+                    if (!f.default && !current && !formFields.some(old => old.path.join(".") === f.path.join(".")))
+                        formFields.push(f);
+                });
+                group.append(h("label", { class: "cfgrow" }, h("span", { class: "k", textContent: labels[key] }), input));
+            }
+            const remove = h("button", { type: "button", class: "ghost", textContent: "Filtreyi taslaktan kaldır" });
+            remove.addEventListener("click", async () => {
+                if (!confirm("Bu filtreyi ayar taslağından kaldırın mı?"))
+                    return;
+                remove.disabled = true;
+                if (await applyChanges([{ path: ["jira", "filters", index], value: null }]))
+                    await loadForm();
+                else
+                    remove.disabled = false;
+            });
+            group.append(remove);
+            section.append(group);
+        }
+        const newName = h("input", { type: "text", ariaLabel: "Yeni filtre adı", placeholder: "Örn. Testteki işlerim", maxLength: 80 });
+        const usedIds = new Set(formFields.filter(f => jiraFilterField(f) && f.key === "id" && !f.default).map(f => String(f.value)));
+        let n = 1;
+        while (usedIds.has("filter-" + n))
+            n++;
+        const newId = h("input", { type: "text", ariaLabel: "Yeni filtre kimliği", value: "filter-" + n, maxLength: 40, spellcheck: false });
+        const child = h("input", { type: "text", ariaLabel: "Yeni iş / alt görev JQL", placeholder: 'assignee = currentUser() AND issuetype = "Development Task"', maxLength: 2048, spellcheck: false });
+        const parent = h("input", { type: "text", ariaLabel: "Yeni üst iş JQL", placeholder: 'issuetype = Story AND status = "Test" AND (assignee != currentUser() OR assignee IS EMPTY)', maxLength: 2048, spellcheck: false });
+        const enabled = h("input", { type: "checkbox", checked: true });
+        const add = h("button", { type: "button", textContent: "Filtreyi taslağa ekle" });
+        add.addEventListener("click", async () => {
+            if (!newName.value.trim() || !newId.value.trim() || !child.value.trim()) {
+                say("Filtre adı, kimliği ve iş JQL gerekli.", "error");
+                return;
+            }
+            const raw = ["id = " + JSON.stringify(newId.value.trim()), "label = " + JSON.stringify(newName.value.trim()),
+                "jql = " + JSON.stringify(child.value), "parent_jql = " + JSON.stringify(parent.value), "enabled = " + String(enabled.checked)].join("\n");
+            add.disabled = true;
+            if (await applyChanges([{ path: ["jira", "filters", "+"], value: { $table: raw } }])) {
+                await loadForm();
+                say("Filtre taslağa eklendi; kaydedilmedi.", "ok small");
+            }
+            else
+                add.disabled = false;
+        });
+        section.append(h("fieldset", {}, h("legend", { textContent: "Yeni filtre" }), h("label", { class: "cfgrow" }, h("span", { class: "k", textContent: "Filtre adı" }), newName), h("label", { class: "cfgrow" }, h("span", { class: "k", textContent: "Filtre kimliği" }), newId), h("label", { class: "cfgrow" }, h("span", { class: "k", textContent: "İş / alt görev JQL" }), child), h("label", { class: "cfgrow" }, h("span", { class: "k", textContent: "Üst iş JQL (isteğe bağlı, ORDER BY olmadan)" }), parent), h("label", { class: "cfgrow" }, h("span", { class: "k", textContent: "Etkin" }), enabled), add));
+        return section;
+    };
     const drawForm = () => {
         const q = cfgSearchText(formFind.value.trim());
-        const shown = formFields.filter((f) => (!f.default || deploySourceField(f)) && (!q || cfgSearchText(`${f.section} ${f.key} ${f.comment} ${configGuideField(f.path) ?? ""}`).includes(q)));
+        const shown = formFields.filter((f) => !jiraFilterField(f) && (!f.default || deploySourceField(f)) && (!q || cfgSearchText(`${f.section} ${f.key} ${f.comment} ${configGuideField(f.path) ?? ""}`).includes(q)));
         const sections = [...new Set(shown.map((f) => f.section))];
-        formBox.replaceChildren(...(shown.length === 0 ? [h("div", { class: "bar" }, h("p", { class: "muted", textContent: "Tanımlı eşleşen ayar yok." }), h("button", { type: "button", class: "ghost", textContent: "+ Eksik ayarlarda ara", onclick: () => { addPanel.hidden = false; addToggle.setAttribute("aria-expanded", "true"); addSearch.value = formFind.value; drawAddChoices(); addSearch.focus(); } }))] : []), ...sections.map((sec) => h("fieldset", {}, h("legend", { textContent: sec || "genel" }), h("button", { type: "button", class: "ghost small cfg-section-help", textContent: "Bölüm kılavuzu", onclick: () => openGuideSection(sec.split(/[.[]/)[0] || "genel") }), ...(sec === "deploy" && shown.some(deploySourceField) ? [deploySourceGroup()] : []), ...shown
+        const showJiraFilters = !q || cfgSearchText("jira filters İşler filtreleri JQL üst görev alt görev").includes(q)
+            || formFields.some(f => jiraFilterField(f) && cfgSearchText(String(f.value ?? "")).includes(q));
+        formBox.replaceChildren(...(showJiraFilters ? [jiraFilterManager()] : []), ...(shown.length === 0 && !showJiraFilters ? [h("div", { class: "bar" }, h("p", { class: "muted", textContent: "Tanımlı eşleşen ayar yok." }), h("button", { type: "button", class: "ghost", textContent: "+ Eksik ayarlarda ara", onclick: () => { addPanel.hidden = false; addToggle.setAttribute("aria-expanded", "true"); addSearch.value = formFind.value; drawAddChoices(); addSearch.focus(); } }))] : []), ...sections.map((sec) => h("fieldset", {}, h("legend", { textContent: sec || "genel" }), h("button", { type: "button", class: "ghost small cfg-section-help", textContent: "Bölüm kılavuzu", onclick: () => openGuideSection(sec.split(/[.[]/)[0] || "genel") }), ...(sec === "deploy" && shown.some(deploySourceField) ? [deploySourceGroup()] : []), ...shown
             .filter((f) => f.section === sec && !deploySourceField(f))
             .map((f) => h("label", { class: `cfgrow${f.default ? " isdefault" : ""}` }, h("span", { class: "k", textContent: f.key, title: f.path.join(".") }), control(f), h("span", { class: "small c" }, f.default ? h("span", { class: "cfg-example-label", textContent: "Örnek · dosyada yok" }) : null, h("span", { textContent: configGuideField(f.path) ?? (f.comment || "Bu anahtar için kılavuzda açıklama yok.") }), f.comment && configGuideField(f.path) ? h("span", { class: "muted cfg-file-comment", textContent: f.comment }) : null))))));
     };
@@ -10899,7 +11206,7 @@ async function renderConfig() {
     });
     editor.addEventListener("input", () => { editFailed = false; say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var."); });
     const hint = h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10). Ctrl+S kaydeder." });
-    target.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, formIntro, formBar, addPanel, formBox, guide, editor, hint, updatesPanel(), claudeMcpPanel(), doctorPanel());
+    target.replaceChildren(appearance, h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, formIntro, formBar, addPanel, formBox, guide, editor, hint, updatesPanel(), claudeMcpPanel(), doctorPanel());
     const lastMode = localStorage.getItem("ted.config.mode");
     setMode(lastMode === "file" || lastMode === "guide" ? lastMode : "form");
 }
