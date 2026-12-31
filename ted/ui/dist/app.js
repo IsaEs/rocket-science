@@ -4397,6 +4397,94 @@ async function renderPromptReview() {
     mount.replaceChildren(title, intro, availability, h("section", { class: "card ai-review-card" }, h("h3", { textContent: "1 · Taslak" }), h("label", {}, h("strong", { textContent: "Orijinal prompt" }), original), h("label", {}, h("span", { textContent: "Korunacak ifadeler (isteğe bağlı; en çok 32 satır, 256 UTF-8 bayt/satır)" }), anchors), h("div", { class: "bar" }, prepare, cancel, clear), status, draftOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "2 · İsteğe bağlı model hedefi" }), h("label", {}, h("span", { textContent: "Yapılandırılmış model adı (birebir)" }), model), targetBtn, targetOut, reviewLabel, h("div", { class: "bar" }, improveBtn, exportBtn), h("p", { class: "muted small", textContent: "Windows masaüstünde kısa metinler (en çok 768 karakter / 10 satır) için sistem onayı; daha uzun metinlerde açık CLI adımı. Bir istek, otomatik tekrar yok." }), exportOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "3 · Öneriyi karşılaştır (model gerekmez)" }), h("label", {}, h("span", { textContent: "Önerilen prompt (16 KiB / 512 satır)" }), proposal), compareBtn, compareOut), h("details", { class: "card" }, h("summary", { textContent: "Serbest metin sohbeti · mevcut CLI" }), h("p", { textContent: "Yalnız kayıtlı HTTPS kurumsal model; varsayılan kapalı. Serbest sohbet için metnini kendin gözden geçirip UTF-8 dosyaya kaydet; aynı ayarı ve model adını seç." }), textBlock('ted agent chat --config "<TED ayar dosyası>" --model <model> --send < reviewed-prompt.txt'), h("p", { class: "muted small", textContent: "Yanıt yalnız metin. Araç, terminal, Jira veya başka işlem otomatik çalışmaz." })));
     controls();
 }
+function pistContextCard(key, state, clean) {
+    const digest = state.package_binding_digest;
+    const output = h("div", { class: "pist-context-result", ariaLive: "polite" });
+    const msg = h("p", { class: "small muted", role: "status", textContent: "Henüz kontrol edilmedi." });
+    const refresh = h("button", { type: "button", textContent: "Pist çalışan kaynaklarını karşılaştır", disabled: !digest });
+    let epoch = 0, timer;
+    const invalidate = () => {
+        epoch++;
+        if (timer !== undefined)
+            window.clearTimeout(timer);
+        timer = undefined;
+        output.replaceChildren();
+        msg.textContent = "İş bağlamı değişti / gözlem eskidi. Yeniden kontrol edin.";
+        refresh.disabled = !digest;
+    };
+    const reasons = {
+        exact_local_launch_observation: "Yerel başlangıç kimliği ve mevcut worktree eşleşti.",
+        worktree_branch_mismatch: "Yerel worktree farklı branch'te.",
+        running_record_missing: "Bu servise ait çalışan kayıt bulunamadı.",
+        not_running: "Pist çalışıyor durumu bildirmedi.",
+        running_scope_mismatch: "Çalışan profil veya kaynak türü farklı.",
+        launch_identity_missing: "Başlangıç kaynak kimliği eksik (eski Pist olabilir).",
+        launch_source_unknown: "Başlangıç kaynak türü doğrulanamadı.",
+        launch_identity_stale: "Başlangıç gözlemi eski veya tarih geçersiz; yeniden doğrulanmalı.",
+        running_branch_mismatch: "Çalışan branch, beklenen branch değil.",
+        running_commit_mismatch: "Başlangıç commit'i mevcut worktree HEAD ile farklı.",
+        dirty_or_unverified_source: "Yerel veya başlangıç kaynağında değişiklik var / bilinmiyor.",
+        launch_binding_missing: "Başlangıç worktree/klon kimliği eksik.",
+        running_checkout_mismatch: "Başlangıç worktree/klon kimliği farklı.",
+        worktree_missing: "Beklenen yerel parent worktree bulunamadı.",
+        worktree_unverified: "Beklenen yerel worktree/klon bağı doğrulanamadı veya yok.",
+        package_binding_unverified: "Paket bağı eksik, belirsiz veya yeniden inceleme gerekiyor.",
+        running_record_changed: "Pist kaydı gözlem sırasında değişti.",
+        pist_config_unavailable: "Pist ayarı okunamadı.",
+        pist_status_unavailable: "Açık Pist penceresinin kontrol kaydı bulunamadı.",
+        snapshot_unavailable: "Pist durumu alınamadı veya gözlem sırasında değişti."
+    };
+    const field = (s) => typeof s === "string" && s.length <= 512 ? s : "—";
+    const short = (s) => typeof s === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(s) ? s.slice(0, 12) : "—";
+    refresh.addEventListener("click", async () => {
+        invalidate();
+        if (!digest || !clean()) {
+            msg.textContent = "Önce açık paket/analiz düzenlemelerini tamamlayın.";
+            return;
+        }
+        const ticket = epoch;
+        refresh.disabled = true;
+        msg.textContent = "Yerel, salt okunur gözlem alınıyor…";
+        try {
+            const data = await workspaceRequest({ action: "pist_context", key, expected_binding: digest });
+            if (ticket !== epoch || !output.isConnected)
+                return;
+            if (!clean()) {
+                invalidate();
+                return;
+            }
+            if (data.schema !== 1 || data.key !== key || data.package_binding_digest !== digest || data.authority !== "observation_only" || data.deploy_proven !== false || data.write_authorized !== false || !Number.isSafeInteger(data.checked_unix_ms) || !Array.isArray(data.rows) || data.rows.length > 16 || data.rows.length !== state.work.packages.length)
+                throw new Error("Geçersiz gözlem");
+            for (let i = 0; i < data.rows.length; i++) {
+                const r = data.rows[i], p = state.work.packages[i];
+                if (!r || !["matched", "mismatch", "unknown"].includes(r.status) || !Object.prototype.hasOwnProperty.call(reasons, r.reason) || (r.package !== null && r.package !== p.id) || (r.service !== null && r.service !== p.repo) || (r.expected_branch !== null && r.expected_branch !== p.branch))
+                    throw new Error("Geçersiz paket gözlemi");
+                if (r.status === "matched" && (r.reason !== "exact_local_launch_observation" || r.expected_branch !== p.branch || r.worktree_branch !== p.branch || r.running_branch !== p.branch || r.running_source !== "feature" || short(r.worktree_commit) === "—" || r.worktree_commit !== r.running_commit))
+                    throw new Error("Geçersiz eşleşme");
+            }
+            const age = Date.now() - data.checked_unix_ms;
+            if (age < 0 || age >= 30000) {
+                invalidate();
+                return;
+            }
+            msg.textContent = "Kontrol: " + new Date(data.checked_unix_ms).toLocaleTimeString() + " · 30 saniye içinde güncelliğini yitirir.";
+            output.replaceChildren(h("table", { class: "issue-package-table" }, h("thead", {}, h("tr", {}, ...["İş / servis", "Beklenen branch / yerel HEAD", "Pist başlangıç kimliği", "Gözlem"].map(textContent => h("th", { textContent })))), h("tbody", {}, ...data.rows.map(r => h("tr", {}, h("td", {}, h("strong", { textContent: field(r.service) }), h("div", { class: "muted small", textContent: key + " · " + field(r.subtask) })), h("td", {}, h("div", { textContent: field(r.expected_branch) }), h("div", { class: "muted small", textContent: field(r.worktree_branch) + " · " + short(r.worktree_commit) })), h("td", {}, h("div", { textContent: field(r.running_branch) }), h("div", { class: "muted small", textContent: field(r.running_source) + " · " + short(r.running_commit) })), h("td", {}, pill(r.status === "matched" ? "Yerel gözlem eşleşti" : r.status === "mismatch" ? "Farklı" : "Bilinmiyor", r.status === "mismatch" ? "blocked" : ""), h("div", { class: "small muted", textContent: reasons[r.reason] })))))));
+            timer = window.setTimeout(() => { if (ticket === epoch && output.isConnected)
+                invalidate(); }, 30000 - age);
+        }
+        catch {
+            if (ticket === epoch && output.isConnected) {
+                output.replaceChildren();
+                msg.textContent = "Gözlem alınamadı. İşi yenileyip yeniden deneyin.";
+            }
+        }
+        finally {
+            if (ticket === epoch)
+                refresh.disabled = false;
+        }
+    });
+    return { element: h("details", { class: "card pist-context", ariaLabel: "Pist çalışan kaynak karşılaştırması" }, h("summary", { textContent: "Pist · çalışan kaynak karşılaştırması" }), h("p", { class: "small muted", textContent: "Yalnız yerel iş bağı ve başlangıçtaki Git gözlemini karşılaştırır. Build, canlı deploy, test veya başlatma onayı değildir. Otomatik işlem yok; Pist --expect kontrolü korunur." }), refresh, msg, output), invalidate };
+}
 /// <reference path="config-guide.ts" />
 /// <reference path="split-layout.ts" />
 /// <reference path="workspace-shell.ts" />
@@ -4411,6 +4499,7 @@ async function renderPromptReview() {
 /// <reference path="performance-panel.ts" />
 /// <reference path="live-performance.ts" />
 /// <reference path="prompt-review.ts" />
+/// <reference path="pist-context.ts" />
 /// <reference path="ai-ui-actions.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
@@ -6266,7 +6355,10 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
         });
         const sessions = h("section", { class: "session-section" }, h("div", { class: "session-head" }, h("h3", { textContent: "Claude ve Copilot oturumları" }), pill(String(work.sessions.filter(s => !s.analysis_session).length) + " kayıt")), h("p", { class: "muted small", textContent: "Sohbet geçmişleri kendi sağlayıcılarında kalır. TED oturum bağlantılarını ve yalnız onayladığın aktarım metnini saklar." }), h("div", { class: "bar" }, sessionProvider, prepareSession), h("details", { class: "session-attach" }, h("summary", { textContent: "Farklı çalışma dizini (isteğe bağlı)" }), newCwd), ...[...work.sessions].reverse().filter(s => !s.analysis_session).map(s => sessionCard(key, s, () => void reload())), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Claude oturumu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, sid, cwd, attach)), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Copilot oturumunu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, copilotId, copilotCwd, copilotAttach)));
         const readinessCard = workflowReadinessPanel(key, state, () => !analysisBox.querySelector("[data-readiness-blocked=true], [data-dirty=true]") && !box.querySelector("[data-readiness-dirty=true]"));
-        workReadinessInvalidators.set(box, readinessCard.invalidate);
+        const pistContext = pistContextCard(key, state, () => !analysisBox.querySelector("[data-readiness-blocked=true], [data-dirty=true]") && !box.querySelector("[data-readiness-dirty=true]"));
+        if (work.packages.length)
+            summary.append(pistContext.element);
+        workReadinessInvalidators.set(box, (message, hard) => { readinessCard.invalidate(message, hard); pistContext.invalidate(); });
         const advanced = h("details", { class: "adv", open: shellIsWorkspace() ? true : work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }), sessions, localSessionAuditPanel(key, work.sessions), h("h3", { textContent: "İş planı ve paketler" }), readinessCard.element, h("p", { class: "small" }, filesLink(`work/${key}`)), ...(bindingPending && bindingDigest ? [(() => {
                 const review = h("button", { type: "button", textContent: "Paket bağlarını onayla", disabled: !work.analysis || !analysisReady(work.analysis) });
                 review.addEventListener("click", async () => {

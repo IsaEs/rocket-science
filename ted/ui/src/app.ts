@@ -12,6 +12,7 @@
 /// <reference path="performance-panel.ts" />
 /// <reference path="live-performance.ts" />
 /// <reference path="prompt-review.ts" />
+/// <reference path="pist-context.ts" />
 /// <reference path="ai-ui-actions.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
@@ -1636,7 +1637,9 @@ async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement,
       h("details",{class:"session-attach"},h("summary",{textContent:"Mevcut Claude oturumu bağla / eski dizini tamamla"}),h("div",{class:"bar"},sid,cwd,attach)),
       h("details",{class:"session-attach"},h("summary",{textContent:"Mevcut Copilot oturumunu bağla / eski dizini tamamla"}),h("div",{class:"bar"},copilotId,copilotCwd,copilotAttach)));
     const readinessCard=workflowReadinessPanel(key,state,()=>!analysisBox.querySelector("[data-readiness-blocked=true], [data-dirty=true]")&&!box.querySelector("[data-readiness-dirty=true]"));
-    workReadinessInvalidators.set(box,readinessCard.invalidate);
+    const pistContext=pistContextCard(key,state,()=>!analysisBox.querySelector("[data-readiness-blocked=true], [data-dirty=true]")&&!box.querySelector("[data-readiness-dirty=true]"));
+    if(work.packages.length)summary.append(pistContext.element);
+    workReadinessInvalidators.set(box,(message,hard)=>{readinessCard.invalidate(message,hard);pistContext.invalidate();});
     const advanced = h("details", { class: "adv", open: shellIsWorkspace() ? true : work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }),
       sessions,localSessionAuditPanel(key,work.sessions),
       h("h3", { textContent: "İş planı ve paketler" }),

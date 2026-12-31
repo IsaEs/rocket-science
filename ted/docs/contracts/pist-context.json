@@ -1,0 +1,6 @@
+{
+  "schema":"ted.operation-contract","schema_version":1,"group":"pist_context","http_auth":"daemon_token",
+  "ui_tests":["pist-context-smoke.cjs"],"fixture_tests":["pist_context_parity"],
+  "operations":[{"id":"work.pist_context","http":"POST /api/workspace {action:pist_context,key,expected_binding}","cli":"workspace --request","mcp":"ted_workspace_pist_context","mcp_required":["key","expected_binding"],"effect":"read","remote_read":false,"availability":"available","confirmation":null}],
+  "boundary":"Explicit local observation of current exact package bindings, linked conventional parent worktree and configured TED/Pist main clone vs immutable feature launch identity from two fixed authenticated loopback Pist status snapshots. No paths, token, raw response, remote probes, arbitrary service commands/start/stop, artifact or deploy proof or approval. Unsupported, dirty, old (>1h), changed, duplicate or missing evidence fails closed. UI snapshot expires after 30s."
+}
