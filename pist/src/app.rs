@@ -24,6 +24,10 @@ fn snapshot(runner: Shared) -> Result<Value> {
     api::snapshot(&runner)
 }
 #[tauri::command]
+async fn source_preview(profile: String, service: String) -> Result<pist::runner::SourceIdentity> {
+    bg(move || api::source_preview(profile, service)).await
+}
+#[tauri::command]
 fn lines(runner: Shared, after: u64) -> Vec<Line> {
     api::lines(&runner, after)
 }
@@ -122,6 +126,7 @@ pub fn run() -> io::Result<()> {
         .manage(runner.clone())
         .invoke_handler(tauri::generate_handler![
             snapshot,
+            source_preview,
             lines,
             start,
             stop,

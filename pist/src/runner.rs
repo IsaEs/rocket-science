@@ -333,6 +333,145 @@ pub enum Phase {
     Failed,
 }
 
+/// Launch-time Git evidence, deliberately not a statement about production or
+/// artifact provenance. Unknown never inherits the current profile's selection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SourceIdentity {
+    pub kind: &'static str,
+    pub reference: Option<String>,
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+    pub dirty: Option<bool>,
+    pub observed_unix_ms: Option<u64>,
+    pub checkout_path_sha256: Option<String>,
+    pub git_common_path_sha256: Option<String>,
+}
+
+impl SourceIdentity {
+    pub fn unknown(reference: Option<String>) -> Self {
+        Self {
+            kind: "unknown",
+            reference,
+            branch: None,
+            commit: None,
+            dirty: None,
+            observed_unix_ms: None,
+            checkout_path_sha256: None,
+            git_common_path_sha256: None,
+        }
+    }
+
+    fn observed_time() -> Option<u64> {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_millis()
+            .try_into()
+            .ok()
+    }
+
+    fn checkout(
+        source: Source,
+        reference: Option<&str>,
+        expected: Option<&str>,
+        dir: &Path,
+    ) -> Self {
+        let unknown = || Self::unknown(reference.map(str::to_string));
+        let Some(observed) = git::observe_checkout(dir) else {
+            return unknown();
+        };
+        let kind = match source {
+            Source::Feature if observed.branch.is_some() => "feature",
+            Source::Live if reference.is_none() => "local",
+            Source::Live if expected == Some(observed.commit.as_str()) && !observed.dirty => {
+                "selected"
+            }
+            _ => return unknown(),
+        };
+        Self {
+            kind,
+            reference: reference.map(str::to_string),
+            branch: observed.branch,
+            commit: Some(observed.commit),
+            dirty: Some(observed.dirty),
+            observed_unix_ms: Self::observed_time(),
+            checkout_path_sha256: path_sha256(dir, b"pist.checkout.path.v1\0"),
+            git_common_path_sha256: path_sha256(&observed.common, b"pist.checkout.common.v1\0"),
+        }
+    }
+
+    fn same_checkout(&self, other: &Self) -> bool {
+        self.kind != "unknown"
+            && self.kind == other.kind
+            && self.reference == other.reference
+            && self.branch == other.branch
+            && self.commit == other.commit
+            && self.dirty == other.dirty
+            && self.checkout_path_sha256.is_some()
+            && self.checkout_path_sha256 == other.checkout_path_sha256
+            && self.git_common_path_sha256.is_some()
+            && self.git_common_path_sha256 == other.git_common_path_sha256
+    }
+
+    /// Ref resolution for a selected release preview; it does not attest the
+    /// cache, checkout or future process. Dirty is deliberately unknown.
+    fn selected_preview(reference: &str, commit: String) -> Self {
+        if !git::valid_commit_id(&commit) {
+            return Self::unknown(Some(reference.to_string()));
+        }
+        Self {
+            kind: "selected",
+            reference: Some(reference.to_string()),
+            branch: None,
+            commit: Some(commit),
+            dirty: None,
+            observed_unix_ms: Self::observed_time(),
+            checkout_path_sha256: None,
+            git_common_path_sha256: None,
+        }
+    }
+}
+
+fn path_sha256(dir: &Path, domain: &[u8]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let canonical = dir.canonicalize().ok()?;
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    hash.update(canonical.to_str()?.as_bytes());
+    Some(format!("{:x}", hash.finalize()))
+}
+
+/// Observe the configured selection without creating or changing a checkout.
+/// UI requests this explicitly, outside its frequent process-status polling.
+pub fn preview_source_identity(
+    config: &Config,
+    state: &State,
+    profile: &str,
+    service: &str,
+) -> SourceIdentity {
+    if config::name(profile).is_err() || config.service(service).is_err() {
+        return SourceIdentity::unknown(None);
+    }
+    let members = state.members(config, profile);
+    let source = members
+        .get(service)
+        .copied()
+        .or_else(|| (profile == config::LIVE_PROFILE).then_some(Source::Live));
+    match source {
+        Some(Source::Feature) => feature_source(config, profile, service, None)
+            .ok()
+            .map(|dir| SourceIdentity::checkout(Source::Feature, None, None, &dir))
+            .unwrap_or_else(|| SourceIdentity::unknown(None)),
+        Some(Source::Live) => match state.live.get(service) {
+            Some(reference) => git::preview_commit(&config.repo(service), reference)
+                .map(|sha| SourceIdentity::selected_preview(reference, sha))
+                .unwrap_or_else(|| SourceIdentity::unknown(Some(reference.clone()))),
+            None => SourceIdentity::checkout(Source::Live, None, None, &config.repo(service)),
+        },
+        _ => SourceIdentity::unknown(None),
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub struct Status {
     /// Başlatma anındaki profil: çalışan sürecin kaynağıdır, değiştirilemez.
@@ -344,6 +483,7 @@ pub struct Status {
     pub port: u16,
     /// Feature'da çalışan worktree'nin branch'i.
     pub branch: Option<String>,
+    pub identity: SourceIdentity,
     pub state: Phase,
     pub detail: String,
     /// Port doluysa onu tutan süreçler; arayüz "boşalt ve başlat" önerir.
@@ -378,6 +518,7 @@ struct Job {
     service: String,
     source: Source,
     version: Option<String>,
+    resolved_commit: Option<String>,
     generation: u64,
     /// Çağıranın (örn. TED paketinin) beklediği branch; verilirse zorunlu doğrulanır.
     expect: Option<String>,
@@ -421,6 +562,7 @@ fn revalidate_feature_dir(job: &Job, dir: &Path) -> io::Result<()> {
 struct StartSelection {
     source: Source,
     version: Option<String>,
+    resolved_commit: Option<String>,
     port: u16,
 }
 
@@ -455,6 +597,7 @@ fn start_selection(
     let version = (source == Source::Live)
         .then(|| state.live.get(service).cloned())
         .flatten();
+    let mut resolved_commit = None;
     match source {
         Source::Feature => {
             feature_source(config, profile, service, expect)?;
@@ -470,7 +613,11 @@ fn start_selection(
         Source::Live => {
             let repo = config.repo(service);
             if let Some(version) = version.as_deref() {
-                git::commit(&repo, version)?;
+                let sha = git::commit(&repo, version)?;
+                if !git::valid_commit_id(&sha) {
+                    return Err(err("sürüm commit kimliği geçersiz"));
+                }
+                resolved_commit = Some(sha);
             } else if !repo.is_dir() {
                 return Err(err(format!("repo yok: {}", repo.display())));
             }
@@ -480,6 +627,7 @@ fn start_selection(
     Ok(StartSelection {
         source,
         version,
+        resolved_commit,
         port,
     })
 }
@@ -592,6 +740,7 @@ impl Runner {
         let StartSelection {
             source,
             version,
+            resolved_commit,
             port,
         } = start_selection(&config, state, profile, service, expect.as_deref())?;
         self.activate(profile)?;
@@ -607,6 +756,7 @@ impl Runner {
                 version: version.clone(),
                 port,
                 branch: None,
+                identity: SourceIdentity::unknown(version.clone()),
                 state: Phase::Preparing,
                 detail: String::new(),
                 blocked_by: Vec::new(),
@@ -635,6 +785,7 @@ impl Runner {
             service: service.to_string(),
             source,
             version,
+            resolved_commit,
             generation,
             expect,
         };
@@ -855,6 +1006,32 @@ impl Runner {
         }
     }
 
+    fn observe_job(&self, job: &Job, dir: &Path) -> SourceIdentity {
+        SourceIdentity::checkout(
+            job.source,
+            job.version.as_deref(),
+            job.resolved_commit.as_deref(),
+            dir,
+        )
+    }
+
+    fn launch_identity(&self, job: &Job, dir: &Path, before: SourceIdentity) -> SourceIdentity {
+        let after = self.observe_job(job, dir);
+        if before.same_checkout(&after) {
+            after
+        } else {
+            SourceIdentity::unknown(job.version.clone())
+        }
+    }
+
+    fn record_launch_identity(&self, job: &Job, identity: SourceIdentity) {
+        if let Some(slot) = lock(&self.slots).get_mut(&job.service) {
+            if slot.generation == job.generation {
+                slot.status.identity = identity;
+            }
+        }
+    }
+
     fn launch(&self, job: &Job, sink: &Arc<Mutex<Sink>>) -> io::Result<ExitStatus> {
         let service = job.config.service(&job.service)?;
         let port = service.port.to_string();
@@ -863,9 +1040,10 @@ impl Runner {
             .iter()
             .map(|(k, v)| (k.clone(), v.replace("{port}", &port)))
             .collect();
-        let command = match &service.run {
+        let (command, identity) = match &service.run {
             Some(run) => {
                 let dir = self.source_dir(job, sink)?;
+                let before = self.observe_job(job, &dir);
                 // shortcut: yalnız node_modules yoksa kurulum yapılır; bağımlılık
                 // değiştiyse elle kurmak gerekir.
                 if let Some(build) = &service.build {
@@ -875,21 +1053,23 @@ impl Runner {
                 }
                 revalidate_feature_dir(job, &dir)?;
                 let mut command = shell(&run.replace("{port}", &port));
+                let identity = self.launch_identity(job, &dir, before);
                 command.current_dir(dir);
-                command
+                (command, identity)
             }
             None => {
-                let jar = match job.source {
+                let (jar, identity) = match job.source {
                     Source::Live => self.live_jar(job, sink, service, &env)?,
                     Source::Off => return Err(err("kapalı servis başlatılamaz")),
                     Source::Feature => {
                         let dir = self.source_dir(job, sink)?;
+                        let before = self.observe_job(job, &dir);
                         let jar = self.build(job, sink, service, &dir, &env)?;
                         revalidate_feature_dir(job, &dir)?;
-                        jar
+                        (jar, self.launch_identity(job, &dir, before))
                     }
                 };
-                self.java(job, service, &jar)?
+                (self.java(job, service, &jar)?, identity)
             }
         };
         let mut command = command;
@@ -907,6 +1087,7 @@ impl Runner {
             }
             return Err(err(format!("{port} portu dolu: {}", who.join(", "))));
         }
+        self.record_launch_identity(job, identity);
         self.supervise(job, sink, command, Phase::Starting)
     }
 
@@ -945,7 +1126,10 @@ impl Runner {
                     return Ok(repo);
                 };
                 // Klasör commit'e göre: branch ilerlerse yeni kopya açılır.
-                let commit = git::commit(&repo, version)?;
+                let commit = job
+                    .resolved_commit
+                    .as_deref()
+                    .ok_or_else(|| err("sürüm commit kimliği bilinmiyor"))?;
                 let dir = config::home()?
                     .join("tags")
                     .join(&job.service)
@@ -956,7 +1140,7 @@ impl Runner {
                     if let Some(parent) = dir.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    git::clone_at(&repo, &dir, &commit)?;
+                    git::clone_at(&repo, &dir, commit)?;
                 }
                 Ok(dir)
             }
@@ -970,27 +1154,35 @@ impl Runner {
         sink: &Arc<Mutex<Sink>>,
         service: &Service,
         env: &BTreeMap<String, String>,
-    ) -> io::Result<PathBuf> {
+    ) -> io::Result<(PathBuf, SourceIdentity)> {
         // Repodaki hal commit'lenmemiş değişiklik içerebilir: her seferinde build edilir.
         let Some(version) = job.version.as_deref() else {
             let dir = self.source_dir(job, sink)?;
-            return self.build(job, sink, service, &dir, env);
+            let before = self.observe_job(job, &dir);
+            let jar = self.build(job, sink, service, &dir, env)?;
+            return Ok((jar, self.launch_identity(job, &dir, before)));
         };
-        let commit = git::commit(&job.config.repo(&job.service), version)?;
+        let commit = job
+            .resolved_commit
+            .as_deref()
+            .ok_or_else(|| err("sürüm commit kimliği bilinmiyor"))?;
         let folder = config::home()?.join("jars").join(&job.service);
         let cached = folder.join(format!("{commit}.jar"));
         if cached.is_file() {
             lock(sink).note("INFO", &format!("canlı sürüm {version}: hazır jar"));
-            return Ok(cached);
+            // Existing cache filename names a commit but proves no artifact provenance.
+            return Ok((cached, SourceIdentity::unknown(job.version.clone())));
         }
         let dir = self.source_dir(job, sink)?;
+        let before = self.observe_job(job, &dir);
         let built = self.build(job, sink, service, &dir, env)?;
+        let identity = self.launch_identity(job, &dir, before);
         fs::create_dir_all(&folder)?;
         // Yarım kopya hazır sayılmasın.
         let part = folder.join(format!("{commit}.part"));
         fs::copy(built, &part)?;
         fs::rename(part, &cached)?;
-        Ok(cached)
+        Ok((cached, identity))
     }
 
     fn build(
@@ -1275,6 +1467,110 @@ mod tests {
     }
 
     #[test]
+    fn source_identity_observes_local_tag_feature_and_refuses_changed_checkout() {
+        use super::*;
+        let root =
+            std::env::temp_dir().join(format!("pist-source-identity-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let git_cmd = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git_cmd(&["init", "-b", "main"]);
+        fs::write(root.join("tracked.txt"), "one").unwrap();
+        git_cmd(&["add", "tracked.txt"]);
+        git_cmd(&[
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "fixture",
+        ]);
+        let sha = git_cmd(&["rev-parse", "HEAD"]);
+        git_cmd(&["tag", "v1"]);
+        let local = SourceIdentity::checkout(Source::Live, None, None, &root);
+        assert_eq!(local.kind, "local");
+        assert_eq!(local.commit.as_deref(), Some(sha.as_str()));
+        assert_eq!(local.dirty, Some(false));
+        assert!(local
+            .checkout_path_sha256
+            .as_ref()
+            .is_some_and(|s| s.len() == 64));
+        assert!(local
+            .git_common_path_sha256
+            .as_ref()
+            .is_some_and(|s| s.len() == 64));
+        fs::write(root.join("tracked.txt"), "changed").unwrap();
+        let dirty = SourceIdentity::checkout(Source::Live, None, None, &root);
+        assert_eq!(dirty.dirty, Some(true));
+        assert!(!local.same_checkout(&dirty));
+        git_cmd(&["checkout", "--", "tracked.txt"]);
+        fs::write(root.join("untracked.txt"), "new").unwrap();
+        assert_eq!(
+            SourceIdentity::checkout(Source::Live, None, None, &root).dirty,
+            Some(true)
+        );
+        fs::remove_file(root.join("untracked.txt")).unwrap();
+        let cfg = Config::parse(&format!(
+            "workspace = {:?}\n[services.app]\nrepo = {:?}\nport=1\nrun='echo test'\n",
+            root.to_string_lossy(),
+            root.to_string_lossy()
+        ))
+        .unwrap();
+        let mut state = State::default();
+        assert_eq!(
+            preview_source_identity(&cfg, &state, config::LIVE_PROFILE, "app").kind,
+            "local"
+        );
+        state.live.insert("app".into(), "v1".into());
+        let preview = preview_source_identity(&cfg, &state, config::LIVE_PROFILE, "app");
+        assert_eq!(preview.kind, "selected");
+        assert_eq!(preview.commit.as_deref(), Some(sha.as_str()));
+        assert_eq!(preview.dirty, None);
+        assert_eq!(preview.checkout_path_sha256, None);
+        git_cmd(&["checkout", "--detach", "v1"]);
+        let tag = SourceIdentity::checkout(Source::Live, Some("v1"), Some(&sha), &root);
+        assert_eq!(tag.kind, "selected");
+        assert_eq!(tag.commit.as_deref(), Some(sha.as_str()));
+        assert_eq!(
+            SourceIdentity::checkout(Source::Feature, None, None, &root).kind,
+            "unknown"
+        );
+        git_cmd(&["checkout", "-b", "feature/DEMO-1"]);
+        let feature = SourceIdentity::checkout(Source::Feature, None, None, &root);
+        assert_eq!(feature.kind, "feature");
+        assert_eq!(feature.branch.as_deref(), Some("feature/DEMO-1"));
+        assert_eq!(feature.commit.as_deref(), Some(sha.as_str()));
+        assert_eq!(feature.git_common_path_sha256, local.git_common_path_sha256);
+        fs::create_dir(root.join("nested")).unwrap();
+        assert_eq!(
+            SourceIdentity::checkout(Source::Live, None, None, &root.join("nested")).kind,
+            "unknown"
+        );
+        state.live.insert("app".into(), "missing".into());
+        assert_eq!(
+            preview_source_identity(&cfg, &state, config::LIVE_PROFILE, "app").kind,
+            "unknown"
+        );
+        assert_eq!(feature.branch.as_deref(), Some("feature/DEMO-1"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn changing_log_context_does_not_relabel_running_feature_sources() {
         use super::*;
         let root = std::env::temp_dir().join(format!("pist-log-context-{}", std::process::id()));
@@ -1313,6 +1609,20 @@ mod tests {
                         version: version.map(str::to_string),
                         port: 0,
                         branch: branch.map(str::to_string),
+                        identity: SourceIdentity {
+                            kind: if source == Source::Feature {
+                                "feature"
+                            } else {
+                                "selected"
+                            },
+                            reference: version.map(str::to_string),
+                            branch: branch.map(str::to_string),
+                            commit: Some("a".repeat(40)),
+                            dirty: Some(false),
+                            observed_unix_ms: Some(10),
+                            checkout_path_sha256: Some("b".repeat(64)),
+                            git_common_path_sha256: Some("c".repeat(64)),
+                        },
                         state: Phase::Running,
                         detail: String::new(),
                         blocked_by: vec![],
@@ -1342,6 +1652,12 @@ mod tests {
             Some("feature/DEMO-29514-order")
         );
         assert_eq!(status["order"].log_profile, "canli");
+        assert_eq!(status["order"].identity.kind, "feature");
+        assert_eq!(
+            status["order"].identity.commit.as_deref(),
+            Some("a".repeat(40).as_str())
+        );
+        assert_eq!(status["order"].identity.observed_unix_ms, Some(10));
         assert_eq!(status["shopping"].profile, "canli");
         assert_eq!(status["shopping"].version.as_deref(), Some("v1"));
         lock(lock(&runner.slots)["order"].sink.as_ref().unwrap()).write(b"synthetic order log\n");

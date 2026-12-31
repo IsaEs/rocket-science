@@ -176,3 +176,20 @@ kaynağı değiştirmek için `[update]` ayarı: [docs/AYARLAR.md](docs/AYARLAR.
 ### Arayüz regresyon testleri
 
 `pist/` klasöründen `npm ci --prefix tests/ui`, `npm exec --prefix tests/ui -- playwright install chromium --only-shell`, ardından `npm test --prefix tests/ui` çalıştırılabilir. Testler gerçek tarayıcıda yerel arayüzü sentetik Tauri cevaplarıyla sınar; şirket servislerine veya kullanıcı dosyalarına erişmez. Test bağımlılıkları uygulama paketine girmez.
+
+
+### Çalıştırma kaynağını doğrulama (klasik arayüz)
+
+Servis satırındaki **Seçim önizlemesi** yerel Git gözlemidir; profil veya sürüm
+değiştiğinde ve **Kaynağı yenile** ile okunur. Süreç başlatılırken ayrı bir
+gözlem alınır, çalıştırılan kaynağın bilgisi profil/sürüm seçimi değişse de
+korunur. **Kaynak özeti kopyala** yalnız çalışan/başlayan süreçlerin başlangıç
+kaynağını ve tam commit'i (biliniyorsa) verir, loglar ayrı kopyalanır.
+
+Yerel klon ve feature kaynakları Git'in değişiklik gözlemini gösterir. Seçili
+tag/branch, yerelde çözülen commit'tir; üretimde hangi sürümün çalıştığına veya
+üretilen artifact'a dair kanıt değildir. Checkout değişmişse, Git gözlemi
+alınamıyorsa veya kaynağı kanıtlanmamış hazır jar kullanılırsa çalışan kaynak
+**bilinmiyor** gösterilir. Aynı kirli durum iki gözlem arasında dosya içeriğinin
+değişmediğini kanıtlamaz; Git'in gözlemlemediği dosyalar ve çalışma zamanında
+değişebilen özel başlatma komutları ayrıca doğrulanmalıdır.

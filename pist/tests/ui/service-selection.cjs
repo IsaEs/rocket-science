@@ -5,7 +5,7 @@ const fixture = `
 const key='DEMO-29514';
 const fixtureServices=['order','gateway','shopping'].map((name,i)=>({name,port:8010+i,jar:true}));
 const featureStatus=n=>({state:'running',profile:key,source:'feature',log_profile:'canli',branch:'feature/'+key+'-'+n,detail:''});
-const fixture={services:fixtureServices,live:{shopping:'v1'},profiles:{canli:{order:'live',gateway:'live',shopping:'live'},[key]:{order:'feature',gateway:'feature',shopping:'feature'}},groups:{},hidden:[],status:{order:featureStatus('order'),gateway:featureStatus('gateway'),shopping:{state:'running',profile:'canli',source:'live',version:'v1',log_profile:'canli',detail:''}}};
+const fixture={services:fixtureServices,live:{shopping:'v1'},profiles:{canli:{order:'live',gateway:'live',shopping:'live'},[key]:{order:'feature',gateway:'feature',shopping:'feature'}},groups:{},hidden:[],status:{order:featureStatus('order'),gateway:featureStatus('gateway'),shopping:{state:'running',profile:'canli',source:'live',version:'v1',log_profile:'canli',detail:'',identity:{kind:'selected',reference:'v1',commit:'a'.repeat(40),dirty:false}}}};
 const starts=[];
 window.__TAURI__={core:{invoke:async(command,args)=>{
   if(command==='snapshot')return structuredClone(fixture);
@@ -28,7 +28,7 @@ window.__TAURI__={core:{invoke:async(command,args)=>{
  assert(!findRow('order').classList.contains('other'),'order still runs original feature');
  assert(!findRow('gateway').classList.contains('other'),'gateway still runs original feature');
  assert(findRow('shopping').classList.contains('other'),'shopping alone differs');
- assert(findRow('shopping').querySelector('.badge').textContent==='Canlı','shopping actual source label');
+ assert(findRow('shopping').querySelector('.badge').textContent==='Seçili sürüm','shopping actual source label');
  await startMany(selected());
  assert(starts.length===1 && starts[0].service==='shopping' && starts[0].profile===key,'batch must not restart correctly running services');
  assert(!matchesSelection({state:'running',source:'live',profile:'canli',version:'v1'},'live','canli','v2'), 'live version mismatch not skipped');

@@ -131,6 +131,8 @@ fn tag_is_live_and_worktree_is_feature() {
     let repo = root.join("work/repos/app");
     fs::create_dir_all(&repo).unwrap();
     git_in(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    git_in(&repo, &["add", ".gitignore"]);
     commit(&repo, "Live");
     git_in(&repo, &["tag", "v1"]);
     commit(&repo, "Unreleased");
@@ -144,6 +146,8 @@ fn tag_is_live_and_worktree_is_feature() {
     let shopping_repo = root.join("work/repos/shopping");
     fs::create_dir_all(&shopping_repo).unwrap();
     git_in(&shopping_repo, &["init", "-q", "-b", "main"]);
+    fs::write(shopping_repo.join(".gitignore"), "target/\n").unwrap();
+    git_in(&shopping_repo, &["add", ".gitignore"]);
     commit(&shopping_repo, "ShoppingLive");
     git_in(&shopping_repo, &["tag", "v1"]);
     let config_text = format!(
@@ -179,6 +183,14 @@ fn tag_is_live_and_worktree_is_feature() {
     live(&runner);
     wait_for(&runner, Phase::Running);
     wait_output(&runner, "Live from-vmoptions");
+    let selected_identity = runner.statuses()["app"].identity.clone();
+    assert_eq!(selected_identity.kind, "selected");
+    assert_eq!(selected_identity.reference.as_deref(), Some("v1"));
+    assert_eq!(
+        selected_identity.commit.as_deref(),
+        Some(git::commit(&repo, "v1").unwrap().as_str())
+    );
+    assert_eq!(selected_identity.dirty, Some(false));
     // An invalid feature start must leave the exact existing live PID and
     // generation untouched. No log relabel, restart, kill or live fallback.
     let active = runner.process_identity("app").unwrap();
@@ -198,6 +210,7 @@ fn tag_is_live_and_worktree_is_feature() {
     assert_eq!(runner.process_identity("app"), Some(active));
     assert_eq!(runner.statuses()["app"].profile, config::LIVE_PROFILE);
     assert_eq!(runner.statuses()["app"].log_profile, config::LIVE_PROFILE);
+    assert_eq!(runner.statuses()["app"].identity, selected_identity);
     assert!(crate::runner::port_open(port));
     // The shared CLI/MCP control entry point must preflight a whole batch
     // before its first existing service can be replaced.
@@ -222,6 +235,8 @@ fn tag_is_live_and_worktree_is_feature() {
     live(&runner);
     wait_for(&runner, Phase::Running);
     wait_output(&runner, "v1: hazır jar");
+    assert_eq!(runner.statuses()["app"].identity.kind, "unknown");
+    assert_eq!(runner.statuses()["app"].identity.commit, None);
     assert_eq!(output(&runner).matches("> javac").count(), 1);
 
     // Sürüm seçilmemişse ana klon diskte nasılsa öyle çalışır.
@@ -238,6 +253,13 @@ fn tag_is_live_and_worktree_is_feature() {
         .unwrap();
     wait_output(&runner, "Uncommitted from-vmoptions");
     wait_for(&runner, Phase::Running);
+    let local_identity = runner.statuses()["app"].identity.clone();
+    assert_eq!(local_identity.kind, "local");
+    assert_eq!(local_identity.dirty, Some(true));
+    assert_eq!(
+        local_identity.commit.as_deref(),
+        Some(git::commit(&repo, "main").unwrap().as_str())
+    );
     runner.stop("app");
     wait_closed(port);
 
@@ -293,6 +315,28 @@ fn tag_is_live_and_worktree_is_feature() {
     wait_output(&runner, "Feature from-vmoptions");
     wait_for(&runner, Phase::Running);
     wait_output(&runner, "com.acme.FeatureException: broken");
+    let feature_identity = runner.statuses()["app"].identity.clone();
+    assert_eq!(feature_identity.kind, "feature");
+    assert_eq!(
+        feature_identity.branch.as_deref(),
+        Some("feature/PROJ-1-cart")
+    );
+    assert_eq!(feature_identity.dirty, Some(true));
+    assert_eq!(feature_identity.commit, local_identity.commit);
+    assert_eq!(
+        feature_identity.git_common_path_sha256,
+        local_identity.git_common_path_sha256
+    );
+    assert_ne!(
+        feature_identity.checkout_path_sha256,
+        local_identity.checkout_path_sha256
+    );
+    // Local HEAD/worktree identity is frozen at launch; editing now does not rewrite it.
+    commit(&tree, "EditedAfterLaunch");
+    assert_ne!(
+        feature_identity.commit.as_deref(),
+        Some(git::commit(&tree, "feature/PROJ-1-cart").unwrap().as_str())
+    );
     // Actual reproduction: leave the feature process running while starting a
     // second service from Canlı. Redirect its logs without relabeling/restarting it.
     runner
@@ -310,6 +354,7 @@ fn tag_is_live_and_worktree_is_feature() {
     assert_eq!(mixed["app"].profile, "PROJ-1");
     assert_eq!(mixed["app"].branch.as_deref(), Some("feature/PROJ-1-cart"));
     assert_eq!(mixed["app"].log_profile, config::LIVE_PROFILE);
+    assert_eq!(mixed["app"].identity, feature_identity);
     assert_eq!(mixed["shopping"].source, Source::Live);
     assert_eq!(mixed["shopping"].version.as_deref(), Some("v1"));
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());

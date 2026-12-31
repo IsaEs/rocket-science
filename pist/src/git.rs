@@ -255,6 +255,33 @@ pub fn commit(repo: &Path, reference: &str) -> io::Result<String> {
         .map_err(|_| err(format!("'{reference}' bu repoda yok: {}", repo.display())))
 }
 
+/// Read-only bounded resolution for a UI preview (not a start check).
+pub(crate) fn preview_commit(repo: &Path, reference: &str) -> Option<String> {
+    if !is_ref(reference) {
+        return None;
+    }
+    let root = run_timeout(
+        repo,
+        &[OsStr::new("rev-parse"), OsStr::new("--show-toplevel")],
+        Some(Duration::from_secs(3)),
+    )
+    .ok()?;
+    if Path::new(root.trim()).canonicalize().ok()? != repo.canonicalize().ok()? {
+        return None;
+    }
+    let spec = format!("{reference}^{{commit}}");
+    let args = [
+        OsStr::new("rev-parse"),
+        OsStr::new("--verify"),
+        OsStr::new(&spec),
+    ];
+    let sha = run_timeout(repo, &args, Some(Duration::from_secs(3)))
+        .ok()?
+        .trim()
+        .to_owned();
+    valid_commit_id(&sha).then_some(sha)
+}
+
 pub fn fetch(repo: &Path) -> io::Result<()> {
     git!(repo, "fetch", "--tags", "--quiet").map(drop)
 }
@@ -295,6 +322,74 @@ fn worktrees(repo: &Path) -> io::Result<Vec<(PathBuf, String)>> {
         }
     }
     Ok(found)
+}
+
+/// Snapshot of the actual checkout, not an artifact or deployment attestation.
+/// Read-only, bounded Git commands; a non-repository/nested path is unknown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheckoutObservation {
+    pub commit: String,
+    pub branch: Option<String>,
+    pub dirty: bool,
+    pub common: PathBuf,
+}
+
+pub(crate) fn observe_checkout(dir: &Path) -> Option<CheckoutObservation> {
+    let query = |args: &[&str]| {
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        run_timeout(dir, &args, Some(Duration::from_secs(3))).ok()
+    };
+    let root_common = query(&["rev-parse", "--show-toplevel", "--git-common-dir"])?;
+    let mut paths = root_common.lines();
+    let root = paths.next()?;
+    let common = dir.join(paths.next()?).canonicalize().ok()?;
+    if paths.next().is_some() || Path::new(root).canonicalize().ok()? != dir.canonicalize().ok()? {
+        return None;
+    }
+    let status = query(&[
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--untracked-files=normal",
+        "--ignore-submodules=none",
+        "--no-renames",
+        "-z",
+    ])?;
+    let mut commit = None;
+    let mut branch = None;
+    let mut saw_head = false;
+    let mut dirty = false;
+    for item in status.split('\0').filter(|s| !s.is_empty()) {
+        if let Some(value) = item.strip_prefix("# branch.oid ") {
+            if !valid_commit_id(value) {
+                return None;
+            }
+            commit = Some(value.to_string());
+        } else if let Some(value) = item.strip_prefix("# branch.head ") {
+            saw_head = true;
+            if value != "(detached)" {
+                branch = Some(value.to_string());
+            }
+        } else if !item.starts_with("# ") {
+            dirty = true;
+        }
+    }
+    if !saw_head {
+        return None;
+    }
+    Some(CheckoutObservation {
+        commit: commit?,
+        branch,
+        dirty,
+        common,
+    })
+}
+
+pub(crate) fn valid_commit_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub fn current_branch(dir: &Path) -> Option<String> {

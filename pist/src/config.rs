@@ -353,6 +353,16 @@ pub struct State {
 
 impl State {
     pub fn load() -> io::Result<State> {
+        Self::load_inner(true)
+    }
+
+    /// Source previews never migrate or write settings, even when legacy live
+    /// entries exist and the shared file has not been initialized.
+    pub(crate) fn load_readonly() -> io::Result<State> {
+        Self::load_inner(false)
+    }
+
+    fn load_inner(migrate: bool) -> io::Result<State> {
         match fs::read(home()?.join("state.json")) {
             // Bozuk dosyanın üzerine yazmamak için hata döner.
             Ok(bytes) => {
@@ -361,14 +371,14 @@ impl State {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(State::default()),
             Err(e) => Err(e),
         }
-        .and_then(State::with_shared_live)
+        .and_then(|state| state.with_shared_live(migrate))
     }
 
     /// Canlı sürümleri ortak dosyadan alır; dosya yoksa eski kayıtları oraya taşır.
-    fn with_shared_live(mut self) -> io::Result<State> {
+    fn with_shared_live(mut self, migrate: bool) -> io::Result<State> {
         match crate::live::load()? {
             Some(shared) => self.live = shared,
-            None if !self.live.is_empty() => crate::live::save(&self.live)?,
+            None if migrate && !self.live.is_empty() => crate::live::save(&self.live)?,
             None => {}
         }
         Ok(self)

@@ -11,11 +11,69 @@ let trees = {}; // servis -> feature worktree'si { found, dir, branch }
 const pendingAdoptions = new Map();
 let profileEpoch = 0;
 let treeRequest = 0;
+let sourcePreviews = {};
+let previewKey = "";
+let previewGeneration = 0;
+let previewTask = Promise.resolve();
+const unknownIdentity = () => ({kind:"unknown"});
+const previewSignature = () => JSON.stringify([profile, selected().map(name => [name, members()[name], data.live[name] || ""])]);
+function identityLabel(identity) {
+  if (!identity || !/^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(identity.commit || "")) {
+    return `Kaynak bilinmiyor${identity?.reference ? ` · seçilen ${identity.reference}` : ""}`;
+  }
+  const sha=identity.commit.slice(0,12);
+  const changes=identity.dirty === true ? "değişiklik var" : identity.dirty === false ? "değişiklik yok" : "değişiklik durumu bilinmiyor";
+  if(identity.kind === "local") return `Yerel klon · ${changes} · ${sha}`;
+  if(identity.kind === "feature" && identity.branch) return `Feature · ${identity.branch} · ${sha} · ${changes}`;
+  if(identity.kind === "selected" && identity.reference) return `Seçili sürüm · ${identity.reference} · ${sha}`;
+  return "Kaynak bilinmiyor";
+}
+function sourceObservation(identity, prefix) {
+  const stamp=Number.isSafeInteger(identity?.observed_unix_ms) && identity.observed_unix_ms >= 0 && identity.observed_unix_ms <= 8640000000000000
+    ? ` · gözlem ${new Date(identity.observed_unix_ms).toLocaleTimeString("tr-TR")}` : "";
+  return `${prefix}: ${identityLabel(identity)}${stamp}`;
+}
+// Preview only the selected services, outside fast polling. At most two
+// outstanding native requests, stale profile/version results discarded.
+function loadSourcePreviews(force=false) {
+  const key=previewSignature();
+  if (!force && previewKey===key) return;
+  const wanted=profile, names=selected();
+  previewKey=key;
+  sourcePreviews={};
+  const generation=++previewGeneration;
+  render();
+  previewTask=previewTask.catch(()=>{}).then(async()=>{
+    if(generation!==previewGeneration)return;
+    let next=0;
+    const worker=async()=>{
+      while(next<names.length && generation===previewGeneration){
+        const name=names[next++];
+        const identity=await invoke("source_preview",{profile:wanted,service:name}).catch(unknownIdentity);
+        if(generation!==previewGeneration || previewSignature()!==key)return;
+        sourcePreviews[name]=identity || unknownIdentity();
+        // Update only the matching label; avoid rebuilding rows and losing focus
+        // as each local observation completes.
+        for(const node of $("services").querySelectorAll(".source-preview")){
+          if(node.dataset.service!==name)continue;
+          const text=sourceObservation(sourcePreviews[name],"Seçim önizlemesi");
+          node.textContent=text;
+          node.title=`${text} (yalnız yerel önizleme; üretim kanıtı değil)`;
+        }
+      }
+    };
+    await Promise.all([worker(),worker()]);
+
+  });
+}
 function selectProfile(name) {
   profileEpoch++;
   treeRequest++;
   profile = name;
   trees = {};
+  sourcePreviews = {};
+  previewKey = "";
+  previewGeneration++;
 }
 function invalidateAdoptions(targetProfile, next) {
   for (const attempt of pendingAdoptions.values()) {
@@ -101,10 +159,10 @@ function row(service) {
   const branch = tree?.found ? tree.branch : undefined;
 
   // Canlı profilde düğme sürümü seçtirir, feature profilinde Canlı/Feature değiştirir.
-  const live = version || "repodaki hal";
+  const live = version || "Yerel klon";
   const pick = el("button", {
     className: `pick ${source === "feature" ? "feature" : ""}`,
-    textContent: profile === LIVE ? live : source === "feature" ? branch || "Feature" : `Canlı · ${live}`,
+    textContent: profile === LIVE ? live : source === "feature" ? branch || "Feature" : live,
     title: profile === LIVE ? `${live} (sürüm seçmek için tıkla)` : `${source === "feature" ? branch || "Feature" : live} (Canlı / Feature değiştir)`,
   });
   pick.onclick = async () => {
@@ -125,16 +183,18 @@ function row(service) {
   const other = busy(status) && !matchesSelection(status, feature ? "feature" : "live", targetProfile, version, branch);
 
   let detail = status ? STATE[status.state] : "kapalı";
-  if (busy(status)) detail += ` · ${runsFeature ? status.branch || "feature" : status.version || "repodaki hal"}`;
   if (status?.detail) detail += ` · ${status.detail}`;
   if (other) detail += " · seçimden farklı (↻ seçimle başlatır)";
-  if (blocked) detail = blocked;
-  else if (missing) detail = `worktree yok: ${tree.dir}`;
+  if (blocked) detail += ` · ${blocked}`;
+  else if (missing) detail += ` · worktree yok: ${tree.dir}`;
+  const before = included ? (sourcePreviews[name] ? sourceObservation(sourcePreviews[name], "Seçim önizlemesi") : "Seçim önizlemesi bekleniyor · kaynak bilinmiyor") : "Seçilmedi";
+  const sourceLabel=el("span", { className: "source-preview", textContent: before, title: `${before} (yalnız yerel önizleme; üretim kanıtı değil)` });
+  sourceLabel.dataset.service=name;
   // Hangi feature'ın çalıştığı ayrı etiketle gösterilir.
   const logContext = status?.log_profile && status.log_profile !== status.profile ? ` · Log bağlamı: ${status.log_profile}` : "";
   const badge = runsFeature
-    ? el("span", { className: "badge", textContent: status.profile, title: `${status.profile} feature'ı çalışıyor${logContext}` })
-    : busy(status) ? el("span", { className: "badge", textContent: "Canlı", title: `Canlı kaynak çalışıyor${logContext}` }) : "";
+    ? el("span", { className: "badge", textContent: status.profile, title: `Başlatma profili: ${status.profile}${logContext}` })
+    : busy(status) ? el("span", { className: "badge", textContent: status.identity?.kind === "local" ? "Yerel klon" : status.identity?.kind === "selected" ? "Seçili sürüm" : "Bilinmiyor", title: `${identityLabel(status.identity)}${logContext}` }) : "";
 
   const action = el("button", { textContent: canAdopt ? (adoptionPending ? "doğrulanıyor…" : "Worktree doğrula") : blocked && !busy(status) ? "Doğrulama gerekli" : missing ? "Worktree aç" : busy(status) ? "Durdur" : "Başlat", disabled: adoptionPending || (!!blocked && !canAdopt && !busy(status)) });
   action.onclick = async () => {
@@ -213,7 +273,10 @@ Bu mevcut worktree kaydedilsin mi? Kod veya branch değişmez; canlı tabanı ka
     title,
     pick,
     el("span", { className: "muted", textContent: service.port }),
-    el("span", { className: "state" }, badge, el("span", { textContent: detail, title: tree?.found ? `${detail}\n${tree.dir}` : detail })),
+    el("span", { className: "state" },
+      sourceLabel,
+      el("span", { className: "run-detail" }, badge, el("span", { textContent: detail, title: tree?.found ? `${detail}\n${tree.dir}` : detail }),
+        ...(busy(status) ? [el("span", { className: "running-source", textContent: sourceObservation(status.identity, "Başlatılan kaynak"), title: "Başlangıçtaki Git gözlemi; artifact veya üretim kanıtı değildir." })] : []))),
     el("span", { className: "acts" }, free, restart, action));
 }
 
@@ -307,6 +370,7 @@ async function loadTrees() {
   if (!current() || found === null || JSON.stringify(found) === JSON.stringify(trees)) return;
   trees = found;
   render();
+  loadSourcePreviews(true);
 }
 
 // Profil adı Jira anahtarına benziyorsa (PROJ-123) üzerine gelince task özeti açılır.
@@ -361,7 +425,7 @@ function render() {
   $("profiles").replaceChildren(...names.map((name) => {
     const button = el("button", { className: `ghost ${name === profile ? "active" : ""}`, textContent: name === LIVE ? "Canlı" : name });
     if (name !== LIVE) hoverIssue(button, name);
-    button.onclick = () => { selectProfile(name); render(); loadTrees(); };
+    button.onclick = () => { selectProfile(name); render(); loadTrees(); loadSourcePreviews(); };
     return button;
   }));
   $("title").textContent = profile === LIVE ? "Canlı" : profile;
@@ -393,6 +457,7 @@ async function refresh() {
   }
   data = next;
   render();
+  loadSourcePreviews();
 }
 
 function visible(line) {
@@ -555,25 +620,36 @@ $("copyLogs").onclick = async () => {
   // The DOM contains all rendered raw rows, even when folded; exclude labels.
   const text = Array.from($("log").querySelectorAll(".log-line"), (row) => row.textContent).join("\n");
   if (!text) return;
-  const button = $("copyLogs");
+  await copyText(text, $("copyLogs"), "Kopyala");
+};
+$("refreshSources").onclick = () => loadSourcePreviews(true);
+$("copySources").onclick = async () => {
+  const rows=Object.entries(data.status).filter(([,status])=>busy(status)).map(([name,status])=>{
+    const id=status.identity;
+    return `${name} · ${status.profile} · ${STATE[status.state]} · ${sourceObservation(id,"Başlatılan kaynak")}${id?.commit ? ` · HEAD ${id.commit}` : ""}`;
+  });
+  const text=["Pist · başlangıçtaki yerel kaynak gözlemi (derlenen içerik/üretim kanıtı değildir)",...(rows.length?rows:["Çalışan kaynak yok."])].join("\n");
+  await copyText(text,$("copySources"),"Kaynak özeti kopyala");
+};
+async function copyText(text, button, label) {
   try {
     if (!navigator.clipboard) throw new Error("Clipboard unavailable");
     await navigator.clipboard.writeText(text);
   } catch {
     // Some embedded WebViews do not expose Clipboard API; keep the fallback
     // scoped to this user click and restore focus after selecting the copy buffer.
-    const buffer = el("textarea", { value: text, readOnly: true, className: "copy-buffer", ariaLabel: "Kopyalanacak loglar" });
+    const buffer = el("textarea", { value: text, readOnly: true, className: "copy-buffer", ariaLabel: "Kopyalanacak metin" });
     document.body.append(buffer);
     buffer.select();
     let copied = false;
     try { copied = document.execCommand("copy"); }
     catch { /* show a normal failure message below */ }
     finally { buffer.remove(); button.focus(); }
-    if (!copied) return banner("Loglar kopyalanamadı. Satırları açıp seçerek kopyalayabilirsiniz.");
+    if (!copied) return banner("Kopyalama başarısız. Metni seçerek kopyalayabilirsiniz.");
   }
   button.textContent = "Kopyalandı";
-  setTimeout(() => { button.textContent = "Kopyala"; }, 1500);
-};
+  setTimeout(() => { button.textContent = label; }, 1500);
+}
 
 $("newProfile").onsubmit = async (event) => {
   event.preventDefault();
