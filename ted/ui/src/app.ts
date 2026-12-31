@@ -586,6 +586,7 @@ function jiraTitleLink(label:string,key:string,url?:string|null):HTMLElement {
 
 async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): Promise<void> {
   projectIssueKey=task.key;
+  const experimental = shellIsExperimental();
   // What the list already knows is shown immediately; Jira's full detail fills in below.
   const backLink = back ? h("button", { type: "button", textContent: `← ${back.key}` }) : null;
   backLink?.addEventListener("click", () => {if(canLeaveIssue())void showDetail(panel, back as MainTask);});
@@ -612,7 +613,7 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
   overview.append(workSummary,localWorkEvidencePanel(task.key),body);
   const tabs = h("div",{class:"issue-section-tabs",role:"tablist",ariaLabel:"İş ayrıntıları"});
   const sections = [
-    ["Özet",overview],["Analiz / Development",analysisBox],["PR'lar",prSection],["Deploy",deploySection],["Oturumlar",workBox],
+    ["Özet",overview],[experimental?"Refinement / Development":"Analiz / Development",analysisBox],["PR'lar",prSection],["Deploy",deploySection],["Oturumlar",workBox],
   ] as const;
   let devRequest:Promise<DevReport|null>|null=null;
   const getDev=()=>devRequest??(devRequest=loadDev(devBox,task).then(report=>{if(!report)devRequest=null;return report;}));
@@ -645,7 +646,7 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
     });
     tabs.append(button);buttons.push(button);
   });
-  const project=h("button",{type:"button",class:"primary",textContent:"Projeyi aç"});
+  const project=h("button",{type:"button",class:experimental?"issue-project-link":"primary",textContent:"Projeyi aç"});
   project.addEventListener("click",()=>{if(canLeaveIssue()){projectIssueKey=task.key;show("project",true);}});
   const headerActions=h("div",{class:"issue-header-actions"},project,focus,focusMsg);
   panel.replaceChildren(h("div",{class:"issue-detail-head"},h("div",{},...head),headerActions),tabs,...sections.map(([,section])=>section));
@@ -656,6 +657,11 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
     if (selectedKey !== (back ?? task).key || !body.isConnected) return;
     if(d.browse_url){keyHead.replaceChildren(jiraTitleLink(task.key,task.key,d.browse_url));titleHead.replaceChildren(jiraTitleLink(task.summary,task.key,d.browse_url));}
     const mine = new Set(task.children.map((c) => c.key));
+    const comments = d.comments.map((c) =>
+      h("div", {},
+        h("div", { class: "meta", textContent: `${c.author ?? "-"} · ${(c.created ?? "").slice(0, 16).replace("T", " ")}` }),
+        wikiBlock(c.body)));
+    const commentsSection = experimental && comments.length ? [h("details", {class: "issue-comments-disclosure", open: true}, h("summary",{textContent: "Son yorumlar ("+comments.length+")"}), ...comments)] : [...(comments.length?[h("h3",{textContent:"Son yorumlar"})]:[]), ...comments];
     body.replaceChildren(...compact([
       h(
         "div",
@@ -703,15 +709,7 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
         ),
       h("h3", { textContent: "Açıklama" }),
       wikiBlock(d.description, "Açıklama yok."),
-      d.comments.length > 0 && h("h3", { textContent: "Son yorumlar" }),
-      ...d.comments.map((c) =>
-        h(
-          "div",
-          {},
-          h("div", { class: "meta", textContent: `${c.author ?? "-"} · ${(c.created ?? "").slice(0, 16).replace("T", " ")}` }),
-          wikiBlock(c.body),
-        ),
-      ),
+      ...commentsSection,
     ]));
   } catch (error) {
     showError(body, error);
@@ -6414,13 +6412,15 @@ function claudeMcpPanel():HTMLElement {
 async function renderConfig(): Promise<void> {
   if(activeScreen!=='config')return;
   const target=view;
-  target.replaceChildren(h("p", { class: "muted", textContent: "Yükleniyor…" }));
+  const appearance = shellAppearancePanel();
+  target.replaceChildren(appearance,h("p", { class: "muted", textContent: "Yükleniyor…" }));
   let file: ConfigFile;
   try {
     file = await api<ConfigFile>("/config");
     if(!target.isConnected)return;
   } catch (error) {
     showError(target,error);
+    target.prepend(appearance);
     return;
   }
   let saved = "";
@@ -6881,6 +6881,7 @@ async function renderConfig(): Promise<void> {
 
   const hint = h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10). Ctrl+S kaydeder." });
   target.replaceChildren(
+    appearance,
     h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support),
     msg,
     formIntro,
