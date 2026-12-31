@@ -565,7 +565,7 @@ fn observe_checkout_inner(dir: &Path) -> Option<CheckoutObservation> {
         .ok()?;
         let fields: Vec<_> = attrs.split_terminator('\0').collect();
         if fields.len() != count * 3
-            || fields.chunks_exact(3).any(|triple| {
+            || fields.as_chunks::<3>().0.iter().any(|triple| {
                 triple[1] != "filter" || !matches!(triple[2], "unspecified" | "unset")
             })
         {
