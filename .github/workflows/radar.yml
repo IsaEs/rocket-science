@@ -17,10 +17,6 @@ on:
         description: Release tag embedded in the binary for self-update (empty for CI builds)
         type: string
         default: ""
-      skip_tests:
-        description: Skip fmt/clippy/test (radar-only urgent package; set by release-radar.yml)
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -53,12 +49,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: radar
-      - if: ${{ !inputs.skip_tests }}
-        run: cargo fmt --all -- --check
-      - if: ${{ !inputs.skip_tests }}
-        run: cargo clippy --all-targets --locked -- -D warnings
-      - if: ${{ !inputs.skip_tests }}
-        run: cargo test --locked
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
       - run: cargo build --release --locked
       - name: Stage binary
         shell: bash
