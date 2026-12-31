@@ -33,6 +33,16 @@ pub struct WorklogSearch<'a> {
     pub projects: Vec<String>,
 }
 
+pub struct UpdateTempoWorklog<'a> {
+    pub id: &'a str,
+    pub date: Option<&'a str>,
+    pub start: &'a str,
+    pub time_spent_seconds: Option<u64>,
+    pub comment: Option<&'a str>,
+    pub attributes: Vec<(String, String)>,
+    pub dry_run: bool,
+}
+
 pub struct AddTempoWorklog<'a> {
     pub issue: &'a str,
     pub date: &'a str,
@@ -81,6 +91,108 @@ impl<'a> TempoClient<'a> {
         self.http
             .send_json(
                 self.http.post(&url).bearer_auth(&*self.token).json(body),
+                "Tempo",
+            )
+            .await
+    }
+
+    /// Tempo worklog kaydını siler (`tempoWorklogId`, `tempo_worklogs` çıktısından).
+    pub async fn delete_worklog(&self, id: &str, dry_run: bool) -> Result<Value> {
+        anyhow::ensure!(
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
+            "Tempo worklog id sayısal olmalı: {id}"
+        );
+        let path = format!("/rest/tempo-timesheets/4/worklogs/{id}");
+        if dry_run {
+            return Ok(json!({ "dry_run": true, "method": "DELETE", "path": path }));
+        }
+        let url = format!("{}{path}", self.site);
+        self.http
+            .send_json(self.http.delete(&url).bearer_auth(&*self.token), "Tempo")
+            .await?;
+        Ok(json!({ "deleted": true, "id": id }))
+    }
+
+    /// Mevcut Tempo worklog kaydını günceller: kayıt okunur, yalnız verilen alanlar
+    /// (gün/saat, süre, yorum, öznitelik) değiştirilir, geri kalanı korunur.
+    pub async fn update_worklog(&self, req: &UpdateTempoWorklog<'_>) -> Result<Value> {
+        anyhow::ensure!(
+            !req.id.is_empty() && req.id.bytes().all(|b| b.is_ascii_digit()),
+            "Tempo worklog id sayısal olmalı: {}",
+            req.id
+        );
+        anyhow::ensure!(
+            req.date.is_some()
+                || req.time_spent_seconds.is_some()
+                || req.comment.is_some()
+                || !req.attributes.is_empty(),
+            "Güncellenecek alan yok: --date/--start, --time, --comment veya --attr verin"
+        );
+        let path = format!("/rest/tempo-timesheets/4/worklogs/{}", req.id);
+        let existing = self.get(&path).await?;
+        let worker = existing["worker"]
+            .as_str()
+            .or_else(|| existing["worker"]["key"].as_str())
+            .or_else(|| existing["worker"]["name"].as_str())
+            .ok_or_else(|| anyhow!("Kayıtta worker okunamadı (id {})", req.id))?;
+        let issue_id = existing["issue"]["id"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| existing["issue"]["id"].as_str().map(str::to_string))
+            .or_else(|| existing["originTaskId"].as_u64().map(|n| n.to_string()))
+            .ok_or_else(|| anyhow!("Kayıtta issue kimliği okunamadı (id {})", req.id))?;
+        let started = match req.date {
+            Some(date) => tempo_started(date, req.start)?,
+            None => existing["started"]
+                .as_str()
+                .ok_or_else(|| anyhow!("Kayıtta started okunamadı (id {})", req.id))?
+                .replacen(' ', "T", 1),
+        };
+        let seconds = match req.time_spent_seconds {
+            Some(s) => s,
+            None => existing["timeSpentSeconds"]
+                .as_u64()
+                .ok_or_else(|| anyhow!("Kayıtta timeSpentSeconds okunamadı (id {})", req.id))?,
+        };
+        let comment = match req.comment {
+            Some(c) => c.trim().to_string(),
+            None => existing["comment"].as_str().unwrap_or("").to_string(),
+        };
+        let mut attributes = existing["attributes"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        if !req.attributes.is_empty() {
+            if let Value::Object(changed) = self.resolve_attributes(&req.attributes, false).await? {
+                attributes.extend(changed);
+            }
+        }
+        let body = json!({
+            "worker": worker,
+            "originTaskId": issue_id,
+            "started": started,
+            "timeSpentSeconds": seconds,
+            "comment": comment,
+            "includeNonWorkingDays": false,
+            "attributes": attributes,
+        });
+        if req.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "method": "PUT",
+                "path": format!("{}{path}", self.site),
+                "before": {
+                    "started": existing["started"],
+                    "timeSpentSeconds": existing["timeSpentSeconds"],
+                    "comment": existing["comment"],
+                },
+                "body": body
+            }));
+        }
+        let url = format!("{}{path}", self.site);
+        self.http
+            .send_json(
+                self.http.put(&url).bearer_auth(&*self.token).json(&body),
                 "Tempo",
             )
             .await
@@ -720,6 +832,37 @@ impl<'a> ServiceTool for TempoClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
+                name: "tempo_worklog_update",
+                description: "Tempo Timesheets'teki mevcut worklog kaydını günceller (id: tempo_worklogs çıktısındaki tempoWorklogId). Kayıt okunur, yalnız verilen alanlar değişir; öznitelikler korunur. dry_run ile önizler.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "tempoWorklogId" },
+                        "date": { "type": "string", "description": "Yeni gün (YYYY-MM-DD)" },
+                        "start": { "type": "string", "description": "Yeni başlangıç saati (HH:MM, date ile; varsayılan 09:00)" },
+                        "time": { "type": "string", "description": "Yeni süre (örn. 90m, 1h30m)" },
+                        "comment": { "type": "string" },
+                        "attributes": { "type": "object", "description": "Değişecek iş öznitelikleri (anahtar: değer)" },
+                        "dry_run": { "type": "boolean" }
+                    },
+                    "required": ["id"]
+                }),
+            },
+            McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
+                name: "tempo_worklog_delete",
+                description: "Tempo Timesheets worklog kaydını siler (id: tempo_worklogs çıktısındaki tempoWorklogId). dry_run ile önizler.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "tempoWorklogId" },
+                        "dry_run": { "type": "boolean" }
+                    },
+                    "required": ["id"]
+                }),
+            },
+            McpToolSpec {
                 effect: crate::tools::McpEffect::RemoteRead,
                 name: "tempo_attributes",
                 description: "Tempo iş özniteliklerini (anahtar, ad, tip, zorunluluk) listeler.",
@@ -753,6 +896,26 @@ impl<'a> ServiceTool for TempoClient<'a> {
                     dry_run: opt_bool(args, "dry_run"),
                 })
                 .await
+            }
+            "tempo_worklog_update" => {
+                let seconds = match opt_str(args, "time") {
+                    Some(t) => Some(parse_duration_seconds(t)?),
+                    None => None,
+                };
+                self.update_worklog(&UpdateTempoWorklog {
+                    id: req_str(args, "id")?,
+                    date: opt_str(args, "date"),
+                    start: opt_str(args, "start").unwrap_or("09:00"),
+                    time_spent_seconds: seconds,
+                    comment: opt_str(args, "comment"),
+                    attributes: attribute_pairs_from_object(args)?,
+                    dry_run: opt_bool(args, "dry_run"),
+                })
+                .await
+            }
+            "tempo_worklog_delete" => {
+                self.delete_worklog(req_str(args, "id")?, opt_bool(args, "dry_run"))
+                    .await
             }
             "tempo_attributes" => self.attributes().await,
             _ => Err(anyhow!("Bilinmeyen Tempo aracı: {tool_name}")),

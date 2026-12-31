@@ -70,6 +70,15 @@ pub struct AddWorklogRequest<'a> {
     pub dry_run: bool,
 }
 
+pub struct UpdateWorklogRequest<'a> {
+    pub key: &'a str,
+    pub id: &'a str,
+    pub started: Option<&'a str>,
+    pub time_spent_seconds: Option<u64>,
+    pub comment: Option<&'a str>,
+    pub dry_run: bool,
+}
+
 pub struct JiraClient<'a> {
     http: &'a RadarHttp,
     api_base: String,
@@ -723,6 +732,65 @@ impl<'a> JiraClient<'a> {
         self.add_worklog_to(worklog.key, worklog).await
     }
 
+    fn worklog_item_endpoint(&self, key: &str, id: &str) -> Result<String> {
+        anyhow::ensure!(
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
+            "Worklog id sayısal olmalı: {id}"
+        );
+        Ok(format!(
+            "{}/issue/{}/worklog/{id}?adjustEstimate=leave",
+            self.api_base,
+            path_segment(key)
+        ))
+    }
+
+    /// Mevcut worklog kaydını günceller; yalnız verilen alanlar gönderilir.
+    pub async fn update_worklog(&self, req: &UpdateWorklogRequest<'_>) -> Result<Value> {
+        let endpoint = self.worklog_item_endpoint(req.key, req.id)?;
+        let mut body = serde_json::Map::new();
+        if let Some(started) = req.started {
+            body.insert("started".into(), json!(started));
+        }
+        if let Some(seconds) = req.time_spent_seconds {
+            body.insert("timeSpentSeconds".into(), json!(seconds));
+        }
+        if let Some(comment) = req.comment {
+            body.insert("comment".into(), json!(comment));
+        }
+        anyhow::ensure!(
+            !body.is_empty(),
+            "Güncellenecek alan yok: --date/--start, --time veya --comment verin"
+        );
+        let body = Value::Object(body);
+        if req.dry_run {
+            return Ok(json!({ "dry_run": true, "method": "PUT", "path": endpoint, "body": body }));
+        }
+        self.http
+            .send_json(
+                self.http
+                    .put(&endpoint)
+                    .bearer_auth(&*self.token)
+                    .json(&body),
+                "Jira",
+            )
+            .await
+    }
+
+    /// Worklog kaydını siler (kalan tahmin değişmez).
+    pub async fn delete_worklog(&self, key: &str, id: &str, dry_run: bool) -> Result<Value> {
+        let endpoint = self.worklog_item_endpoint(key, id)?;
+        if dry_run {
+            return Ok(json!({ "dry_run": true, "method": "DELETE", "path": endpoint }));
+        }
+        self.http
+            .send_json(
+                self.http.delete(&endpoint).bearer_auth(&*self.token),
+                "Jira",
+            )
+            .await?;
+        Ok(json!({ "deleted": true, "key": key, "id": id }))
+    }
+
     async fn add_worklog_to(
         &self,
         issue_identity: &str,
@@ -1070,6 +1138,39 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 }),
             },
             McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
+                name: "jira_worklog_update",
+                description: "Jira'daki mevcut worklog kaydını günceller (id: jira_worklogs çıktısından); yalnız verilen alanlar değişir. dry_run ile önizler.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string", "description": "Jira issue anahtarı" },
+                        "id": { "type": "string", "description": "Worklog id" },
+                        "date": { "type": "string", "description": "Yeni gün (YYYY-MM-DD); verilirse start de kullanılır" },
+                        "start": { "type": "string", "description": "Yeni başlangıç saati (HH:MM, varsayılan 09:00; date ile birlikte)" },
+                        "utc_offset": { "type": "string", "description": "UTC farkı (örn. +03:00, varsayılan +00:00)" },
+                        "time": { "type": "string", "description": "Yeni süre (örn. 90m, 1h30m)" },
+                        "comment": { "type": "string" },
+                        "dry_run": { "type": "boolean" }
+                    },
+                    "required": ["key", "id"]
+                }),
+            },
+            McpToolSpec {
+                effect: crate::tools::McpEffect::ExternalWrite,
+                name: "jira_worklog_delete",
+                description: "Jira'daki worklog kaydını siler (kalan tahmin değişmez). dry_run ile önizler.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string", "description": "Jira issue anahtarı" },
+                        "id": { "type": "string", "description": "Worklog id" },
+                        "dry_run": { "type": "boolean" }
+                    },
+                    "required": ["key", "id"]
+                }),
+            },
+            McpToolSpec {
                 effect: crate::tools::McpEffect::RemoteRead,
                 name: "jira_priorities",
                 description: "Jira öncelik seçeneklerini listeler.",
@@ -1197,6 +1298,37 @@ impl<'a> ServiceTool for JiraClient<'a> {
                     comment: opt_str(args, "comment"),
                     dry_run: opt_bool(args, "dry_run"),
                 })
+                .await
+            }
+            "jira_worklog_update" => {
+                let started = match opt_str(args, "date") {
+                    Some(date) => Some(jira_started(
+                        date,
+                        opt_str(args, "start").unwrap_or("09:00"),
+                        opt_str(args, "utc_offset").unwrap_or("+00:00"),
+                    )?),
+                    None => None,
+                };
+                let seconds = match opt_str(args, "time") {
+                    Some(t) => Some(parse_duration_seconds(t)?),
+                    None => None,
+                };
+                self.update_worklog(&UpdateWorklogRequest {
+                    key: req_str(args, "key")?,
+                    id: req_str(args, "id")?,
+                    started: started.as_deref(),
+                    time_spent_seconds: seconds,
+                    comment: opt_str(args, "comment"),
+                    dry_run: opt_bool(args, "dry_run"),
+                })
+                .await
+            }
+            "jira_worklog_delete" => {
+                self.delete_worklog(
+                    req_str(args, "key")?,
+                    req_str(args, "id")?,
+                    opt_bool(args, "dry_run"),
+                )
                 .await
             }
             "jira_priorities" => self.priorities().await,

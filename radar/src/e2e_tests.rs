@@ -10,7 +10,7 @@ use crate::tools::graylog::GraylogClient;
 use crate::tools::jira::{AddWorklogRequest, JiraClient};
 use crate::tools::openshift::OpenShiftClient;
 use crate::tools::sonarqube::SonarQubeClient;
-use crate::tools::tempo::{AddTempoWorklog, TempoClient};
+use crate::tools::tempo::{AddTempoWorklog, TempoClient, UpdateTempoWorklog};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
@@ -561,6 +561,21 @@ fn route_mock_response(method: &str, path: &str) -> (u16, String) {
             ])
             .to_string(),
         ),
+        ("GET", "/rest/tempo-timesheets/4/worklogs/77") => (
+            200,
+            json!({
+                "tempoWorklogId": 77, "worker": "JIRAUSER1",
+                "issue": { "key": "PROJ-101", "id": 10101 },
+                "timeSpentSeconds": 1800, "started": "2026-12-15 09:00:00.000",
+                "comment": "Eski",
+                "attributes": { "_Account_": { "key": "_Account_", "value": "ACC-1", "workAttributeId": 21 } }
+            })
+            .to_string(),
+        ),
+        ("PUT", "/rest/tempo-timesheets/4/worklogs/77") => {
+            (200, json!({ "tempoWorklogId": 77 }).to_string())
+        }
+        ("DELETE", "/rest/tempo-timesheets/4/worklogs/77") => (204, String::new()),
         ("POST", "/rest/tempo-timesheets/4/worklogs") => {
             (200, json!([{ "tempoWorklogId": 2 }]).to_string())
         }
@@ -1172,6 +1187,46 @@ async fn tempo_worklog_add_resolves_issue_worker_attributes_and_dedupes() {
     assert_eq!(body["comment"], "Kod inceleme\n\n[TED:2026-12-15:b]");
     assert_eq!(body["attributes"]["_Account_"]["value"], "ACC-1");
     assert_eq!(body["attributes"]["_Account_"]["workAttributeId"], 21);
+}
+
+#[tokio::test]
+async fn tempo_worklog_update_keeps_unchanged_fields_and_delete_works() {
+    let (http, recorded) = spawn_in_memory_mock();
+    let profile = mock_profile("https://jira.local/rest/api/2");
+    let tempo = TempoClient::new(&http, profile.jira.as_ref().unwrap()).unwrap();
+    let update = |dry_run| UpdateTempoWorklog {
+        id: "77",
+        date: None,
+        start: "09:00",
+        time_spent_seconds: Some(7200),
+        comment: None,
+        attributes: Vec::new(),
+        dry_run,
+    };
+    let preview = tempo.update_worklog(&update(true)).await.unwrap();
+    assert_eq!(preview["dry_run"], true);
+    assert!(recorded.lock().unwrap().iter().all(|r| r.method != "PUT"));
+    tempo.update_worklog(&update(false)).await.unwrap();
+    tempo.delete_worklog("77", false).await.unwrap();
+    assert!(tempo
+        .update_worklog(&UpdateTempoWorklog {
+            time_spent_seconds: None,
+            ..update(false)
+        })
+        .await
+        .is_err());
+    let requests = recorded.lock().unwrap();
+    let put = requests.iter().find(|r| r.method == "PUT").unwrap();
+    let body: serde_json::Value = serde_json::from_str(&put.body).unwrap();
+    assert_eq!(body["worker"], "JIRAUSER1");
+    assert_eq!(body["originTaskId"], "10101");
+    assert_eq!(body["started"], "2026-12-15T09:00:00.000");
+    assert_eq!(body["timeSpentSeconds"], 7200);
+    assert_eq!(body["comment"], "Eski");
+    assert_eq!(body["attributes"]["_Account_"]["value"], "ACC-1");
+    assert!(requests
+        .iter()
+        .any(|r| r.method == "DELETE" && r.path_and_query.ends_with("/worklogs/77")));
 }
 
 #[tokio::test]

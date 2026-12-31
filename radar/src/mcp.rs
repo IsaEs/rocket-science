@@ -492,7 +492,7 @@ mod tests {
     #[test]
     fn all_mcp_tools_have_unique_names_and_object_schemas() {
         let tools = all_mcp_tools();
-        assert_eq!(tools.len(), 59);
+        assert_eq!(tools.len(), 63);
         let mut names = HashSet::new();
         for tool in tools {
             assert!(
@@ -515,7 +515,11 @@ mod tests {
             "graylog_streams",
             "jira_worklogs",
             "jira_worklog_add",
+            "jira_worklog_update",
+            "jira_worklog_delete",
             "tempo_worklogs",
+            "tempo_worklog_update",
+            "tempo_worklog_delete",
             "tempo_worklog_add",
             "tempo_attributes",
             "db_list",
@@ -576,7 +580,7 @@ mod tests {
         let list = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &ctx)
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 59);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 63);
 
         let bad_json = handle_jsonrpc_line("{not-json", &ctx).await.unwrap();
         assert_eq!(bad_json["error"]["code"], -32700);
