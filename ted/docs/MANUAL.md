@@ -8,6 +8,20 @@ Bölümler: ted manual kurulum | ayarlar | komutlar | guvenlik
 Her komutun gerçek seçenekleri: ted <komut> [alt-komut] --help.
 Config dosyasının tamamı: ted manual ayarlar.
 
+## Arayüz seçimi
+
+Ayarlar → Arayüz: Klasik (varsayılan), Deneysel (v0.2) veya Çalışma alanı
+(v0.3). V3, işlerin Jira durumuna göre bilgilendirici aşama görünümünü,
+engelleri ve ilgili ekran kısayolunu öne çıkarır. Eşleştirilemeyen durumlar
+belirsiz gösterilir; Jira durum etiketi test/deploy kanıtı değildir. Jira
+ayrıntıları, yerel kanıtlar ve paket ayrıntıları açılır. Test kapsamı mevcut
+Jira alt görevleriyle gösterilir; yeni bir test çalıştırıcısı yoktur.
+Proje ekranındaki repo/worktree tablosu yalnız mevcut doğrulanmış iş kayıtlarını
+kullanır. Araçlar menüsü, Ctrl+K ve alt panel aynı işlevleri korur. V3 bir
+sunum seçeneğidir; onayları, sağlayıcı bağlarını, Jira/Git/deploy işlemlerini
+ve terminal ömrünü değiştirmez. Klasik arayüze dönmek için sadece tercihi
+Klasik yapın; ayar yerel tarayıcı deposunda tutulur.
+
 ## kurulum
 
 - Aynı GitHub release'inden ted, radar ve gerekirse pist'i indirin.

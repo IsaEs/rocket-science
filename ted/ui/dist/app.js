@@ -963,13 +963,15 @@ function shellStore(key, value) {
     catch { /* optional preference */ }
 }
 function shellVariantPref() {
-    return shellStored("ted.ui.variant") === "experimental" ? "experimental" : "classic";
+    const saved = shellStored("ted.ui.variant");
+    return saved === "experimental" || saved === "workspace" ? saved : "classic";
 }
 const SHELL_OPTIONAL_SHORTCUTS = [
     ["prs", "PR'lar"], ["services", "Servisler"], ["confluence", "Dokümanlar"],
     ["worklog", "Worklog"], ["approvals", "Onaylar"],
 ];
-function shellIsExperimental() { return document.documentElement.dataset.uiVariant === "experimental"; }
+function shellIsWorkspace() { return document.documentElement.dataset.uiVariant === "workspace"; }
+function shellIsExperimental() { return document.documentElement.dataset.uiVariant === "experimental" || shellIsWorkspace(); }
 function shellDetailedPresentation() {
     return shellIsExperimental() && document.documentElement.dataset.uiInfo === "detail";
 }
@@ -982,7 +984,7 @@ function applyShellShortcut(id, visible) {
 // Alternate SVGs live in inert templates, never beside classic glyphs in the DOM.
 const shellIconOriginals = new Map();
 function applyShellIcons(variant) {
-    if (variant === "experimental") {
+    if (variant !== "classic") {
         for (const source of Array.from(document.querySelectorAll("template[data-shell-icon]"))) {
             const button = document.querySelector(source.dataset.shellIcon);
             if (!button || shellIconOriginals.has(button))
@@ -1011,9 +1013,51 @@ function applyShellIcons(variant) {
         shellIconOriginals.clear();
     }
 }
+// Move the existing navigation controls, not clones. Their handlers, badges and
+// current destination are preserved. Reversing the choice restores the original order.
+let workspaceTools = null;
+const workspaceNavOrigins = new Map();
+function applyWorkspaceNavigation(enabled) {
+    const nav = document.querySelector("#sidebar nav");
+    if (!nav)
+        return;
+    if (enabled && !workspaceTools) {
+        const tools = document.createElement("details");
+        tools.className = "v3-tools";
+        const summary = document.createElement("summary");
+        summary.textContent = "Araçlar";
+        const items = document.createElement("div");
+        items.className = "v3-tools-menu";
+        tools.append(summary, items);
+        for (const tab of Array.from(nav.querySelectorAll(":scope > button.tab"))) {
+            if (["issues", "project"].includes(tab.dataset.view ?? ""))
+                continue;
+            const origin = document.createComment("classic navigation position");
+            tab.before(origin);
+            workspaceNavOrigins.set(tab, origin);
+            items.append(tab);
+        }
+        nav.append(tools);
+        workspaceTools = tools;
+        items.addEventListener("click", e => { if (e.target.closest("button.tab"))
+            tools.open = false; });
+        tools.addEventListener("keydown", e => { if (e.key === "Escape") {
+            tools.open = false;
+            summary.focus();
+        } });
+    }
+    else if (!enabled && workspaceTools) {
+        for (const [tab, origin] of workspaceNavOrigins)
+            origin.replaceWith(tab);
+        workspaceNavOrigins.clear();
+        workspaceTools.remove();
+        workspaceTools = null;
+    }
+}
 function applyShellVariant(variant = shellVariantPref()) {
     document.documentElement.dataset.uiVariant = variant;
     applyShellIcons(variant);
+    applyWorkspaceNavigation(variant === "workspace");
     if (!document.documentElement.dataset.uiInfo) {
         document.documentElement.dataset.uiInfo = shellStored("ted.ui.info") === "detail" ? "detail" : "simple";
     }
@@ -1032,14 +1076,14 @@ function shellAppearancePanel() {
     const select = document.createElement("select");
     select.id = "shell-variant";
     label.htmlFor = select.id;
-    select.append(new Option("Klasik", "classic"), new Option("Deneysel (v0.2)", "experimental"));
+    select.append(new Option("Klasik", "classic"), new Option("Deneysel (v0.2)", "experimental"), new Option("Çalışma alanı (v0.3)", "workspace"));
     // The running variant is authoritative even if browser storage is unavailable.
-    select.value = shellIsExperimental() ? "experimental" : "classic";
+    select.value = shellIsWorkspace() ? "workspace" : shellIsExperimental() ? "experimental" : "classic";
     const note = document.createElement("p");
     note.className = "muted small";
-    note.textContent = "Yalnız görünüm değişir. İşler ve açık oturumlar korunur.";
+    note.textContent = "Klasik varsayılandır. V3 iş akışı odaklıdır; aynı kayıtlar, kontroller ve açık oturumlar kullanılır.";
     select.addEventListener("change", () => {
-        const variant = select.value === "experimental" ? "experimental" : "classic";
+        const variant = select.value === "experimental" || select.value === "workspace" ? select.value : "classic";
         shellStore("ted.ui.variant", variant);
         applyShellVariant(variant);
     });
@@ -1081,7 +1125,7 @@ function shellAppearancePanel() {
     }
     const explanation = document.createElement("p");
     explanation.className = "muted small";
-    explanation.textContent = "Gizlenen ekranlar Ctrl+K ile erişilebilir. Açık ekran ve bekleyen onaylar görünür kalır.";
+    explanation.textContent = "V2 kısayolları burada ayarlanır. V3’te araçlar tek menüde bir arada kalır; klasik görünüm etkilenmez.";
     options.append(legend, densityLabel, density, shortcutTitle, shortcuts, explanation);
     panel.append(label, select, note, options);
     return panel;
@@ -1857,13 +1901,13 @@ class ProjectExplorer {
         this.identity = h("div", { class: "project-identity" });
         this.editorAction = h("div", { class: "project-editor-action" });
         const tabbar = h("div", { class: "project-editor-tabbar" }, this.tabs, this.editorAction);
-        const left = h("section", { class: "project-explorer" }, this.header, this.treePane);
+        const left = h("section", { class: "project-explorer" }, ...(shellIsWorkspace() ? [this.treePane] : [this.header, this.treePane]));
         const right = h("section", { class: "project-detail" }, tabbar, this.editorPane);
         const split = adjustableSplit("project", "split", left, right, 0.24);
         const tools = split.querySelector(".split-tools");
         if (tools)
             tabbar.append(tools);
-        target.replaceChildren(h("div", { class: "project-workbench" }, split, h("div", { class: "project-statusbar" }, this.identity, this.status)));
+        target.replaceChildren(h("div", { class: "project-workbench" }, ...(shellIsWorkspace() ? [this.header] : []), split, h("div", { class: "project-statusbar" }, this.identity, this.status)));
         this.drawHeader();
         this.drawTree();
         this.renderEmpty();
@@ -1926,7 +1970,17 @@ class ProjectExplorer {
             if (tree)
                 void this.selectTree(tree);
         });
-        this.header.append(h("div", { class: "project-worktree" }, select));
+        if (shellIsWorkspace()) {
+            const rows = (this.data?.trees ?? []).map(tree => {
+                const choose = h("button", { type: "button", class: "v3-repo-choice", ariaPressed: String(this.selected?.id === tree.id), title: tree.path }, h("strong", { textContent: tree.service }), h("span", { class: "muted small", textContent: tree.profile }), h("code", { textContent: tree.branch }), h("span", { class: "muted small mono", title: tree.head, textContent: tree.head.slice(0, 10) }));
+                choose.addEventListener("click", () => { if (this.selected?.id !== tree.id)
+                    void this.selectTree(tree); });
+                return choose;
+            });
+            this.header.append(h("section", { class: "v3-repos", ariaLabel: "Doğrulanmış repo ve worktree kayıtları" }, h("div", { class: "v3-repo-caption", textContent: "Repo / worktree · " + (this.key || "İş seçilmedi") }), rows.length ? h("div", { class: "v3-repo-cols", ariaHidden: "true" }, ...['Servis', 'Profil', 'Branch', 'HEAD'].map(textContent => h("span", { textContent }))) : null, ...rows, !rows.length ? h("p", { class: "muted small", textContent: this.key ? "Doğrulanmış repo kaydı bekleniyor." : "Jira işi seçin." }) : null, this.data?.skipped ? h("p", { class: "warn small", textContent: this.data.skipped + " worktree doğrulanamadı." }) : null));
+        }
+        else
+            this.header.append(h("div", { class: "project-worktree" }, select));
         this.drawIdentity();
     }
     drawIdentity() {
@@ -4556,7 +4610,7 @@ async function renderIssues() {
     const scopeTabs = h("div", { class: "subtabs issue-scope-tabs", hidden: true, role: "group", ariaLabel: "İş görünümü" });
     const visibleTasks = () => activeFilter ? scopedTasks : tasks;
     const listPane = h("section", { class: "issue-list-pane" }, h("div", { class: "issue-list-heading" }, h("h2", { textContent: "İşlerim" }), shownCount, refresh), scopeTabs, h("div", { class: "bar issue-list-filter" }, filter, sort), h("div", { class: "issue-list-status" }, note, sprintNote), list);
-    const split = adjustableSplit("issues", "split", listPane, panel, 0.32);
+    const split = adjustableSplit(shellIsWorkspace() ? "issues-v3" : "issues", "split", listPane, panel, shellIsWorkspace() ? 0.26 : 0.32);
     split.querySelector(".split-tools").append(closeDetail);
     split.classList.add("no-selection");
     filter.value = localStorage.getItem("ted.issues.filter") ?? "";
@@ -4908,9 +4962,53 @@ function jiraTitleLink(label, key, url) {
     }
     return h("span", { textContent: label });
 }
+// Map only explicit workflow labels. An unfamiliar status is not a completed
+// step or permission to proceed. The stage indicator is navigation, not a gate.
+function workspaceStage(status) {
+    const value = status.trim().toLowerCase();
+    if (["open", "backlog", "to do", "analysis", "refinement", "ready for refinement", "ready for development"].includes(value))
+        return 0;
+    if (["development", "in development"].includes(value))
+        return 1;
+    if (["code review", "review", "in review"].includes(value))
+        return 2;
+    if (["development done", "ready for deploy", "deploy"].includes(value))
+        return 3;
+    if (["ready to test", "ready for test", "test", "testing", "in test"].includes(value))
+        return 4;
+    return null;
+}
+const WORKSPACE_STAGES = ["Refinement", "Development", "Review", "Deploy", "Test"];
+function workspaceStageOverview(task, navigate, openTest) {
+    const row = h("ol", { class: "v3-stages", ariaLabel: "Jira iş akışı" });
+    const title = h("h3", { class: "v3-stage-title" });
+    const note = h("p", { class: "muted small", role: "status" });
+    const action = h("button", { type: "button", class: "primary v3-main-action" });
+    let next = 0, test = false;
+    action.addEventListener("click", () => test ? openTest() : navigate(next));
+    const refresh = (status, source) => {
+        const stage = workspaceStage(status);
+        row.replaceChildren(...WORKSPACE_STAGES.map((name, index) => {
+            const button = h("button", { type: "button", textContent: name, title: name + " kapsamını incele" });
+            button.addEventListener("click", () => index === 4 ? openTest() : navigate(index < 2 ? 1 : index === 2 ? 2 : 3));
+            return h("li", { class: index === stage ? "current" : "", ...(index === stage ? { ariaCurrent: "step" } : {}) }, button);
+        }));
+        title.textContent = stage === null ? "Aşama doğrulanmadı" : WORKSPACE_STAGES[stage];
+        note.textContent = source + ": " + (status || "Bilinmiyor") + " · Bu etiket deploy veya test kanıtı değildir.";
+        next = stage === 2 ? 2 : stage === 3 ? 3 : stage === 4 ? 0 : stage === null ? 4 : 1;
+        action.textContent = stage === 0 ? "Refinement’i aç" : stage === 1 ? "Development’ı aç" : stage === 2 ? "PR’ları incele" : stage === 3 ? "Deploy durumunu incele" : stage === 4 ? "Test kapsamını incele" : "Yerel kayıtları incele";
+        // The test stage links to the existing Jira details/child test tasks, not a fabricated test runner.
+        test = stage === 4;
+    };
+    refresh(task.status, "Jira liste durumu");
+    const records = h("button", { type: "button", class: "ghost v3-records", textContent: "Oturumlar / paketler" });
+    records.addEventListener("click", () => navigate(4));
+    return { element: h("section", { class: "v3-current-stage" }, h("div", { class: "v3-stage-navigation" }, row, records), h("div", { class: "v3-current-heading" }, h("div", {}, title, note), action)), refresh };
+}
 async function showDetail(panel, task, back) {
     projectIssueKey = task.key;
     const experimental = shellIsExperimental();
+    const v3 = shellIsWorkspace();
     // What the list already knows is shown immediately; Jira's full detail fills in below.
     const backLink = back ? h("button", { type: "button", textContent: `← ${back.key}` }) : null;
     backLink?.addEventListener("click", () => { if (canLeaveIssue())
@@ -4944,10 +5042,17 @@ async function showDetail(panel, task, back) {
         focus.disabled = false;
     } });
     const body = h("div", {}, h("p", { class: "muted", textContent: `${task.key} ayrıntıları yükleniyor…` }));
-    overview.append(workSummary, localWorkEvidencePanel(task.key), body);
+    const workEvidence = localWorkEvidencePanel(task.key);
+    const detailDisclosure = h("details", { class: "v3-disclosure", open: !v3 }, h("summary", { textContent: "Jira açıklaması, alt görevler ve yorumlar" }), body);
+    const evidenceDisclosure = h("details", { class: "v3-disclosure" }, h("summary", { textContent: "Yerel iş kanıtı" }), workEvidence);
+    const stageOverview = v3 ? workspaceStageOverview(task, index => select(index), () => { detailDisclosure.open = true; detailDisclosure.querySelector("summary")?.focus(); }) : null;
+    if (v3)
+        overview.append(stageOverview.element, workSummary, detailDisclosure, evidenceDisclosure);
+    else
+        overview.append(workSummary, workEvidence, body);
     const tabs = h("div", { class: "issue-section-tabs", role: "tablist", ariaLabel: "İş ayrıntıları" });
     const sections = [
-        ["Özet", overview], [experimental ? "Refinement / Development" : "Analiz / Development", analysisBox], ["PR'lar", prSection], ["Deploy", deploySection], ["Oturumlar", workBox],
+        [v3 ? "İş durumu" : "Özet", overview], [experimental ? "Refinement / Development" : "Analiz / Development", analysisBox], [v3 ? "Review" : "PR'lar", prSection], ["Deploy", deploySection], [v3 ? "Oturumlar / paketler" : "Oturumlar", workBox],
     ];
     let devRequest = null;
     const getDev = () => devRequest ?? (devRequest = loadDev(devBox, task).then(report => { if (!report)
@@ -4999,6 +5104,12 @@ async function showDetail(panel, task, back) {
         const d = await api(`/issues/${encodeURIComponent(task.key)}`);
         if (selectedKey !== (back ?? task).key || !body.isConnected)
             return;
+        if (v3) {
+            stageOverview?.refresh(d.status ?? "", "Jira ayrıntısı");
+            // Test work is visible directly; no claim or mutation of test state.
+            if (workspaceStage(d.status ?? "") === 4)
+                detailDisclosure.open = true;
+        }
         if (d.browse_url) {
             keyHead.replaceChildren(jiraTitleLink(task.key, task.key, d.browse_url));
             titleHead.replaceChildren(jiraTitleLink(task.summary, task.key, d.browse_url));
@@ -5045,6 +5156,10 @@ async function showDetail(panel, task, back) {
     }
     catch (error) {
         showError(body, error);
+        if (v3) {
+            detailDisclosure.open = true;
+            stageOverview?.refresh("", "Jira ayrıntısı okunamadı");
+        }
     }
 }
 function workspaceRequest(data) { return api("/workspace", { method: "POST", body: JSON.stringify(data) }); }
@@ -5343,6 +5458,22 @@ function sessionCard(key, s, reload, analysisReady = true, developmentGuard) {
         s.analysis_session ? analysisRetry(key, s, reload) : s.cli_prepared === true ? cliRetry(key, s, reload) : null,
         blocked ? h("p", { class: "muted small", textContent: "Güncel analizi onaylayana kadar development yeniden açılamaz." }) : null,
         h("div", { class: "bar" }, launchable ? resume : null, handoff?.button, copy, close, s.url && /^https?:\/\//i.test(s.url) ? h("a", { href: s.url, target: "_blank", rel: "noopener noreferrer", textContent: "Oturumu aç" }) : null), handoff?.panel, handoff?.notice, msg]));
+    if (shellIsWorkspace()) {
+        // The exact session identity and recovery controls remain inspectable, while
+        // the primary terminal operation and any warning stay in the main flow.
+        const tech = h("details", { class: "v3-disclosure" }, h("summary", { textContent: "Oturum kimliği ve kayıt işlemleri" }));
+        const identity = Array.from(shell.querySelectorAll(":scope > .session-id, :scope > .meta"));
+        for (const node of identity)
+            tech.append(node);
+        if (s.cwd) {
+            const cwdInfo = shell.querySelector(":scope > .session-path");
+            if (cwdInfo)
+                tech.append(cwdInfo);
+        }
+        const recordActions = h("div", { class: "bar" }, copy, close);
+        tech.append(recordActions);
+        shell.insertBefore(tech, msg);
+    }
     return shell;
 }
 const ANALYSIS_FIELDS = [
@@ -5668,7 +5799,12 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
         section.append(h("div", { class: "bar analysis-start" }, provider, start, h("span", { class: "muted small", textContent: "Varsayılan: ayarlardaki ortak proje kökü; yoksa kayıtlı dizin veya Jira iş klasörü." })), h("details", {}, h("summary", { textContent: "Farklı çalışma dizini seç (isteğe bağlı)" }), input, suggestions));
     }
     else {
-        section.append(h("h4", { textContent: source.agent + " analiz oturumu" }), analysisPrompt(key, "analysis", source.agent), sessionCard(key, source, reload));
+        const sourceLabel = source.agent + " analiz oturumu";
+        const sourcePrompt = analysisPrompt(key, "analysis", source.agent), sourceCard = sessionCard(key, source, reload);
+        if (shellIsWorkspace() && approved && !same)
+            section.append(h("details", { class: "v3-disclosure" }, h("summary", { textContent: "Önceki " + sourceLabel }), sourcePrompt, sourceCard));
+        else
+            section.append(h("h4", { textContent: sourceLabel }), sourcePrompt, sourceCard);
     }
     if (source || work.analysis) {
         const fields = new Map();
@@ -6011,7 +6147,14 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
         const latestSession = [...work.sessions].reverse().find(s => !s.ended_at && s.next_action?.trim());
         const resumeLatest = h("button", { type: "button", class: "primary", textContent: "Oturumları aç" });
         resumeLatest.addEventListener("click", () => box.parentElement?.querySelector('[role=tab][aria-controls="' + box.id + '"]')?.click());
-        summary.replaceChildren(latestSession ? h("div", { class: "issue-next-action" }, h("strong", { textContent: "Sıradaki adım" }), h("span", { textContent: latestSession.next_action ?? "" }), h("span", { class: "muted small", textContent: "· " + latestSession.agent + " kaydı" })) : h("div", { class: "issue-next-action muted" }, h("strong", { textContent: "Sıradaki adım" }), h("span", { textContent: "Yerel kayıtta belirtilmedi." })), h("div", { class: "issue-summary-line" }, pill(readiness), h("span", { textContent: `${work.packages.length} iş paketi · ${sessionCount} oturum kaydı` }), sessionCount ? resumeLatest : null), ...(work.packages.length ? [h("table", { class: "issue-package-table" }, h("thead", {}, h("tr", {}, ...["Paket / repo", "Branch", "Durum", "PR"].map(textContent => h("th", { textContent })))), h("tbody", {}, ...work.packages.map(p => h("tr", {}, h("td", {}, h("b", { textContent: p.title }), h("div", { class: "muted small", textContent: p.repo || "Repo kayıtlı değil" })), h("td", { class: "mono", textContent: p.branch || "—" }), h("td", {}, pill(PACKAGE_STATUSES.find(([status]) => status === p.status)?.[1] ?? p.status, p.status === "done" ? "done" : "")), h("td", {}, p.pr_url && /^https?:\/\//i.test(p.pr_url) ? h("a", { href: p.pr_url, target: "_blank", rel: "noopener noreferrer", textContent: "PR" }) : "—")))))] : []));
+        if (shellIsWorkspace()) {
+            const blocked = work.packages.filter(p => p.status === "blocked");
+            const packages = h("details", { class: "v3-disclosure" }, h("summary", { textContent: `İş paketleri (${work.packages.length})` }), ...work.packages.map(p => h("div", { class: "v3-package-row" }, h("strong", { textContent: p.title }), h("span", { class: "muted small", textContent: [p.repo, p.branch].filter(Boolean).join(" · ") || "Repo / branch kayıtlı değil" }), pill(PACKAGE_STATUSES.find(([status]) => status === p.status)?.[1] ?? p.status, p.status === "blocked" ? "blocked" : p.status === "done" ? "done" : ""))));
+            summary.replaceChildren(h("section", { class: "v3-work-checks", ariaLabel: "Yerel çalışma kaydı" }, h("div", { class: "v3-check-row" }, h("strong", { textContent: "Refinement" }), h("span", { class: bindingPending ? "warn" : "", textContent: readiness })), h("div", { class: "v3-check-row" }, h("strong", { textContent: "İş paketleri" }), h("span", { textContent: `${work.packages.length} kayıt · ${blocked.length} engelli` })), h("div", { class: "v3-check-row" }, h("strong", { textContent: "Oturumlar" }), h("span", { textContent: `${sessionCount} kayıt` }), sessionCount ? resumeLatest : null), latestSession ? h("p", { class: "v3-next-record", textContent: "Sonraki adım (" + latestSession.agent + " kaydı): " + latestSession.next_action }) : null, development_error ? h("p", { class: "warn", role: "status", textContent: development_error }) : null, ...blocked.map(p => h("p", { class: "warn", textContent: "Engelli paket: " + p.title + (p.note ? " · " + p.note : "") }))), packages);
+            resumeLatest.classList.remove("primary");
+        }
+        else
+            summary.replaceChildren(latestSession ? h("div", { class: "issue-next-action" }, h("strong", { textContent: "Sıradaki adım" }), h("span", { textContent: latestSession.next_action ?? "" }), h("span", { class: "muted small", textContent: "· " + latestSession.agent + " kaydı" })) : h("div", { class: "issue-next-action muted" }, h("strong", { textContent: "Sıradaki adım" }), h("span", { textContent: "Yerel kayıtta belirtilmedi." })), h("div", { class: "issue-summary-line" }, pill(readiness), h("span", { textContent: `${work.packages.length} iş paketi · ${sessionCount} oturum kaydı` }), sessionCount ? resumeLatest : null), ...(work.packages.length ? [h("table", { class: "issue-package-table" }, h("thead", {}, h("tr", {}, ...["Paket / repo", "Branch", "Durum", "PR"].map(textContent => h("th", { textContent })))), h("tbody", {}, ...work.packages.map(p => h("tr", {}, h("td", {}, h("b", { textContent: p.title }), h("div", { class: "muted small", textContent: p.repo || "Repo kayıtlı değil" })), h("td", { class: "mono", textContent: p.branch || "—" }), h("td", {}, pill(PACKAGE_STATUSES.find(([status]) => status === p.status)?.[1] ?? p.status, p.status === "done" ? "done" : "")), h("td", {}, p.pr_url && /^https?:\/\//i.test(p.pr_url) ? h("a", { href: p.pr_url, target: "_blank", rel: "noopener noreferrer", textContent: "PR" }) : "—")))))] : []));
         const msg = h("div");
         const note = h("input", { type: "text", placeholder: "Not ekle…", ariaLabel: "Not" });
         const addNote = h("button", { type: "button", textContent: "Ekle" });
@@ -6074,7 +6217,7 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
         const sessions = h("section", { class: "session-section" }, h("div", { class: "session-head" }, h("h3", { textContent: "Claude ve Copilot oturumları" }), pill(String(work.sessions.filter(s => !s.analysis_session).length) + " kayıt")), h("p", { class: "muted small", textContent: "Sohbet geçmişleri kendi sağlayıcılarında kalır. TED oturum bağlantılarını ve yalnız onayladığın aktarım metnini saklar." }), h("div", { class: "bar" }, sessionProvider, prepareSession), h("details", { class: "session-attach" }, h("summary", { textContent: "Farklı çalışma dizini (isteğe bağlı)" }), newCwd), ...[...work.sessions].reverse().filter(s => !s.analysis_session).map(s => sessionCard(key, s, () => void reload())), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Claude oturumu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, sid, cwd, attach)), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Copilot oturumunu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, copilotId, copilotCwd, copilotAttach)));
         const readinessCard = workflowReadinessPanel(key, state, () => !analysisBox.querySelector("[data-readiness-blocked=true], [data-dirty=true]") && !box.querySelector("[data-readiness-dirty=true]"));
         workReadinessInvalidators.set(box, readinessCard.invalidate);
-        const advanced = h("details", { class: "adv", open: work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }), sessions, localSessionAuditPanel(key, work.sessions), h("h3", { textContent: "İş planı ve paketler" }), readinessCard.element, h("p", { class: "small" }, filesLink(`work/${key}`)), ...(bindingPending && bindingDigest ? [(() => {
+        const advanced = h("details", { class: "adv", open: shellIsWorkspace() ? true : work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }), sessions, localSessionAuditPanel(key, work.sessions), h("h3", { textContent: "İş planı ve paketler" }), readinessCard.element, h("p", { class: "small" }, filesLink(`work/${key}`)), ...(bindingPending && bindingDigest ? [(() => {
                 const review = h("button", { type: "button", textContent: "Paket bağlarını onayla", disabled: !work.analysis || !analysisReady(work.analysis) });
                 review.addEventListener("click", async () => {
                     const list = work.packages.map(p => `${p.id} · ${!p.repo && !p.branch && !p.subtask ? "Yalnız planlama (çalıştırılmaz)" : `${p.subtask || "?"} · ${p.repo || "?"} · ${p.branch || "?"}`}`).join("\n");
@@ -9669,7 +9812,7 @@ else {
 }
 void refreshStatus();
 setInterval(() => void refreshStatus(), 60000);
-show("today");
+show(shellIsWorkspace() ? "issues" : "today");
 const analyzerState = {
     config: null,
     query: "",

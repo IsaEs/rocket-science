@@ -12,15 +12,17 @@ function shellStore(key: string, value: string): void {
 }
 // Independent of the TOML, theme and application state. Classic remains the
 // default, and switching changes only presentation (not navigation or sessions).
-type ShellVariant = "classic" | "experimental";
+type ShellVariant = "classic" | "experimental" | "workspace";
 function shellVariantPref(): ShellVariant {
-  return shellStored("ted.ui.variant") === "experimental" ? "experimental" : "classic";
+  const saved = shellStored("ted.ui.variant");
+  return saved === "experimental" || saved === "workspace" ? saved : "classic";
 }
 const SHELL_OPTIONAL_SHORTCUTS: readonly (readonly [string, string])[] = [
   ["prs", "PR'lar"], ["services", "Servisler"], ["confluence", "Dokümanlar"],
   ["worklog", "Worklog"], ["approvals", "Onaylar"],
 ];
-function shellIsExperimental(): boolean { return document.documentElement.dataset.uiVariant === "experimental"; }
+function shellIsWorkspace(): boolean { return document.documentElement.dataset.uiVariant === "workspace"; }
+function shellIsExperimental(): boolean { return document.documentElement.dataset.uiVariant === "experimental" || shellIsWorkspace(); }
 function shellDetailedPresentation(): boolean {
   return shellIsExperimental() && document.documentElement.dataset.uiInfo === "detail";
 }
@@ -33,7 +35,7 @@ function applyShellShortcut(id: string, visible: boolean): void {
 // Alternate SVGs live in inert templates, never beside classic glyphs in the DOM.
 const shellIconOriginals = new Map<HTMLElement, { classic: ChildNode | null; alternate: Element }>();
 function applyShellIcons(variant: ShellVariant): void {
-  if (variant === "experimental") {
+  if (variant !== "classic") {
     for (const source of Array.from(document.querySelectorAll<HTMLTemplateElement>("template[data-shell-icon]"))) {
       const button = document.querySelector<HTMLElement>(source.dataset.shellIcon!);
       if (!button || shellIconOriginals.has(button)) continue;
@@ -54,9 +56,35 @@ function applyShellIcons(variant: ShellVariant): void {
     shellIconOriginals.clear();
   }
 }
+// Move the existing navigation controls, not clones. Their handlers, badges and
+// current destination are preserved. Reversing the choice restores the original order.
+let workspaceTools: HTMLDetailsElement | null = null;
+const workspaceNavOrigins = new Map<HTMLElement, Comment>();
+function applyWorkspaceNavigation(enabled: boolean): void {
+  const nav = document.querySelector<HTMLElement>("#sidebar nav");
+  if (!nav) return;
+  if (enabled && !workspaceTools) {
+    const tools = document.createElement("details"); tools.className = "v3-tools";
+    const summary = document.createElement("summary"); summary.textContent = "Araçlar";
+    const items = document.createElement("div"); items.className = "v3-tools-menu";
+    tools.append(summary, items);
+    for (const tab of Array.from(nav.querySelectorAll<HTMLElement>(":scope > button.tab"))) {
+      if (["issues", "project"].includes(tab.dataset.view ?? "")) continue;
+      const origin = document.createComment("classic navigation position");
+      tab.before(origin); workspaceNavOrigins.set(tab, origin); items.append(tab);
+    }
+    nav.append(tools); workspaceTools = tools;
+    items.addEventListener("click", e => { if ((e.target as Element).closest("button.tab")) tools.open = false; });
+    tools.addEventListener("keydown", e => { if (e.key === "Escape") { tools.open = false; summary.focus(); } });
+  } else if (!enabled && workspaceTools) {
+    for (const [tab, origin] of workspaceNavOrigins) origin.replaceWith(tab);
+    workspaceNavOrigins.clear(); workspaceTools.remove(); workspaceTools = null;
+  }
+}
 function applyShellVariant(variant: ShellVariant = shellVariantPref()): void {
   document.documentElement.dataset.uiVariant = variant;
   applyShellIcons(variant);
+  applyWorkspaceNavigation(variant === "workspace");
   if (!document.documentElement.dataset.uiInfo) {
     document.documentElement.dataset.uiInfo = shellStored("ted.ui.info") === "detail" ? "detail" : "simple";
   }
@@ -74,14 +102,14 @@ function shellAppearancePanel(): HTMLElement {
   const select = document.createElement("select");
   select.id = "shell-variant";
   label.htmlFor = select.id;
-  select.append(new Option("Klasik", "classic"), new Option("Deneysel (v0.2)", "experimental"));
+  select.append(new Option("Klasik", "classic"), new Option("Deneysel (v0.2)", "experimental"), new Option("Çalışma alanı (v0.3)", "workspace"));
   // The running variant is authoritative even if browser storage is unavailable.
-  select.value = shellIsExperimental() ? "experimental" : "classic";
+  select.value = shellIsWorkspace() ? "workspace" : shellIsExperimental() ? "experimental" : "classic";
   const note = document.createElement("p");
   note.className = "muted small";
-  note.textContent = "Yalnız görünüm değişir. İşler ve açık oturumlar korunur.";
+  note.textContent = "Klasik varsayılandır. V3 iş akışı odaklıdır; aynı kayıtlar, kontroller ve açık oturumlar kullanılır.";
   select.addEventListener("change", () => {
-    const variant: ShellVariant = select.value === "experimental" ? "experimental" : "classic";
+    const variant: ShellVariant = select.value === "experimental" || select.value === "workspace" ? select.value : "classic";
     shellStore("ted.ui.variant", variant);
     applyShellVariant(variant);
   });
@@ -123,7 +151,7 @@ function shellAppearancePanel(): HTMLElement {
   }
   const explanation = document.createElement("p");
   explanation.className = "muted small";
-  explanation.textContent = "Gizlenen ekranlar Ctrl+K ile erişilebilir. Açık ekran ve bekleyen onaylar görünür kalır.";
+  explanation.textContent = "V2 kısayolları burada ayarlanır. V3’te araçlar tek menüde bir arada kalır; klasik görünüm etkilenmez.";
   options.append(legend, densityLabel, density, shortcutTitle, shortcuts, explanation);
   panel.append(label, select, note, options);
   return panel;
