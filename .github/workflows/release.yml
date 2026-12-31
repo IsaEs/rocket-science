@@ -44,21 +44,16 @@ jobs:
     uses: ./.github/workflows/ted.yml
     with:
       release_tag: ${{ inputs.tag }}
-  # The Tauri build stays checked (fallback, same source) but is not shipped: only the GPUI pist.exe is.
-  pist-tauri-fallback:
+  # Stable releases ship the classic Tauri Pist. GPUI remains a separate beta workflow.
+  pist:
     needs: validate
     uses: ./.github/workflows/pist.yml
     with:
       release_tag: ${{ inputs.tag }}
-      artifact_name: pist-tauri-fallback-win64
-  pist:
-    needs: validate
-    uses: ./.github/workflows/pist-gpui-release.yml
-    with:
-      release_tag: ${{ inputs.tag }}
+      artifact_name: pist-windows-x86_64
 
   smoke:
-    needs: [radar, ted, pist, pist-tauri-fallback]
+    needs: [radar, ted, pist]
     runs-on: windows-latest
     timeout-minutes: 10
     steps:

@@ -18,7 +18,7 @@ on:
         type: string
         default: ""
       artifact_name:
-        description: Name of the uploaded Tauri build (the release builds the GPUI pist.exe separately and stages that one)
+        description: Name of the uploaded classic Tauri build
         type: string
         default: pist-windows-x86_64
 
