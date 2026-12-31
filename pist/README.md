@@ -193,3 +193,9 @@ alınamıyorsa veya kaynağı kanıtlanmamış hazır jar kullanılırsa çalı�
 **bilinmiyor** gösterilir. Aynı kirli durum iki gözlem arasında dosya içeriğinin
 değişmediğini kanıtlamaz; Git'in gözlemlemediği dosyalar ve çalışma zamanında
 değişebilen özel başlatma komutları ayrıca doğrulanmalıdır.
+
+Kaynak önizlemesi ve başlangıç Git gözlemi beş saniyelik ortak süre ve çıktı
+sınırıyla yerel çalışır; lazy fetch, Git transport protokolleri, fsmonitor
+ve isteğe bağlı Git kilitleri kapalıdır. Alt modül, uygulanabilir harici Git
+filtreleri veya sınırı aşan kayıt/çıktı gözlemi bilinmiyor yapar; normal açıkça
+başlatılan komut ve katı worktree doğrulaması bu gözlemden ayrıdır.

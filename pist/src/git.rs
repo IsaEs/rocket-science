@@ -100,6 +100,177 @@ fn git_failure(repo: &Path, operation: &OsStr, stderr: &str) -> io::Error {
     err(format!("git ({}): {}", repo.display(), stderr))
 }
 
+// Local observation is a scoped, cumulative budget, independent of the
+// existing explicitly requested remote/start operations. Nested observations
+// inherit the earlier deadline. No global Git environment is changed.
+thread_local! { static LOCAL_OBSERVATION_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
+const LOCAL_OBSERVATION_LIMIT: Duration = Duration::from_secs(5);
+const LOCAL_OBSERVATION_OUTPUT: u64 = 8 * 1024 * 1024;
+const LOCAL_RECORD_LIMIT: u64 = 4096;
+
+pub(crate) fn local_observation<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOCAL_OBSERVATION_DEADLINE.with(|d| d.set(self.0));
+        }
+    }
+    let previous = LOCAL_OBSERVATION_DEADLINE.with(|d| {
+        let prior = d.get();
+        d.set(prior.or_else(|| Some(Instant::now() + LOCAL_OBSERVATION_LIMIT)));
+        prior
+    });
+    let _restore = Restore(previous);
+    work()
+}
+
+fn local_deadline() -> Option<Instant> {
+    LOCAL_OBSERVATION_DEADLINE.with(|d| d.get())
+}
+
+fn local_command(repo: &Path, args: &[&OsStr]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args([
+            "--no-replace-objects",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "credential.helper=",
+            "-C",
+        ])
+        .arg(repo)
+        .args(args);
+    scrub_env(&mut command, std::env::vars_os().map(|(k, _)| k));
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    crate::runner::hide_window(&mut command);
+    command
+}
+
+/// Separate strict read-only runner. Pipes are capped and reader/writer joins
+/// cannot extend the shared deadline even if a child retains a pipe.
+fn local_git(repo: &Path, args: &[&OsStr], input: Option<Vec<u8>>) -> io::Result<String> {
+    let failure = || err("yerel Git gözlemi tamamlanamadı");
+    let deadline = local_deadline().ok_or_else(failure)?;
+    let allowed = match args.first().and_then(|a| a.to_str()) {
+        Some("rev-parse" | "status" | "ls-files" | "check-attr") => true,
+        Some("worktree") => {
+            args == [
+                OsStr::new("worktree"),
+                OsStr::new("list"),
+                OsStr::new("--porcelain"),
+            ]
+        }
+        Some("config") => {
+            args == [
+                OsStr::new("config"),
+                OsStr::new("--null"),
+                OsStr::new("--name-only"),
+                OsStr::new("--list"),
+            ]
+        }
+        _ => false,
+    };
+    if !allowed {
+        return Err(failure());
+    }
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(failure)
+    };
+    let _slot = GIT_SLOTS.acquire(remaining()?)?;
+    remaining()?;
+    local_capture(local_command(repo, args), deadline, input)
+}
+
+fn local_capture(
+    mut command: Command,
+    deadline: Instant,
+    input: Option<Vec<u8>>,
+) -> io::Result<String> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let failure = || err("yerel Git gözlemi tamamlanamadı");
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(failure)
+    };
+    remaining()?;
+    let mut child = command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| failure())?;
+    let read = |pipe: Box<dyn Read + Send>| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = pipe
+                .take(LOCAL_OBSERVATION_OUTPUT + 1)
+                .read_to_end(&mut bytes)
+                .and_then(|_| {
+                    if bytes.len() as u64 > LOCAL_OBSERVATION_OUTPUT {
+                        Err(err("yerel Git çıktı sınırı"))
+                    } else {
+                        Ok(bytes)
+                    }
+                });
+            let _ = tx.send(result);
+        });
+        rx
+    };
+    let out = read(Box::new(child.stdout.take().expect("piped")));
+    let errors = read(Box::new(child.stderr.take().expect("piped")));
+    let writer = input.map(|bytes| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut pipe = child.stdin.take().expect("piped");
+        std::thread::spawn(move || {
+            let result = pipe.write_all(&bytes);
+            drop(pipe);
+            let _ = tx.send(result);
+        });
+        rx
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                // Reap asynchronously: an OS wait cannot extend this deadline.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Err(failure());
+            }
+        }
+    };
+    if !status.success() {
+        return Err(failure());
+    }
+    if let Some(writer) = writer {
+        writer.recv_timeout(remaining()?).map_err(|_| failure())??;
+    }
+    let bytes = out.recv_timeout(remaining()?).map_err(|_| failure())??;
+    errors.recv_timeout(remaining()?).map_err(|_| failure())??;
+    remaining()?;
+    String::from_utf8(bytes).map_err(|_| failure())
+}
+
 fn run(repo: &Path, args: &[&OsStr]) -> io::Result<String> {
     run_timeout(repo, args, None)
 }
@@ -110,6 +281,9 @@ fn run_timeout(
     args: &[&OsStr],
     limit: Option<std::time::Duration>,
 ) -> io::Result<String> {
+    if local_deadline().is_some() {
+        return local_git(repo, args, None);
+    }
     use std::io::Read;
     use std::process::Stdio;
     let started = Instant::now();
@@ -257,6 +431,10 @@ pub fn commit(repo: &Path, reference: &str) -> io::Result<String> {
 
 /// Read-only bounded resolution for a UI preview (not a start check).
 pub(crate) fn preview_commit(repo: &Path, reference: &str) -> Option<String> {
+    local_observation(|| preview_commit_inner(repo, reference))
+}
+
+fn preview_commit_inner(repo: &Path, reference: &str) -> Option<String> {
     if !is_ref(reference) {
         return None;
     }
@@ -335,6 +513,10 @@ pub(crate) struct CheckoutObservation {
 }
 
 pub(crate) fn observe_checkout(dir: &Path) -> Option<CheckoutObservation> {
+    local_observation(|| observe_checkout_inner(dir))
+}
+
+fn observe_checkout_inner(dir: &Path) -> Option<CheckoutObservation> {
     let query = |args: &[&str]| {
         let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
         run_timeout(dir, &args, Some(Duration::from_secs(3))).ok()
@@ -346,15 +528,56 @@ pub(crate) fn observe_checkout(dir: &Path) -> Option<CheckoutObservation> {
     if paths.next().is_some() || Path::new(root).canonicalize().ok()? != dir.canonicalize().ok()? {
         return None;
     }
+    // Git status may execute configured clean/process filters or recurse into
+    // submodules. Refuse unsupported observations rather than misstate clean.
+    // Check attributes only for tracked paths when a filter is configured;
+    // unused global LFS filter configuration is not itself a reason to refuse.
+    let names = query(&["config", "--null", "--name-only", "--list"])?;
+    let filters = names.split('\0').any(|key| {
+        let key = key.to_ascii_lowercase();
+        key.starts_with("filter.") && (key.ends_with(".clean") || key.ends_with(".process"))
+    });
+    let entries = query(&["ls-files", "--stage", "-z"])?;
+    let mut check_paths = Vec::new();
+    let mut count = 0;
+    for entry in entries.split('\0').filter(|e| !e.is_empty()) {
+        let (metadata, path) = entry.split_once('\t')?;
+        if metadata.starts_with("160000 ") {
+            return None;
+        }
+        if filters {
+            check_paths.extend_from_slice(path.as_bytes());
+            check_paths.push(0);
+            count += 1;
+        }
+    }
+    if filters && count > 0 {
+        let attrs = local_git(
+            dir,
+            &[
+                OsStr::new("check-attr"),
+                OsStr::new("-z"),
+                OsStr::new("--stdin"),
+                OsStr::new("filter"),
+            ],
+            Some(check_paths),
+        )
+        .ok()?;
+        let fields: Vec<_> = attrs.split_terminator('\0').collect();
+        if fields.len() != count * 3
+            || fields.chunks_exact(3).any(|triple| {
+                triple[1] != "filter" || !matches!(triple[2], "unspecified" | "unset")
+            })
+        {
+            return None;
+        }
+    }
     let status = query(&[
-        "--no-optional-locks",
-        "-c",
-        "core.fsmonitor=false",
         "status",
         "--porcelain=v2",
         "--branch",
         "--untracked-files=normal",
-        "--ignore-submodules=none",
+        "--ignore-submodules=all",
         "--no-renames",
         "-z",
     ])?;
@@ -377,7 +600,7 @@ pub(crate) fn observe_checkout(dir: &Path) -> Option<CheckoutObservation> {
             dirty = true;
         }
     }
-    if !saw_head {
+    if !saw_head || local_deadline().is_some_and(|d| Instant::now() >= d) {
         return None;
     }
     Some(CheckoutObservation {
@@ -592,6 +815,26 @@ fn read_record(path: &Path) -> io::Result<Option<String>> {
             "branch kaydı düzenli dosya değil: {}",
             path.display()
         ))),
+        Ok(m) if local_deadline().is_some() => {
+            use std::io::Read;
+            if m.len() > LOCAL_RECORD_LIMIT || local_deadline().is_some_and(|d| Instant::now() >= d)
+            {
+                return Err(err("branch kaydı yerel gözlem sınırını aşıyor"));
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take(LOCAL_RECORD_LIMIT + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > LOCAL_RECORD_LIMIT {
+                return Err(err("branch kaydı yerel gözlem sınırını aşıyor"));
+            }
+            Ok(Some(
+                String::from_utf8(bytes)
+                    .map_err(io::Error::other)?
+                    .trim()
+                    .to_string(),
+            ))
+        }
         Ok(_) => Ok(Some(std::fs::read_to_string(path)?.trim().to_string())),
     }
 }
@@ -1448,10 +1691,15 @@ fn is_full_ref(value: &str) -> bool {
 
 fn registered(repo: &Path, dir: &Path) -> io::Result<Option<String>> {
     let real = dir.canonicalize()?;
-    Ok(worktrees(repo)?
-        .into_iter()
-        .find(|(d, _)| d.canonicalize().is_ok_and(|d| d == real))
-        .map(|(_, branch)| branch))
+    for (candidate, branch) in worktrees(repo)? {
+        if local_deadline().is_some_and(|d| Instant::now() >= d) {
+            return Err(err("yerel worktree gözlem süresi doldu"));
+        }
+        if candidate.canonicalize().is_ok_and(|d| d == real) {
+            return Ok(Some(branch));
+        }
+    }
+    Ok(None)
 }
 
 /// `prepare`'in katı hali: fallback yok. Doğrulanan her şey o çağrıda uzaktan alınır:
@@ -1667,6 +1915,79 @@ pub fn prepare_strict(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn local_source_observation_deadline_includes_inherited_pipes() {
+        // Only this synthetic shell sleeps; no repo, user process or network.
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "(sleep 2) & printf done"]);
+        let started = std::time::Instant::now();
+        let result = super::local_capture(
+            command,
+            started + std::time::Duration::from_millis(150),
+            None,
+        );
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "inherited pipe escaped deadline"
+        );
+    }
+
+    #[test]
+    fn local_source_observation_is_scoped_bounded_and_denies_transport() {
+        let command = super::local_command(
+            std::path::Path::new("fixture"),
+            &[std::ffi::OsStr::new("status")],
+        );
+        let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        for (key, value) in [
+            ("GIT_NO_LAZY_FETCH", "1"),
+            ("GIT_ALLOW_PROTOCOL", ""),
+            ("GIT_OPTIONAL_LOCKS", "0"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+        ] {
+            assert_eq!(
+                env.get(std::ffi::OsStr::new(key)).copied().flatten(),
+                Some(std::ffi::OsStr::new(value))
+            );
+        }
+        let args: Vec<_> = command
+            .get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|a| a == "--no-optional-locks"));
+        assert!(args.iter().any(|a| a == "core.fsmonitor=false"));
+        assert!(args.iter().any(|a| a == "credential.helper="));
+        assert!(super::local_deadline().is_none());
+        super::local_observation(|| {
+            let deadline = super::local_deadline().unwrap();
+            super::local_observation(|| assert_eq!(super::local_deadline(), Some(deadline)));
+            // No remote or state mutation may enter the scoped runner.
+            assert!(super::run(
+                std::path::Path::new("nonexistent"),
+                &[std::ffi::OsStr::new("fetch")]
+            )
+            .is_err());
+            assert!(super::run(
+                std::path::Path::new("nonexistent"),
+                &[
+                    std::ffi::OsStr::new("worktree"),
+                    std::ffi::OsStr::new("add")
+                ]
+            )
+            .is_err());
+            let path = std::env::temp_dir().join(format!(
+                "pist-local-observation-record-{}",
+                std::process::id()
+            ));
+            std::fs::write(&path, vec![b'x'; super::LOCAL_RECORD_LIMIT as usize + 1]).unwrap();
+            assert!(super::read_record(&path).is_err());
+            std::fs::remove_file(path).unwrap();
+        });
+        assert!(super::local_deadline().is_none());
+    }
+
     use super::*;
 
     #[test]

@@ -449,6 +449,15 @@ pub fn preview_source_identity(
     profile: &str,
     service: &str,
 ) -> SourceIdentity {
+    git::local_observation(|| preview_source_identity_inner(config, state, profile, service))
+}
+
+fn preview_source_identity_inner(
+    config: &Config,
+    state: &State,
+    profile: &str,
+    service: &str,
+) -> SourceIdentity {
     if config::name(profile).is_err() || config.service(service).is_err() {
         return SourceIdentity::unknown(None);
     }
@@ -1567,6 +1576,18 @@ mod tests {
             "unknown"
         );
         assert_eq!(feature.branch.as_deref(), Some("feature/DEMO-1"));
+        // A configured but unused filter is harmless; an applied executable
+        // filter is not run by this read-only metadata observation.
+        git_cmd(&["config", "--local", "filter.fixture.clean", "false"]);
+        assert_eq!(
+            SourceIdentity::checkout(Source::Live, None, None, &root).kind,
+            "local"
+        );
+        fs::write(root.join(".gitattributes"), "tracked.txt filter=fixture\n").unwrap();
+        assert_eq!(
+            SourceIdentity::checkout(Source::Live, None, None, &root).kind,
+            "unknown"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -309,6 +309,10 @@ fn tag_is_live_and_worktree_is_feature() {
         Some("feature/PROJ-1-cart")
     );
 
+    let preview = crate::runner::preview_source_identity(&legacy_config, &state, "PROJ-1", "app");
+    assert_eq!(preview.kind, "feature");
+    assert_eq!(preview.branch.as_deref(), Some("feature/PROJ-1-cart"));
+    assert_eq!(preview.dirty, Some(true));
     runner
         .start(legacy_config.clone(), &state, "PROJ-1", "app")
         .unwrap();
