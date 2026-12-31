@@ -102,6 +102,10 @@ jobs:
           cmp <(printf '%s\n' pist.exe radar.exe ted.exe) <(awk '{print $2}' verification/SHA256SUMS)
           cp verification/SHA256SUMS dist/SHA256SUMS
           (cd dist && sha256sum --strict --check SHA256SUMS)
+          if ! grep -aFq 'PIST_UI_BACKEND=tauri' dist/pist.exe || grep -aFq 'PIST_UI_BACKEND=gpui' dist/pist.exe; then
+            echo 'Stable Pist must use the classic Tauri backend.' >&2
+            exit 1
+          fi
           existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq "any(.[]; .ref == \"refs/tags/$TAG\")")
           if [[ "$existing" != false ]]; then
             echo 'Refusing to create a release for an existing tag.' >&2
