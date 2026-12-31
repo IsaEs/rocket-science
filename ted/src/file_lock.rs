@@ -13,6 +13,20 @@ use std::{fs, path::Path};
 
 pub struct FileLock(fs::File);
 
+/// Another holder owns the claim and nothing was done, so the same request may simply be
+/// repeated. A type, not a message: callers recognise it with `downcast_ref`, also under
+/// added context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Busy(pub &'static str);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Busy {}
+
 fn open(path: &Path) -> Result<fs::File> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;

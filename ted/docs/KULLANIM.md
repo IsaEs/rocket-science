@@ -785,6 +785,13 @@ komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
     sürpriz deploy olmaz); sonraki push deploy edilir.
 - Bildirimler genel "Bildirim göster" ayarına uyar. Durum
   `<state_dir>/deploy.json` dosyasında tutulur.
+- Deploy kaydı Jira geçişinden **önce** yazılır. ted o sırada kapanır veya Jira'dan
+  cevap gelmezse deploy "sürüyor" kalır, sonucu Jira'dan izlenir ve tekrar
+  tetiklenmez; `attempt_timeout_minutes` sonunda "deploy başlamış olabilir" uyarısı çıkar.
+- Daemon ve `ted deploy run` aynı anda çalışmaz: biri listeyi kullanırken diğeri
+  "başka bir ted süreci tarafından kullanılıyor" der ve hiçbir şey göndermez.
+- `deploy.json` okunamıyorsa deploy başlatılmaz ve dosyaya dokunulmaz; mesajdaki
+  dosyayı düzeltin veya Jira'yı kontrol edip silin.
 
 ```sh
 ted deploy --config ted.toml --cwd /path/to/radar-settings            # listeler, hiçbir şey değiştirmez

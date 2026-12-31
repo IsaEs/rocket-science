@@ -608,7 +608,9 @@ pub struct DraftStore {
 }
 
 /// Another writer (PR screen, CLI, MCP or an approval) is sending or saving these drafts.
-pub const DRAFTS_BUSY: &str = "Bu PR'ın taslakları şu an başka bir yerden gönderiliyor ya da kaydediliyor; hiçbir şey gönderilmedi, biraz sonra yeniden deneyin";
+pub const DRAFTS_BUSY: crate::file_lock::Busy = crate::file_lock::Busy(
+    "Bu PR'ın taslakları şu an başka bir yerden gönderiliyor ya da kaydediliyor; hiçbir şey gönderilmedi, biraz sonra yeniden deneyin",
+);
 
 impl DraftStore {
     pub fn new(state_dir: &std::path::Path) -> Self {

@@ -2450,10 +2450,9 @@ async fn run(command: Command) -> Result<()> {
             }
             let bridge = RadarBridge::new(&settings.radar, &cwd);
             let store = ted::deploy::Store::new(&state_dir);
-            let previous = store.load();
             match command.unwrap_or(DeployCommand::Status { json: false }) {
                 DeployCommand::Status { json } => {
-                    let state = ted::deploy::read_status(&bridge, cfg, &previous).await?;
+                    let state = ted::deploy::read_status(&bridge, cfg, &store.load()?).await?;
                     if json {
                         println!(
                             "{}",
@@ -2497,7 +2496,7 @@ async fn run(command: Command) -> Result<()> {
                     let state = ted::deploy::read_task_status(
                         &bridge,
                         cfg,
-                        &previous,
+                        &store.load()?,
                         &env,
                         &key,
                         ted::deploy::now(),
@@ -2542,17 +2541,26 @@ async fn run(command: Command) -> Result<()> {
                     if !yes {
                         bail!("Starting a deploy changes Jira; repeat with --yes");
                     }
+                    let claim = store.claim().await?;
+                    let previous = claim.load()?;
                     let (mut state, _) =
                         ted::deploy::refresh(&bridge, cfg, &previous, ted::deploy::now()).await;
-                    let item = state
+                    let index = state
                         .items
-                        .iter_mut()
-                        .find(|i| i.env == env && i.key == key)
+                        .iter()
+                        .position(|i| i.env == env && i.key == key)
                         .with_context(|| format!("{key} is not a deploy task of {env}"))?;
-                    let result =
-                        ted::deploy::trigger(&bridge, cfg, item, false, ted::deploy::now()).await;
-                    store.save(&state)?;
-                    println!("{}", result?);
+                    let message = ted::deploy::trigger(
+                        &bridge,
+                        cfg,
+                        &claim,
+                        &mut state,
+                        index,
+                        false,
+                        ted::deploy::now(),
+                    )
+                    .await?;
+                    println!("{message}");
                 }
             }
         }

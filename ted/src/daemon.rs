@@ -36,6 +36,9 @@ const STYLE_CSS: &str = include_str!("../ui/style.css");
 /// How often the scheduler wakes up, and how long it waits after a failed prepare.
 const TICK: Duration = Duration::from_secs(30);
 const RETRY_AFTER: Duration = Duration::from_secs(600);
+/// How long shutdown lets background steps finish, and how much longer a write in progress.
+const DRAIN_GRACE: Duration = Duration::from_secs(5);
+const DRAIN_WRITE: Duration = Duration::from_secs(15);
 
 pub struct App {
     output: crate::output::OutputLog,
@@ -72,6 +75,8 @@ pub struct App {
     /// Serializes Jenkins checks so events are never reported twice.
     jenkins_lock: Mutex<()>,
     workflow_wake: tokio::sync::Notify,
+    /// Set once when this server stops: background loops start no new work.
+    stopping: tokio::sync::watch::Sender<bool>,
     /// Signalled after a self-update replaced ted.exe; the server stops and restarts.
     restart: tokio::sync::Notify,
     /// Ordinary config saves restart only the owned HTTP service, not native PTYs.
@@ -401,6 +406,7 @@ async fn run_inner(
         worklog_lock: Mutex::new(()),
         scheduler: Mutex::new(SchedulerState::default()),
         workflow_wake: tokio::sync::Notify::new(),
+        stopping: tokio::sync::watch::Sender::new(false),
         restart: tokio::sync::Notify::new(),
         reload: tokio::sync::Notify::new(),
         pending_config,
@@ -451,12 +457,12 @@ async fn run_inner(
         );
     }
 
-    let mut background = vec![tokio::spawn(scheduler(Arc::clone(&app)))];
+    // At shutdown `writers`, which can change other systems, are drained; `readers` are aborted.
+    let mut writers = tokio::task::JoinSet::new();
+    let mut readers = tokio::task::JoinSet::new();
+    writers.spawn(scheduler(Arc::clone(&app)));
     if let Some(tx) = &desktop_status {
-        background.push(tokio::spawn(native_status_loop(
-            Arc::clone(&app),
-            tx.clone(),
-        )));
+        readers.spawn(native_status_loop(Arc::clone(&app), tx.clone()));
     }
     // Günüm is local-first. Avoid speculative Jira/PR/live/git reads at startup;
     // explicitly enabled scheduler/PR/deploy/Jenkins tasks retain their behavior.
@@ -466,10 +472,10 @@ async fn run_inner(
             app.config.pr_gate.interval_minutes,
             if settings.pr_gate() { "on" } else { "off" }
         );
-        background.push(tokio::spawn(gate_loop(Arc::clone(&app))));
+        writers.spawn(gate_loop(Arc::clone(&app)));
     }
     if app.config.deploy.enabled {
-        background.push(tokio::spawn(deployer(Arc::clone(&app))));
+        writers.spawn(deployer(Arc::clone(&app)));
     }
     if app.config.workflows.runner {
         println!(
@@ -481,7 +487,7 @@ async fn run_inner(
                 "off"
             }
         );
-        background.push(tokio::spawn(workflow_loop(Arc::clone(&app))));
+        writers.spawn(workflow_loop(Arc::clone(&app)));
     }
     if app.config.jenkins.enabled && app.config.jenkins.auto_poll {
         println!(
@@ -489,10 +495,10 @@ async fn run_inner(
             app.config.jenkins.interval_seconds,
             app.config.jenkins.jobs.len()
         );
-        background.push(tokio::spawn(jenkins_watcher(Arc::clone(&app))));
+        readers.spawn(jenkins_watcher(Arc::clone(&app)));
     }
     if app.config.update.enabled && crate::selfupdate::current_tag().is_some() {
-        background.push(tokio::spawn(updater(Arc::clone(&app))));
+        readers.spawn(updater(Arc::clone(&app)));
     }
     let exit = Arc::new(std::sync::Mutex::new(Exit::Stopped));
     let shutdown = {
@@ -511,8 +517,9 @@ async fn run_inner(
                     *exit.lock().unwrap() = Exit::Restart;
                 }
                 () = app.reload.notified() => {
-                    // Let background mutations reach their persisted result before
+                    // Start nothing new, then let running mutations reach their persisted result before
                     // cancelling periodic tasks and replacing the settings snapshot.
+                    app.stopping.send_replace(true);
                     let _worklog = app.worklog_lock.lock().await;
                     let _git = app.git_lock.lock().await;
                     let _gate = app.gate_lock.lock().await;
@@ -520,23 +527,40 @@ async fn run_inner(
                     *exit.lock().unwrap() = Exit::Reload;
                 }
             }
+            app.stopping.send_replace(true);
         }
     };
     let served = axum::serve(listener, router(Arc::clone(&app)))
         .with_graceful_shutdown(shutdown)
         .await;
-    for task in &background {
-        task.abort();
-    }
-    for task in background {
-        let _ = task.await;
-    }
+    // Also when serving itself failed.
+    app.stopping.send_replace(true);
+    readers.shutdown().await;
+    drain(writers, DRAIN_GRACE, DRAIN_WRITE).await;
     if let Some(tx) = desktop_status {
         tx.send_replace(crate::statusbar::StatusSnapshot::default());
     }
     served.context("Daemon server failed")?;
     let result = *exit.lock().unwrap();
     Ok(result)
+}
+
+/// Lets background steps finish for `grace`. After that a step that only reads is aborted at
+/// once, and one that is writing to another system gets up to `write_limit` more: aborting
+/// kills its radar child, and then nobody knows whether the write happened.
+async fn drain(mut tasks: tokio::task::JoinSet<()>, grace: Duration, write_limit: Duration) {
+    let finished =
+        tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await;
+    if finished.is_err() {
+        let paused = tokio::time::timeout(write_limit, crate::radar_bridge::pause_writes()).await;
+        if paused.is_err() {
+            eprintln!(
+                "A write did not finish within {} s of shutdown and was stopped.",
+                (grace + write_limit).as_secs()
+            );
+        }
+        tasks.shutdown().await;
+    }
 }
 
 /// After a self-update restart the old process may still hold the port for a moment.
@@ -889,12 +913,9 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-/// True for the two "someone else holds the claim, nothing was done" fast-fails.
+/// True for the "someone else holds the claim, nothing was done" fast-fails.
 fn is_busy(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        let text = cause.to_string();
-        text == crate::approvals::APPROVAL_QUEUE_BUSY || text == crate::prs::DRAFTS_BUSY
-    })
+    err.downcast_ref::<crate::file_lock::Busy>().is_some()
 }
 
 fn failure(err: anyhow::Error) -> Response {
@@ -911,6 +932,17 @@ fn failure(err: anyhow::Error) -> Response {
 impl App {
     fn bridge(&self) -> RadarBridge<'_> {
         RadarBridge::new(&self.config.radar, &self.radar_cwd).observed(Some(&self.output))
+    }
+
+    fn is_stopping(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
+    /// Resolves when the server stops. Background loops select on it only *between* steps, so
+    /// a step that already started runs to its saved result.
+    async fn stopped(&self) {
+        // An error needs a dropped sender, and `self` owns it.
+        let _ = self.stopping.subscribe().wait_for(|stop| *stop).await;
     }
 }
 
@@ -2642,7 +2674,12 @@ async fn workflow_loop(app: Arc<App>) {
     let mut interval = tokio::time::interval(TICK);
     let mut last_errors: Vec<String> = Vec::new();
     loop {
-        tokio::select! { _ = interval.tick() => {}, _ = app.workflow_wake.notified() => {} }
+        tokio::select! {
+            biased;
+            () = app.stopped() => return,
+            _ = interval.tick() => {}
+            () = app.workflow_wake.notified() => {}
+        }
         let runner = crate::workflow_runner::Runner {
             config: &app.config,
             state_dir: &app.state_dir,
@@ -2966,7 +3003,11 @@ async fn gate_loop(app: Arc<App>) {
     let every = Duration::from_secs(u64::from(app.config.pr_gate.interval_minutes) * 60);
     let mut interval = tokio::time::interval(every);
     loop {
-        interval.tick().await;
+        tokio::select! {
+            biased;
+            () = app.stopped() => return,
+            _ = interval.tick() => {}
+        }
         if !app.settings.lock().await.pr_gate() || !app.config.pr_gate.allowed_now() {
             continue;
         }
@@ -2979,7 +3020,11 @@ async fn gate_loop(app: Arc<App>) {
 async fn scheduler(app: Arc<App>) {
     let mut interval = tokio::time::interval(TICK);
     loop {
-        interval.tick().await;
+        tokio::select! {
+            biased;
+            () = app.stopped() => return,
+            _ = interval.tick() => {}
+        }
         if !worklog::is_due(&app.config.worklog, Local::now()) {
             continue;
         }
@@ -3010,6 +3055,9 @@ async fn scheduler(app: Arc<App>) {
             }
         }
         let _guard = app.worklog_lock.lock().await;
+        if app.is_stopping() {
+            return;
+        }
         let result = run_day(&app, &today, auto_send).await;
         let mut state = app.scheduler.lock().await;
         state.last_attempt = Some(Instant::now());
@@ -3130,8 +3178,10 @@ async fn deploy_view(app: &App, state: &deploy::State) -> Value {
 }
 
 async fn deploy_state(State(app): State<Arc<App>>) -> Response {
-    let state = app.deploy_store.load();
-    Json(deploy_view(&app, &state).await).into_response()
+    match app.deploy_store.load() {
+        Ok(state) => Json(deploy_view(&app, &state).await).into_response(),
+        Err(err) => failure(err),
+    }
 }
 
 async fn deploy_evidence_summary(
@@ -3184,7 +3234,10 @@ async fn deploy_check(
             "Deploy kontrolü meşgul; görev doğrulanmadı, yeniden deneyin.",
         );
     };
-    let mut state = app.deploy_store.load();
+    let (claim, mut state) = match deploy_claim(&app).await {
+        Ok(claimed) => claimed,
+        Err(err) => return failure(err),
+    };
     let op = app
         .output
         .start(
@@ -3207,7 +3260,7 @@ async fn deploy_check(
     };
     deploy::apply_task_status(&mut state, &checked);
     if !checked.items.is_empty()
-        && let Err(err) = app.deploy_store.save(&state)
+        && let Err(err) = claim.save(&state)
     {
         op.finish(
             crate::output::Status::Error,
@@ -3234,24 +3287,35 @@ async fn deploy_check(
     Json(view).into_response()
 }
 
+/// The cross-process claim plus the state it protects. Callers hold `deploy_lock`, so within
+/// this daemon requests still queue in order and only another ted process can make this wait.
+async fn deploy_claim(app: &App) -> Result<(deploy::Claim, deploy::State)> {
+    let claim = app.deploy_store.claim().await?;
+    let state = claim.load()?;
+    Ok((claim, state))
+}
+
 /// A deploy the user asked for in the UI (after confirming it there).
 async fn deploy_now(
     State(app): State<Arc<App>>,
     UrlPath((env, key)): UrlPath<(String, String)>,
 ) -> Response {
     let _guard = app.deploy_lock.lock().await;
-    let mut state = app.deploy_store.load();
-    let Some(item) = state
+    let (claim, mut state) = match deploy_claim(&app).await {
+        Ok(claimed) => claimed,
+        Err(err) => return failure(err),
+    };
+    let Some(index) = state
         .items
-        .iter_mut()
-        .find(|i| i.env == env && i.key == key)
+        .iter()
+        .position(|i| i.env == env && i.key == key)
     else {
         return error(
             StatusCode::NOT_FOUND,
             "Görev deploy listesinde yok; listeyi yenileyin.",
         );
     };
-    if item.attempt.is_some() {
+    if state.items[index].attempt.is_some() {
         return error(StatusCode::CONFLICT, "Bu görev için deploy zaten sürüyor.");
     }
     let op = app
@@ -3261,15 +3325,14 @@ async fn deploy_now(
     let result = deploy::trigger(
         &app.bridge(),
         &app.config.deploy,
-        item,
+        &claim,
+        &mut state,
+        index,
         false,
         deploy::now(),
     )
     .await;
     op.result(&result);
-    if let Err(err) = app.deploy_store.save(&state) {
-        return failure(err);
-    }
     match result {
         Ok(message) => {
             println!("{message}");
@@ -3282,18 +3345,22 @@ async fn deploy_now(
 /// Wakes locally to evaluate the configured interval and local-time window.
 /// No external calls occur until a scheduled check is due.
 async fn deployer(app: Arc<App>) {
-    tokio::time::sleep(Duration::from_secs(5)).await;
     let every = Duration::from_secs(app.config.deploy.interval_seconds);
+    let mut delay = Duration::from_secs(5);
     loop {
+        tokio::select! {
+            biased;
+            () = app.stopped() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
         // Re-evaluate local wall time and manual refreshes at most once/minute.
-        let delay = match deploy_cycle(&app, true).await {
+        delay = match deploy_cycle(&app, true).await {
             Ok(_) => every.min(Duration::from_secs(60)),
             Err(err) => {
                 eprintln!("Deploy check failed: {err:#}");
                 every
             }
         };
-        tokio::time::sleep(delay).await;
     }
 }
 
@@ -3311,11 +3378,16 @@ async fn deploy_cycle(app: &App, scheduled: bool) -> Result<deploy::State> {
         waiting.finish(Status::Success, None);
     }
     let cfg = &app.config.deploy;
-    let previous = app.deploy_store.load();
+    let previous = app.deploy_store.load()?;
     let now = Local::now();
-    if scheduled && !cfg.polling_due_at(now.time(), now.timestamp(), previous.checked_at) {
+    if scheduled
+        && (app.is_stopping()
+            || !cfg.polling_due_at(now.time(), now.timestamp(), previous.checked_at))
+    {
         return Ok(previous);
     }
+    // Reload under the claim: another process may have saved since the check above.
+    let (claim, previous) = deploy_claim(app).await?;
     let checking = app.output.start(
         Channel::Deploy,
         match cfg.commit_source {
@@ -3326,7 +3398,7 @@ async fn deploy_cycle(app: &App, scheduled: bool) -> Result<deploy::State> {
     );
     let bridge = app.bridge();
     let (mut state, events) = deploy::refresh(&bridge, cfg, &previous, deploy::now()).await;
-    app.deploy_store.save(&state)?;
+    claim.save(&state)?;
     let valid = state.errors.is_empty()
         && state
             .items
@@ -3371,7 +3443,10 @@ async fn deploy_cycle(app: &App, scheduled: bool) -> Result<deploy::State> {
         return Ok(state);
     }
     for index in 0..state.items.len() {
-        if !cfg.polling_allowed_at(Local::now().time()) || !app.auto_deploy().await {
+        if app.is_stopping()
+            || !cfg.polling_allowed_at(Local::now().time())
+            || !app.auto_deploy().await
+        {
             break;
         }
         let item = &state.items[index];
@@ -3379,7 +3454,6 @@ async fn deploy_cycle(app: &App, scheduled: bool) -> Result<deploy::State> {
         if !env_auto || !item.auto_deploy_due(deploy::now(), cfg.settle_seconds) {
             continue;
         }
-        let item = &mut state.items[index];
         let commits = item.pending_count;
         let op = app
             .output
@@ -3389,8 +3463,10 @@ async fn deploy_cycle(app: &App, scheduled: bool) -> Result<deploy::State> {
                 None,
             )
             .for_deploy(&item.key, &item.env);
-        let result = deploy::trigger(&bridge, cfg, item, true, deploy::now()).await;
+        let result =
+            deploy::trigger(&bridge, cfg, &claim, &mut state, index, true, deploy::now()).await;
         op.result(&result);
+        let item = &state.items[index];
         match result {
             Ok(message) => {
                 println!("Otomatik deploy: {message}");
@@ -3405,13 +3481,16 @@ async fn deploy_cycle(app: &App, scheduled: bool) -> Result<deploy::State> {
             Err(err) => {
                 eprintln!("Otomatik deploy {} {}: {err:#}", item.env, item.key);
                 app.notify(
-                    format!("Otomatik deploy başlatılamadı: {}", item.service),
+                    if item.attempt.is_some() {
+                        format!("Otomatik deploy sonucu belirsiz: {}", item.service)
+                    } else {
+                        format!("Otomatik deploy başlatılamadı: {}", item.service)
+                    },
                     format!("{} · {}\n{err:#}", item.env, item.key),
                 )
                 .await;
             }
         }
-        app.deploy_store.save(&state)?;
     }
     Ok(state)
 }
@@ -3512,6 +3591,33 @@ async fn jenkins_watcher(app: Arc<App>) {
 mod tests {
     use super::running_version;
 
+    #[tokio::test]
+    async fn drain_lets_a_running_step_finish_and_stops_only_what_hangs() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+        let saved = Arc::new(AtomicBool::new(false));
+        let mut tasks = tokio::task::JoinSet::new();
+        let flag = Arc::clone(&saved);
+        tasks.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        super::drain(tasks, Duration::from_secs(10), Duration::from_secs(10)).await;
+        assert!(saved.load(Ordering::SeqCst));
+
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(std::future::pending::<()>());
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            super::drain(tasks, Duration::from_millis(50), Duration::from_secs(60)),
+        )
+        .await
+        .expect("a hanging step must not block shutdown");
+    }
+
     #[test]
     fn busy_claims_answer_503_with_retry_after_and_other_errors_stay_502() {
         use axum::http::{StatusCode, header};
@@ -3519,6 +3625,7 @@ mod tests {
             anyhow::anyhow!(crate::approvals::APPROVAL_QUEUE_BUSY),
             anyhow::anyhow!(crate::prs::DRAFTS_BUSY),
             anyhow::anyhow!(crate::approvals::APPROVAL_QUEUE_BUSY).context("outer"),
+            anyhow::anyhow!(crate::deploy::DEPLOY_BUSY),
         ] {
             let response = super::failure(busy);
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);

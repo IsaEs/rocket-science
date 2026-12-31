@@ -647,6 +647,16 @@ fn deploy(args: &[String]) -> bool {
         if args.windows(2).any(|p| p == ["--transition-id", "31"]) {
             fs::remove_file("deploy-reset-needed").unwrap();
         }
+        match read("deploy-transition-mode", "").as_str() {
+            // Jira took the transition, but the answer never arrives.
+            "hang" => std::thread::sleep(std::time::Duration::from_secs(30)),
+            "slow" => std::thread::sleep(std::time::Duration::from_secs(7)),
+            "refused" => {
+                eprintln!("Error: Jira HTTP 400 Bad Request: field is required");
+                std::process::exit(1);
+            }
+            _ => {}
+        }
         println!(r#"{{"key":"DEMO-5","transition_id":"21"}}"#);
         return true;
     }

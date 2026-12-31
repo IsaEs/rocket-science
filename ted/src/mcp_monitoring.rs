@@ -86,13 +86,13 @@ pub async fn call(
     let result = match name {
         "ted_deploy_status" => {
             let _: Empty = serde_json::from_value(args)?;
-            let previous = deploy::Store::new(state_dir).load();
+            let previous = deploy::Store::new(state_dir).load()?;
             let state = deploy::read_status(&bridge, &config.deploy, &previous).await?;
             deploy::status_projection(config, &state, deploy::now())
         }
         "ted_deploy_check" => {
             let request: DeployCheck = serde_json::from_value(args)?;
-            let previous = deploy::Store::new(state_dir).load();
+            let previous = deploy::Store::new(state_dir).load()?;
             let state = deploy::read_task_status(
                 &bridge,
                 &config.deploy,

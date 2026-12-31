@@ -6,7 +6,7 @@
 //! approving publishes only its sealed unpublished drafts as PR comments.
 
 use crate::{
-    file_lock::FileLock,
+    file_lock::{Busy, FileLock},
     prs::{Draft, DraftStore, Drafts},
     radar_bridge::RadarBridge,
     review_memory::Memory,
@@ -24,7 +24,7 @@ use std::{
 
 /// Fast-fail text when another claimant holds the approval queue. The daemon answers it with
 /// 503 + `Retry-After` (nothing was done), never 502.
-pub const APPROVAL_QUEUE_BUSY: &str = "Approval queue busy; retry";
+pub const APPROVAL_QUEUE_BUSY: Busy = Busy("Approval queue busy; retry");
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1207,11 +1207,11 @@ mod tests {
                     crate::pr_ops::preview_publication(&bridge, tmp.path(), "P", "r", 5, &[0])
                         .await
                         .unwrap_err();
-                if screen.to_string() == APPROVAL_QUEUE_BUSY {
+                if screen.downcast_ref() == Some(&APPROVAL_QUEUE_BUSY) {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     continue;
                 }
-                assert_eq!(screen.to_string(), crate::prs::DRAFTS_BUSY);
+                assert_eq!(screen.downcast_ref(), Some(&crate::prs::DRAFTS_BUSY));
                 break;
             }
         })

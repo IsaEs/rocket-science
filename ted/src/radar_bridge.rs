@@ -1,13 +1,142 @@
 use crate::config::RadarConfig;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     time::timeout,
 };
 
 const STDERR_LIMIT: usize = 64 * 1024;
+
+/// Held shared by every running Jira/Bitbucket/Tempo write, whichever bridge started it.
+static WRITES: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// Waits until no write is running and holds new ones back while the guard lives. Shutdown
+/// aborts background tasks under it, so no radar process is killed in the middle of a write.
+/// A task is only aborted where it waits, so what it saves right after a write is saved too.
+pub(crate) async fn pause_writes() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+    WRITES.write().await
+}
+
+/// Why a radar run gave no result. Callers decide with `downcast_ref`, which also sees through
+/// added context, and never by searching the message.
+#[derive(Debug)]
+pub enum RadarError {
+    Start {
+        executable: PathBuf,
+        source: std::io::Error,
+    },
+    TimedOut {
+        seconds: u64,
+    },
+    Exit {
+        status: ExitStatus,
+        /// The upstream HTTP status, when radar reported one.
+        http_status: Option<u16>,
+        stderr: String,
+    },
+    InvalidJson(serde_json::Error),
+}
+
+impl RadarError {
+    fn exit(status: ExitStatus, stderr: &str) -> Self {
+        Self::Exit {
+            status,
+            http_status: reported_http_status(stderr),
+            stderr: stderr.trim().to_string(),
+        }
+    }
+
+    /// For a failed write: whether it surely changed nothing. Radar never ran, or the upstream
+    /// refused the request (4xx). After a timeout, a kill or a 5xx nobody knows.
+    pub fn is_refused(err: &anyhow::Error) -> bool {
+        matches!(
+            err.downcast_ref(),
+            Some(
+                Self::Start { .. }
+                    | Self::Exit {
+                        http_status: Some(400..=499),
+                        ..
+                    }
+            )
+        )
+    }
+
+    /// Whether radar gave up because the upstream answered 429.
+    pub fn is_rate_limited(err: &anyhow::Error) -> bool {
+        matches!(
+            err.downcast_ref(),
+            Some(Self::Exit {
+                http_status: Some(429),
+                ..
+            })
+        )
+    }
+}
+
+impl std::fmt::Display for RadarError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Start { executable, .. } => {
+                write!(f, "Cannot start radar executable {}", executable.display())
+            }
+            Self::TimedOut { seconds } => {
+                write!(f, "Radar command timed out after {seconds} seconds")
+            }
+            Self::Exit { status, stderr, .. } => write!(f, "Radar exited with {status}: {stderr}"),
+            Self::InvalidJson(_) => f.write_str("Radar returned invalid JSON"),
+        }
+    }
+}
+
+impl std::error::Error for RadarError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Start { source, .. } => Some(source),
+            Self::InvalidJson(source) => Some(source),
+            Self::TimedOut { .. } | Self::Exit { .. } => None,
+        }
+    }
+}
+
+/// The status of radar's own `<service> HTTP <status>` error (its `HttpStatusError`), read only
+/// where radar prints an error: after `Error: ` or as an entry of the `Caused by:` list. Digits
+/// in URLs, issue keys or a quoted response body are not a status.
+fn reported_http_status(stderr: &str) -> Option<u16> {
+    let mut causes = false;
+    stderr.lines().find_map(|line| {
+        if line == "Caused by:" {
+            causes = true;
+            return None;
+        }
+        let message = match line.strip_prefix("Error: ") {
+            Some(message) => message,
+            None if causes => {
+                let entry = line.strip_prefix("    ")?.trim_start();
+                entry
+                    .split_once(": ")
+                    .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                    .map_or(entry, |(_, message)| message)
+            }
+            None => return None,
+        };
+        let (service, rest) = message.split_once(" HTTP ")?;
+        if !service
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == ' ')
+        {
+            return None;
+        }
+        let code = rest.get(..3)?;
+        let ends = !rest[3..].starts_with(|c: char| c.is_ascii_alphanumeric());
+        (ends && code.bytes().all(|b| b.is_ascii_digit())).then(|| code.parse().ok())?
+    })
+}
 
 pub enum ReadRequest<'a> {
     JiraIssue {
@@ -506,6 +635,7 @@ impl<'a> RadarBridge<'a> {
     /// the user's approval before calling this.
     pub async fn write(&self, request: WriteRequest<'_>) -> Result<Value> {
         let args = request.args()?;
+        let _writing = WRITES.read().await;
         self.exec_checked(args, &[], |data| {
             if !data.is_object() {
                 bail!("Radar returned an invalid write result");
@@ -523,6 +653,7 @@ impl<'a> RadarBridge<'a> {
             bail!("approve_checked only runs a checked approve");
         }
         let args = request.args()?;
+        let _writing = WRITES.read().await;
         self.exec_checked(args, &[NO_GO_EXIT_CODE], |data| {
             if !data.is_object() || !data["approved"].is_boolean() {
                 bail!("Radar returned an invalid approve report");
@@ -572,27 +703,20 @@ impl<'a> RadarBridge<'a> {
         };
         if let Some(op) = operation {
             let detail = result.as_ref().err().map(|err| {
-                let message = err.to_string();
                 if shape_error {
-                    "Radar cevabı beklenen biçimde değil"
-                } else if message.starts_with("Radar command timed out") {
-                    "Radar zaman aşımı"
-                } else if message.starts_with("Cannot start radar") {
-                    "Radar başlatılamadı"
-                } else if message.starts_with("Radar exited") && message.contains("HTTP 404") {
-                    "HTTP 404: kaynak veya referans bulunamadı"
-                } else if message.starts_with("Radar exited") && message.contains("HTTP 429") {
-                    "HTTP 429: istek sınırı"
-                } else if message.starts_with("Radar exited")
-                    && (message.contains("HTTP 401") || message.contains("HTTP 403"))
-                {
-                    "HTTP 401/403: erişim reddedildi"
-                } else if message.starts_with("Radar exited") {
-                    "Radar sıfır olmayan çıkış kodu"
-                } else if message.starts_with("Radar returned invalid JSON") {
-                    "Radar cevabı geçerli JSON değil"
-                } else {
-                    "Radar işlem hatası"
+                    return "Radar cevabı beklenen biçimde değil";
+                }
+                match err.downcast_ref::<RadarError>() {
+                    Some(RadarError::TimedOut { .. }) => "Radar zaman aşımı",
+                    Some(RadarError::Start { .. }) => "Radar başlatılamadı",
+                    Some(RadarError::InvalidJson(_)) => "Radar cevabı geçerli JSON değil",
+                    Some(RadarError::Exit { http_status, .. }) => match http_status {
+                        Some(404) => "HTTP 404: kaynak veya referans bulunamadı",
+                        Some(429) => "HTTP 429: istek sınırı",
+                        Some(401 | 403) => "HTTP 401/403: erişim reddedildi",
+                        _ => "Radar sıfır olmayan çıkış kodu",
+                    },
+                    None => "Radar işlem hatası",
                 }
             });
             op.finish(
@@ -623,11 +747,9 @@ impl<'a> RadarBridge<'a> {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .with_context(|| {
-                format!(
-                    "Cannot start radar executable {}",
-                    self.config.executable.display()
-                )
+            .map_err(|source| RadarError::Start {
+                executable: self.config.executable.clone(),
+                source,
             })?;
         let stdout = child.stdout.take().context("Radar stdout is unavailable")?;
         let stderr = child.stderr.take().context("Radar stderr is unavailable")?;
@@ -647,17 +769,16 @@ impl<'a> RadarBridge<'a> {
             }
             Err(_) => {
                 let _ = child.kill().await;
-                bail!(
-                    "Radar command timed out after {} seconds",
-                    self.config.timeout_seconds
-                );
+                return Err(RadarError::TimedOut {
+                    seconds: self.config.timeout_seconds,
+                }
+                .into());
             }
         };
         if !status.success() && !status.code().is_some_and(|code| ok_codes.contains(&code)) {
-            let message = String::from_utf8_lossy(&stderr);
-            bail!("Radar exited with {status}: {}", message.trim());
+            return Err(RadarError::exit(status, &String::from_utf8_lossy(&stderr)).into());
         }
-        serde_json::from_slice(&stdout).context("Radar returned invalid JSON")
+        serde_json::from_slice(&stdout).map_err(|err| RadarError::InvalidJson(err).into())
     }
 }
 
@@ -1711,5 +1832,38 @@ impl MockRadar {
             bail!("Mock radar requires non-empty command arguments");
         }
         Ok(self.response.clone())
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::reported_http_status;
+
+    #[test]
+    fn only_radars_own_error_line_gives_a_status() {
+        for (stderr, status) in [
+            (
+                "Error: Jira HTTP 429 Too Many Requests: slow down",
+                Some(429),
+            ),
+            ("Error: Jira HTTP 404", Some(404)),
+            (
+                "Error: Commit listesi alınamadı\n\nCaused by:\n    Bitbucket Raw HTTP 403 Forbidden",
+                Some(403),
+            ),
+            (
+                "Error: a\n\nCaused by:\n    0: b\n    1: Jira HTTP 429 Too Many Requests",
+                Some(429),
+            ),
+            ("warning: retrying\nError: Jira HTTP 500 oops", Some(500)),
+            ("Error: DEMO-429 bulunamadı", None),
+            ("Error: https://jira.example/HTTP 429", None),
+            ("Error: Jira HTTP 4290", None),
+            ("Jira HTTP 429 in some log line", None),
+            ("Error: body: \"Jira HTTP 429\"", None),
+            ("", None),
+        ] {
+            assert_eq!(reported_http_status(stderr), status, "{stderr}");
+        }
     }
 }

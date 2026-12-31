@@ -306,6 +306,7 @@ mod tests {
             previous_build_url: None,
             saw_running: false,
             auto: false,
+            unconfirmed: false,
         }
     }
     #[test]

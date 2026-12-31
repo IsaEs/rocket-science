@@ -695,7 +695,6 @@ jql="type = Deployment AND project = DEMO"
     );
     std::fs::write(&cfg_path, &config).unwrap();
     std::fs::create_dir_all(root.join("state")).unwrap();
-    let store = ted::deploy::Store::new(&root.join("state"));
     let baseline = ted::deploy::now() - 10;
     let old = |env: &str, key: &str| ted::deploy::Item {
         env: env.into(),
@@ -713,8 +712,9 @@ jql="type = Deployment AND project = DEMO"
             old("dev", "DEMO-9"),
         ],
     };
-    store.save(&prior).unwrap();
+    let store = ted::deploy::Store::new(&root.join("state"));
     let state_path = root.join("state/deploy.json");
+    std::fs::write(&state_path, serde_json::to_vec_pretty(&prior).unwrap()).unwrap();
     let initial_state_bytes = std::fs::read(&state_path).unwrap();
     let request_log_path = root.join("deploy-task-requests");
     let requests = || std::fs::read_to_string(&request_log_path).unwrap();
@@ -884,7 +884,7 @@ jql="type = Deployment AND project = DEMO"
         without_times(mcp_value)
     );
     assert_one_search();
-    let saved = serde_json::to_value(store.load()).unwrap();
+    let saved = serde_json::to_value(store.load().unwrap()).unwrap();
     let original = serde_json::to_value(&prior).unwrap();
     assert_eq!(saved["checked_at"], original["checked_at"]);
     assert_eq!(saved["errors"], original["errors"]);
@@ -894,7 +894,7 @@ jql="type = Deployment AND project = DEMO"
     // in the deployment state. Verify both views and original raw rows.
     let projected = ted::deploy::status_projection(
         &TedConfig::parse(&config).unwrap(),
-        &store.load(),
+        &store.load().unwrap(),
         ted::deploy::now(),
     );
     assert_eq!(projected["items"][0], scoped["checked"]["items"][0]);
@@ -923,7 +923,10 @@ jql="type = Deployment AND project = DEMO"
     assert_eq!(failed["state"]["checked_at"], original["checked_at"]);
     assert_eq!(failed["state"]["items"][1], original["items"][1]);
     assert_eq!(failed["state"]["items"][2], original["items"][2]);
-    assert_eq!(store.load().items[0].phase, ted::deploy::Phase::Error);
+    assert_eq!(
+        store.load().unwrap().items[0].phase,
+        ted::deploy::Phase::Error
+    );
     assert_one_search();
     assert!(!requests().contains("bb ") && !requests().contains("jenkins "));
     std::fs::write(root.join("deploy-task-mode"), "slow").unwrap();

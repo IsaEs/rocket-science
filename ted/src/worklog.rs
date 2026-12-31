@@ -6,7 +6,9 @@
 
 use crate::config::{WorklogBackend, WorklogConfig};
 use crate::git_diff::git;
-use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest, valid_date, valid_issue_key};
+use crate::radar_bridge::{
+    RadarBridge, RadarError, ReadRequest, WriteRequest, valid_date, valid_issue_key,
+};
 use anyhow::{Context, Result, bail, ensure};
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::{
@@ -805,7 +807,7 @@ pub async fn prepare(
                     })
                     .await;
                 if let Err(error) = &result
-                    && format!("{error:#}").contains("429")
+                    && RadarError::is_rate_limited(error)
                 {
                     rate_limited.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
