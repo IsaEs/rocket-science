@@ -77,7 +77,10 @@ struct Reply {
 
 // Same existing local control protocol as `pist status --json`. Fixed op and
 // IPv4 loopback only. The token is read locally, never returned or logged.
-// A changed control record or a malformed/oversized reply is unknown.
+// A changed control record or a malformed/oversized reply is unknown. The
+// token authenticates the client to the listener, not the listener's OS
+// process identity. This is a local protocol observation, not a server or
+// process attestation; the control file is the configured trust boundary.
 async fn running_status(control_path: &Path, bytes: &[u8]) -> Result<BTreeMap<String, Running>> {
     ensure!(bytes.len() <= 4096, "Pist kontrol kaydı geçersiz");
     let c: Control = serde_json::from_slice(bytes)

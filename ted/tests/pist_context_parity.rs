@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -251,6 +251,54 @@ impl Drop for Daemon {
         let _ = self.0.wait();
     }
 }
+// On BSD an accepted socket can inherit a nonblocking listener's mode.
+// Explicitly normalize it and keep partial frames across transient read
+// timeouts. A malformed, closed, or still incomplete frame remains a failure.
+fn read_status_frame(stream: &mut TcpStream) -> Value {
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_millis(2800);
+    let mut frame = Vec::new();
+    let mut chunk = [0_u8; 512];
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "fixture status frame deadline exceeded"
+        );
+        match stream.read(&mut chunk) {
+            Ok(0) => panic!("fixture status frame closed before newline"),
+            Ok(n) => {
+                frame.extend_from_slice(&chunk[..n]);
+                assert!(frame.len() <= 4096, "fixture status frame exceeded bound");
+                if let Some(newline) = frame.iter().position(|b| *b == b'\n') {
+                    assert_eq!(
+                        newline + 1,
+                        frame.len(),
+                        "fixture received trailing request bytes"
+                    );
+                    return serde_json::from_slice(&frame).expect("fixture status request JSON");
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => panic!("fixture status read: {e}"),
+        }
+    }
+}
+
 struct Server {
     stop: Arc<AtomicBool>,
     reply: Arc<Mutex<Value>>,
@@ -276,10 +324,7 @@ impl Server {
             while !done.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut s, _)) => {
-                        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                        let mut line = String::new();
-                        BufReader::new(&s).read_line(&mut line).unwrap();
-                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let req = read_status_frame(&mut s);
                         assert_eq!(req, json!({"op":"status","token":token}));
                         seen.lock().unwrap().push(req);
                         writeln!(s, "{}", response.lock().unwrap()).unwrap();
@@ -305,7 +350,17 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.thread.take().unwrap().join().unwrap();
+        if let Some(thread) = self.thread.take()
+            && let Err(failure) = thread.join()
+        {
+            if std::thread::panicking() {
+                // The fixture thread's panic hook already records its failure.
+                // Do not abort the test process while reporting the first assertion.
+                eprintln!("Pist fixture thread also failed during cleanup");
+            } else {
+                std::panic::resume_unwind(failure);
+            }
+        }
     }
 }
 fn stable(mut v: Value) -> Value {
@@ -378,4 +433,27 @@ fn two_service_scope_read_only_cli_mcp_http_parity_and_refusals() {
     );
     assert_eq!(f.cli_ok()["rows"][0]["reason"], "worktree_missing");
     assert_ne!(f.cli_ok()["rows"][0]["status"], "matched");
+}
+
+#[test]
+fn fixture_accepts_fragmented_request_after_transient_timeout() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut server = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("fixture listener: {e}"),
+        }
+    };
+    let reader = std::thread::spawn(move || read_status_frame(&mut server));
+    client.write_all(b"{\"op\":\"stat").unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    client.write_all(b"us\"}\n").unwrap();
+    assert_eq!(reader.join().unwrap(), json!({"op":"status"}));
 }

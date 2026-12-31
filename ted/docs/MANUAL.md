@@ -524,7 +524,9 @@ yalnız bounded read, geçici Git gözlem alanı ve normal tanı akışı.
 İş detayındaki **Pist · çalışan kaynak karşılaştırması** kartını açıp
 **Pist çalışan kaynaklarını karşılaştır** düğmesini seçin. İstek yalnız
 önceden açık Pist penceresinin yerel `status` komutunu ve seçili işin kayıtlı
-paket/konvansiyonel parent worktree bağını okur. Jira, uzak Git, uygulama
+paket/konvansiyonel parent worktree bağını okur. Bu, yerel kontrol dosyası ve
+loopback yanıtının protokol gözlemidir; token istemciyi doğrular, sunucunun
+işletim sistemi süreç kimliğini doğrulamaz. Jira, uzak Git, uygulama
 başlatma/durdurma, deploy veya yazma yoktur. `ted workspace --config ted.toml
 --request context.json` ve `ted_workspace_pist_context` MCP aynı işlemi yapar:
 

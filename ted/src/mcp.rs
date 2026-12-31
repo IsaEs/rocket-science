@@ -245,7 +245,7 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "pist_context",
-        "Explicit local Pist running-source observation against the selected TED package binding and verified conventional worktree. Fixed authenticated loopback status only; no start/stop, remote requests, cached status, write/deploy or approval proof. Unknown if unavailable, stale or unverified.",
+        "Explicit local Pist running-source observation against the selected TED package binding and verified conventional worktree. Fixed control-file loopback status protocol observation only (client token, not server-process attestation); no start/stop, remote requests, cached status, write/deploy or approval proof. Unknown if unavailable, stale or unverified.",
         json!({"key":strg(),"expected_binding":strg()}),
         &["key", "expected_binding"],
         true,
