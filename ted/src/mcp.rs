@@ -244,6 +244,13 @@ fn workspace_tools() -> Vec<Value> {
         true,
     );
     tool(
+        "pist_context",
+        "Explicit local Pist running-source observation against the selected TED package binding and verified conventional worktree. Fixed control-file loopback status protocol observation only (client token, not server-process attestation); no start/stop, remote requests, cached status, write/deploy or approval proof. Unknown if unavailable, stale or unverified.",
+        json!({"key":strg(),"expected_binding":strg()}),
+        &["key", "expected_binding"],
+        true,
+    );
+    tool(
         "workflow_readiness",
         "Read-only exact pre-branch evidence for one reviewed concrete package: rechecks Jira Development Task child/type/service/Content Type, configured non-production epic target and two fresh live/epic ref observations. No branch creation, worktree, PR, deploy, merge, push or provider launch authority. No caller checkout/endpoint.",
         json!({"key":strg(),"package":strg(),"expected_revision":{"type":"integer","minimum":0},"expected_draft_digest":strg(),"expected_binding":strg(),"live_key":strg(),"environment":strg(),"epic_ref":strg(),"expected_epic_sha":strg()}),
@@ -1265,7 +1272,7 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 121);
+        assert_eq!(names.len(), 122);
         let doctor = tools()
             .into_iter()
             .find(|t| t["name"] == "ted_doctor_local")

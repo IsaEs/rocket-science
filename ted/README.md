@@ -15,7 +15,15 @@ eklentileriyle genişletilebilir bir web arayüzü hedeflenmektedir. Çekirdek,
 Özel yerel `ted.toml`, `.ted/` ve `.env` dosyaları Git dışında tutulur; bu,
 başka yollardaki gizli bilgilerin otomatik korunacağını garanti etmez.
 
-## Ön sürüm
+## Hızlı başlangıç
+
+Windows hazır paketinden ilk Jira işinizi okumak için yalnız TED, Radar ve
+yetkili Jira ayarlarına ihtiyacınız var. [Jira-only kurulum](docs/KULLANIM.md#1-kurulum-ilk-jira-işimi-aç)
+ile başlayın; [yetki ve durdurma tablosu](docs/KULLANIM.md#yetki-ve-durdurma-tablosu)
+otomatik gönderim ve dış sisteme yazma davranışlarını açıklar. Yerel doctor
+canlı Jira erişimini kanıtlamaz. Pist ve ajan kurulumu daha sonra yapılabilir.
+
+## Özellikler
 
 Bu belgedeki PR ayrıntısı, aktivite, diff, release envanteri, Story hazırlığı ve
 deployment karşılaştırması komutları v0.2.0 ve sonrasındadır; worklog daemon'u,

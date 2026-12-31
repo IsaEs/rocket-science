@@ -11,17 +11,50 @@ A **Rust CLI and MCP (Model Context Protocol) server** distributed as a single b
 
 ## Quick Start
 
-1. Run `radar init` (or `radar init --global` for `~/.radar/settings.json`) to create a configuration template, then enter your internal service URLs.
-2. Set token values as environment variables: `RADAR_JIRA_TOKEN`, `RADAR_CONFLUENCE_TOKEN`, `RADAR_BB_TOKEN`, `RADAR_OCP_TOKEN`, `RADAR_GRAYLOG_TOKEN`, `RADAR_SONAR_TOKEN`, `RADAR_FORTIFY_TOKEN`, and `RADAR_JENKINS_TOKEN`. Database passwords are given the same way, with `ENV:` or `KEYRING:` (e.g. `RADAR_DB_ORDERS`); see [Databases](#databases-radar-db).
-3. Build and verify the installation:
+### Windows release: first Jira issue
 
-```bash
-cargo build --release
-./target/release/radar doctor
-./target/release/radar --help
+Download `radar.exe` and `SHA256SUMS` from the
+[Rocket Science release](https://github.com/IsaEs/rocket-science/releases)
+and compare `Get-FileHash .\radar.exe -Algorithm SHA256` with the manifest.
+Rust and credentials for other services are not required.
+
+In a new directory (do not overwrite existing configuration), use the minimal
+[Jira-only settings example](README.md#windows-paketiyle-ilk-jira-işi).
+Replace its placeholder Jira URL with your authorized server and define the
+`RADAR_JIRA_TOKEN` user environment variable with the actual token (a new
+process must inherit it); do not put the token itself into configuration files,
+Git or command-line parameters.
+
+```powershell
+radar --version
+radar --json doctor
+# Optional explicit read-only fresh connection check, requesting at most one result:
+radar --json --fresh --no-daemon jira search --jql "assignee = currentUser()" --fields key --limit 1
 ```
 
-> On Windows, or when the GitHub Actions `Release` workflow runs, the build produces a standalone executable (`radar.exe` on Windows).
+If Radar is not on PATH, stay in the directory containing `settings.json`
+and use the full binary path (e.g. PowerShell `& 'C:\tools\radar.exe' --json doctor`).
+The local doctor does not verify network access or server acceptance of the token.
+Before the optional query, connection is **not tried**. A successful JSON result with
+`total=0`, `complete=true`, and empty `issues` means the query returned no assigned issues.
+HTTP 401/403 means access denied; other errors or incomplete results are unverified,
+not an empty issue list. Continue with [TED setup](../ted/docs/KULLANIM.md#2-yalnız-jira-ile-başlayın).
+Configure other services only when needed.
+
+### Source development
+
+```bash
+git clone https://github.com/IsaEs/rocket-science.git
+cd rocket-science/radar
+cargo build --release --locked
+./target/release/radar --version
+./target/release/radar doctor
+```
+
+On Windows, the output is `target\release\radar.exe`. For a full template
+when needed, run the built or installed `radar init` (or `radar init --global`).
+Use the service-specific environment variable or keyring reference for each token
+or password (e.g. `ENV:` or `KEYRING:`; see [Databases](#databases-radar-db)).
 
 Linux and Windows builds use `mimalloc` by default. To use the system allocator,
 run `cargo build --release --no-default-features`. For a binary optimized only

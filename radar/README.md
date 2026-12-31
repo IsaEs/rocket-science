@@ -11,17 +11,76 @@ Kurumsal Data Center ortamları (**Jira, Tempo, Confluence, Bitbucket, OpenShift
 
 ## Hızlı Başlangıç
 
-1. `radar init` (veya `~/.radar/settings.json` için `radar init --global`) ile yapılandırma şablonunu oluşturup kurum içi URL'lerinizi girin.
-2. Token değerlerini ortam değişkeni (`RADAR_JIRA_TOKEN`, `RADAR_CONFLUENCE_TOKEN`, `RADAR_BB_TOKEN`, `RADAR_OCP_TOKEN`, `RADAR_GRAYLOG_TOKEN`, `RADAR_SONAR_TOKEN`, `RADAR_FORTIFY_TOKEN`, `RADAR_JENKINS_TOKEN`) olarak tanımlayın. Veritabanı parolaları da aynı şekilde `ENV:` veya `KEYRING:` ile verilir (ör. `RADAR_DB_ORDERS`); bkz. [Veritabanı](#veritabanı-radar-db).
-3. Kurulumu doğrulayın, derleyin ve çalıştırın:
+### Windows paketiyle ilk Jira işi
 
-```bash
-cargo build --release
-./target/release/radar doctor
-./target/release/radar --help
+[Rocket Science Windows sürümünden](https://github.com/IsaEs/rocket-science/releases)
+`radar.exe` ve `SHA256SUMS` indirin; PowerShell'de
+`Get-FileHash .\radar.exe -Algorithm SHA256` ile eşleştirin.
+Rust veya diğer servislerin tokenları gerekmez.
+
+İlk bağlantı için **yeni** bir dizinde yalnız aşağıdaki `settings.json` dosyasını
+oluşturun. Var olan ayarları ezmeyin; onları değiştirmek istiyorsanız
+önce doğru profil ve yolun kullanıldığını kontrol edin.
+
+```json
+{
+  "active_profile": "default",
+  "network": {
+    "accept_invalid_certs": false,
+    "timeout_seconds": 10,
+    "bypass_proxy": true
+  },
+  "profiles": {
+    "default": {
+      "jira": {
+        "url": "https://jira.example.invalid",
+        "token": "ENV:RADAR_JIRA_TOKEN"
+      }
+    }
+  }
+}
 ```
 
-> Windows'ta derlendiğinde veya GitHub Actions `Release` workflow'u çalıştırıldığında çıktı tek dosya (`radar.exe`) olarak üretilir.
+URL'yi kurumunuzun **yetkili** Jira adresiyle değiştirin; tokenı Windows kullanıcı
+ortam değişkenine `RADAR_JIRA_TOKEN` adıyla tanımlayın (yeni süreç bu değişkeni
+görmeli). Gerçek tokenı ayar dosyasına, komut satırına veya Git'e koymayın.
+Kurumunuz başka bir ağ/proxy politikası gerektiriyorsa mevcut kurumsal ayarları
+kullanın; TLS doğrulamasını kapatmayın.
+
+```powershell
+radar --version
+radar --json doctor
+# Kullanıcı isterse taze, salt-okunur, en fazla 1 sonuç:
+radar --json --fresh --no-daemon jira search --jql "assignee = currentUser()" --fields key --limit 1
+```
+
+PATH ayarlı değilse `settings.json` bulunduğu dizinde kalıp binary’nin tam
+yolunu kullanın (ör. PowerShell’de `& 'C:\tools\radar.exe' --json doctor`). Doctor yalnız
+yerel konfigürasyonu ve kimlik bilgisi referansını kontrol eder, ağa bağlanmaz.
+Canlı sorgu yapmadıysanız bağlantı **henüz denenmedi**.
+Başarılı sorgunun `total=0`, `complete=true`, boş `issues` alanları
+atanmış iş olmadığını gösterir; 401/403 erişim reddi, diğer hata/timeout veya
+eksik yanıt doğrulanamamış durumdur (boş liste değildir).
+Başarılı okumadan sonra [TED ilk iş akışına](../ted/docs/KULLANIM.md#2-yalnız-jira-ile-başlayın)
+geçin. Bitbucket, Confluence, Jenkins, Tempo, OpenShift, Graylog, SonarQube,
+Fortify ve veritabanları ancak gerektiğinde kurulur.
+
+### Kaynaktan geliştirme
+
+```bash
+git clone https://github.com/IsaEs/rocket-science.git
+cd rocket-science/radar
+cargo build --release --locked
+./target/release/radar --version
+./target/release/radar doctor
+```
+
+Windows'ta derlenen dosya `target\release\radar.exe` olur.
+Tam şablon gerektiğinde derlenmiş/kurulu aracı çalıştırarak
+`radar init` (veya `radar init --global`) komutuyla yeni yapılandırma oluşturun.
+Diğer servisleri yalnız kullanılacağı zaman yapılandırın. Parola ve tokenlar
+her hizmetin belgelenmiş ortam değişkeni/anahtarlık referansıyla sağlanır;
+örneğin `ENV:` veya `KEYRING:` (bkz. [Veritabanı](#veritabanı-radar-db)).
 
 Linux ve Windows derlemeleri varsayılan olarak `mimalloc` kullanır. Sistem
 allocator'ına dönmek için `cargo build --release --no-default-features`

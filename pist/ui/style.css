@@ -50,7 +50,9 @@ header { border-bottom: 1px solid var(--line); }
 .row .pick { text-align: left; min-width: 0; }
 .row .pick:disabled { cursor: default; }
 .row .acts { display: flex; justify-content: flex-end; gap: 4px; }
-.row .state { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .state { font-size: 12px; color: var(--muted); min-width: 0; }
+.row .source-preview, .row .running-source { display:block; min-width:0; overflow-wrap:anywhere; white-space:normal; }
+.row .run-detail { display:block; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .group { display: flex; align-items: center; gap: 6px; margin: 6px 0 4px; }
 .group .toggle { font-weight: 600; }
 .group button { padding: 1px 10px; }

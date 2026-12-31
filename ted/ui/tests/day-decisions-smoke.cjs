@@ -12,6 +12,12 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   const detail="Ayarlı repolarda branch bulunamadı: "+"very-long-branch-ref-".repeat(12);
   const items=phases.map((phase,i)=>({env:i===1?"test-environment-with-a-long-name":"test-dev",service:i===1?"synthetic-long-service-name":"Common",key:"DEMO-"+(i+1),phase,detail:i===1?detail:null}));
   let deploy={enabled:true,fresh:true,checked_at:1798400000,items};
+  const clear={state:"clear",title:"Hidden clear evidence",source:"Jira"};
+  const jiraTask={state:"action",title:"Hidden regular Jira task",source:"Jira"};
+  const build={state:"action",title:"Synthetic build review",source:"Jenkins",blocker:"Build needs review",next_action:"Inspect result",url:"https://example.invalid/build"};
+  const unavailable={state:"unavailable",title:"Synthetic Jenkins unavailable",source:"Jenkins",blocker:"Cannot read Jenkins",next_action:"Check connection",url:null};
+  const reviewRows=n=>Array.from({length:n},(_,i)=>({state:"action",title:"Review "+i,source:"Bitbucket",blocker:"Pending",next_action:"Inspect",url:"https://example.invalid/pr/"+i}));
+  let decisionRows=[build,clear,jiraTask];
   const issue={key:"DEMO-1",summary:"Example story",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};
   await page.route("**/*",async route=>{
    const u=new URL(route.request().url());if(u.hostname!=="ted.test")return route.abort();
@@ -21,7 +27,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    if(u.pathname==="/api/workspace"){
     const req=route.request().postDataJSON();requests.push(req.action);
     if(req.action==="overview")return json({focus:[],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy});
-    if(req.action==="morning")return json({decision_rows:[{state:"action",title:"Synthetic build review",source:"Jenkins",blocker:"Build needs review",next_action:"Inspect result",url:"https://example.invalid/build"},{state:"clear",title:"Hidden clear evidence",source:"Jira"}]});
+    if(req.action==="morning")return json({decision_rows:decisionRows});
     return json({},400);
    }
    if(u.pathname==="/api/status")return json({today:"2026-12-27",backend:"tempo",run_at:"16:50",auto_send:false,notify:false});
@@ -67,6 +73,62 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await panel.getByText("Hidden clear evidence").count(),0);assert.equal(requests.filter(x=>x==="morning").length,1);
   assert.ok((await geometry()).every(g=>g.inside&&g.separate&&!g.overflow));
   if(process.env.TED_SCREENSHOT_DIR)await panel.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-Bekleyen-Kararlar.png")});
+  // Counter and reachable records are always the same filtered snapshot. Expansion
+  // must not fetch morning again, including when the final source is unavailable.
+  const decisionList=panel.getByRole("region",{name:"Review ve build kayıtları"});
+  const decisionCards=decisionList.locator(".day-signal");
+  const fetch=panel.getByRole("button",{name:"Review ve build sinyallerini getir"});
+  const morningCount=()=>requests.filter(x=>x==="morning").length;
+  for(const [input,total,hiddenCounts,last] of [
+    [[clear,jiraTask],0,null,null],
+    [[...reviewRows(8),clear,jiraTask],8,null,"Review 7"],
+    [[...reviewRows(8),build,clear,jiraTask],9,"Jenkins: 1","Synthetic build review"],
+    [[...reviewRows(8),unavailable],9,"Jenkins: 1","Synthetic Jenkins unavailable"],
+    [[...reviewRows(18),...Array.from({length:6},(_,i)=>({...build,title:"Build "+i})),unavailable,clear,jiraTask],25,"Bitbucket: 10 · Jenkins: 7","Synthetic Jenkins unavailable"],
+  ]){
+    decisionRows=input;
+    const before=morningCount();await fetch.click();
+    if(total)await panel.getByText(new RegExp("^"+total+" sinyal · ")).waitFor();
+    else await panel.getByText("Kaynakların döndürdüğü acil sinyal yok.",{exact:true}).waitFor();
+    assert.equal(morningCount(),before+1);
+    assert.equal(await decisionCards.count(),Math.min(8,total));
+    assert.equal(await panel.getByText("Hidden clear evidence").count(),0);
+    assert.equal(await panel.getByText("Hidden regular Jira task").count(),0);
+    if(total<=8){
+      assert.equal(await panel.getByRole("button",{name:/Kalan.*kaydı göster/}).count(),0);
+      if(last)assert.ok((await decisionCards.last().textContent()).includes(last));
+      continue;
+    }
+    await panel.getByText(`8/${total} gösteriliyor`,{exact:true}).waitFor();
+    await panel.getByText(`Gizli kaynaklar: ${hiddenCounts}`,{exact:true}).waitFor();
+    const expand=panel.getByRole("button",{name:`Kalan ${total-8} kaydı göster`,exact:true});
+    assert.equal(await expand.getAttribute("aria-expanded"),"false");
+    assert.equal(await expand.getAttribute("aria-controls"),await decisionList.getAttribute("id"));
+    await expand.focus();await expand.press("Enter");
+    assert.equal(await decisionCards.count(),total);
+    assert.deepEqual(await decisionCards.locator(".day-signal-title strong").allTextContents(),input.filter(x=>x.state!=="clear"&&(x.source!=="Jira"||x.state==="unavailable"||x.state==="stale")).map(x=>x.title));
+    if(total===25){
+      await page.setViewportSize({width:390,height:950});
+      assert.ok((await geometry()).every(g=>g.inside&&g.separate&&!g.overflow),"expanded snapshot fits narrow layout");
+      await page.setViewportSize({width:1440,height:950});
+    }
+    await panel.getByText(`${total}/${total} gösteriliyor`,{exact:true}).waitFor();
+    assert.equal(await panel.getByText(/Gizli kaynaklar:/).count(),0);
+    const collapse=panel.getByRole("button",{name:"İlk 8 kaydı göster",exact:true});
+    assert.equal(await collapse.getAttribute("aria-expanded"),"true");
+    assert.ok(await collapse.evaluate(el=>el===document.activeElement),"toggle retains focus");
+    const finalCard=decisionCards.last();assert.ok((await finalCard.textContent()).includes(last));
+    if(last===build.title)assert.equal(await finalCard.getByRole("link",{name:"Kaynağı aç"}).getAttribute("href"),build.url);
+    else{
+      assert.match(await finalCard.textContent(),/Veri doğrulanmadı/);
+      assert.match(await finalCard.textContent(),/Check connection/);
+      assert.equal(await finalCard.getByRole("link").count(),0);
+    }
+    assert.equal(morningCount(),before+1,"toggle is local");
+    await collapse.press("Enter");assert.equal(await decisionCards.count(),8);
+    assert.equal(morningCount(),before+1,"collapse is local");
+    await panel.getByText(`Gizli kaynaklar: ${hiddenCounts}`,{exact:true}).waitFor();
+  }
   // Cache state is not silently presented as fresh when evidence is missing.
   deploy={...deploy,fresh:false};await page.getByRole("button",{name:"Yerel durumu yenile"}).click();
   await panel.getByText("Güncel deploy kanıtı yok; Servisler'den doğrula.",{exact:true}).waitFor();assert.equal(await panel.getByRole("button",{name:/İşi aç:/}).count(),0);
@@ -77,7 +139,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   deploy={enabled:true,fresh:true,checked_at:1798400000,items};await page.getByRole("button",{name:"Yerel durumu yenile"}).click();
   await panel.getByRole("button",{name:"İşi aç: DEMO-1",exact:true}).click();
   await page.getByRole("tab",{name:"Oturumlar",exact:true}).waitFor();
-  assert.deepEqual(errors,[]);assert.equal(requests.filter(x=>x==="morning").length,1);
+  assert.deepEqual(errors,[]);assert.equal(requests.filter(x=>x==="morning").length,6);
   console.log("Day decisions localized evidence, responsive geometry, manual fetch and Jira navigation PASS");
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1)});

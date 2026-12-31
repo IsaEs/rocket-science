@@ -1017,6 +1017,15 @@ function applyShellIcons(variant) {
 // current destination are preserved. Reversing the choice restores the original order.
 let workspaceTools = null;
 const workspaceNavOrigins = new Map();
+function refreshWorkspaceNavigationLabel() {
+    if (!workspaceTools)
+        return;
+    const summary = workspaceTools.querySelector("summary");
+    const active = workspaceTools.querySelector("button.tab.active");
+    const label = document.querySelector("#workspace-nav .chip.on")?.textContent?.trim() || active?.querySelector(".lbl")?.textContent?.trim();
+    if (summary)
+        summary.textContent = active && label ? "Araçlar · " + label : "Araçlar";
+}
 function applyWorkspaceNavigation(enabled) {
     const nav = document.querySelector("#sidebar nav");
     if (!nav)
@@ -1039,6 +1048,7 @@ function applyWorkspaceNavigation(enabled) {
         }
         nav.append(tools);
         workspaceTools = tools;
+        refreshWorkspaceNavigationLabel();
         items.addEventListener("click", e => { if (e.target.closest("button.tab"))
             tools.open = false; });
         tools.addEventListener("keydown", e => { if (e.key === "Escape") {
@@ -4387,6 +4397,94 @@ async function renderPromptReview() {
     mount.replaceChildren(title, intro, availability, h("section", { class: "card ai-review-card" }, h("h3", { textContent: "1 · Taslak" }), h("label", {}, h("strong", { textContent: "Orijinal prompt" }), original), h("label", {}, h("span", { textContent: "Korunacak ifadeler (isteğe bağlı; en çok 32 satır, 256 UTF-8 bayt/satır)" }), anchors), h("div", { class: "bar" }, prepare, cancel, clear), status, draftOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "2 · İsteğe bağlı model hedefi" }), h("label", {}, h("span", { textContent: "Yapılandırılmış model adı (birebir)" }), model), targetBtn, targetOut, reviewLabel, h("div", { class: "bar" }, improveBtn, exportBtn), h("p", { class: "muted small", textContent: "Windows masaüstünde kısa metinler (en çok 768 karakter / 10 satır) için sistem onayı; daha uzun metinlerde açık CLI adımı. Bir istek, otomatik tekrar yok." }), exportOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "3 · Öneriyi karşılaştır (model gerekmez)" }), h("label", {}, h("span", { textContent: "Önerilen prompt (16 KiB / 512 satır)" }), proposal), compareBtn, compareOut), h("details", { class: "card" }, h("summary", { textContent: "Serbest metin sohbeti · mevcut CLI" }), h("p", { textContent: "Yalnız kayıtlı HTTPS kurumsal model; varsayılan kapalı. Serbest sohbet için metnini kendin gözden geçirip UTF-8 dosyaya kaydet; aynı ayarı ve model adını seç." }), textBlock('ted agent chat --config "<TED ayar dosyası>" --model <model> --send < reviewed-prompt.txt'), h("p", { class: "muted small", textContent: "Yanıt yalnız metin. Araç, terminal, Jira veya başka işlem otomatik çalışmaz." })));
     controls();
 }
+function pistContextCard(key, state, clean) {
+    const digest = state.package_binding_digest;
+    const output = h("div", { class: "pist-context-result", ariaLive: "polite" });
+    const msg = h("p", { class: "small muted", role: "status", textContent: "Henüz kontrol edilmedi." });
+    const refresh = h("button", { type: "button", textContent: "Pist çalışan kaynaklarını karşılaştır", disabled: !digest });
+    let epoch = 0, timer;
+    const invalidate = () => {
+        epoch++;
+        if (timer !== undefined)
+            window.clearTimeout(timer);
+        timer = undefined;
+        output.replaceChildren();
+        msg.textContent = "İş bağlamı değişti / gözlem eskidi. Yeniden kontrol edin.";
+        refresh.disabled = !digest;
+    };
+    const reasons = {
+        exact_local_launch_observation: "Yerel başlangıç kimliği ve mevcut worktree eşleşti.",
+        worktree_branch_mismatch: "Yerel worktree farklı branch'te.",
+        running_record_missing: "Bu servise ait çalışan kayıt bulunamadı.",
+        not_running: "Pist çalışıyor durumu bildirmedi.",
+        running_scope_mismatch: "Çalışan profil veya kaynak türü farklı.",
+        launch_identity_missing: "Başlangıç kaynak kimliği eksik (eski Pist olabilir).",
+        launch_source_unknown: "Başlangıç kaynak türü doğrulanamadı.",
+        launch_identity_stale: "Başlangıç gözlemi eski veya tarih geçersiz; yeniden doğrulanmalı.",
+        running_branch_mismatch: "Çalışan branch, beklenen branch değil.",
+        running_commit_mismatch: "Başlangıç commit'i mevcut worktree HEAD ile farklı.",
+        dirty_or_unverified_source: "Yerel veya başlangıç kaynağında değişiklik var / bilinmiyor.",
+        launch_binding_missing: "Başlangıç worktree/klon kimliği eksik.",
+        running_checkout_mismatch: "Başlangıç worktree/klon kimliği farklı.",
+        worktree_missing: "Beklenen yerel parent worktree bulunamadı.",
+        worktree_unverified: "Beklenen yerel worktree/klon bağı doğrulanamadı veya yok.",
+        package_binding_unverified: "Paket bağı eksik, belirsiz veya yeniden inceleme gerekiyor.",
+        running_record_changed: "Pist kaydı gözlem sırasında değişti.",
+        pist_config_unavailable: "Pist ayarı okunamadı.",
+        pist_status_unavailable: "Açık Pist penceresinin kontrol kaydı bulunamadı.",
+        snapshot_unavailable: "Pist durumu alınamadı veya gözlem sırasında değişti."
+    };
+    const field = (s) => typeof s === "string" && s.length <= 512 ? s : "—";
+    const short = (s) => typeof s === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(s) ? s.slice(0, 12) : "—";
+    refresh.addEventListener("click", async () => {
+        invalidate();
+        if (!digest || !clean()) {
+            msg.textContent = "Önce açık paket/analiz düzenlemelerini tamamlayın.";
+            return;
+        }
+        const ticket = epoch;
+        refresh.disabled = true;
+        msg.textContent = "Yerel, salt okunur gözlem alınıyor…";
+        try {
+            const data = await workspaceRequest({ action: "pist_context", key, expected_binding: digest });
+            if (ticket !== epoch || !output.isConnected)
+                return;
+            if (!clean()) {
+                invalidate();
+                return;
+            }
+            if (data.schema !== 1 || data.key !== key || data.package_binding_digest !== digest || data.authority !== "observation_only" || data.deploy_proven !== false || data.write_authorized !== false || !Number.isSafeInteger(data.checked_unix_ms) || !Array.isArray(data.rows) || data.rows.length > 16 || data.rows.length !== state.work.packages.length)
+                throw new Error("Geçersiz gözlem");
+            for (let i = 0; i < data.rows.length; i++) {
+                const r = data.rows[i], p = state.work.packages[i];
+                if (!r || !["matched", "mismatch", "unknown"].includes(r.status) || !Object.prototype.hasOwnProperty.call(reasons, r.reason) || (r.package !== null && r.package !== p.id) || (r.service !== null && r.service !== p.repo) || (r.expected_branch !== null && r.expected_branch !== p.branch))
+                    throw new Error("Geçersiz paket gözlemi");
+                if (r.status === "matched" && (r.reason !== "exact_local_launch_observation" || r.expected_branch !== p.branch || r.worktree_branch !== p.branch || r.running_branch !== p.branch || r.running_source !== "feature" || short(r.worktree_commit) === "—" || r.worktree_commit !== r.running_commit))
+                    throw new Error("Geçersiz eşleşme");
+            }
+            const age = Date.now() - data.checked_unix_ms;
+            if (age < 0 || age >= 30000) {
+                invalidate();
+                return;
+            }
+            msg.textContent = "Kontrol: " + new Date(data.checked_unix_ms).toLocaleTimeString() + " · 30 saniye içinde güncelliğini yitirir.";
+            output.replaceChildren(h("table", { class: "issue-package-table" }, h("thead", {}, h("tr", {}, ...["İş / servis", "Beklenen branch / yerel HEAD", "Pist başlangıç kimliği", "Gözlem"].map(textContent => h("th", { textContent })))), h("tbody", {}, ...data.rows.map(r => h("tr", {}, h("td", {}, h("strong", { textContent: field(r.service) }), h("div", { class: "muted small", textContent: key + " · " + field(r.subtask) })), h("td", {}, h("div", { textContent: field(r.expected_branch) }), h("div", { class: "muted small", textContent: field(r.worktree_branch) + " · " + short(r.worktree_commit) })), h("td", {}, h("div", { textContent: field(r.running_branch) }), h("div", { class: "muted small", textContent: field(r.running_source) + " · " + short(r.running_commit) })), h("td", {}, pill(r.status === "matched" ? "Yerel gözlem eşleşti" : r.status === "mismatch" ? "Farklı" : "Bilinmiyor", r.status === "mismatch" ? "blocked" : ""), h("div", { class: "small muted", textContent: reasons[r.reason] })))))));
+            timer = window.setTimeout(() => { if (ticket === epoch && output.isConnected)
+                invalidate(); }, 30000 - age);
+        }
+        catch {
+            if (ticket === epoch && output.isConnected) {
+                output.replaceChildren();
+                msg.textContent = "Gözlem alınamadı. İşi yenileyip yeniden deneyin.";
+            }
+        }
+        finally {
+            if (ticket === epoch)
+                refresh.disabled = false;
+        }
+    });
+    return { element: h("details", { class: "card pist-context", ariaLabel: "Pist çalışan kaynak karşılaştırması" }, h("summary", { textContent: "Pist · çalışan kaynak karşılaştırması" }), h("p", { class: "small muted", textContent: "Yalnız yerel iş bağı ve başlangıçtaki Git gözlemini karşılaştırır. Build, canlı deploy, test veya başlatma onayı değildir. Otomatik işlem yok; Pist --expect kontrolü korunur." }), refresh, msg, output), invalidate };
+}
 /// <reference path="config-guide.ts" />
 /// <reference path="split-layout.ts" />
 /// <reference path="workspace-shell.ts" />
@@ -4401,6 +4499,7 @@ async function renderPromptReview() {
 /// <reference path="performance-panel.ts" />
 /// <reference path="live-performance.ts" />
 /// <reference path="prompt-review.ts" />
+/// <reference path="pist-context.ts" />
 /// <reference path="ai-ui-actions.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
@@ -4599,7 +4698,7 @@ async function renderIssues() {
     const panel = h("div", { class: "panel" }, h("p", { class: "muted", textContent: "Detay için bir işe tıklayın." }));
     const note = h("span", { class: "muted" });
     const sprintNote = h("span", { class: "sprint" });
-    const closeDetail = h("button", { type: "button", class: "ghost", textContent: "Detayı kapat", hidden: true });
+    const closeDetail = h("button", { type: "button", class: "ghost issue-close-detail", textContent: "Detayı kapat", hidden: true });
     const shownCount = h("span", { class: "muted small" });
     let namedFilters = [];
     let activeFilter = "";
@@ -4984,8 +5083,24 @@ function workspaceStageOverview(task, navigate, openTest) {
     const title = h("h3", { class: "v3-stage-title" });
     const note = h("p", { class: "muted small", role: "status" });
     const action = h("button", { type: "button", class: "primary v3-main-action" });
-    let next = 0, test = false;
-    action.addEventListener("click", () => test ? openTest() : navigate(next));
+    let next = 0, test = false, packages = null;
+    let stageTitle = "", stageAction = "";
+    const refreshAction = () => {
+        // Package counts describe recorded statuses, never per-package executable readiness.
+        title.textContent = stageTitle + (packages?.counts ? " · " + packages.counts : packages ? "" : " · Paket durumu doğrulanmadı");
+        action.textContent = packages?.allBlocked ? "Engeli incele" : packages?.needsInspection ? "Paketleri incele" : packages ? stageAction : "Yerel kayıtları incele";
+    };
+    action.addEventListener("click", () => {
+        if (packages?.allBlocked || packages?.needsInspection)
+            packages.inspect();
+        else if (!packages)
+            navigate(4);
+        else if (test)
+            openTest();
+        else
+            navigate(next);
+    });
+    const refreshPackages = (value) => { packages = value; refreshAction(); };
     const refresh = (status, source) => {
         const stage = workspaceStage(status);
         row.replaceChildren(...WORKSPACE_STAGES.map((name, index) => {
@@ -4993,17 +5108,18 @@ function workspaceStageOverview(task, navigate, openTest) {
             button.addEventListener("click", () => index === 4 ? openTest() : navigate(index < 2 ? 1 : index === 2 ? 2 : 3));
             return h("li", { class: index === stage ? "current" : "", ...(index === stage ? { ariaCurrent: "step" } : {}) }, button);
         }));
-        title.textContent = stage === null ? "Aşama doğrulanmadı" : WORKSPACE_STAGES[stage];
+        stageTitle = stage === null ? "Aşama doğrulanmadı" : WORKSPACE_STAGES[stage];
         note.textContent = source + ": " + (status || "Bilinmiyor") + " · Bu etiket deploy veya test kanıtı değildir.";
         next = stage === 2 ? 2 : stage === 3 ? 3 : stage === 4 ? 0 : stage === null ? 4 : 1;
-        action.textContent = stage === 0 ? "Refinement’i aç" : stage === 1 ? "Development’ı aç" : stage === 2 ? "PR’ları incele" : stage === 3 ? "Deploy durumunu incele" : stage === 4 ? "Test kapsamını incele" : "Yerel kayıtları incele";
+        stageAction = stage === 0 ? "Refinement’i aç" : stage === 1 ? "Development’ı aç" : stage === 2 ? "PR’ları incele" : stage === 3 ? "Deploy durumunu incele" : stage === 4 ? "Test kapsamını incele" : "Yerel kayıtları incele";
         // The test stage links to the existing Jira details/child test tasks, not a fabricated test runner.
         test = stage === 4;
+        refreshAction();
     };
     refresh(task.status, "Jira liste durumu");
     const records = h("button", { type: "button", class: "ghost v3-records", textContent: "Oturumlar / paketler" });
     records.addEventListener("click", () => navigate(4));
-    return { element: h("section", { class: "v3-current-stage" }, h("div", { class: "v3-stage-navigation" }, row, records), h("div", { class: "v3-current-heading" }, h("div", {}, title, note), action)), refresh };
+    return { element: h("section", { class: "v3-current-stage" }, h("div", { class: "v3-stage-navigation" }, row, records), h("div", { class: "v3-current-heading" }, h("div", {}, title, note), action)), refresh, refreshPackages };
 }
 async function showDetail(panel, task, back) {
     projectIssueKey = task.key;
@@ -5099,7 +5215,7 @@ async function showDetail(panel, task, back) {
     const headerActions = h("div", { class: "issue-header-actions" }, project, focus, focusMsg);
     panel.replaceChildren(h("div", { class: "issue-detail-head" }, h("div", {}, ...head), headerActions), tabs, ...sections.map(([, section]) => section));
     select(0);
-    void drawWork(task.key, workBox, analysisBox, workSummary);
+    void drawWork(task.key, workBox, analysisBox, workSummary, false, stageOverview?.refreshPackages);
     try {
         const d = await api(`/issues/${encodeURIComponent(task.key)}`);
         if (selectedKey !== (back ?? task).key || !body.isConnected)
@@ -6127,16 +6243,22 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
 // A work box is the lifetime of one issue tab; WeakMap avoids accumulating
 // listeners when analysis/work are re-rendered independently.
 const workReadinessInvalidators = new WeakMap();
+const workspacePackageRefreshGeneration = new WeakMap();
 const PACKAGE_STATUSES = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
 /// Plan, work packages and agent sessions of a story (recorded with `ted work ...`).
-async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = false) {
-    const reload = (discardDraft = false) => drawWork(key, box, analysisBox, summary, discardDraft);
+async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = false, refreshPackages) {
+    const reload = (discardDraft = false) => drawWork(key, box, analysisBox, summary, discardDraft, refreshPackages);
+    const generation = (workspacePackageRefreshGeneration.get(box) ?? 0) + 1;
+    if (refreshPackages)
+        workspacePackageRefreshGeneration.set(box, generation);
+    const currentPackageRead = () => !refreshPackages || workspacePackageRefreshGeneration.get(box) === generation;
+    refreshPackages?.(null);
     const invalidateReadiness = (message, hard = false) => workReadinessInvalidators.get(box)?.(message, hard);
     invalidateReadiness("İş kaydı yenileniyor.", true);
     try {
         const state = await api(`/work/${encodeURIComponent(key)}`);
         const { work, plan, events, draft_digest: draftDigest, content_review_digest: contentReviewDigest, package_binding_digest: bindingDigest, package_bindings_need_review: bindingPending, development_ready, development_error, same_session_candidate } = state;
-        if (!box.isConnected)
+        if (!box.isConnected || !currentPackageRead())
             return;
         // A session refresh must not replace edits in the other visible section.
         if (discardAnalysisDraft || !analysisBox.querySelector("[data-dirty=true]")) {
@@ -6147,14 +6269,31 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
         const latestSession = [...work.sessions].reverse().find(s => !s.ended_at && s.next_action?.trim());
         const resumeLatest = h("button", { type: "button", class: "primary", textContent: "Oturumları aç" });
         resumeLatest.addEventListener("click", () => box.parentElement?.querySelector('[role=tab][aria-controls="' + box.id + '"]')?.click());
-        if (shellIsWorkspace()) {
+        const renderV3PackageSummary = () => {
             const blocked = work.packages.filter(p => p.status === "blocked");
-            const packages = h("details", { class: "v3-disclosure" }, h("summary", { textContent: `İş paketleri (${work.packages.length})` }), ...work.packages.map(p => h("div", { class: "v3-package-row" }, h("strong", { textContent: p.title }), h("span", { class: "muted small", textContent: [p.repo, p.branch].filter(Boolean).join(" · ") || "Repo / branch kayıtlı değil" }), pill(PACKAGE_STATUSES.find(([status]) => status === p.status)?.[1] ?? p.status, p.status === "blocked" ? "blocked" : p.status === "done" ? "done" : ""))));
-            summary.replaceChildren(h("section", { class: "v3-work-checks", ariaLabel: "Yerel çalışma kaydı" }, h("div", { class: "v3-check-row" }, h("strong", { textContent: "Refinement" }), h("span", { class: bindingPending ? "warn" : "", textContent: readiness })), h("div", { class: "v3-check-row" }, h("strong", { textContent: "İş paketleri" }), h("span", { textContent: `${work.packages.length} kayıt · ${blocked.length} engelli` })), h("div", { class: "v3-check-row" }, h("strong", { textContent: "Oturumlar" }), h("span", { textContent: `${sessionCount} kayıt` }), sessionCount ? resumeLatest : null), latestSession ? h("p", { class: "v3-next-record", textContent: "Sonraki adım (" + latestSession.agent + " kaydı): " + latestSession.next_action }) : null, development_error ? h("p", { class: "warn", role: "status", textContent: development_error }) : null, ...blocked.map(p => h("p", { class: "warn", textContent: "Engelli paket: " + p.title + (p.note ? " · " + p.note : "") }))), packages);
+            const todo = work.packages.filter(p => p.status === "todo").length;
+            const doing = work.packages.filter(p => p.status === "doing").length;
+            const done = work.packages.filter(p => p.status === "done").length;
+            const unknown = work.packages.length - blocked.length - todo - doing - done;
+            const counts = [todo ? todo + " yapılacak" : "", doing ? doing + " sürüyor" : "", done ? done + " bitti" : "", blocked.length ? blocked.length + " paket engelli" : "", unknown ? unknown + " durumu bilinmiyor" : ""].filter(Boolean).join(" · ");
+            const allBlocked = work.packages.length > 0 && blocked.length === work.packages.length;
+            const rows = work.packages.map(p => h("div", { class: "v3-package-row", role: "group", tabIndex: -1, ariaLabel: "Paket " + p.id + " · " + p.title }, h("strong", { textContent: p.title }), h("span", { class: "muted small", textContent: [p.repo, p.branch].filter(Boolean).join(" · ") || "Repo / branch kayıtlı değil" }), pill(PACKAGE_STATUSES.find(([status]) => status === p.status)?.[1] ?? "Bilinmiyor", p.status === "blocked" ? "blocked" : p.status === "done" ? "done" : ""), p.note ? h("p", { class: "v3-package-note " + (p.status === "blocked" ? "warn" : "muted small"), textContent: p.note }) : null));
+            const packages = h("details", { class: "v3-disclosure", open: summary.querySelector("details.v3-disclosure")?.open ?? false }, h("summary", { textContent: `İş paketleri (${work.packages.length})` }), ...rows);
+            summary.replaceChildren(h("section", { class: "v3-work-checks", ariaLabel: "Yerel çalışma kaydı" }, h("div", { class: "v3-check-row" }, h("strong", { textContent: "Refinement" }), h("span", { class: bindingPending ? "warn" : "", textContent: readiness })), h("div", { class: "v3-check-row" }, h("strong", { textContent: "İş paketleri" }), h("span", { textContent: `${work.packages.length} kayıt${counts ? " · " + counts : ""}` })), h("p", { class: "muted small", textContent: "Paket durumları yerel kayıt; development hazırlığı veya çalıştırma yetkisi değildir." }), h("div", { class: "v3-check-row" }, h("strong", { textContent: "Oturumlar" }), h("span", { textContent: `${sessionCount} kayıt` }), sessionCount ? resumeLatest : null), latestSession ? h("p", { class: "v3-next-record", textContent: "Sonraki adım (" + latestSession.agent + " kaydı): " + latestSession.next_action }) : null, development_error ? h("p", { class: "warn", role: "status", textContent: development_error }) : null, ...blocked.map(p => h("p", { class: "warn", textContent: "Engelli paket: " + p.title + (p.note ? " · " + p.note : "") }))), packages);
+            refreshPackages?.({ counts, allBlocked, needsInspection: unknown > 0 && todo + doing === 0, inspect: () => {
+                    if (!packages.isConnected)
+                        return;
+                    packages.open = true;
+                    const index = work.packages.findIndex(p => allBlocked ? p.status === "blocked" : !PACKAGE_STATUSES.some(([status]) => status === p.status));
+                    (rows[index] ?? packages.querySelector("summary"))?.focus();
+                } });
             resumeLatest.classList.remove("primary");
-        }
+        };
+        if (shellIsWorkspace())
+            renderV3PackageSummary();
         else
             summary.replaceChildren(latestSession ? h("div", { class: "issue-next-action" }, h("strong", { textContent: "Sıradaki adım" }), h("span", { textContent: latestSession.next_action ?? "" }), h("span", { class: "muted small", textContent: "· " + latestSession.agent + " kaydı" })) : h("div", { class: "issue-next-action muted" }, h("strong", { textContent: "Sıradaki adım" }), h("span", { textContent: "Yerel kayıtta belirtilmedi." })), h("div", { class: "issue-summary-line" }, pill(readiness), h("span", { textContent: `${work.packages.length} iş paketi · ${sessionCount} oturum kaydı` }), sessionCount ? resumeLatest : null), ...(work.packages.length ? [h("table", { class: "issue-package-table" }, h("thead", {}, h("tr", {}, ...["Paket / repo", "Branch", "Durum", "PR"].map(textContent => h("th", { textContent })))), h("tbody", {}, ...work.packages.map(p => h("tr", {}, h("td", {}, h("b", { textContent: p.title }), h("div", { class: "muted small", textContent: p.repo || "Repo kayıtlı değil" })), h("td", { class: "mono", textContent: p.branch || "—" }), h("td", {}, pill(PACKAGE_STATUSES.find(([status]) => status === p.status)?.[1] ?? p.status, p.status === "done" ? "done" : "")), h("td", {}, p.pr_url && /^https?:\/\//i.test(p.pr_url) ? h("a", { href: p.pr_url, target: "_blank", rel: "noopener noreferrer", textContent: "PR" }) : "—")))))] : []));
+        let pendingStatusWrites = 0, statusWriteFailed = false;
         const msg = h("div");
         const note = h("input", { type: "text", placeholder: "Not ekle…", ariaLabel: "Not" });
         const addNote = h("button", { type: "button", textContent: "Ekle" });
@@ -6216,7 +6355,10 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
         });
         const sessions = h("section", { class: "session-section" }, h("div", { class: "session-head" }, h("h3", { textContent: "Claude ve Copilot oturumları" }), pill(String(work.sessions.filter(s => !s.analysis_session).length) + " kayıt")), h("p", { class: "muted small", textContent: "Sohbet geçmişleri kendi sağlayıcılarında kalır. TED oturum bağlantılarını ve yalnız onayladığın aktarım metnini saklar." }), h("div", { class: "bar" }, sessionProvider, prepareSession), h("details", { class: "session-attach" }, h("summary", { textContent: "Farklı çalışma dizini (isteğe bağlı)" }), newCwd), ...[...work.sessions].reverse().filter(s => !s.analysis_session).map(s => sessionCard(key, s, () => void reload())), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Claude oturumu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, sid, cwd, attach)), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Copilot oturumunu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, copilotId, copilotCwd, copilotAttach)));
         const readinessCard = workflowReadinessPanel(key, state, () => !analysisBox.querySelector("[data-readiness-blocked=true], [data-dirty=true]") && !box.querySelector("[data-readiness-dirty=true]"));
-        workReadinessInvalidators.set(box, readinessCard.invalidate);
+        const pistContext = pistContextCard(key, state, () => !analysisBox.querySelector("[data-readiness-blocked=true], [data-dirty=true]") && !box.querySelector("[data-readiness-dirty=true]"));
+        if (work.packages.length)
+            summary.append(pistContext.element);
+        workReadinessInvalidators.set(box, (message, hard) => { readinessCard.invalidate(message, hard); pistContext.invalidate(); });
         const advanced = h("details", { class: "adv", open: shellIsWorkspace() ? true : work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }), sessions, localSessionAuditPanel(key, work.sessions), h("h3", { textContent: "İş planı ve paketler" }), readinessCard.element, h("p", { class: "small" }, filesLink(`work/${key}`)), ...(bindingPending && bindingDigest ? [(() => {
                 const review = h("button", { type: "button", textContent: "Paket bağlarını onayla", disabled: !work.analysis || !analysisReady(work.analysis) });
                 review.addEventListener("click", async () => {
@@ -6238,12 +6380,36 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
             })()] : []), ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []), ...(work.packages.length
             ? [
                 h("table", {}, ...work.packages.map((p) => {
-                    const sel = h("select", { ariaLabel: "Durum" }, ...PACKAGE_STATUSES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === p.status })));
+                    const sel = h("select", { ariaLabel: "Durum" }, ...(shellIsWorkspace() && !PACKAGE_STATUSES.some(([status]) => status === p.status) ? [h("option", { value: "", textContent: "Bilinmiyor", selected: true, disabled: true })] : []), ...PACKAGE_STATUSES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === p.status })));
                     sel.addEventListener("change", () => {
                         // The status write is asynchronous and existing UI does not reload.
                         // Prior branch-absence/readiness evidence must not survive it.
                         invalidateReadiness("Paket durumu değişti.", true);
-                        api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ status: sel.value }) }).catch((e) => showError(msg, e));
+                        const status = sel.value;
+                        if (refreshPackages) {
+                            pendingStatusWrites++;
+                            refreshPackages(null);
+                            sel.disabled = true;
+                        }
+                        api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ status }) }).then(() => {
+                            if (refreshPackages && sel.isConnected && currentPackageRead()) {
+                                p.status = status;
+                                sel.disabled = false;
+                                pendingStatusWrites--;
+                                if (!pendingStatusWrites && !statusWriteFailed)
+                                    renderV3PackageSummary();
+                            }
+                        }).catch((e) => {
+                            showError(msg, e);
+                            if (refreshPackages && sel.isConnected && currentPackageRead()) {
+                                pendingStatusWrites--;
+                                statusWriteFailed = true;
+                                sel.disabled = false;
+                                sel.value = p.status;
+                                summary.replaceChildren(h("p", { class: "warn", textContent: "Paket durum değişikliği doğrulanamadı; kaydı yenileyin." }));
+                                refreshPackages(null);
+                            }
+                        });
                     });
                     const branch = h("input", { type: "text", value: p.branch, ariaLabel: `Paket ${p.id} branch`, placeholder: "Alt görev anahtarını içeren branch" });
                     const unique = work.packages.filter(q => q.repo.toLowerCase() === p.repo.toLowerCase()).length === 1 && work.packages.filter(q => q.subtask?.toLowerCase() === p.subtask?.toLowerCase()).length === 1;
@@ -6276,6 +6442,9 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
         box.replaceChildren(projectMemoryCard(key), advanced, msg);
     }
     catch (error) {
+        if (!currentPackageRead())
+            return;
+        refreshPackages?.(null);
         showError(box, error);
         const existingAnalysis = analysisBox.querySelector(".analysis-workspace");
         if (existingAnalysis) {
@@ -9341,13 +9510,52 @@ async function renderDay() {
     fetchSignals.addEventListener("click", async () => {
         fetchSignals.disabled = true;
         signalMsg.textContent = "Kaynaklar okunuyor…";
+        result.replaceChildren();
         try {
             const r = await workspaceRequest({ action: "morning" });
             if (!document.contains(day))
                 return;
             // Keep sources with required actions or unavailable evidence, not clear Jira task rows.
             const rows = r.decision_rows.filter(x => x.state !== "clear" && (x.source !== "Jira" || x.state === "unavailable" || x.state === "stale"));
-            result.replaceChildren(...rows.slice(0, 8).map(x => daySignal(x.title, pill(x.state === "action" ? "Takip et" : "Veri doğrulanmadı", x.state === "action" ? "indeterminate" : ""), x.url && /^https?:\/\//i.test(x.url) ? h("a", { href: x.url, target: "_blank", rel: "noopener noreferrer", class: "day-signal-action", textContent: "Kaynağı aç" }) : null, x.blocker, x.source + " · " + x.next_action)));
+            // Keep the counted snapshot available in this panel. Expanding it must not
+            // fetch another snapshot or drop a later source's unavailable evidence.
+            const previewLimit = 8;
+            const card = (x) => daySignal(x.title, pill(x.state === "action" ? "Takip et" : "Veri doğrulanmadı", x.state === "action" ? "indeterminate" : ""), x.url && /^https?:\/\//i.test(x.url) ? h("a", { href: x.url, target: "_blank", rel: "noopener noreferrer", class: "day-signal-action", textContent: "Kaynağı aç" }) : null, x.blocker, x.source + " · " + x.next_action);
+            const records = h("div", { id: "day-decision-results", role: "region", ariaLabel: "Review ve build kayıtları" }, ...rows.slice(0, previewLimit).map(card));
+            if (rows.length > previewLimit) {
+                const hiddenCounts = new Map();
+                for (const row of rows.slice(previewLimit))
+                    hiddenCounts.set(row.source, (hiddenCounts.get(row.source) || 0) + 1);
+                const hiddenSummary = "Gizli kaynaklar: " + Array.from(hiddenCounts, ([source, count]) => `${source}: ${count}`).join(" · ");
+                const shown = h("p", { class: "muted small", role: "status" });
+                const hiddenInfo = h("p", { class: "muted small", textContent: hiddenSummary });
+                const toggle = h("button", { type: "button" });
+                toggle.setAttribute("aria-controls", records.id);
+                const controls = h("div", {}, shown, toggle);
+                let expanded = false;
+                const updatePage = () => {
+                    shown.textContent = `${expanded ? rows.length : previewLimit}/${rows.length} gösteriliyor`;
+                    toggle.textContent = expanded ? `İlk ${previewLimit} kaydı göster` : `Kalan ${rows.length - previewLimit} kaydı göster`;
+                    toggle.setAttribute("aria-expanded", String(expanded));
+                    if (expanded)
+                        hiddenInfo.remove();
+                    else
+                        controls.append(hiddenInfo);
+                };
+                toggle.addEventListener("click", () => {
+                    expanded = !expanded;
+                    if (expanded)
+                        records.append(...rows.slice(previewLimit).map(card));
+                    else
+                        while (records.childElementCount > previewLimit)
+                            records.lastElementChild.remove();
+                    updatePage();
+                });
+                updatePage();
+                result.replaceChildren(controls, records);
+            }
+            else
+                result.replaceChildren(records);
             signalMsg.textContent = rows.length ? rows.length + " sinyal · " + new Date().toLocaleTimeString("tr-TR") : "Kaynakların döndürdüğü acil sinyal yok.";
         }
         catch (e) {
@@ -9521,6 +9729,7 @@ function show(name, leaveConfirmed = false) {
         return btn;
     }));
     secondary.hidden = navGroups[group].length === 0;
+    refreshWorkspaceNavigationLabel();
     renderIssueTabs();
     const views = { project: async () => projectExplorer.mount(view, projectIssueKey || issueTabs.current()), today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig, performance: renderPerformance, "prompt-review": renderPromptReview, "ai-ui-actions": renderAiUiActions };
     view = h("div", { class: "screen-view" });
@@ -10521,6 +10730,8 @@ const DOCTOR_STATUS = {
     invalid_selection: "Varsayılan seçim geçersiz",
     invalid_oauth: "OAuth ayarı eksik veya geçersiz",
     reachable: "Erişilebildi",
+    reachable_empty: "Bağlantı doğrulandı, atanmış iş yok",
+    access_denied: "Erişim reddedildi",
 };
 const DOCTOR_SERVICES = {
     jira: "Jira", confluence: "Confluence", bitbucket: "Bitbucket", sonarqube: "SonarQube",
@@ -10660,9 +10871,11 @@ function updatesPanel() {
 function doctorPanel() {
     const local = h("div", { ariaLive: "polite" });
     const remote = h("div", { ariaLive: "polite" });
+    const jiraCheck = h("div", { ariaLive: "polite" }, h("p", { class: "muted small", textContent: "Jira bağlantısı: Henüz denenmedi." }));
+    const checkJira = h("button", { type: "button", class: "primary", textContent: "Yalnız Jira bağlantısını dene" });
     const checkLocal = h("button", { type: "button", textContent: "Yerel kontrolü yenile" });
     const checkRemote = h("button", { type: "button", class: "ghost", textContent: "Jira / Jenkins bağlantısını dene" });
-    const ready = (state) => ["ready", "present", "reachable"].includes(state);
+    const ready = (state) => ["ready", "present", "reachable", "reachable_empty"].includes(state);
     const attention = (state) => !ready(state) && state !== "not_configured";
     const row = (label, state, detail) => h("div", { class: "srow" }, h("div", { class: "grow" }, h("strong", { textContent: label }), detail ? h("div", { class: "muted small", textContent: detail }) : null), pill(DOCTOR_STATUS[state] ?? "Bilinmiyor", ready(state) ? "done" : attention(state) ? "failed" : ""));
     const serviceRow = (service) => {
@@ -10677,11 +10890,11 @@ function doctorPanel() {
         local.replaceChildren(h("p", { class: "muted", textContent: "Yerel kurulum kontrol ediliyor…" }));
         try {
             const data = await api("/doctor");
-            const issues = data.radar_services.filter((service) => attention(service.status));
-            const others = data.radar_services.filter((service) => !attention(service.status));
-            local.replaceChildren(h("div", { class: "split" }, h("div", { class: "card" }, h("h3", { textContent: "Sürümler ve yerel ayarlar" }), ...data.tools.map((tool) => row(tool.name.toUpperCase(), tool.status, tool.version ?? undefined)), row("TED ayarları", data.ted_config), row("İş akışı dizini", data.workflows), row("Pist ayar dosyası", data.pist_config), row("Radar ayarları", data.radar_config)), h("div", { class: "card" }, h("h3", { textContent: issues.length ? `Dikkat gereken bağlantılar (${issues.length})` : "Radar bağlantıları" }), ...issues.map(serviceRow), ...(issues.length && others.length
-                ? [h("details", {}, h("summary", { textContent: `Diğer bağlantılar (${others.length})` }), ...others.map(serviceRow))]
-                : others.map(serviceRow)), data.radar_services.length ? null : h("p", { class: "muted", textContent: "Gösterilecek Radar bağlantısı yok." }))));
+            const jira = data.radar_services.find(service => service.name === "jira");
+            const otherServices = data.radar_services.filter(service => service.name !== "jira");
+            const primaryTools = data.tools.filter(tool => tool.name === "ted" || tool.name === "radar");
+            const otherTools = data.tools.filter(tool => !primaryTools.includes(tool));
+            local.replaceChildren(h("div", { class: "card" }, h("h3", { textContent: "İlk iş için yerel kurulum" }), ...primaryTools.map(tool => row(tool.name.toUpperCase(), tool.status, tool.version ?? undefined)), row("TED ayarları", data.ted_config), row("Radar ayarları", data.radar_config), jira ? serviceRow(jira) : row("Jira ayarı", "not_checked"), h("details", {}, h("summary", { textContent: "Pist, iş akışı ve diğer servislerin yerel durumu" }), ...otherTools.map(tool => row(tool.name.toUpperCase(), tool.status, tool.version ?? undefined)), row("İş akışı dizini", data.workflows), row("Pist ayar dosyası", data.pist_config), ...otherServices.filter(service => attention(service.status)).map(serviceRow), ...otherServices.filter(service => !attention(service.status)).map(serviceRow))));
         }
         catch (error) {
             showError(local, error);
@@ -10691,21 +10904,38 @@ function doctorPanel() {
         }
     };
     checkLocal.addEventListener("click", () => void refresh());
+    checkJira.addEventListener("click", async () => {
+        checkJira.disabled = checkRemote.disabled = true;
+        jiraCheck.replaceChildren(h("p", { class: "muted", textContent: "Salt okunur Jira kontrolü…" }));
+        try {
+            const result = await api("/doctor/jira", { method: "POST" });
+            jiraCheck.replaceChildren(serviceRow(result));
+        }
+        catch {
+            jiraCheck.replaceChildren(row("Jira", "unavailable"));
+        }
+        finally {
+            checkJira.disabled = checkRemote.disabled = false;
+        }
+    });
     checkRemote.addEventListener("click", async () => {
-        checkRemote.disabled = true;
+        checkRemote.disabled = checkJira.disabled = true;
         remote.replaceChildren(h("p", { class: "muted", textContent: "Salt okunur bağlantı kontrolü yapılıyor…" }));
         try {
             const rows = await api("/doctor/connections", { method: "POST" });
+            const jira = rows.find(service => service.name === "jira");
+            if (jira)
+                jiraCheck.replaceChildren(serviceRow(jira));
             remote.replaceChildren(h("div", { class: "card" }, h("h3", { textContent: "Canlı bağlantı kontrolü" }), ...rows.map(serviceRow)));
         }
         catch (error) {
             showError(remote, error);
         }
         finally {
-            checkRemote.disabled = false;
+            checkRemote.disabled = checkJira.disabled = false;
         }
     });
-    const section = h("section", { class: "card" }, h("h2", { textContent: "Kurulum teşhisi" }), h("p", { class: "muted small", textContent: "Yerel kontrol şirket sistemlerine bağlanmaz. Canlı kontrol yalnızca Jira ve yapılandırılmış ilk Jenkins işini okur." }), h("div", { class: "bar" }, checkLocal, checkRemote), local, remote);
+    const section = h("section", { class: "card" }, h("h2", { textContent: "Kurulum teşhisi" }), h("p", { class: "muted small", textContent: "İlk Jira işini açmak için yalnız TED, Radar ve Jira ayarı gerekir. Yerel kontrol bağlantı veya token geçerliliğini kanıtlamaz." }), h("div", { class: "bar" }, checkLocal, checkJira), jiraCheck, h("details", {}, h("summary", { textContent: "Diğer kurulum kontrolleri" }), h("p", { class: "muted small", textContent: "Birlikte canlı kontrol, Jira ve yapılandırılmış ilk Jenkins işini okur." }), checkRemote, remote), local);
     void refresh();
     return section;
 }

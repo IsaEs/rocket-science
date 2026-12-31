@@ -518,3 +518,29 @@ Henüz PR yoksa eski epic PR advisory yolu çağrılmaz: PR ve sonraki teknik
 kontroller ayrı aşamadır. Canlı dosyadaki ref deploy edilmiş sürüm kanıtı
 olarak sunulmaz. Yerel iş dosyası, Git ref/config/index ve Jira değişmez;
 yalnız bounded read, geçici Git gözlem alanı ve normal tanı akışı.
+
+### Seçili iş için Pist çalışan kaynak gözlemi
+
+İş detayındaki **Pist · çalışan kaynak karşılaştırması** kartını açıp
+**Pist çalışan kaynaklarını karşılaştır** düğmesini seçin. İstek yalnız
+önceden açık Pist penceresinin yerel `status` komutunu ve seçili işin kayıtlı
+paket/konvansiyonel parent worktree bağını okur. Bu, yerel kontrol dosyası ve
+loopback yanıtının protokol gözlemidir; token istemciyi doğrular, sunucunun
+işletim sistemi süreç kimliğini doğrulamaz. Jira, uzak Git, uygulama
+başlatma/durdurma, deploy veya yazma yoktur. `ted workspace --config ted.toml
+--request context.json` ve `ted_workspace_pist_context` MCP aynı işlemi yapar:
+
+```json
+{"action":"pist_context","key":"DEMO-1","expected_binding":"<ted_workspace_work_get sonucundaki tam package_binding_digest>"}
+```
+
+MCP argümanları `key` ve `expected_binding` (action verilmez). En fazla 16 paket;
+Pist ve TED'de aynı açık servis/ana klon ayarı, işin tam branch'i ve mevcut
+bağlı worktree gerekir. Legacy/alternatif alt görev worktree'leri otomatik
+seçilmez. Pist'te kaydedilmiş başlangıç branch/commit'i, canonical worktree/klon
+kimliği, değişiklik olmadığı gözlemi ve mevcut temiz HEAD aynı değilse
+sonuç farklı veya bilinmiyor. Başlangıç kimliği bir saati geçtiğinde ve eski
+Pist sürümünde bilinmiyor; ekrandaki gözlem 30 saniyede silinir. Aynı etiketi
+veya branch adını taşımak tek başına çalışan binary, deploy ya da test kanıtı
+değildir. Karşılaştırma açık kullanıcı onayı veya `pist start --expect`
+kontrolünün yerine geçmez.

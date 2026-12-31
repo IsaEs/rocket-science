@@ -347,6 +347,10 @@ pub enum Request {
     WorkGet {
         key: String,
     },
+    PistContext {
+        key: String,
+        expected_binding: String,
+    },
     ReadModel {
         key: String,
     },
@@ -563,6 +567,7 @@ pub async fn execute(
         &req,
         PackageLiveProof { .. }
             | WorkflowReadiness { .. }
+            | PistContext { .. }
             | ReadModel { .. }
             | TodayQueue { .. }
             | AgentOverlap { .. }
@@ -596,6 +601,18 @@ pub async fn execute(
                 expected_revision,
                 &expected_binding,
                 &live_key,
+            )
+            .await
+        }
+        PistContext {
+            key,
+            expected_binding,
+        } => {
+            crate::package_live_proof::pist_context::compare(
+                config,
+                state_dir,
+                &key,
+                &expected_binding,
             )
             .await
         }

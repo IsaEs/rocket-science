@@ -61,6 +61,16 @@ pub fn snapshot(runner: &Runner) -> Result<Value> {
     }))
 }
 
+pub fn source_preview(profile: String, service: String) -> Result<crate::runner::SourceIdentity> {
+    blocking(move || {
+        let config = Config::load()?;
+        let state = State::load_readonly()?;
+        Ok(crate::runner::preview_source_identity(
+            &config, &state, &profile, &service,
+        ))
+    })
+}
+
 pub fn lines(runner: &Runner, after: u64) -> Vec<Line> {
     runner.lines_after(after)
 }

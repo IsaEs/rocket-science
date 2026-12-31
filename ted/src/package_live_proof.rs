@@ -19,6 +19,8 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+pub(crate) mod pist_context;
+
 const MAX_RECORD: usize = 1024 * 1024;
 const MAX_OUTPUT: usize = 64 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);

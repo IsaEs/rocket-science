@@ -60,6 +60,13 @@ function applyShellIcons(variant: ShellVariant): void {
 // current destination are preserved. Reversing the choice restores the original order.
 let workspaceTools: HTMLDetailsElement | null = null;
 const workspaceNavOrigins = new Map<HTMLElement, Comment>();
+function refreshWorkspaceNavigationLabel():void {
+  if(!workspaceTools)return;
+  const summary=workspaceTools.querySelector("summary");
+  const active=workspaceTools.querySelector<HTMLButtonElement>("button.tab.active");
+  const label=document.querySelector<HTMLElement>("#workspace-nav .chip.on")?.textContent?.trim()||active?.querySelector(".lbl")?.textContent?.trim();
+  if(summary)summary.textContent=active&&label?"Araçlar · "+label:"Araçlar";
+}
 function applyWorkspaceNavigation(enabled: boolean): void {
   const nav = document.querySelector<HTMLElement>("#sidebar nav");
   if (!nav) return;
@@ -74,6 +81,7 @@ function applyWorkspaceNavigation(enabled: boolean): void {
       tab.before(origin); workspaceNavOrigins.set(tab, origin); items.append(tab);
     }
     nav.append(tools); workspaceTools = tools;
+    refreshWorkspaceNavigationLabel();
     items.addEventListener("click", e => { if ((e.target as Element).closest("button.tab")) tools.open = false; });
     tools.addEventListener("keydown", e => { if (e.key === "Escape") { tools.open = false; summary.focus(); } });
   } else if (!enabled && workspaceTools) {
