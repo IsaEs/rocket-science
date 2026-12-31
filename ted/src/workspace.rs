@@ -331,7 +331,12 @@ pub enum Request {
         expected_binding: String,
         live_key: String,
     },
-    Issues,
+    Issues {
+        #[serde(default)]
+        filter: Option<String>,
+        #[serde(default)]
+        list_filters: bool,
+    },
     Morning,
     FocusAdd {
         key: String,
@@ -594,9 +599,24 @@ pub async fn execute(
             )
             .await
         }
-        Issues => Ok(
-            json!({"tasks":issues::list(&RadarBridge::new(&config.radar,cwd),&config.jira).await?}),
-        ),
+        Issues {
+            filter,
+            list_filters,
+        } => {
+            if list_filters && filter.is_some() {
+                bail!("Choose list_filters or one named filter");
+            }
+            if list_filters {
+                return Ok(issues::filters(&config.jira));
+            }
+            let bridge = RadarBridge::new(&config.radar, cwd);
+            match filter {
+                Some(id) => Ok(serde_json::to_value(
+                    issues::list_filtered(&bridge, &config.jira, &id).await?,
+                )?),
+                None => Ok(json!({"tasks":issues::list(&bridge,&config.jira).await?})),
+            }
+        }
         Morning => {
             Ok(
                 crate::morning::collect(&RadarBridge::new(&config.radar, cwd), config, state_dir)

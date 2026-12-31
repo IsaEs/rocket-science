@@ -2204,7 +2204,33 @@ async fn morning_status(State(app): State<Arc<App>>) -> Response {
     Json(crate::morning::collect(&app.bridge(), &app.config, &app.state_dir).await).into_response()
 }
 
-async fn list_issues(State(app): State<Arc<App>>, Query(q): Query<Fresh>) -> Response {
+#[derive(Deserialize, Default)]
+struct IssueListQuery {
+    #[serde(default, deserialize_with = "flag")]
+    refresh: bool,
+    filter: Option<String>,
+    #[serde(default, deserialize_with = "flag")]
+    list_filters: bool,
+}
+
+async fn list_issues(State(app): State<Arc<App>>, Query(q): Query<IssueListQuery>) -> Response {
+    if q.list_filters {
+        if q.filter.is_some() {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Choose list_filters or one named filter",
+            );
+        }
+        return Json(issues::filters(&app.config.jira)).into_response();
+    }
+    if let Some(id) = q.filter {
+        // No cache: a named filter cannot read or pollute the default issue cache.
+        // The ID is resolved against launched configuration before any Jira read.
+        return match issues::list_filtered(&app.bridge(), &app.config.jira, &id).await {
+            Ok(result) => Json(result).into_response(),
+            Err(err) => failure(err),
+        };
+    }
     let loaded = app
         .cache
         .get("issues", q.refresh, || async {
@@ -2214,6 +2240,11 @@ async fn list_issues(State(app): State<Arc<App>>, Query(q): Query<Fresh>) -> Res
         .await;
     match loaded {
         Ok(mut value) => {
+            // Expose only opted-in named labels/IDs; default cache contents and
+            // response shape remain unchanged when none are configured.
+            if app.config.jira.filters.iter().any(|f| f.enabled) {
+                value["filters"] = issues::filters(&app.config.jira)["filters"].clone();
+            }
             // Scores from the last agent triage, if one was submitted.
             if let Ok(Some(scores)) = triage::Store::new(&app.state_dir).latest_scores() {
                 value["triage"] = scores;
