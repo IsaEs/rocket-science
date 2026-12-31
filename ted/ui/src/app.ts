@@ -242,6 +242,8 @@ function sprintLine(sprint: MainTask["sprint"]): string {
 let tasks: MainTask[] = [];
 let triage: TriageScores | null = null;
 let selectedKey = "";
+// Scoped issue tab navigation belongs to the mounted issue view, not the default cache.
+let openMountedIssueTab: ((key: string) => boolean) | null = null;
 let requestedIssue = "";
 const ISSUES_CACHE = "ted.issues.cache";
 
@@ -360,6 +362,15 @@ async function renderIssues(): Promise<void> {
     closeDetail.hidden = false;
     draw();
     void showDetail(panel, t);
+  };
+  openMountedIssueTab = (key: string) => {
+    if (!split.isConnected || activeScreen !== "issues") return false;
+    if (!key) { closeDetail.click(); return true; }
+    if (selectedKey === key) return true;
+    // A pinned task outside the chosen scope remains directly addressable by
+    // Jira key, without treating it as a member of the scoped list.
+    openIssue(visibleTasks().find(t => t.key === key) ?? {key,summary:key,status:"Jira durumu bilinmiyor",status_category:"",issue_type:"",priority:"",updated:"",children:[]});
+    return true;
   };
   // The list container survives filter/sort/refresh draws. Keep just two
   // handlers here, not one closure pair per displayed issue. Bind each actual
@@ -5172,12 +5183,12 @@ function renderIssueTabs(): void {
   issueTabsElement.replaceChildren(...issueTabs.entries().map(key => {
     const selected = key === issueTabs.current();
     const open = h("button", {type:"button",textContent:key, ariaPressed:String(selected),title:key});
-    open.addEventListener("click",()=>{if(activeScreen==="project"){projectIssueKey=key;issueTabs.open(key);show("project",true);}else openWorkspaceIssue(key);});
+    open.addEventListener("click",()=>{if(activeScreen==="project"){projectIssueKey=key;issueTabs.open(key);show("project",true);}else if(!openMountedIssueTab?.(key)) openWorkspaceIssue(key);});
     const close = h("button",{type:"button",textContent:"×",ariaLabel:key+" sekmesini kapat"});
     close.addEventListener("click",()=>{
       if (selected && !canLeaveIssue()) return;
       issueTabs.close(key);
-      if (selected) { if(activeScreen==="project"){projectIssueKey=issueTabs.current();show("project",true);}else{requestedIssue=issueTabs.current();show("issues", true);} }
+      if (selected) { if(activeScreen==="project"){projectIssueKey=issueTabs.current();show("project",true);}else if(!openMountedIssueTab?.(issueTabs.current())){requestedIssue=issueTabs.current();show("issues", true);} }
       else renderIssueTabs();
     });
     const tabElement = h("div",{class:"issue-tab"+(selected?" active":"")},open,close);
