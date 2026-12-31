@@ -32,7 +32,8 @@ radar --json doctor
 radar --json --fresh --no-daemon jira search --jql "assignee = currentUser()" --fields key --limit 1
 ```
 
-Use `.\radar.exe` from the binary directory if not on PATH.
+If Radar is not on PATH, stay in the directory containing `settings.json`
+and use the full binary path (e.g. PowerShell `& 'C:\tools\radar.exe' --json doctor`).
 The local doctor does not verify network access or server acceptance of the token.
 Before the optional query, connection is **not tried**. A successful JSON result with
 `total=0`, `complete=true`, and empty `issues` means the query returned no assigned issues.

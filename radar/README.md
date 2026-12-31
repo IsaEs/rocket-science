@@ -54,7 +54,8 @@ radar --json doctor
 radar --json --fresh --no-daemon jira search --jql "assignee = currentUser()" --fields key --limit 1
 ```
 
-PATH ayarlı değilse araç dizininde `.\radar.exe` kullanın. Doctor yalnız
+PATH ayarlı değilse `settings.json` bulunduğu dizinde kalıp binary’nin tam
+yolunu kullanın (ör. PowerShell’de `& 'C:\tools\radar.exe' --json doctor`). Doctor yalnız
 yerel konfigürasyonu ve kimlik bilgisi referansını kontrol eder, ağa bağlanmaz.
 Canlı sorgu yapmadıysanız bağlantı **henüz denenmedi**.
 Başarılı sorgunun `total=0`, `complete=true`, boş `issues` alanları
