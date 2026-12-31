@@ -978,8 +978,42 @@ function applyShellShortcut(id, visible) {
     // and approvals with pending badges remain visible via CSS.
     document.querySelector('#sidebar button[data-view="' + id + '"]')?.setAttribute("data-v02-hide", String(!visible));
 }
+// The original shell controls remain mounted; only their icon child changes.
+// Alternate SVGs live in inert templates, never beside classic glyphs in the DOM.
+const shellIconOriginals = new Map();
+function applyShellIcons(variant) {
+    if (variant === "experimental") {
+        for (const source of Array.from(document.querySelectorAll("template[data-shell-icon]"))) {
+            const button = document.querySelector(source.dataset.shellIcon);
+            if (!button || shellIconOriginals.has(button))
+                continue;
+            const alternate = source.content.firstElementChild?.cloneNode(true);
+            if (!alternate)
+                continue;
+            let classic = button.querySelector(":scope > svg");
+            if (button.id === "command-toggle" || button.id === "command-close")
+                classic = button.firstChild;
+            // Text-only utility tabs retain their text nodes, adding a decorative icon.
+            if (classic)
+                classic.replaceWith(alternate);
+            else
+                button.prepend(alternate);
+            shellIconOriginals.set(button, { classic, alternate });
+        }
+    }
+    else {
+        for (const { classic, alternate } of shellIconOriginals.values()) {
+            if (classic)
+                alternate.replaceWith(classic);
+            else
+                alternate.remove();
+        }
+        shellIconOriginals.clear();
+    }
+}
 function applyShellVariant(variant = shellVariantPref()) {
     document.documentElement.dataset.uiVariant = variant;
+    applyShellIcons(variant);
     if (!document.documentElement.dataset.uiInfo) {
         document.documentElement.dataset.uiInfo = shellStored("ted.ui.info") === "detail" ? "detail" : "simple";
     }
