@@ -5178,12 +5178,41 @@ async function renderDay():Promise<void>{
   const fetchSignals=h("button",{type:"button",textContent:"Review ve build sinyallerini getir"});
   fetchSignals.addEventListener("click",async()=>{
     fetchSignals.disabled=true;signalMsg.textContent="Kaynaklar okunuyor…";
+    result.replaceChildren();
     try{
       const r=await workspaceRequest<{decision_rows:MorningDecision[]}>({action:"morning"});
       if(!document.contains(day))return;
       // Keep sources with required actions or unavailable evidence, not clear Jira task rows.
       const rows=r.decision_rows.filter(x=>x.state!=="clear"&&(x.source!=="Jira"||x.state==="unavailable"||x.state==="stale"));
-      result.replaceChildren(...rows.slice(0,8).map(x=>daySignal(x.title,pill(x.state==="action"?"Takip et":"Veri doğrulanmadı",x.state==="action"?"indeterminate":""),x.url&&/^https?:\/\//i.test(x.url)?h("a",{href:x.url,target:"_blank",rel:"noopener noreferrer",class:"day-signal-action",textContent:"Kaynağı aç"}):null,x.blocker,x.source+" · "+x.next_action)));
+      // Keep the counted snapshot available in this panel. Expanding it must not
+      // fetch another snapshot or drop a later source's unavailable evidence.
+      const previewLimit=8;
+      const card=(x:MorningDecision)=>daySignal(x.title,pill(x.state==="action"?"Takip et":"Veri doğrulanmadı",x.state==="action"?"indeterminate":""),x.url&&/^https?:\/\//i.test(x.url)?h("a",{href:x.url,target:"_blank",rel:"noopener noreferrer",class:"day-signal-action",textContent:"Kaynağı aç"}):null,x.blocker,x.source+" · "+x.next_action);
+      const records=h("div",{id:"day-decision-results",role:"region",ariaLabel:"Review ve build kayıtları"},...rows.slice(0,previewLimit).map(card));
+      if(rows.length>previewLimit){
+        const hiddenCounts=new Map<string,number>();
+        for(const row of rows.slice(previewLimit))hiddenCounts.set(row.source,(hiddenCounts.get(row.source)||0)+1);
+        const hiddenSummary="Gizli kaynaklar: "+Array.from(hiddenCounts,([source,count])=>`${source}: ${count}`).join(" · ");
+        const shown=h("p",{class:"muted small",role:"status"});
+        const hiddenInfo=h("p",{class:"muted small",textContent:hiddenSummary});
+        const toggle=h("button",{type:"button"});
+        toggle.setAttribute("aria-controls",records.id);
+        const controls=h("div",{},shown,toggle);
+        let expanded=false;
+        const updatePage=()=>{
+          shown.textContent=`${expanded?rows.length:previewLimit}/${rows.length} gösteriliyor`;
+          toggle.textContent=expanded?`İlk ${previewLimit} kaydı göster`:`Kalan ${rows.length-previewLimit} kaydı göster`;
+          toggle.setAttribute("aria-expanded",String(expanded));
+          if(expanded)hiddenInfo.remove();else controls.append(hiddenInfo);
+        };
+        toggle.addEventListener("click",()=>{
+          expanded=!expanded;
+          if(expanded)records.append(...rows.slice(previewLimit).map(card));
+          else while(records.childElementCount>previewLimit)records.lastElementChild!.remove();
+          updatePage();
+        });
+        updatePage();result.replaceChildren(controls,records);
+      }else result.replaceChildren(records);
       signalMsg.textContent=rows.length?rows.length+" sinyal · "+new Date().toLocaleTimeString("tr-TR"):"Kaynakların döndürdüğü acil sinyal yok.";
     }catch(e){signalMsg.textContent=String(e);}finally{fetchSignals.disabled=false;}
   });
