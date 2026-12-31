@@ -20,6 +20,31 @@ const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const CLIENT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// Daemon states the client acts on; every other failure is reported as it is.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DaemonError {
+    NotRunning(String),
+    ConnectTimeout,
+    Incompatible,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+impl std::fmt::Display for DaemonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning(endpoint) => write!(f, "Daemon çalışmıyor: {endpoint}"),
+            Self::ConnectTimeout => f.write_str("Daemon IPC bağlantısı 50 ms içinde kurulamadı"),
+            Self::Incompatible => {
+                f.write_str("Daemon protokol veya binary sürümü uyuşmuyor; kapatılıyor")
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+impl std::error::Error for DaemonError {}
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[derive(Debug, Serialize, Deserialize)]
 struct HandshakeRequest {
@@ -93,8 +118,8 @@ mod common {
     pub(super) trait Transport {
         type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
         /// Connects within `CLIENT_CONNECT_TIMEOUT` and verifies the server's
-        /// identity. Errors for an absent daemon must contain "Daemon çalışmıyor"
-        /// or "50 ms içinde kurulamadı".
+        /// identity. An absent daemon must be reported as `DaemonError::NotRunning`
+        /// or `DaemonError::ConnectTimeout`.
         async fn connect() -> Result<Self::Stream>;
         fn lock_available() -> Result<bool>;
         fn spawn_daemon() -> Result<()>;
@@ -277,7 +302,7 @@ mod common {
         .await?;
         let handshake: HandshakeResponse = read_frame(&mut stream).await?;
         if !handshake.compatible {
-            bail!("Daemon protokol veya binary sürümü uyuşmuyor; kapatılıyor");
+            return Err(DaemonError::Incompatible.into());
         }
         write_frame(&mut stream, &request).await?;
         read_frame(&mut stream).await
@@ -462,21 +487,27 @@ mod common {
     }
 
     fn is_unavailable(error: &anyhow::Error) -> bool {
-        let message = format!("{error:#}");
-        message.contains("Daemon çalışmıyor") || message.contains("50 ms içinde kurulamadı")
+        matches!(
+            error.downcast_ref(),
+            Some(DaemonError::NotRunning(_) | DaemonError::ConnectTimeout)
+        )
+    }
+
+    fn is_incompatible(error: &anyhow::Error) -> bool {
+        error.downcast_ref() == Some(&DaemonError::Incompatible)
     }
 
     pub(super) async fn start<T: Transport>() -> Result<DaemonStatus> {
         match status::<T>().await {
             Ok(Some(status)) => return Ok(status),
             Ok(None) => {}
-            Err(error) if format!("{error:#}").contains("sürümü uyuşmuyor") => {
+            Err(error) if is_incompatible(&error) => {
                 let deadline = Instant::now() + std::time::Duration::from_secs(5);
                 loop {
                     match status::<T>().await {
                         Ok(Some(status)) => return Ok(status),
                         Ok(None) => break,
-                        Err(error) if format!("{error:#}").contains("sürümü uyuşmuyor") => {}
+                        Err(error) if is_incompatible(&error) => {}
                         Err(error) => return Err(error),
                     }
                     if Instant::now() >= deadline {
@@ -587,6 +618,18 @@ mod common {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn daemon_states_are_recognised_by_type_and_keep_their_text() {
+            let absent = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound))
+                .context(DaemonError::NotRunning("radar-pipe".into()));
+            assert!(is_unavailable(&absent) && !is_incompatible(&absent));
+            assert_eq!(absent.to_string(), "Daemon çalışmıyor: radar-pipe");
+            assert!(is_unavailable(&DaemonError::ConnectTimeout.into()));
+            let old = anyhow::Error::from(DaemonError::Incompatible).context("durum");
+            assert!(is_incompatible(&old) && !is_unavailable(&old));
+            assert!(!is_unavailable(&anyhow::anyhow!("Daemon çalışmıyor")));
+        }
 
         #[tokio::test]
         async fn rejects_frames_over_the_limit_before_reading_payload() {
@@ -828,8 +871,8 @@ mod unix {
             let path = socket_path()?;
             tokio::time::timeout(CLIENT_CONNECT_TIMEOUT, UnixStream::connect(&path))
                 .await
-                .context("Daemon IPC bağlantısı 50 ms içinde kurulamadı")?
-                .with_context(|| format!("Daemon çalışmıyor: {}", path.display()))
+                .context(DaemonError::ConnectTimeout)?
+                .with_context(|| DaemonError::NotRunning(path.display().to_string()))
         }
 
         fn lock_available() -> Result<bool> {
@@ -1256,13 +1299,11 @@ mod windows {
                     Ok(client) => break client,
                     Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                         if Instant::now() >= deadline {
-                            bail!("Daemon IPC bağlantısı 50 ms içinde kurulamadı");
+                            return Err(DaemonError::ConnectTimeout.into());
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                     }
-                    Err(error) => {
-                        return Err(error).with_context(|| format!("Daemon çalışmıyor: {name}"))
-                    }
+                    Err(error) => return Err(error).with_context(|| DaemonError::NotRunning(name)),
                 }
             };
             verify_server(&client)?;

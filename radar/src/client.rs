@@ -16,6 +16,8 @@ const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 const MAX_RETRY_WAIT_SECS: u64 = 30;
 
 /// Trusted HTTP status from the transport, not text found in response bodies.
+/// The message starts with `<service> HTTP <status>`; TED reads the status from there
+/// (`reported_http_status` in ted/src/radar_bridge.rs), so keep that form.
 #[derive(Debug)]
 pub(crate) struct HttpStatusError {
     pub status: u16,
@@ -28,6 +30,17 @@ impl std::fmt::Display for HttpStatusError {
     }
 }
 impl std::error::Error for HttpStatusError {}
+
+#[cfg(test)]
+impl HttpStatusError {
+    pub(crate) fn for_test(status: u16, message: &str) -> Self {
+        Self {
+            status,
+            retry_after: None,
+            message: message.into(),
+        }
+    }
+}
 
 #[cfg(test)]
 pub type MockHandler = Arc<dyn Fn(&reqwest::Request) -> (u16, String) + Send + Sync>;
