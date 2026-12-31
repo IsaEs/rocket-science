@@ -637,6 +637,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/update/prepare", post(update_prepare))
         .route("/update/install", post(update_install))
         .route("/doctor/connections", post(doctor_connections))
+        .route("/doctor/jira", post(doctor_jira_connection))
         .route("/config/validate", post(validate_config))
         .route("/config/fields", post(config_fields))
         .route("/config/apply", post(config_apply))
@@ -1000,6 +1001,10 @@ async fn local_doctor(State(app): State<Arc<App>>) -> Response {
 async fn local_doctor_summary(State(app): State<Arc<App>>) -> Response {
     Json(crate::doctor::summary(&app.config, &app.config_path, &app.radar_cwd).await)
         .into_response()
+}
+
+async fn doctor_jira_connection(State(app): State<Arc<App>>) -> Response {
+    Json(crate::doctor::jira_connection(&app.config, &app.radar_cwd).await).into_response()
 }
 
 async fn doctor_connections(State(app): State<Arc<App>>) -> Response {

@@ -6374,6 +6374,8 @@ const DOCTOR_STATUS: Record<string, string> = {
   invalid_selection: "Varsayılan seçim geçersiz",
   invalid_oauth: "OAuth ayarı eksik veya geçersiz",
   reachable: "Erişilebildi",
+  reachable_empty: "Bağlantı doğrulandı, atanmış iş yok",
+  access_denied: "Erişim reddedildi",
 };
 
 const DOCTOR_SERVICES: Record<string, string> = {
@@ -6542,9 +6544,11 @@ function updatesPanel(): HTMLElement {
 function doctorPanel(): HTMLElement {
   const local = h("div", { ariaLive: "polite" });
   const remote = h("div", { ariaLive: "polite" });
+  const jiraCheck = h("div", { ariaLive: "polite" }, h("p", { class: "muted small", textContent: "Jira bağlantısı: Henüz denenmedi." }));
+  const checkJira = h("button", { type: "button", class: "primary", textContent: "Yalnız Jira bağlantısını dene" });
   const checkLocal = h("button", { type: "button", textContent: "Yerel kontrolü yenile" });
   const checkRemote = h("button", { type: "button", class: "ghost", textContent: "Jira / Jenkins bağlantısını dene" });
-  const ready = (state: string) => ["ready", "present", "reachable"].includes(state);
+  const ready = (state: string) => ["ready", "present", "reachable", "reachable_empty"].includes(state);
   const attention = (state: string) => !ready(state) && state !== "not_configured";
   const row = (label: string, state: string, detail?: string) =>
     h("div", { class: "srow" },
@@ -6567,25 +6571,20 @@ function doctorPanel(): HTMLElement {
     local.replaceChildren(h("p", { class: "muted", textContent: "Yerel kurulum kontrol ediliyor…" }));
     try {
       const data = await api<DoctorReport>("/doctor");
-      const issues = data.radar_services.filter((service) => attention(service.status));
-      const others = data.radar_services.filter((service) => !attention(service.status));
-      local.replaceChildren(h("div", { class: "split" },
-        h("div", { class: "card" },
-          h("h3", { textContent: "Sürümler ve yerel ayarlar" }),
-          ...data.tools.map((tool) => row(tool.name.toUpperCase(), tool.status, tool.version ?? undefined)),
-          row("TED ayarları", data.ted_config), row("İş akışı dizini", data.workflows),
-          row("Pist ayar dosyası", data.pist_config), row("Radar ayarları", data.radar_config),
-        ),
-        h("div", { class: "card" },
-          h("h3", { textContent: issues.length ? `Dikkat gereken bağlantılar (${issues.length})` : "Radar bağlantıları" }),
-          ...issues.map(serviceRow),
-          ...(issues.length && others.length
-            ? [h("details", {},
-                h("summary", { textContent: `Diğer bağlantılar (${others.length})` }),
-                ...others.map(serviceRow))]
-            : others.map(serviceRow)),
-          data.radar_services.length ? null : h("p", { class: "muted", textContent: "Gösterilecek Radar bağlantısı yok." }),
-        ),
+      const jira = data.radar_services.find(service => service.name === "jira");
+      const otherServices = data.radar_services.filter(service => service.name !== "jira");
+      const primaryTools = data.tools.filter(tool => tool.name === "ted" || tool.name === "radar");
+      const otherTools = data.tools.filter(tool => !primaryTools.includes(tool));
+      local.replaceChildren(h("div", { class: "card" },
+        h("h3", { textContent: "İlk iş için yerel kurulum" }),
+        ...primaryTools.map(tool => row(tool.name.toUpperCase(), tool.status, tool.version ?? undefined)),
+        row("TED ayarları", data.ted_config), row("Radar ayarları", data.radar_config),
+        jira ? serviceRow(jira) : row("Jira ayarı", "not_checked"),
+        h("details", {}, h("summary", { textContent: "Pist, iş akışı ve diğer servislerin yerel durumu" }),
+          ...otherTools.map(tool => row(tool.name.toUpperCase(), tool.status, tool.version ?? undefined)),
+          row("İş akışı dizini", data.workflows), row("Pist ayar dosyası", data.pist_config),
+          ...otherServices.filter(service => attention(service.status)).map(serviceRow),
+          ...otherServices.filter(service => !attention(service.status)).map(serviceRow)),
       ));
     } catch (error) {
       showError(local, error);
@@ -6594,24 +6593,42 @@ function doctorPanel(): HTMLElement {
     }
   };
   checkLocal.addEventListener("click", () => void refresh());
+  checkJira.addEventListener("click", async () => {
+    checkJira.disabled = checkRemote.disabled = true;
+    jiraCheck.replaceChildren(h("p", { class: "muted", textContent: "Salt okunur Jira kontrolü…" }));
+    try {
+      const result = await api<DoctorService>("/doctor/jira", { method: "POST" });
+      jiraCheck.replaceChildren(serviceRow(result));
+    } catch {
+      jiraCheck.replaceChildren(row("Jira", "unavailable"));
+    } finally {
+      checkJira.disabled = checkRemote.disabled = false;
+    }
+  });
   checkRemote.addEventListener("click", async () => {
-    checkRemote.disabled = true;
+    checkRemote.disabled = checkJira.disabled = true;
     remote.replaceChildren(h("p", { class: "muted", textContent: "Salt okunur bağlantı kontrolü yapılıyor…" }));
     try {
       const rows = await api<DoctorService[]>("/doctor/connections", { method: "POST" });
+      const jira = rows.find(service => service.name === "jira");
+      if (jira) jiraCheck.replaceChildren(serviceRow(jira));
       remote.replaceChildren(h("div", { class: "card" },
         h("h3", { textContent: "Canlı bağlantı kontrolü" }), ...rows.map(serviceRow)));
     } catch (error) {
       showError(remote, error);
     } finally {
-      checkRemote.disabled = false;
+      checkRemote.disabled = checkJira.disabled = false;
     }
   });
   const section = h("section", { class: "card" },
     h("h2", { textContent: "Kurulum teşhisi" }),
-    h("p", { class: "muted small", textContent: "Yerel kontrol şirket sistemlerine bağlanmaz. Canlı kontrol yalnızca Jira ve yapılandırılmış ilk Jenkins işini okur." }),
-    h("div", { class: "bar" }, checkLocal, checkRemote),
-    local, remote,
+    h("p", { class: "muted small", textContent: "İlk Jira işini açmak için yalnız TED, Radar ve Jira ayarı gerekir. Yerel kontrol bağlantı veya token geçerliliğini kanıtlamaz." }),
+    h("div", { class: "bar" }, checkLocal, checkJira),
+    jiraCheck,
+    h("details", {}, h("summary", { textContent: "Diğer kurulum kontrolleri" }),
+      h("p", { class: "muted small", textContent: "Birlikte canlı kontrol, Jira ve yapılandırılmış ilk Jenkins işini okur." }),
+      checkRemote, remote),
+    local,
   );
   void refresh();
   return section;

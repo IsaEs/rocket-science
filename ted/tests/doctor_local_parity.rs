@@ -149,11 +149,14 @@ impl Drop for Running {
     }
 }
 async fn http(port: u16, token: &str, path: &str) -> (u16, Value) {
+    http_method(port, token, path, "GET").await
+}
+async fn http_method(port: u16, token: &str, path: &str, method: &str) -> (u16, Value) {
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-Ted-Token: {token}\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-Ted-Token: {token}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut response = String::new();
@@ -371,6 +374,45 @@ async fn local_doctor_uses_fixed_local_probes_and_exact_safe_parity() {
             "unexpected call: {call}"
         );
     }
+    // Only the explicit authenticated POST may perform the new, fixed Jira query;
+    // local doctor calls above are independently proved not to touch it.
+    let previous = f.calls();
+    assert_eq!(http(f.port, &token, "/api/doctor/jira").await.0, 405);
+    assert_eq!(
+        http_method(f.port, "invalid", "/api/doctor/jira", "POST")
+            .await
+            .0,
+        401
+    );
+    assert_eq!(previous, f.calls());
+    for (scenario, expected) in [
+        ("jira_empty", "reachable_empty"),
+        ("jira_one", "reachable"),
+        ("jira_denied", "access_denied"),
+        ("jira_error", "unavailable"),
+        ("jira_invalid", "unavailable"),
+    ] {
+        f.scenario(scenario);
+        let before = f
+            .calls()
+            .lines()
+            .filter(|call| call.contains("jira search"))
+            .count();
+        let (status, data) = http_method(f.port, &token, "/api/doctor/jira", "POST").await;
+        assert_eq!(
+            (status, data),
+            (200, json!({"name":"jira", "status":expected})),
+            "{scenario}"
+        );
+        assert_eq!(
+            f.calls()
+                .lines()
+                .filter(|call| call.contains("jira search"))
+                .count(),
+            before + 1
+        );
+    }
+    assert!(!f.root.join("unexpected-doctor-operation").exists());
     drop(daemon);
     reader.join().unwrap();
 }

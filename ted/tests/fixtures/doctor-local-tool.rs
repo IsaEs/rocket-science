@@ -60,6 +60,22 @@ fn main() {
                 ),
             }
         }
+        ("radar", _) if args == ["--json", "--fresh", "--no-daemon", "jira", "search",
+            "--jql", "assignee = currentUser()", "--limit", "1", "--fields", "key"] => {
+            match mode {
+                "jira_empty" => println!(r#"{{"startAt":0,"pages":1,"issues":[],"total":0,"returned":0,"complete":true,"error":null}}"#),
+                "jira_one" => println!(r#"{{"startAt":0,"pages":1,"issues":[{{"key":"SYNTHETIC_PRIVATE_ISSUE"}}],"total":10,"returned":1,"complete":false,"error":null}}"#),
+                "jira_denied" => {
+                    eprintln!("Error: Jira HTTP 403 Forbidden: SYNTHETIC_PRIVATE_ERROR");
+                    std::process::exit(1);
+                }
+                "jira_error" => {
+                    eprintln!("Error: unavailable. Jira HTTP 403 Forbidden: SYNTHETIC_PRIVATE_ERROR");
+                    std::process::exit(1);
+                }
+                _ => println!(r#"{{"issues":[]}}"#),
+            }
+        }
         _ => {
             std::fs::write("unexpected-doctor-operation", "yes").unwrap();
             std::process::exit(97);

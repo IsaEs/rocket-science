@@ -560,34 +560,107 @@ async fn probe(bridge: &RadarBridge<'_>, name: &'static str, request: ReadReques
     }
 }
 
+// The fixed Jira probe requests only one key, never returns issue content or raw
+// stderr. An empty result is evidence only with the exact complete Radar envelope.
+fn jira_probe_status(result: anyhow::Result<serde_json::Value>) -> &'static str {
+    match result {
+        Ok(data) => {
+            let count = data["issues"].as_array().map(Vec::len);
+            let total = data["total"].as_u64();
+            if data["startAt"] != 0 || data["pages"] != 1 || !data["error"].is_null() {
+                return "unavailable";
+            }
+            match (count, total) {
+                (Some(0), Some(0)) if data["complete"] == true && data["returned"] == 0 => {
+                    "reachable_empty"
+                }
+                (Some(1), Some(n))
+                    if n > 0
+                        && data["returned"] == 1
+                        && data["issues"][0]["key"]
+                            .as_str()
+                            .is_some_and(|key| !key.is_empty()) =>
+                {
+                    "reachable"
+                }
+                _ => "unavailable",
+            }
+        }
+        Err(error) => {
+            // Only the leading, fixed CLI transport error prefix is recognized;
+            // a status-like string inside an arbitrary response/body is not a
+            // denial signal. No raw diagnostic leaves this boundary.
+            let message = error.to_string();
+            let first = message.lines().next().unwrap_or("");
+            let denied = first
+                .strip_prefix("Radar exited with ")
+                .is_some_and(|tail| {
+                    // std::process::ExitStatus produces an ASCII numeric status on
+                    // supported OSes. Refuse any unrecognized formatting.
+                    tail.split_once(": Error: Jira HTTP ")
+                        .is_some_and(|(exit, http)| {
+                            let numeric = exit
+                                .strip_prefix("exit status: ")
+                                .or_else(|| exit.strip_prefix("exit code: "));
+                            numeric.is_some_and(|n| {
+                                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                            }) && (http.starts_with("401 Unauthorized:")
+                                || http.starts_with("403 Forbidden:")
+                                || http == "401 Unauthorized"
+                                || http == "403 Forbidden")
+                        })
+                });
+            if denied {
+                "access_denied"
+            } else {
+                "unavailable"
+            }
+        }
+    }
+}
+
+async fn probe_jira(bridge: &RadarBridge<'_>) -> Service {
+    let result = bridge
+        .read(ReadRequest::JiraSearch {
+            jql: "assignee = currentUser()",
+            fields: "key",
+            limit: 1,
+        })
+        .await;
+    Service {
+        name: "jira",
+        status: jira_probe_status(result),
+        instance: None,
+    }
+}
+
+/// User-triggered Jira-only onboarding probe; not used on opening Settings,
+/// by the local doctor, or by background scheduling.
+pub(crate) async fn jira_connection(config: &TedConfig, cwd: &Path) -> Service {
+    let mut bounded = config.radar.clone();
+    bounded.timeout_seconds = bounded.timeout_seconds.min(10);
+    bounded.max_output_bytes = bounded.max_output_bytes.min(64 * 1024);
+    bounded.no_daemon = true;
+    probe_jira(&RadarBridge::new(&bounded, cwd)).await
+}
+
 /// Only the explicit POST calls this; the inspected data is discarded.
 pub(crate) async fn connections(config: &TedConfig, cwd: &Path) -> Vec<Service> {
     let mut bounded = config.radar.clone();
     bounded.timeout_seconds = bounded.timeout_seconds.min(10);
     bounded.no_daemon = true;
     let bridge = RadarBridge::new(&bounded, cwd);
-    let (jira, jenkins) = tokio::join!(
-        probe(
-            &bridge,
-            "jira",
-            ReadRequest::JiraSearch {
-                jql: "assignee = currentUser()",
-                fields: "key",
-                limit: 1
-            }
-        ),
-        async {
-            if let Some(job) = config.jenkins.jobs.first() {
-                probe(&bridge, "jenkins", ReadRequest::JenkinsJob { job }).await
-            } else {
-                Service {
-                    name: "jenkins",
-                    status: "not_configured",
-                    instance: None,
-                }
+    let (jira, jenkins) = tokio::join!(jira_connection(config, cwd), async {
+        if let Some(job) = config.jenkins.jobs.first() {
+            probe(&bridge, "jenkins", ReadRequest::JenkinsJob { job }).await
+        } else {
+            Service {
+                name: "jenkins",
+                status: "not_configured",
+                instance: None,
             }
         }
-    );
+    });
     vec![jira, jenkins]
 }
 

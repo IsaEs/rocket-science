@@ -1,69 +1,135 @@
 # TED kullanım kılavuzu
 
-TED bir ön sürümdür. CLI, konfigürasyon doğrulaması, salt-okunur workflow ve
-yerel PR politikası değerlendirmesi sunar. Radar ayrı bir programdır;
-Copilot/Claude oturumları da ayrı CLI araçlarıyla yürütülür. TED dış sisteme
-yalnız worklog yazar (bölüm 12); gerçek PR review yapmaz. Bu kılavuz
-v0.3.0 kaynak ve binary'sini anlatır; PR ayrıntısı, aktivite, diff, release
-envanteri, Story hazırlığı ve deployment karşılaştırması v0.1.1'de yoktur.
+**Kılavuz kapsamı: TED 0.9.0.** Paket etiketi (örneğin `v2026.12.31.2`)
+uygulama semantik sürümünden farklıdır; `ted --version` ile ikisini kontrol edin.
 
-## 1. Kurulum
+TED, Radar üzerinden kurumsal sistemlere bağlanan bir çalışma kokpitidir.
+Okuma, yerel önizleme ve yetkilendirilmiş yazma işlemlerini birbirinden ayırır.
+Copilot/Claude ve Radar kendi kimlik bilgileriyle, ayrı araçlar olarak çalışır.
+Klasik görünüm varsayılandır; isteğe bağlı arayüz değişimi yetkileri değiştirmez.
 
-GitHub sürümünden işletim sisteminize uygun TED binary'sini indirin. Windows
-binary'sini `ted.exe` olarak yeniden adlandırın ve PATH'e ekleyin. macOS/Linux'ta
-binary'yi `ted` olarak adlandırıp yürütme izni verin:
+### Yetki ve durdurma tablosu
+
+| İşlem | Varsayılan ve tetikleyici | Yazma/onay sınırı ve durdurma |
+|---|---|---|
+| İşler, PR/diff, loglar, Deploy durumu, Jenkins | Kullanıcı okuma ister; yapılandırılmış izleme ayrıca çalışabilir. Deploy/Jenkins izleme varsayılan kapalı. | Salt okunur; **Şimdi kontrol et** (Deploy) veya `ted deploy status` deploy başlatmaz. Jenkins izlemeyi kapatmak için `jenkins.enabled=false`; sadece periyodik okumayı durdurmak için `auto_poll=false`. |
+| Elle deploy | Deploy görevinin açık seçimi; CLI `ted deploy run ENV JIRA-KEY --yes`. | Jira deploy geçişini ve gerekirse reset geçişini uygular. Durum okumasıyla aynı işlem değildir; onaysız yeni deploy başlatmayın. |
+| Otomatik deploy | `deploy.enabled=false` varsayılan; etkinleştirilirse `deploy.auto=true` varsayılanı, ortamın `auto` kuralı ve UI anahtarı belirleyici. | Zamanlanmış kontrol, doğrulanmış branch/commit, settle süresi ve build kapıları gerekir. **Otomatik deploy** anahtarını kapatın; tamamen izlemeyi durdurmak için `deploy.enabled=false`. |
+| Worklog (Tempo/Jira) | **Dikkat:** yeni konfigürasyonda `worklog.auto_send=true`, iş günleri 16:50; taslak hazırlığı devam edebilir. | Elle gönderimde seçili taslak/önizleme; otomatik gönderim açık yetkiyle zamanlanır. Worklog ekranındaki otomatik gönder anahtarını kapatın (ilk kurulumda TOML'da `auto_send=false`). |
+| PR yorumları ve tekil PR onayı | Taslak ve önizleme yerel; doğrudan yayın yolu kendiliğinden göndermez. | Bitbucket yorumlarını yayınlama ve PR onayı ayrı, exact önizleme ve açık onay ister. PR merge etmez. İstemiyorsanız yayınlama/onaylama eylemini kullanmayın. [PR yayın](PR-PUBLICATION.md) · [PR onayı](PR-APPROVAL.md). |
+| Onaylar / workflow | Runner ve otomatik ajan başlatma varsayılan kapalı. Açık workflow politikası `auto_with_undo` ile süreli Bitbucket review kartı hazırlayabilir. | Onaylar ekranındaki Jira yorumları veya PR yorumları gerçek yazma yapar. Bekletilen PR review kartı süre dolunca daemon tarafından gönderilebilir; göndermeden önce **İptal et**. Yeni otomatik workflow başlatmayı durdurmak için `workflows.runner=false`; mevcut kartları ayrıca kontrol edin. [Workflow yaşam döngüsü](WORKFLOW-LIFECYCLE.md). |
+| Kurallı PR onayı | Varsayılan kapalı; kurallar, anahtar ve zaman penceresiyle. Hafta içi 08:00–24:00 yerel saat varsayılanıdır. | Bitbucket onayı gönderebilir; **Otomatik onay** anahtarını kapatın. `ted pr gate --dry-run` yalnız okur; dry-run olmayan gate zaman penceresi içinde gönderim yapabilir. Tekil manuel onay ayrı. |
+| Confluence yerel ayna | Yerel okuma önizlemesi ve kullanıcının istediği çekme; uzak push varsayılan kapalı. | Uzak push için `confluence.allow_push=true`, sürüm/digest kontrolü ve açık onay gerekir; kapatmak için `allow_push=false`. |
+| Jira alt görev | Development preflight salt okunur; planlama alt görev önerisi varsayılan yalnız önizleme. | Eski genel `ted work subtasks KEY` yolu yalnız `--approve` verilirse (legacy guard izin verirse) gerçek Jira alt görevi oluşturabilir. Development policy korumaları ayrı ve development preflight oluşturmaz. Onay vermeyin, ayrı kurumsal yetkiyi kontrol edin. |
+| Kurum içi AI/ajanlar | AI metin gönderimi varsayılan kapalı; yerel hazırlık ve karşılaştırma ağ isteği değildir. | Model çağrısı metni ayarlı HTTPS gateway'e gönderir; explicit gönderim/onay gerekir. `agent.ai.text_chat_enabled=false` ile kapatın. Dış ajanların komut/yazma yetkileri kendi sağlayıcısı ve kullanıcı izinlerine bağlıdır. |
+| Güncellemeler | Etiketli pakette açılışta ve varsayılan 6 saatte bir sürüm denetimi; otomatik kurulum yok. | İndir/kur işlemi ayrıdır; aktif terminal varken kurulum engellenir; oturumlarla işiniz bittiğinde kapatın. `update.enabled=false` periyodik denetimi durdurur. |
+
+Deploy zaman penceresinde bitiş hariçtir; iki değer boşsa gün boyu, PR kapısı
+ise ayrıca iş günleriyle sınırlıdır. Yerel anahtarlar kaydedilir ve eski
+durum dosyasındaki seçimler TOML varsayılanlarını geçersiz kılabilir. Değişiklikten
+sonra gerçek UI anahtarlarını kontrol edin. Sadece pencereyi X ile gizlemek
+arka planı durdurmaz: tepsiden **TED'den tamamen çık** ya da `ted desktop --quit`
+ile tamamen çıkın (tarayıcı daemon'unda terminalden durdurun). Başlatılmış dış
+işlemin geri alınacağını varsaymayın; dış sistemden sonucu kontrol edin.
+
+## 1. Kurulum: ilk Jira işimi aç
+
+### Windows hazır paket (Rust kurulumu gerekmez)
+
+[Rocket Science sürümlerinden](https://github.com/IsaEs/rocket-science/releases)
+aynı sürümün `ted.exe`, `radar.exe` ve `SHA256SUMS` dosyalarını aynı araç dizinine
+indirin; yalnız gereken araçları kurun. PowerShell'de `Get-FileHash .\ted.exe -Algorithm SHA256`
+ve `Get-FileHash .\radar.exe -Algorithm SHA256` sonuçlarını manifestle karşılaştırın.
+Masaüstü için WebView2 gerekir. Komutları araç dizininden `.\ted.exe` ve
+`.\radar.exe` biçiminde çalıştırın (PATH ayarlıysa yalnız `ted` / `radar`).
+Pist ve ajan CLI kurulumu ilk Jira işini okumak için gerekmez.
+
+### Kaynaktan geliştirme
 
 ```sh
-chmod +x ./ted
-./ted --version
-./ted --help
-```
-
-Komut örneklerinde `ted` PATH'te varsayılır; Windows PowerShell'de aynı klasörde
-`.\ted.exe`, macOS/Linux'ta `./ted` kullanabilirsiniz. Kaynaktan derlemek için
-Rust toolchain kurulu olmalıdır:
-
-```sh
-git clone https://github.com/IsaEs/ted.git
-cd ted
+git clone https://github.com/IsaEs/rocket-science.git
+cd rocket-science/radar
+cargo build --release --locked
+cd ../ted
+npm ci --prefix ui
+npm run build --prefix ui
 cargo build --release --locked
 ```
 
-Çıktı `target/release/ted` veya Windows'ta `target\release\ted.exe` olur.
-Örnek config ve workflow dosyaları binary'ye gömülmez; kaynak reposundan alın.
+Kendi işletim sisteminizin derleme hedefini ve masaüstü bağımlılıklarını
+kullanın. Derleme çıktıları her aracın `target/release/` dizinindedir (Windows'ta
+`.exe`). Hedef işletim sistemi için test sağlanmış hazır Windows paketiyle
+yerel kaynak derlemesini karıştırmayın.
 
-## 2. Radar ve TED yapılandırması
+## 2. Yalnız Jira ile başlayın
 
-Radar'ı ayrıca kurun. Radar ayarları ve tokenları TED konfigürasyonundan
-ayrıdır. `radar init` ile ayar şablonunu oluşturun, profil ve bağlantıları
-düzenleyin; tokenları Radar'ın belgelenmiş ortam değişkenleriyle sağlayın.
-`radar doctor` ile ayarları kontrol edin. `--cwd`, radar'ın yerel
-`settings.json` arayacağı dizindir; dosya orada yoksa radar kendi global ayar
-arama kuralını uygular. Yanlış profile veya sunucuya bağlanmamak için kontrol
-edin. Özel URL ve tokenları örnek dosyalara veya Git'e koymayın.
+1. [Radar Jira-only hızlı başlangıcı](../../radar/README.md#hızlı-başlangıç)
+   ile yalnız Jira URL'si ve token ortam değişkeni referansını hazırlayın.
+   Diğer servisler şimdilik gerekli değil. `radar doctor` yalnız yerel
+   yapılandırmayı denetler.
+2. Radar ayarını oluşturduğunuz yeni ve boş çalışma dizinine aşağıdaki Jira-only `ted.toml` dosyasını
+   oluşturup aynı dizinde `workflows` adlı boş klasörü açın. Mevcut ayar/durum dosyanızı ezmeyin. `[radar].executable` aynı
+   araç klasöründeki radar.exe, PATH'teki radar veya mutlak yol olabilir.
 
-Repo kökünden `ted.example.toml` dosyasını `ted.toml` olarak kopyalayın:
-
-```sh
-cp ted.example.toml ted.toml
-ted config validate ted.toml
+```toml
+version = 1
+[radar]
+executable = "radar"
+[workflows]
+directory = "workflows"
+runner = false
+start_agent = false
+[jira]
+jql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"
+limit = 50
+sprint_field = ""
+[worklog]
+auto_send = false
+[deploy]
+enabled = false
+auto = false
+[pr_gate]
+enabled = false
+[jenkins]
+enabled = false
+[update]
+enabled = false
 ```
 
-PowerShell: `Copy-Item ted.example.toml ted.toml`. `[radar].executable`
-PATH'teki `radar`/`radar.exe` veya mutlak binary yolu olabilir. Göreli binary
-yolu radar'ın `--cwd` dizinine göre çözülür. Windows yolunda TOML için örneğin
-`executable = 'C:\tools\radar.exe'` kullanın. `timeout_seconds` 1–600,
-`max_output_bytes` 1–67108864 aralığındadır; `no_daemon = true` radar IPC'sini
-atlar. `workflows.directory` boş olamaz, ancak mevcut sürümde workflow keşfi
-yapılmaz; dosya yolu açıkça verilir. Doğrulama binary varlığını ve bağlantıyı
-test etmez.
+3. İsteğe bağlı ağ erişiminden **önce** `ted config validate ted.toml` ve
+   `ted doctor --config ted.toml --cwd .` çalıştırın. Doctor başarılı olsa bile
+   Jira henüz denenmedi; tokenın sunucuda kabul edildiğini kanıtlamaz.
+4. İlk gerçek, salt okunur bağlantı denemesi yalnız sizin isteğinizle:
+   `radar --json --fresh --no-daemon jira search --jql "assignee = currentUser()" --fields key --limit 1`.
+   Başarılı JSON'un `total=0`, `complete=true` ve boş `issues` olması
+   **bağlantı doğrulandı, atanmış iş yok** anlamına gelir; başka bir sorgu için
+   genellenemez. 401/403 **erişim reddedildi**, ağ/TLS, eksik ayar veya diğer
+   hatalar **doğrulanamadı**; bunları boş iş listesi saymayın.
+5. `ted issues --config ted.toml --cwd .` ile açık işlerinizi listeleyin veya
+   Windows'ta `ted desktop --config ted.toml --cwd .` ile açıp **İşler** ekranına geçin.
+   Ayarlar → Kurulum teşhisi ekranında yerel denetim ve açık isteğe bağlı Jira
+   kontrolü ayrıdır. İşiniz olduğunda Pist, PR, Tempo ve diğer bağlantıları tanımlayın.
 
-PR ayrıntıları ve aktiviteleri için `bb view-pr` ve `bb pr-comments` destekleyen
-radar kaynak derlemesi gerekir; radar 0.2.0 yayınlanmış binary'si bunlardan
-öncedir. Parent kullanan örnek ayrıca `jira view` yanıtında `fields.parent` gerektirir.
-Story ve deployment komutları `jira view --extra-fields` desteği gerektirir;
-bu iki Radar değişikliği için v0.4.1 veya daha yeni sürüm kullanın.
-Radar sürümünü ve `radar bb --help` çıktısını kontrol edin.
+İlk kurulumda otomatik worklog gönderimini kapattığımız halde daemon'un
+zamanlanmış taslak **okuması** kalabilir; sadece ilk okuma için CLI kullanmak
+daha yalıtılmıştır. Yukarıdaki başlangıç config'i update kontrolünü de kapatır;
+isteğinize göre sonradan açabilirsiniz. Mevcut config kullanılıyorsa kalıcı
+anahtarlar ve gerçek otomasyon yetkileri değişmez.
+
+### Ayrıntılı TED/Radar yapılandırması
+
+Tam şablon için kaynak repodaki `ted/ted.example.toml` dosyası kullanılabilir;
+yeni dosyaya kopyalamadan önce özellikle `worklog.auto_send` değerini inceleyin.
+Radar'ın `--cwd` dizininde `settings.json` aranır; yoksa kendi global ayar
+arama kuralı uygulanır. Yanlış profile bağlanmamak için denetleyin. Özel URL ve
+tokenları örnek dosyalara, Git'e veya ekran görüntülerine koymayın.
+
+Göreli Radar yolu `--cwd` dizinine göre çözülür. Windows için TOML'da
+`executable = 'C:\tools\radar.exe'` yazılabilir.
+`timeout_seconds` 1–600, `max_output_bytes` 1–67108864 aralığındadır.
+`no_daemon = true` Radar IPC'sini atlar. Yapılandırma doğrulaması binary'nin
+varlığını ve canlı bağlantıyı test etmez. Son sürümün TED ve Radar'ını aynı
+paketten edinmek, eski uyumsuz komutları çağırma riskini azaltır.
 
 ## 3. Tekil okumalar
 
@@ -832,7 +898,7 @@ Yorumlar ve diff yalnızca o PR'ın branch'lerine uyan bir kural istiyorsa okunu
 
 Onayı radar verir: PR açık değilse, taslaksa, sizin PR'ınızsa, conflict varsa
 veya build kırık/çalışıyorsa onaylamaz. Bu PR'lar "Bekliyor" olarak listelenir
-ve bir sonraki kontrolde tekrar denenir. TED yorum yazmaz, decline yapmaz.
+ve bir sonraki kontrolde tekrar denenir. Kurallı onay akışı yorum yazmaz veya decline yapmaz; ayrı manuel PR yorum yayını exact onayla mümkündür.
 
 - **UI**: PR ekranının üstündeki "Otomatik onay" bölümü: aç/kapat anahtarı,
   "Şimdi kontrol et", kurallar, kurala uyan açık PR'lar ve onay geçmişi.
