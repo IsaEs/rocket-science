@@ -52,7 +52,7 @@ async function renderAiUiActions() {
     const steps = h("div", { class: "ai-ui-steps" });
     let epoch = 0, pending = false;
     let plan = null;
-    let snapshot = "";
+    let snapshot = "", voiceProposalRaw = "";
     const applied = new Set();
     const clickButtons = new Map();
     /** No generic navigation, arbitrary selector, dynamic dispatch or PTY call.
@@ -66,7 +66,7 @@ async function renderAiUiActions() {
                 return true;
         }
     }
-    function alive(ticket) { return epoch === ticket && mount.isConnected; }
+    function alive(ticket) { return epoch === ticket && status.isConnected && mount.contains(status); }
     function controls() {
         previewBtn.disabled = pending || !aiUiBounded(raw.value);
         cancel.disabled = !pending;
@@ -89,10 +89,13 @@ async function renderAiUiActions() {
         status.textContent = message;
         controls();
     }
-    raw.addEventListener("input", () => changed(raw.value.length > AI_UI_MAX_BYTES || new TextEncoder().encode(raw.value).byteLength > AI_UI_MAX_BYTES
-        ? "JSON 4096 UTF-8 bayt sınırını aştı. Metin kesilmedi." : "Öneri değişti. Yeniden önizle."));
-    example.addEventListener("click", () => { raw.value = AI_UI_EXAMPLE; changed("Örnek yerleştirildi. Henüz doğrulanmadı veya uygulanmadı."); });
-    clear.addEventListener("click", () => { raw.value = ""; changed("Öneri temizlendi."); });
+    raw.addEventListener("input", () => {
+        voiceProposalRaw = "";
+        changed(raw.value.length > AI_UI_MAX_BYTES || new TextEncoder().encode(raw.value).byteLength > AI_UI_MAX_BYTES
+            ? "JSON 4096 UTF-8 bayt sınırını aştı. Metin kesilmedi." : "Öneri değişti. Yeniden önizle.");
+    });
+    example.addEventListener("click", () => { voiceProposalRaw = ""; raw.value = AI_UI_EXAMPLE; changed("Örnek yerleştirildi. Henüz doğrulanmadı veya uygulanmadı."); });
+    clear.addEventListener("click", () => { voiceProposalRaw = ""; raw.value = ""; changed("Öneri temizlendi."); });
     cancel.addEventListener("click", () => changed("Yerel önizleme iptal edildi. Hiçbir eylem uygulanmadı."));
     reviewed.addEventListener("change", controls);
     async function preview(input) {
@@ -187,7 +190,23 @@ async function renderAiUiActions() {
             }
         }
     })());
-    mount.replaceChildren(h("h2", { textContent: "AI · Arayüz eylemleri" }), h("p", { class: "muted", textContent: "Modelden aldığın öneri JSON'unu elle yapıştır. Hangar modeli çağırmaz veya öneriyi otomatik çalıştırmaz. Yalnız yerel görünüm değişiklikleri, dış sistem, terminal, dosya ve onay işlemleri yok." }), h("section", { class: "card ai-ui-card" }, h("h3", { textContent: "İzinli yerel eylemler" }), ...Object.entries(AI_UI_ACTIONS).map(([id, label]) => h("p", { class: "small" }, h("code", { textContent: id }), " · ", label.description)), h("p", { class: "small", textContent: "JSON biçimi: schema_version 1, actions dizisi (en çok 3 benzersiz öğe); ek alan yok. Öneri en çok 4096 UTF-8 bayt." }), raw, h("div", { class: "bar" }, example, previewBtn, cancel, clear), status), h("section", { class: "card ai-ui-card" }, h("h3", { textContent: "İnsan incelemesi" }), h("label", { class: "ai-ui-consent" }, reviewed, "Tüm öneriyi inceledim. Yalnız tıklayacağım tek yerel görünüm eylemine izin veriyorum."), h("p", { class: "muted small", textContent: isDesktop ? "Yerel görünüm değişikliği dışında işlem yok." : "Tarayıcıda yalnız önizleme kullanılabilir. Uygulama için Hangar masaüstünü aç." }), steps));
+    mount.replaceChildren(h("h2", { textContent: "AI · Arayüz eylemleri" }), h("p", { class: "muted", textContent: "Sesli komut veya elle yapıştırılan öneri JSON’u yalnız yerel görünüm değişiklikleri içindir. Model yanıtı otomatik çalıştırılmaz; dış sistem, terminal, dosya ve onay işlemleri yok." }), createVoiceUiInput(mount, () => {
+        if (voiceProposalRaw && raw.value === voiceProposalRaw) {
+            raw.value = "";
+            voiceProposalRaw = "";
+            changed("Sesli komut değişti. Önceki ses önerisi iptal edildi.");
+        }
+    }, proposal => {
+        // Do not overwrite a manually entered/reviewed proposal, including one
+        // edited while the model request was in progress.
+        if (raw.value.trim() !== "")
+            return false;
+        raw.value = proposal;
+        voiceProposalRaw = proposal;
+        changed("Model önerisi yalnız önizleme için hazır.");
+        previewBtn.click();
+        return true;
+    }), h("section", { class: "card ai-ui-card" }, h("h3", { textContent: "İzinli yerel eylemler" }), ...Object.entries(AI_UI_ACTIONS).map(([id, label]) => h("p", { class: "small" }, h("code", { textContent: id }), " · ", label.description)), h("p", { class: "small", textContent: "JSON biçimi: schema_version 1, actions dizisi (en çok 3 benzersiz öğe); ek alan yok. Öneri en çok 4096 UTF-8 bayt." }), raw, h("div", { class: "bar" }, example, previewBtn, cancel, clear), status), h("section", { class: "card ai-ui-card" }, h("h3", { textContent: "İnsan incelemesi" }), h("label", { class: "ai-ui-consent" }, reviewed, "Tüm öneriyi inceledim. Yalnız tıklayacağım tek yerel görünüm eylemine izin veriyorum."), h("p", { class: "muted small", textContent: isDesktop ? "Yerel görünüm değişikliği dışında işlem yok." : "Tarayıcıda yalnız önizleme kullanılabilir. Uygulama için Hangar masaüstünü aç." }), steps));
     controls();
 }
 const CONFIG_GUIDE = [
@@ -4605,6 +4624,356 @@ function pistContextCard(key, state, clean) {
     });
     return { element: h("details", { class: "card pist-context", ariaLabel: "Pist çalışan kaynak karşılaştırması" }, h("summary", { textContent: "Pist · çalışan kaynak karşılaştırması" }), h("p", { class: "small muted", textContent: "Yalnız yerel iş bağı ve başlangıçtaki Git gözlemini karşılaştırır. Build, canlı deploy, test veya başlatma onayı değildir. Otomatik işlem yok; Pist --expect kontrolü korunur." }), refresh, msg, output), invalidate };
 }
+let voiceUiDetectorPromise = null;
+function voiceUiDetectorReady() {
+    if (typeof VoiceSilenceDetector !== "undefined")
+        return Promise.resolve();
+    if (voiceUiDetectorPromise)
+        return voiceUiDetectorPromise;
+    voiceUiDetectorPromise = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = "/voice-capture.js";
+        script.onload = () => typeof VoiceSilenceDetector !== "undefined" ? resolve() : reject(new Error("Local detector missing"));
+        script.onerror = () => { script.remove(); reject(new Error("Local detector unavailable")); };
+        document.head.append(script);
+    }).catch(error => { voiceUiDetectorPromise = null; throw error; });
+    return voiceUiDetectorPromise;
+}
+function voiceUiInvoke() {
+    return window.__TAURI__?.core?.invoke;
+}
+function voiceUiValid(text) {
+    return text.trim().length > 0 && text.length <= 768 && text.split(/\r?\n/).length <= 10 && new TextEncoder().encode(text).length <= 3072
+        && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(text);
+}
+function voiceUiTarget(value) {
+    if (!aiUiObject(value) || !aiUiKeys(value, ["schema_version", "requested_model", "canonical_endpoint", "target_sha256", "outbound_text"])
+        || value.schema_version !== 1 || typeof value.requested_model !== "string" || !(/^[A-Za-z0-9_.:/-]{1,512}$/).test(value.requested_model)
+        || typeof value.canonical_endpoint !== "string" || !value.canonical_endpoint.startsWith("https://")
+        || value.canonical_endpoint.length > 2200 || typeof value.target_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.target_sha256)
+        || typeof value.outbound_text !== "string" || value.outbound_text.length > 8192)
+        throw new Error("Invalid voice UI target");
+    return value;
+}
+function voiceUiProposal(value, target) {
+    if (!aiUiObject(value) || !aiUiKeys(value, ["schema_version", "requested_model", "target_sha256", "proposal"])
+        || value.schema_version !== 1 || value.requested_model !== target.requested_model || value.target_sha256 !== target.target_sha256)
+        throw new Error("Invalid voice UI interpretation");
+    if (value.proposal === null)
+        return null;
+    if (typeof value.proposal !== "string" || !aiUiBounded(value.proposal))
+        throw new Error("Invalid voice UI proposal");
+    // Defensive UI check; raw response is still sent unchanged to the exact
+    // Rust validator before any individual reviewed local presentation.
+    const p = JSON.parse(value.proposal);
+    if (!aiUiObject(p) || !aiUiKeys(p, ["schema_version", "actions"]) || p.schema_version !== 1 || !Array.isArray(p.actions)
+        || p.actions.length !== 1 || !aiUiObject(p.actions[0]) || !aiUiKeys(p.actions[0], ["action"]) || !aiUiIsAction(p.actions[0].action))
+        throw new Error("Invalid voice UI action");
+    return value.proposal;
+}
+function createVoiceUiInput(mount, onInvalidate, onProposal) {
+    const invoke = voiceUiInvoke();
+    const transcript = h("textarea", { rows: 3, spellcheck: false, autocomplete: "off", ariaLabel: "Sesli arayüz metni", placeholder: "Örnek: Output panelini aç." });
+    const listen = h("button", { type: "button", textContent: "Konuş", class: "primary" });
+    const stop = h("button", { type: "button", textContent: "Dinlemeyi bitir" });
+    const cancel = h("button", { type: "button", textContent: "Sesli komutu iptal et" });
+    const preview = h("button", { type: "button", textContent: "AI hedefini önizle" });
+    const interpret = h("button", { type: "button", textContent: "Modelden eylem önerisi iste" });
+    const status = h("p", { role: "status", class: "muted small" });
+    const details = h("div", { class: "ai-ui-voice-target" });
+    let generation = 0, take = null, target = null, reviewedText = "", pending = false, sending = false, disposed = false;
+    const alive = () => !disposed && mount.isConnected && mount.contains(status);
+    const valid = (id) => alive() && id === generation;
+    const say = (m) => { if (alive())
+        status.textContent = m; };
+    const controls = () => {
+        listen.disabled = !invoke || pending || take !== null;
+        stop.disabled = !take || take.ending || take.epoch === null;
+        cancel.disabled = sending || (!take && !pending && !target && !transcript.value);
+        preview.disabled = !invoke || pending || take !== null || !voiceUiValid(transcript.value);
+        interpret.disabled = !invoke || pending || take !== null || !target || transcript.value !== reviewedText;
+        transcript.disabled = take !== null || sending;
+    };
+    function invalidate() {
+        target = null;
+        reviewedText = "";
+        details.replaceChildren();
+        onInvalidate();
+    }
+    async function release(cur) {
+        cur.ending = true;
+        if (cur.timer !== null)
+            window.clearTimeout(cur.timer);
+        cur.node?.disconnect();
+        if (cur.node)
+            cur.node.port.onmessage = null;
+        cur.stream?.getTracks().forEach(track => track.stop());
+        if (cur.ctx && cur.ctx.state !== "closed")
+            try {
+                await cur.ctx.close();
+            }
+            catch { /* closing */ }
+    }
+    async function cancelTake(cur) {
+        await release(cur);
+        if (cur.epoch !== null)
+            try {
+                await invoke?.("voice_ui_cancel", { epoch: cur.epoch });
+            }
+            catch { /* stale/cancelled */ }
+    }
+    function abort(message) {
+        ++generation;
+        pending = false;
+        const cur = take;
+        take = null;
+        if (cur)
+            void cancelTake(cur);
+        invalidate();
+        say(message);
+        controls();
+    }
+    const observer = new MutationObserver(() => {
+        if (!mount.isConnected || !mount.contains(status)) {
+            dispose();
+        }
+    });
+    function dispose() {
+        if (disposed)
+            return;
+        disposed = true;
+        ++generation;
+        observer.disconnect();
+        window.removeEventListener("pagehide", dispose);
+        const cur = take;
+        take = null;
+        if (cur)
+            void cancelTake(cur);
+    }
+    window.addEventListener("pagehide", dispose, { once: true });
+    observer.observe(root, { childList: true, subtree: true });
+    async function finish(cur) {
+        if (take !== cur || cur.ending || cur.epoch === null || !invoke)
+            return;
+        await release(cur);
+        controls();
+        say("Yerel ses modeli metni hazırlıyor…");
+        try {
+            await cur.chain;
+            if (!valid(cur.id) || take !== cur)
+                return;
+            const result = await invoke("voice_ui_stop", { epoch: cur.epoch });
+            if (!valid(cur.id) || take !== cur)
+                return;
+            if (typeof result !== "string" || result.length > 8192)
+                throw new Error("Invalid transcript");
+            transcript.value = result;
+            say(result.trim() ? "Metin hazır. Düzenle, AI hedefini önizle ve modelden öneri iste." : "Konuşma tanınamadı; tekrar dene.");
+        }
+        catch {
+            if (valid(cur.id)) {
+                say("Yerel ses tanıma tamamlanamadı. Mikrofonu veya modeli kontrol et.");
+            }
+            await cancelTake(cur);
+        }
+        finally {
+            if (take === cur) {
+                take = null;
+                controls();
+            }
+        }
+    }
+    async function start() {
+        if (!invoke || take || pending || !alive())
+            return;
+        invalidate();
+        const cur = { id: ++generation, epoch: null, stream: null, ctx: null, node: null, chain: Promise.resolve(), ending: false, timer: null, speech: false };
+        take = cur;
+        controls();
+        say("Yerel ses modeli kontrol ediliyor…");
+        cur.timer = window.setTimeout(() => {
+            if (take === cur) {
+                if (cur.speech && cur.epoch !== null)
+                    void finish(cur);
+                else
+                    abort("Konuşma başlamadı veya mikrofon zaman aşımına uğradı.");
+            }
+        }, 30000);
+        try {
+            const st = await invoke("voice_ui_status", {});
+            if (!valid(cur.id) || take !== cur)
+                return;
+            if (!aiUiObject(st) || st.available !== true || st.installed !== true) {
+                abort("Yerel ses modeli hazır değil. Terminal ses ayarından kur; metni elle de girebilirsin.");
+                return;
+            }
+            await voiceUiDetectorReady();
+            if (!valid(cur.id) || take !== cur)
+                return;
+            const epoch = await invoke("voice_ui_begin", {});
+            if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch <= 0)
+                throw new Error("Invalid recording epoch");
+            cur.epoch = epoch;
+            if (!valid(cur.id) || take !== cur) {
+                await cancelTake(cur);
+                return;
+            }
+            if (!navigator.mediaDevices?.getUserMedia)
+                throw new Error("Microphone unavailable");
+            say("Mikrofon izni bekleniyor…");
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
+            cur.stream = stream;
+            if (!valid(cur.id) || take !== cur) {
+                await cancelTake(cur);
+                return;
+            }
+            cur.ctx = new AudioContext({ sampleRate: 16000 });
+            if (cur.ctx.sampleRate !== 16000)
+                throw new Error("Unsupported sample rate");
+            await cur.ctx.audioWorklet.addModule("/voice-worklet.js");
+            if (!valid(cur.id) || take !== cur) {
+                await cancelTake(cur);
+                return;
+            }
+            cur.node = new AudioWorkletNode(cur.ctx, "voice-capture");
+            const detector = new VoiceSilenceDetector(2000);
+            cur.ctx.createMediaStreamSource(stream).connect(cur.node);
+            let queued = 0;
+            cur.node.port.onmessage = event => {
+                if (cur.ending || !valid(cur.id) || take !== cur)
+                    return;
+                const f = event.data;
+                if (!(f instanceof Float32Array) || f.length !== 4000) {
+                    abort("Ses verisi geçersiz.");
+                    return;
+                }
+                const d = detector.push(f, 16000);
+                cur.speech = d.speech;
+                if (d.noSpeech) {
+                    abort("Konuşma duyulmadı; yeniden dene.");
+                    return;
+                }
+                if (queued >= 8) {
+                    abort("Ses işleme yetişemedi; yeniden dene.");
+                    return;
+                }
+                const pcm = new Int16Array(f.length);
+                for (let i = 0; i < f.length; i++)
+                    pcm[i] = Math.max(-1, Math.min(1, f[i])) * 32767;
+                ++queued;
+                cur.chain = cur.chain.then(async () => {
+                    if (!valid(cur.id) || take !== cur)
+                        return;
+                    const result = await invoke("voice_ui_push", new Uint8Array(pcm.buffer), { headers: { "x-voice-epoch": String(cur.epoch) } });
+                    if (!aiUiObject(result) || typeof result.full !== "boolean")
+                        throw new Error("Invalid voice level");
+                    if (result.full && !cur.ending)
+                        void finish(cur);
+                }).catch(() => { if (valid(cur.id) && take === cur)
+                    abort("Yerel ses verisi işlenemedi."); }).finally(() => { --queued; });
+                say(d.speech ? "Dinleniyor… sessizlikte biter." : "Konuşmaya başla…");
+                if (d.stop)
+                    void finish(cur);
+            };
+            await cur.ctx.resume();
+            if (!valid(cur.id) || take !== cur) {
+                await cancelTake(cur);
+                return;
+            }
+            say("Dinleniyor…");
+            controls();
+        }
+        catch {
+            if (valid(cur.id) && take === cur)
+                abort("Mikrofon veya yerel ses modeli açılamadı; metni elle de girebilirsin.");
+            else
+                await cancelTake(cur);
+        }
+    }
+    transcript.addEventListener("input", () => { ++generation; pending = false; invalidate(); say("Metin değişti. AI hedefini yeniden önizle."); controls(); });
+    listen.addEventListener("click", () => void start());
+    stop.addEventListener("click", () => { if (take)
+        void finish(take); });
+    cancel.addEventListener("click", () => abort("Sesli komut iptal edildi; eylem uygulanmadı."));
+    preview.addEventListener("click", () => {
+        if (!invoke || pending || take || !voiceUiValid(transcript.value))
+            return;
+        invalidate();
+        const id = ++generation, text = transcript.value;
+        pending = true;
+        controls();
+        say("AI hedefi yerel doğrulanıyor…");
+        void (async () => {
+            try {
+                const result = voiceUiTarget(await invoke("voice_ui_target_native", { transcript: text, model: null }));
+                if (!valid(id) || text !== transcript.value)
+                    return;
+                target = result;
+                reviewedText = text;
+                details.replaceChildren(h("p", { textContent: "Model: " + result.requested_model }), h("p", { textContent: "HTTPS hedefi: " + result.canonical_endpoint }), h("details", {}, h("summary", { textContent: "Tam gönderilecek metin" }), h("pre", { textContent: result.outbound_text })));
+                say("Hedef önizlendi; ağa gidilmedi. Model yanıtı yalnız eylem önizlemesi olur.");
+            }
+            catch {
+                if (valid(id))
+                    say("AI hedefi doğrulanamadı. Mevcut model ayarını ve metni kontrol et.");
+            }
+            finally {
+                if (valid(id)) {
+                    pending = false;
+                    controls();
+                }
+            }
+        })();
+    });
+    interpret.addEventListener("click", () => {
+        if (!invoke || !target || pending || take || transcript.value !== reviewedText)
+            return;
+        const id = ++generation, text = reviewedText, saved = target;
+        // The actual send is guarded by existing native OS confirmation.
+        pending = true;
+        sending = true;
+        controls();
+        say("Yerel gönderim onayı bekleniyor. İptal için sistem onayını reddet.");
+        void (async () => {
+            try {
+                const result = await invoke("voice_ui_interpret_native", { transcript: text, model: null, expectedTarget: saved.target_sha256 });
+                if (!valid(id) || target !== saved || transcript.value !== text)
+                    return;
+                const proposal = voiceUiProposal(result, saved);
+                target = null;
+                reviewedText = "";
+                details.replaceChildren();
+                if (proposal === null) {
+                    say("Tek izinli eylem anlaşılamadı. Metni düzelt veya yeniden konuş.");
+                    return;
+                }
+                if (!onProposal(proposal)) {
+                    say("Elle girilen önceki öneri korunuyor. Ses önerisi için önce JSON alanını temizle ve yeniden iste.");
+                    return;
+                }
+                say("Model önerisi gösteriliyor. Eylem kendiliğinden uygulanmaz.");
+            }
+            catch {
+                if (valid(id)) {
+                    target = null;
+                    reviewedText = "";
+                    details.replaceChildren();
+                    say("Model isteği reddedildi, tamamlanamadı veya sonuç doğrulanamadı. Ham metin korunuyor. Output AI kanalını kontrol et.");
+                }
+            }
+            finally {
+                if (valid(id)) {
+                    sending = false;
+                    pending = false;
+                    controls();
+                }
+            }
+        })();
+    });
+    const panel = h("section", { class: "card ai-ui-card" }, h("h3", { textContent: "Sesli arayüz komutu" }), h("p", { class: "muted small", textContent: invoke ? "Konuş düğmesi mikrofonu açar. Ses yerelde kalır. Yalnız düzenlenebilir metni onayla mevcut AI modeline gönder; sonuç önizleme olarak kalır." : "Ses ve model yorumu yalnız Hangar masaüstünde kullanılabilir." }), transcript, h("div", { class: "bar" }, listen, stop, cancel, preview, interpret), status, details);
+    controls();
+    return panel;
+}
 /// <reference path="config-guide.ts" />
 /// <reference path="split-layout.ts" />
 /// <reference path="workspace-shell.ts" />
@@ -4621,6 +4990,7 @@ function pistContextCard(key, state, clean) {
 /// <reference path="prompt-review.ts" />
 /// <reference path="pist-context.ts" />
 /// <reference path="ai-ui-actions.ts" />
+/// <reference path="voice-ui-input.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
 class ApiError extends Error {

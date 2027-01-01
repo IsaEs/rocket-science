@@ -24,7 +24,7 @@ const bodyFor=raw=>{
   await page.addInitScript(()=>{window.__TED_DESKTOP__=true;});
   async function route(route){
     const req=route.request(),u=new URL(req.url());if(u.hostname!=="ted.test"){unexpected.push(u.href);return route.abort();}
-    const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
+    const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"],"/voice-capture.js":["../desktop-assets/voice-capture.js","text/javascript"],"/voice-worklet.js":["../desktop-assets/voice-worklet.js","text/javascript"]};
     if(files[u.pathname]){const [f,mime]=files[u.pathname];return route.fulfill({contentType:mime,body:fs.readFileSync(path.join(shell,f))});}
     const send=(json,status=200)=>route.fulfill({json,status});
     if(u.pathname==="/api/ai-ui/preview"){
@@ -136,6 +136,96 @@ const bodyFor=raw=>{
   forceMismatch=true;await raw.fill(example);await preview.click();await page.getByText(/Öneri reddedildi/).waitFor();forceMismatch=false;
   assert.equal(await page.getByRole("button",{name:/Uygula:/}).count(),0);
   assert.equal(unexpected.length,0,JSON.stringify(unexpected));assert.equal(errors.length,0,JSON.stringify(errors));
+  // Actual dashboard script, synthetic local microphone/IPC only. No model,
+  // installed voice runtime, terminal, corporate API or actual device.
+  const spoken=await browser.newPage();
+  await spoken.addInitScript(()=>{
+    window.__TED_DESKTOP__=true;
+    const f=window.voiceFixture={calls:[],mic:0,stopped:0,epoch:40,mode:"valid",failMic:false,node:null};
+    Object.defineProperty(navigator,"mediaDevices",{value:{getUserMedia:async()=>{
+      ++f.mic;if(f.failMic)throw new Error("no mic");
+      return {getTracks:()=>[{stop:()=>++f.stopped}]};
+    }}});
+    class FixtureContext{
+      constructor(){this.sampleRate=16000;this.state="running";this.audioWorklet={addModule:async()=>{}};}
+      createMediaStreamSource(){return {connect:()=>{}};}
+      async resume(){}
+      async close(){this.state="closed";}
+    }
+    window.AudioContext=FixtureContext;
+    window.AudioWorkletNode=class{
+      constructor(){this.port={onmessage:null};f.node=this;}
+      disconnect(){}
+    };
+    window.__TAURI__={core:{invoke:async(command,args,opts)=>{
+      f.calls.push({command,args:args instanceof Uint8Array?args.length:args,opts});
+      if(command==="voice_ui_status")return {available:true,installed:true};
+      if(command==="voice_ui_begin")return ++f.epoch;
+      if(command==="voice_ui_push")return {seconds:1,full:false};
+      if(command==="voice_ui_stop")return "Output panelini aç";
+      if(command==="voice_ui_cancel")return null;
+      if(command==="voice_ui_target_native")return {schema_version:1,requested_model:"fixture-internal",canonical_endpoint:"https://fixture.invalid/v1/chat/completions",target_sha256:"7".repeat(64),outbound_text:"fixed schema + "+args.transcript};
+      if(command==="voice_ui_interpret_native"){
+        if(f.mode==="error")throw new Error("model failed");
+        const proposal=f.mode==="abstain"?null:JSON.stringify({schema_version:1,actions:[{action:f.mode==="invalid"?"approve_pr":"open_output"}]});
+        return {schema_version:1,requested_model:"fixture-internal",target_sha256:"7".repeat(64),proposal};
+      }
+      throw new Error("unexpected command");
+    }}};
+  });
+  await spoken.route("**/*",route);await spoken.goto("http://ted.test/#token=fixture");await show(spoken);
+  const talk=spoken.getByRole("button",{name:"Konuş",exact:true});
+  const text=spoken.getByRole("textbox",{name:"Sesli arayüz metni"});
+  const targetButton=spoken.getByRole("button",{name:"AI hedefini önizle"});
+  const intentButton=spoken.getByRole("button",{name:"Modelden eylem önerisi iste"});
+  const commands=()=>spoken.evaluate(()=>window.voiceFixture.calls.map(c=>c.command));
+  assert.deepEqual(await commands(),[],"opening voice UI performs no IPC");
+  await talk.click();
+  await spoken.waitForFunction(()=>window.voiceFixture.node?.port?.onmessage);
+  for(let i=0;i<9;i++){
+    await spoken.evaluate(n=>window.voiceFixture.node.port.onmessage({data:new Float32Array(4000).fill(n===0?.07:0)}),i);
+    await spoken.waitForFunction(n=>window.voiceFixture.calls.filter(c=>c.command==="voice_ui_push").length>=n,i+1);
+  }
+  await spoken.waitForFunction(()=>document.querySelector('textarea[aria-label="Sesli arayüz metni"]').value==="Output panelini aç");
+  assert.equal(await spoken.evaluate(()=>window.voiceFixture.stopped),1,"microphone released before transcription");
+  assert(!(await commands()).includes("voice_ui_interpret_native"),"transcription alone never sends text");
+  assert.equal(await spoken.locator("#output-panel").isVisible(),false);
+  await targetButton.click();
+  await spoken.getByText("Model: fixture-internal",{exact:true}).waitFor();
+  await text.fill("Output aç");
+  assert(await intentButton.isDisabled(),"changed transcript invalidates recipient review");
+  await targetButton.click();await spoken.getByText("Model: fixture-internal",{exact:true}).waitFor();
+  await spoken.evaluate(()=>{window.voiceFixture.mode="abstain";});
+  await intentButton.click();await spoken.getByText(/Tek izinli eylem anlaşılamadı/).waitFor();
+  assert.equal(await text.inputValue(),"Output aç");
+  await targetButton.click();await spoken.getByText("Model: fixture-internal",{exact:true}).waitFor();
+  await spoken.evaluate(()=>{window.voiceFixture.mode="invalid";});
+  await intentButton.click();await spoken.getByText(/Ham metin korunuyor/).waitFor();
+  assert.equal(await spoken.getByRole("button",{name:/Uygula:/}).count(),0);
+  assert.equal(await text.inputValue(),"Output aç");
+  const manual=spoken.getByRole("textbox",{name:"AI arayüz önerisi JSON"});
+  await manual.fill(example);
+  await targetButton.click();await spoken.getByText("Model: fixture-internal",{exact:true}).waitFor();
+  await spoken.evaluate(()=>{window.voiceFixture.mode="valid";});
+  await intentButton.click();await spoken.getByText(/Elle girilen önceki öneri korunuyor/).waitFor();
+  assert.equal(await manual.inputValue(),example,"voice result cannot overwrite manual JSON");
+  await spoken.getByRole("button",{name:"Temizle",exact:true}).click();
+  await targetButton.click();await spoken.getByText("Model: fixture-internal",{exact:true}).waitFor();
+  await intentButton.click();await spoken.getByText("Öneri hazır. Yalnız yerel sunum eylemleri; hiçbir adım uygulanmadı.",{exact:true}).waitFor();
+  assert.equal(await spoken.locator("#output-panel").isVisible(),false,"model output alone cannot act");
+  assert(await spoken.getByRole("button",{name:"Uygula: Output panelini aç"}).isDisabled());
+  await spoken.getByRole("checkbox",{name:/Tüm öneriyi inceledim/}).check();
+  await spoken.getByRole("button",{name:"Uygula: Output panelini aç"}).click();
+  await spoken.getByText(/Yalnız seçilen yerel eylem uygulandı/).waitFor();
+  assert(await spoken.locator("#output-panel").isVisible());
+  await spoken.evaluate(()=>{window.voiceFixture.failMic=true;});
+  await talk.click();await spoken.getByText(/Mikrofon veya yerel ses modeli açılamadı/).waitFor();
+  await spoken.waitForFunction(()=>window.voiceFixture.calls.some(c=>c.command==="voice_ui_cancel"&&c.args.epoch===42));
+  assert.equal(await text.inputValue(),"Output aç");
+  const pushCalls=await spoken.evaluate(()=>window.voiceFixture.calls.filter(c=>c.command==="voice_ui_push"));
+  assert(pushCalls.every(c=>c.args===8000&&c.opts.headers["x-voice-epoch"]==="41"));
+  await spoken.close();
+  console.log("Voice UI: local synthetic endpointer, exact text-only target, abstention/invalid response, individual review and microphone error PASS");
   const plain=await browser.newPage();await plain.route("**/*",route);await plain.goto("http://ted.test/#token=fixture");await show(plain);
   await plain.getByRole("button",{name:"Örnek JSON",exact:true}).click();await plain.getByRole("button",{name:"Yerel eylem önizle",exact:true}).click();
   await plain.getByRole("heading",{name:"Tam eylem önizlemesi · henüz uygulanmadı"}).waitFor();

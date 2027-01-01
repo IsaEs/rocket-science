@@ -50,3 +50,27 @@ Bilinen sınır (Windows CI'da bulundu): ONNX Runtime bir süreçte bir kez yük
 
 Test sesinin kaynağı: `tests/fixtures/voice-tr-16k.wav`, espeak-ng (`-v tr -s 130`, "merhaba dünya, bugün hava çok güzel") ile üretilip 16 kHz mono 16-bit'e çevrilmiş
 sentetik konuşmadır; gerçek kişi sesi içermez.
+
+## Voice control of the local UI (Hangar)
+
+In Settings → AI · Arayüz eylemleri, **Konuş** starts microphone capture
+only on an explicit click, after verifying the installed local model. Speech
+recognition uses the same Cipetpet runtime as terminal dictation; no audio is
+sent to a provider. The UI stops after about two seconds of detected quiet
+after speech, after ten seconds without detected speech, on manual stop/cancel,
+or at the hard 30-second recording limit. Silence detection is based on PCM
+energy, not semantic speech; background noise may require the manual stop.
+
+The editable transcript alone, wrapped in a fixed local-action classification
+instruction, can be sent to the existing configured default internal AI model.
+First preview the exact target and outgoing text; the send then requires the
+existing native Windows confirmation. No tool calls, ambient application
+content, issue/terminal history or audio are included. The model may abstain
+or propose exactly one of the existing typed local presentation actions:
+open/close Output, or open Agent Manager. The proposal goes through the same
+strict validator and individual human-reviewed application as the existing
+manual JSON UI. A model error or unsupported/ambiguous response preserves the
+transcript. No shell, deploy, PR approval, file writes or arbitrary selectors.
+The capture is purpose-bound; another active terminal speech review is not
+replaced. Windows/VDI microphone permission/recognition remain native
+acceptance checks; synthetic tests exercise the exact dashboard entry path.

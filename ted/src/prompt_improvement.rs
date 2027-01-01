@@ -79,8 +79,8 @@ pub struct ImproveInput {
 /// Exact immutable config snapshot. The stable identity binds the canonical
 /// config path, not unrelated settings or any secret values.
 pub struct LoadedTarget {
-    config_identity: String,
-    ai: AiConfig,
+    pub(crate) config_identity: String,
+    pub(crate) ai: AiConfig,
 }
 
 #[derive(Serialize)]

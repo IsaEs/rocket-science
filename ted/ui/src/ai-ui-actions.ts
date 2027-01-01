@@ -55,7 +55,7 @@ async function renderAiUiActions():Promise<void> {
   const steps=h("div",{class:"ai-ui-steps"});
   let epoch=0,pending=false;
   let plan:AiUiPlan|null=null;
-  let snapshot="";
+  let snapshot="",voiceProposalRaw="";
   const applied=new Set<AiUiAction>();
   const clickButtons=new Map<AiUiAction,HTMLButtonElement>();
 
@@ -70,7 +70,7 @@ async function renderAiUiActions():Promise<void> {
   }
 
 
-  function alive(ticket:number):boolean{return epoch===ticket&&mount.isConnected;}
+  function alive(ticket:number):boolean{return epoch===ticket&&status.isConnected&&mount.contains(status);}
   function controls():void{
     previewBtn.disabled=pending||!aiUiBounded(raw.value);
     cancel.disabled=!pending;
@@ -83,10 +83,10 @@ async function renderAiUiActions():Promise<void> {
   function changed(message:string):void{
     ++epoch;pending=false;reset();status.textContent=message;controls();
   }
-  raw.addEventListener("input",()=>changed(raw.value.length>AI_UI_MAX_BYTES||new TextEncoder().encode(raw.value).byteLength>AI_UI_MAX_BYTES
-    ?"JSON 4096 UTF-8 bayt sınırını aştı. Metin kesilmedi.":"Öneri değişti. Yeniden önizle."));
-  example.addEventListener("click",()=>{raw.value=AI_UI_EXAMPLE;changed("Örnek yerleştirildi. Henüz doğrulanmadı veya uygulanmadı.");});
-  clear.addEventListener("click",()=>{raw.value="";changed("Öneri temizlendi.");});
+  raw.addEventListener("input",()=>{voiceProposalRaw="";changed(raw.value.length>AI_UI_MAX_BYTES||new TextEncoder().encode(raw.value).byteLength>AI_UI_MAX_BYTES
+    ?"JSON 4096 UTF-8 bayt sınırını aştı. Metin kesilmedi.":"Öneri değişti. Yeniden önizle.");});
+  example.addEventListener("click",()=>{voiceProposalRaw="";raw.value=AI_UI_EXAMPLE;changed("Örnek yerleştirildi. Henüz doğrulanmadı veya uygulanmadı.");});
+  clear.addEventListener("click",()=>{voiceProposalRaw="";raw.value="";changed("Öneri temizlendi.");});
   cancel.addEventListener("click",()=>changed("Yerel önizleme iptal edildi. Hiçbir eylem uygulanmadı."));
   reviewed.addEventListener("change",controls);
   async function preview(input:string):Promise<AiUiPlan>{
@@ -149,7 +149,18 @@ async function renderAiUiActions():Promise<void> {
   })());
   mount.replaceChildren(
     h("h2",{textContent:"AI · Arayüz eylemleri"}),
-    h("p",{class:"muted",textContent:"Modelden aldığın öneri JSON'unu elle yapıştır. Hangar modeli çağırmaz veya öneriyi otomatik çalıştırmaz. Yalnız yerel görünüm değişiklikleri, dış sistem, terminal, dosya ve onay işlemleri yok."}),
+    h("p",{class:"muted",textContent:"Sesli komut veya elle yapıştırılan öneri JSON’u yalnız yerel görünüm değişiklikleri içindir. Model yanıtı otomatik çalıştırılmaz; dış sistem, terminal, dosya ve onay işlemleri yok."}),
+    createVoiceUiInput(mount,()=>{
+      if(voiceProposalRaw&&raw.value===voiceProposalRaw){
+        raw.value="";voiceProposalRaw="";changed("Sesli komut değişti. Önceki ses önerisi iptal edildi.");
+      }
+    },proposal=>{
+      // Do not overwrite a manually entered/reviewed proposal, including one
+      // edited while the model request was in progress.
+      if(raw.value.trim()!=="")return false;
+      raw.value=proposal;voiceProposalRaw=proposal;changed("Model önerisi yalnız önizleme için hazır.");
+      previewBtn.click();return true;
+    }),
     h("section",{class:"card ai-ui-card"},h("h3",{textContent:"İzinli yerel eylemler"}),
       ...Object.entries(AI_UI_ACTIONS).map(([id,label])=>h("p",{class:"small"},h("code",{textContent:id})," · ",label.description)),
       h("p",{class:"small",textContent:"JSON biçimi: schema_version 1, actions dizisi (en çok 3 benzersiz öğe); ek alan yok. Öneri en çok 4096 UTF-8 bayt."}),

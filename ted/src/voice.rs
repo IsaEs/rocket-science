@@ -101,10 +101,21 @@ impl Voice {
 
     /// Start a take for exactly this terminal session id.
     pub fn begin(&self, session_id: &str) -> Result<u64, VoiceError> {
+        self.begin_with(session_id, true)
+    }
+
+    /// A different voice surface must not replace a terminal's ready text.
+    pub fn begin_exclusive(&self, session_id: &str) -> Result<u64, VoiceError> {
+        self.begin_with(session_id, false)
+    }
+
+    fn begin_with(&self, session_id: &str, replace_ready: bool) -> Result<u64, VoiceError> {
         let mut inner = self.lock();
         if let Some(t) = &inner.take {
             // A take nobody finished must not lock voice forever.
-            if t.started.elapsed() < TAKE_TTL && !matches!(t.phase, Phase::Ready(_)) {
+            if t.started.elapsed() < TAKE_TTL
+                && (!replace_ready || !matches!(t.phase, Phase::Ready(_)))
+            {
                 return Err(VoiceError::Busy);
             }
             t.cancel.store(true, Ordering::SeqCst);
@@ -212,7 +223,7 @@ impl Voice {
     /// Cancel only the named take; a delayed UI cleanup cannot cancel its successor.
     pub fn cancel_epoch(&self, epoch: u64) -> bool {
         let mut inner = self.lock();
-        if !inner.take.as_ref().is_some_and(|t| t.epoch == epoch) {
+        if inner.take.as_ref().is_none_or(|t| t.epoch != epoch) {
             return false;
         }
         if let Some(t) = inner.take.take() {

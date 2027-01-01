@@ -2072,6 +2072,13 @@ pub const DASHBOARD_PERMISSIONS: &[&str] = &[
     "allow-analysis-approve-content-native",
     "allow-prompt-review-native",
     "allow-prompt-improve-native",
+    "allow-voice-ui-target-native",
+    "allow-voice-ui-interpret-native",
+    "allow-voice-ui-status",
+    "allow-voice-ui-begin",
+    "allow-voice-ui-push",
+    "allow-voice-ui-stop",
+    "allow-voice-ui-cancel",
     "allow-worklog-record-evidence-native",
 ];
 
