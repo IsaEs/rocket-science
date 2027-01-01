@@ -810,6 +810,24 @@ pub fn router(app: Arc<App>) -> Router {
             get(|| async { static_file("text/javascript; charset=utf-8", APP_JS) }),
         )
         .route(
+            "/voice-worklet.js",
+            get(|| async {
+                static_file(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../desktop-assets/voice-worklet.js"),
+                )
+            }),
+        )
+        .route(
+            "/voice-capture.js",
+            get(|| async {
+                static_file(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../desktop-assets/voice-capture.js"),
+                )
+            }),
+        )
+        .route(
             "/project-editor.js",
             get(|| async { static_file("text/javascript; charset=utf-8", PROJECT_EDITOR_JS) }),
         )

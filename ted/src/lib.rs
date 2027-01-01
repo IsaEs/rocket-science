@@ -67,6 +67,7 @@ pub mod triage;
 pub mod ui_action_plan;
 pub mod update;
 pub mod voice;
+pub mod voice_ui_intent;
 pub mod work;
 pub mod work_read_model;
 pub mod workflow;

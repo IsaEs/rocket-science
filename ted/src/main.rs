@@ -3,6 +3,7 @@ mod desktop;
 mod desktop_status;
 mod desktop_terminal;
 mod desktop_voice;
+mod desktop_voice_ui;
 mod manual;
 mod project_cli;
 mod workspace_cli;

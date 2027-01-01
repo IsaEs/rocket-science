@@ -20,7 +20,7 @@ use ted::voice::{self, Install, Voice};
 
 #[derive(Clone)]
 pub struct VoiceHost {
-    voice: Voice,
+    pub(crate) voice: Voice,
     install: Arc<Mutex<Install>>,
     cancel_install: Arc<AtomicBool>,
     #[cfg(feature = "voice")]
@@ -39,7 +39,7 @@ impl VoiceHost {
     }
 
     #[cfg(feature = "voice")]
-    fn engine(&self, host: &TerminalHost) -> Arc<voice::engine::Engine> {
+    pub(crate) fn engine(&self, host: &TerminalHost) -> Arc<voice::engine::Engine> {
         self.engine
             .get_or_init(|| {
                 // A private folder inside this app profile; CIPETPET_HOME is not honoured
@@ -48,6 +48,15 @@ impl VoiceHost {
             })
             .clone()
     }
+}
+
+pub(crate) const UI_VOICE_SESSION: &str = "__ted_voice_ui_presentation__";
+
+fn ensure_terminal_take(voice: &Voice, epoch: u64) -> Result<(), String> {
+    if voice.session_of(epoch).map_err(|e| e.to_string())? == UI_VOICE_SESSION {
+        return Err("Bu kayıt terminal ses girişine ait değil.".into());
+    }
+    Ok(())
 }
 
 fn install_state(v: &VoiceHost) -> Install {
@@ -147,7 +156,9 @@ pub fn voice_remove(
     voice: State<'_, VoiceHost>,
 ) -> Result<(), String> {
     ensure_window(&window)?;
-    voice.voice.cancel();
+    if !voice.voice.cancel_unless_session(UI_VOICE_SESSION) {
+        return Err("Arayüz ses kaydı sürüyor; modeli şu anda silemezsiniz.".into());
+    }
     #[cfg(feature = "voice")]
     return voice.engine(&host).remove();
     #[cfg(not(feature = "voice"))]
@@ -189,6 +200,7 @@ pub fn voice_push(
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("Ses verisi ham bayt olmalı.".into());
     };
+    ensure_terminal_take(&voice.voice, epoch)?;
     let pcm = voice::pcm16_to_f32(bytes).map_err(|e| e.to_string())?;
     let level = voice.voice.push(epoch, &pcm).map_err(|e| e.to_string())?;
     serde_json::to_value(level).map_err(|e| e.to_string())
@@ -203,6 +215,7 @@ pub async fn voice_stop(
     epoch: u64,
 ) -> Result<String, String> {
     ensure_window(&window)?;
+    ensure_terminal_take(&voice.voice, epoch)?;
     let job = voice.voice.stop(epoch).map_err(|e| e.to_string())?;
     #[cfg(feature = "voice")]
     {
@@ -243,10 +256,29 @@ pub async fn voice_stop(
 }
 
 #[tauri::command]
-pub fn voice_cancel(window: Webview, voice: State<'_, VoiceHost>) -> Result<(), String> {
+pub fn voice_cancel(
+    window: Webview,
+    voice: State<'_, VoiceHost>,
+    epoch: u64,
+) -> Result<(), String> {
     ensure_window(&window)?;
-    voice.voice.cancel();
+    ensure_terminal_take(&voice.voice, epoch)?;
+    voice.voice.cancel_epoch(epoch);
     Ok(())
+}
+
+/// Improve only the locally recognised text of this exact take. The existing
+/// native disclosure dialog is required; the result never writes to a PTY.
+#[tauri::command]
+pub async fn voice_improve(
+    window: Webview,
+    host: State<'_, TerminalHost>,
+    voice: State<'_, VoiceHost>,
+    epoch: u64,
+) -> Result<serde_json::Value, String> {
+    ensure_window(&window)?;
+    ensure_terminal_take(&voice.voice, epoch)?;
+    crate::desktop_terminal::improve_voice_prompt(&window, &host, &voice.voice, epoch).await
 }
 
 /// Type the confirmed text into the session the take started in. Never sends Enter.
@@ -263,6 +295,7 @@ pub fn voice_commit(
     if !session_is_running(&host, &session_id) {
         return Err("Bu terminal oturumu artık çalışmıyor.".into());
     }
+    ensure_terminal_take(&voice.voice, epoch)?;
     let cleaned = voice
         .voice
         .commit(epoch, &session_id, &text)
