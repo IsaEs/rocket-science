@@ -166,6 +166,7 @@ radar bb review-status --project CORE --repo payment-service --pr 7 --user-slug 
 radar bb approve --project CORE --repo payment-service --pr 7 --dry-run
 radar bb decline --project CORE --repo payment-service --pr 7 --comment "Out of scope" --dry-run
 radar bb builds abc123def
+radar bb builds abc123def --all
 
 # OpenShift / Kubernetes REST API
 radar oc pods -n prod-core

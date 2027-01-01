@@ -1299,10 +1299,19 @@ impl<'a> BitbucketClient<'a> {
     /// Every build status of a commit, paged to the end. One complete list
     /// (`start` 0, `size`, `isLastPage` true) or an error; never a truncated list.
     pub async fn build_status_all(&self, commit_hash: &str) -> Result<Value> {
+        let commit_hash = commit_hash.trim();
+        // A bounded full read must target one commit, not an arbitrary path. Keep
+        // the legacy single-page reader unchanged; SHA-1 and SHA-256 abbreviations
+        // are accepted here just as normal Git commit hashes are.
+        anyhow::ensure!(
+            !commit_hash.is_empty()
+                && commit_hash.len() <= 64
+                && commit_hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Bitbucket Build Status: commit hash must be non-empty hexadecimal (max 64 characters)"
+        );
         let endpoint = format!(
             "{}/rest/build-status/1.0/commits/{}",
-            self.root_url,
-            commit_hash.trim()
+            self.root_url, commit_hash
         );
         let values = self
             .all_pages(&endpoint, &[], "Bitbucket Build Status")
@@ -1476,11 +1485,12 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
             McpToolSpec {
                 effect: crate::tools::McpEffect::RemoteRead,
                 name: "bitbucket_builds",
-                description: "Verilen commit hash için Bitbucket Data Center CI/CD build statülerini getirir.",
+                description: "Verilen commit hash için Bitbucket Data Center CI/CD build statülerini getirir. all=true tüm sayfaları sınırlı olarak okur; eksik liste yerine hata döndürür, onay vermez.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
-                        "commit": { "type": "string", "description": "Git commit hash değeri" }
+                        "commit": { "type": "string", "description": "Git commit hash değeri" },
+                        "all": { "type": "boolean", "default": false, "description": "Tam liste; en fazla 50 sayfa, sayfa başına 100 kayıt" }
                     },
                     "required": ["commit"]
                 }),
@@ -1708,7 +1718,18 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                     )),
                 }
             }
-            "bitbucket_builds" => self.build_status(req_str(args, "commit")?).await,
+            "bitbucket_builds" => {
+                let commit = req_str(args, "commit")?;
+                let all = match args.get("all") {
+                    None => false,
+                    Some(value) => value.as_bool().context("Parametre 'all' boolean olmalı")?,
+                };
+                if all {
+                    self.build_status_all(commit).await
+                } else {
+                    self.build_status(commit).await
+                }
+            }
             "bitbucket_create_pr" => {
                 let mut reviewers = opt_string_array(args, "reviewers")?;
                 if reviewers.is_empty() {

@@ -106,6 +106,14 @@ or stale pages fail instead of returning a partial list. A successful read
 includes `exact_complete: true`; this is pagination evidence only, not approval
 or permission to modify a PR.
 
+Build-status inspection defaults to the existing single response. CLI `bb builds
+--all` and MCP `bitbucket_builds` with `all: true` use the same bounded reader
+(up to 50 pages / 100 rows per page), requiring a non-empty hexadecimal commit
+hash of at most 64 characters. Missing or inconsistent pagination fields,
+non-advancing cursors, stale/error pages and exhausted budgets fail the entire
+read, not a partial success. `isLastPage: true` denotes pagination only, not
+build approval, PR approval or merge permission.
+
 PR creation supports `--draft` / `draft: true` on Bitbucket Data Center 8.18+
 and checks the server version before creating a draft PR.
 
