@@ -768,8 +768,8 @@ komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
 - **Deploy**: Jira'da `deploy_transition` ile eşleşen geçiş uygulanır; ortamın
   `transition_fields` alanları geçişle gönderilir. Geçiş yoksa önce
   `reset_transition` uygulanır. Sonuç Jira'dan izlenir: commit deployed
-  version'a gelince "Deploy tamamlandı", build düşerse veya
-  `attempt_timeout_minutes` içinde doğrulanmazsa "başarısız" bildirimi çıkar.
+  version'a gelince "Deploy tamamlandı", build düşerse "başarısız" bildirimi
+  çıkar. Yalnız sürenin dolması deploy'u başarısız saymaz.
 - **Otomatik deploy** (Deploy sekmesindeki anahtar, ortamda `auto = true`):
   daemon `interval_seconds`'ta bir kontrol eder ve şu kurallarla deploy eder:
   - `poll_window_start = "08:00"`, `poll_window_end = "17:00"` ve
@@ -786,8 +786,21 @@ komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
 - Bildirimler genel "Bildirim göster" ayarına uyar. Durum
   `<state_dir>/deploy.json` dosyasında tutulur.
 - Deploy kaydı Jira geçişinden **önce** yazılır. ted o sırada kapanır veya Jira'dan
-  cevap gelmezse deploy "sürüyor" kalır, sonucu Jira'dan izlenir ve tekrar
-  tetiklenmez; `attempt_timeout_minutes` sonunda "deploy başlamış olabilir" uyarısı çıkar.
+  cevap gelmezse deploy açık kalır ve sonucu ted kendisi araştırır:
+  - Jira'nın statü geçmişinde geçiş varsa deploy başlamıştır; build sonucu beklenir.
+  - Gönderimden en az 5 dakika sonra geçmiş eksiksiz okunur ve geçiş yoksa deploy hiç
+    başlamamıştır; kayıt kapanır. Otomatik deploy aynı commit'i bir kez daha dener.
+  - `attempt_timeout_minutes` dolduğunda daha yeni bir build başka bir commit'le
+    bittiyse veya Jenkins build'i düştüyse deploy başarısız olarak kapanır.
+  - Bunların hiçbiri kanıtlanamazsa bir kez "sonucu doğrulanamadı" bildirimi çıkar. ted
+    araştırmayı sürdürür. Jira'yı kontrol edip deploy bittiyse görevdeki **Deploy bitti,
+    kapat** düğmesiyle veya `ted deploy resolve ENV JIRA-KEY --yes` ile kapatabilirsiniz.
+- Açık deploy kapanmadan o göreve yeni commit dahil hiçbir deploy gönderilmez. Görev Jira
+  sorgusundan çıksa da açık deploy izlenir, eski sonuçlar saklanır.
+- Statü geçmişi için radar'da `jira status-history` komutu gerekir. Eski radar'da ve statüyü
+  değiştirmeyen geçişlerde bu kanıt yoktur; sonuç yalnız build ve versiyondan anlaşılır.
+- Kayıt, ted'in herhangi bir anda kapanmasına karşı korunur. Dosya gönderimden önce diske
+  yazdırılır, ama elektrik kesintisi veya işletim sistemi çökmesi için garanti verilmez.
 - Daemon ve `ted deploy run` aynı anda çalışmaz: biri listeyi kullanırken diğeri
   "başka bir ted süreci tarafından kullanılıyor" der ve hiçbir şey göndermez.
 - `deploy.json` okunamıyorsa deploy başlatılmaz ve dosyaya dokunulmaz; mesajdaki
@@ -797,6 +810,7 @@ komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
 ted deploy --config ted.toml --cwd /path/to/radar-settings            # listeler, hiçbir şey değiştirmez
 ted deploy --config ted.toml status --json
 ted deploy --config ted.toml run dev PROJ-123 --yes                   # elle deploy
+ted deploy --config ted.toml resolve dev PROJ-123 --yes               # sonucu bilinmeyen deploy'u kapatır
 ```
 
 ## 18. Jenkins izleme (salt okunur)

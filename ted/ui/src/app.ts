@@ -4674,7 +4674,7 @@ type DeployItem = {
   pending_count: number;
   pending_more: boolean;
   phase: DeployPhase;
-  attempt: { target: string; at: number; auto: boolean } | null;
+  attempt: { target: string; at: number; auto: boolean; unconfirmed?: boolean; needs_review?: boolean } | null;
   last: DeployOutcome | null;
   error: string | null;
 };
@@ -4843,7 +4843,7 @@ async function renderDeploy(): Promise<void> {
       if (!b.error && b.building === false && b.result) lines.push(h("div", { class: "sub warn", textContent: "Jira hâlâ build sürüyor diyor. Link önceki build'e ait olabilir; yeni deploy Jira güncellenene kadar engelli." }));
     }
     if (i.error) lines.push(h("div", { class: "sub error", textContent: i.error }));
-    if (i.attempt) lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce başlatıldı (${short(i.attempt.target)}); toplu kontrol sonucu bekleniyor` }));
+    if (i.attempt) lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce ${i.attempt.unconfirmed ? "gönderildi, Jira'dan cevap alınamadı" : "başlatıldı"} (${short(i.attempt.target)}); ${i.attempt.needs_review ? "sonucu bulunamadı. Jira'yı kontrol edin; deploy bittiyse kapatın. O zamana kadar yeni deploy başlatılmaz" : "toplu kontrol sonucu bekleniyor"}` }));
     if (i.last) lines.push(h("div", { class: `sub ${i.last.ok || i.phase === "up_to_date" ? "" : "error"}`, textContent: `${i.phase === "up_to_date" && !i.last.ok ? "Önceki deneme" : "Son deploy"}${i.last.auto ? " (otomatik)" : ""} ${secAgo(i.last.at)} önce · ${short(i.last.target)} · ${i.last.message}` }));
     if (open && i.pending.length) {
       lines.push(
@@ -4884,6 +4884,11 @@ async function renderDeploy(): Promise<void> {
       });
       actions.push(b);
     }
+    if (i.attempt?.needs_review) {
+      const b = h("button", { type: "button", disabled: busy(), textContent: "Deploy bitti, kapat" });
+      b.addEventListener("click", () => void resolveDeploy(i));
+      actions.push(b);
+    }
     if (i.head && !i.attempt && i.phase !== "building" && !i.error) {
       const needs = i.phase === "pending" || i.phase === "failed" || i.phase === "unknown";
       const b = h("button", { type: "button", class: needs ? "" : "ghost", disabled: busy(), textContent: i.pending_count ? `Deploy (${i.pending_count})` : needs ? "Deploy" : "Yeniden deploy" });
@@ -4922,15 +4927,23 @@ async function renderDeploy(): Promise<void> {
     );
   };
 
+  const resolveDeploy = (i: DeployItem) =>
+    confirm(`${i.service} · ${i.env}: önceki deploy kapatılsın mı?\n\nÖnce Jira ${i.key} üzerinde deploy'un sürmediğini kontrol edin. Kapatınca görev yeniden deploy edilebilir.`)
+      ? postDeploy(i, "/resolve") : undefined;
+
   const deployNow = async (i: DeployItem) => {
     if (busy()) return;
     const list = i.pending.slice(0, 8).map((c) => `• ${c.message}`).join("\n");
     if (!confirm(`${i.service} · ${i.env} deploy edilsin mi?\n\nJira ${i.key} üzerinden deploy geçişi tetiklenecek.${i.verification_required && (!i.deployed || i.verification_error) ? "\nUyarı: Mevcut deploy doğrulanamadı; bu elle tetiklenen bir deploy olacak." : ""}\n${i.branch ?? ""} @ ${short(i.head)}${list ? `\n\n${list}` : ""}`)) return;
+    await postDeploy(i, "");
+  };
+  const postDeploy = async (i: DeployItem, action: "" | "/resolve") => {
+    if (busy()) return;
     deploying = true;
     draw();
     let failure: unknown = null;
     try {
-      data = await api<DeployView>(`/deploy/${encodeURIComponent(i.env)}/${encodeURIComponent(i.key)}`, { method: "POST" });
+      data = await api<DeployView>(`/deploy/${encodeURIComponent(i.env)}/${encodeURIComponent(i.key)}${action}`, { method: "POST" });
     } catch (error) { failure = error; }
     finally {
       deploying = false;

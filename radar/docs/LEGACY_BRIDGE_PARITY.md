@@ -42,6 +42,7 @@ Cloud `accountId` is not assumed.
 | Assign | `jira assign` | `jira_assign` | `PUT /issue/{key}/assignee` |
 | List subtasks | `jira subtasks` | `jira_subtasks` | `GET /issue/{key}?fields=subtasks` |
 | List transitions | `jira transitions` | `jira_transitions` | `GET /issue/{key}/transitions` |
+| Status history | `jira status-history` | `jira_status_history` | `GET /issue/{key}?expand=changelog` |
 | Inspect editable fields | `jira editmeta` | `jira_editmeta` | `GET /issue/{key}/editmeta` |
 | List priorities | `jira priorities` | `jira_priorities` | `GET /priority` |
 | Look up a user | `jira user` | `jira_user` | `GET /user?username=…` |
