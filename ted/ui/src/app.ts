@@ -8293,14 +8293,64 @@ async function renderConfluence(): Promise<void> {
     const from = input("Düğüm / sayfa ID");
     const to = input("Hedef düğüm / sayfa ID");
     const depth = input("Derinlik 1–3", "1", "number"); depth.min = "1"; depth.max = "3";
-    const graphNode = (r: CfRecord) => card(cfText(r.title) || cfText(r.key) || cfText(r.id), cfText(r.type) + " · " + cfText(r.id), localPageButton(cfText(r.id).replace(/^page:/, "")));
+    // Graph reads are derived from the retained legacy snapshot. Its source
+    // revisions/generation are not verified by Radar. Keep that limitation in
+    // the visible result, not only in the collapsed raw JSON.
+    const graphNotice = () => h("p", { class: "warn small", textContent: "Kayıtlı yerel graf · Kaynak sürümleri, graf üretimi ve uzak güncellik doğrulanmadı. Sonuçlar kanıt değil, araştırma adaylarıdır." });
+    const nodeLabel = (r: CfRecord) => cfText(r.title) || cfText(r.key) || cfText(r.host) || cfText(r.id);
+    const nodeKind = (r: CfRecord): string => {
+      switch (cfText(r.type)) {
+        case "page": return "Sayfa";
+        case "section": return "Bölüm";
+        case "jira": return "Jira referansı";
+        case "site": return "Dış kaynak";
+        default: return "Düğüm türü belirsiz";
+      }
+    };
+    const graphNode = (r: CfRecord): HTMLElement => {
+      const id = cfText(r.id), kind = cfText(r.type);
+      const meta = [nodeKind(r), id];
+      if (kind === "page") {
+        if (cfText(r.space)) meta.push(cfText(r.space));
+        if (cfText(r.version)) meta.push("Kayıtlı v" + cfText(r.version));
+      }
+      if (typeof r.distance === "number" && Number.isInteger(r.distance) && r.distance >= 0) meta.push(r.distance === 0 ? "Başlangıç" : r.distance + " adım");
+      const pageId = kind === "page" && /^page:\d{1,30}$/.test(id) ? id.slice(5)
+        : kind === "section" && /^\d{1,30}$/.test(cfText(r.page)) && id.startsWith("section:" + cfText(r.page) + "#") ? cfText(r.page) : "";
+      return card(nodeLabel(r), meta.join(" · "), localPageButton(pageId));
+    };
+    function graphList(title: string, rows: CfRecord[], render: (r: CfRecord) => HTMLElement, data: CfRecord, note?: string): void {
+      results.replaceChildren(heading(title, rows.length + " kayıt"), graphNotice(), ...(note ? [h("p", { class: "muted small", textContent: note })] : []), items(rows, render, "Kayıtlı grafta gösterilecek sonuç yok."), raw(data));
+    }
+    function graphEdges(nodes: CfRecord[], edges: CfRecord[]): HTMLElement {
+      const names = new Map(nodes.map(r => [cfText(r.id), nodeLabel(r)]));
+      const relationship = (kind: string): string => {
+        switch (kind) {
+          case "parent_of": return "Üst sayfa ilişkisi";
+          case "contains": return "Bölüm içerir";
+          case "links_to": return "Sayfaya bağlantı verir";
+          case "mentions_jira": return "Jira anahtarını anıyor";
+          case "links_site": return "Dış kaynağa bağlantı verir";
+          default: return "İlişki türü belirsiz";
+        }
+      };
+      return items(edges, r => {
+        const f = cfText(r.from), t = cfText(r.to);
+        return card((names.get(f) || f) + " → " + (names.get(t) || t), relationship(cfText(r.type)), h("small", { class: "muted", textContent: f + " → " + t }));
+      }, "Kayıtlı bağlantı yok.");
+    }
     const projects = input("Jira proje anahtarları (isteğe bağlı)");
-    controls.append(row(projects, button("Grafı oluştur", () => void run({ action: "graph_build", jira_projects: projects.value.split(",").map(x => x.trim().toUpperCase()).filter(Boolean) }, results, data => results.replaceChildren(heading("Graf oluşturuldu"), kpis([["Düğüm", data.nodes], ["Bağlantı", data.edges], ["Aynada olmayan bağlantı", data.broken_links]]), raw(data))), true),
-      button("Yetim sayfalar", () => void run({ action: "graph_orphans" }, results, data => listResult("Yetim sayfalar", cfRows(data.pages), graphNode, data))),
-      button("Kırık / eksik bağlantılar", () => void run({ action: "graph_broken_links" }, results, data => listResult("Aynada olmayan bağlantılar", cfRows(data.links), r => card(cfText(r.from_title), cfText(r.target_title) || cfText(r.target_id), localPageButton(cfText(r.from))), data)))),
-      row(from, depth, button("Komşuları bul", () => void run({ action: "graph_neighbors", id: from.value.trim(), depth: Number(depth.value) }, results, data => results.replaceChildren(heading("Komşular"), kpis([["Düğüm", cfRows(data.nodes).length], ["Bağlantı", cfRows(data.edges).length]]), items(cfRows(data.nodes), graphNode), h("h4", { textContent: "Bağlantılar" }), items(cfRows(data.edges), r => card(cfText(r.type), cfText(r.from) + " → " + cfText(r.to))), raw(data)))), to,
-        button("En kısa yol", () => void run({ action: "graph_path", from: from.value.trim(), to: to.value.trim() }, results, data => listResult(data.found ? "En kısa yol" : "Bağlantı yolu yok", cfRows(data.path), graphNode, data)))),
+    controls.append(h("p", { class: "muted small", textContent: "Graf, yerel aynadaki sayfa, bölüm ve metin referanslarından oluşur. Wiki ise türetilmiş notların kaynak uyarılarını denetler; uzak Confluence/Jira durumunu doğrulamaz." }),
+      row(projects, button("Grafı oluştur", () => void run({ action: "graph_build", jira_projects: projects.value.split(",").map(x => x.trim().toUpperCase()).filter(Boolean) }, results, data => results.replaceChildren(heading("Graf oluşturuldu"), graphNotice(), kpis([["Düğüm", data.nodes], ["Bağlantı", data.edges], ["Aynada olmayan bağlantı", data.broken_links]]), raw(data))), true),
+      button("Yetim sayfalar", () => void run({ action: "graph_orphans" }, results, data => graphList("Kayıtlı grafta yetim sayfalar", cfRows(data.pages), graphNode, data, "Yalnız sayfadan sayfaya bağlantılar dikkate alınır; üst-alt sayfa ilişkileri sayılmaz."))),
+      button("Kırık / eksik bağlantılar", () => void run({ action: "graph_broken_links" }, results, data => graphList("Graf oluşturulurken aynada olmayan bağlantılar", cfRows(data.links), r => card(cfText(r.from_title), cfText(r.target_title) || cfText(r.target_id), localPageButton(cfText(r.from))), data, "Uzak sayfanın bulunmadığı veya silindiği anlamına gelmez.")))),
+      row(from, depth, button("Komşuları bul", () => void run({ action: "graph_neighbors", id: from.value.trim(), depth: Number(depth.value) }, results, data => {
+        const nodes = cfRows(data.nodes), edges = cfRows(data.edges);
+        results.replaceChildren(heading("Kayıtlı graf komşuları"), graphNotice(), h("p", { class: "muted small", textContent: "Başlangıç: " + cfText(data.start) + " · İlişkiler iki yönde taranır; oklar kayıtlı bağlantı yönünü gösterir." }), kpis([["Düğüm", nodes.length], ["Bağlantı", edges.length]]), items(nodes, graphNode), h("h4", { textContent: "Bağlantılar" }), graphEdges(nodes, edges), raw(data));
+      })), to,
+        button("En kısa yol", () => void run({ action: "graph_path", from: from.value.trim(), to: to.value.trim() }, results, data => graphList(data.found === true ? "Kayıtlı grafta en kısa yol" : data.found === false ? "Kayıtlı grafta yol bulunamadı" : "Yol sonucu belirsiz", cfRows(data.path), graphNode, data, "İlişkiler iki yönde taranır. Yol, yönlü bir bağımlılık veya uzak sistemde yol bulunmadığının kanıtı değildir.")))),
       row(button("Wiki iskeleti", () => void run({ action: "wiki_init" }, results, data => results.replaceChildren(heading("Wiki iskeleti"), h("p", { textContent: cfText(data.wiki) }), raw(data)))),
-        ...[["wiki_lint", "Wiki denetle"], ["wiki_stale", "Bayat notlar"]].map(([action, label]) => button(label, () => void run({ action }, results, data => results.replaceChildren(heading(label), kpis([["Hata", data.errors], ["Uyarı", data.warnings], ["Bayat", data.stale]]), items(cfRows(data.issues), r => card(cfText(r.note), cfText(r.message) + (r.page_id ? " · kaynak sayfa " + cfText(r.page_id) + ": nottaki sürüm v" + cfText(r.note_version) + ", aynadaki v" + cfText(r.mirror_version) : ""), pill(cfText(r.severity), r.severity === "error" ? "failed" : "indeterminate"), localPageButton(cfText(r.page_id))), "Bu kategoride kayıt yok."), raw(data)))))));
+        ...[["wiki_lint", "Wiki denetle"], ["wiki_stale", "Bayat notlar"]].map(([action, label]) => button(label, () => void run({ action }, results, data => results.replaceChildren(heading(label), h("p", { class: "muted small", textContent: "Yerel not ve kaynak sürümü denetimi · Uzak güncellik veya notların doğruluğu doğrulanmadı." }), ...(action === "wiki_stale" ? [h("p", { class: "muted small", textContent: "Sayaçlar tüm denetimi, liste yalnız bayat uyarıları gösterir." })] : []), kpis([["Hata", data.errors], ["Uyarı", data.warnings], ["Bayat", data.stale]]), items(cfRows(data.issues), r => card(cfText(r.note), cfText(r.message) + (r.page_id ? " · kaynak sayfa " + cfText(r.page_id) + ": nottaki sürüm v" + cfText(r.note_version) + ", aynadaki v" + cfText(r.mirror_version) : ""), pill(cfText(r.severity), r.severity === "error" ? "failed" : "indeterminate"), localPageButton(cfText(r.page_id))), "Bu yerel sonuçta uyarı yok; not doğruluğu doğrulanmadı."), raw(data)))))));
+
   }
 }

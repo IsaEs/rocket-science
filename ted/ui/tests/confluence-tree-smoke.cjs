@@ -55,8 +55,14 @@ const path = require("node:path");
           const match = pages.find(p => p.id === body.id);
           return route.fulfill({ json: { ...evidence, id: body.id, title: match?.title, space: match?.space, version: 3, ancestors: match?.ancestors || [], children: [], dirty: true, pulled_at: 1700000000, markdown: "# " + match?.title + "\n\nlocal body DOC-42 https://example.invalid/pages/2/Guide\n<img src=x onerror=alert(1)>" } });
         }
-        if (body.action === "graph_neighbors") return route.fulfill({ json: { start: "page:" + body.id, nodes: [{id:"page:"+body.id,type:"page",title:"Deep page"},{id:"page:2",type:"page",title:"Guides"},{id:"jira:DOC-42",type:"jira",key:"DOC-42"}], edges:[{from:"page:"+body.id,to:"page:2",type:"links_to"}] } });
-        if (body.action === "wiki_lint") return route.fulfill({ json: { issues:[{page_id:"3",note:"concepts/test.md",message:"Kaynak eski"},{page_id:"4",note:"unrelated.md",message:"Unrelated"}] } });
+        const provenance = { source: "derived_local_graph", provenance: "unverified_legacy_cache", authoritative: false, source_revision_verified: false, snapshot_generation_verified: false };
+        const graphNodes = [{id:"page:3",type:"page",title:"Deep page",space:"DOC",version:3,distance:0},{id:"page:2",type:"page",title:"Guides",space:"DOC",version:2,distance:1},{id:"jira:DOC-42",type:"jira",key:"DOC-42",distance:1},{id:"section:3#overview",type:"section",title:"Overview",page:"3",distance:1},{id:"site:example.invalid",type:"site",host:"example.invalid",distance:1}];
+        if (body.action === "graph_neighbors") return route.fulfill({ json: { ...provenance, start: "page:" + body.id, nodes: graphNodes, edges:[{from:"page:"+body.id,to:"page:2",type:"links_to"},{from:"page:3",to:"section:3#overview",type:"contains"},{from:"page:3",to:"jira:DOC-42",type:"mentions_jira"}] } });
+        if (body.action === "graph_path") return route.fulfill({ json: { ...provenance, ...(body.to === "2" ? { found: true, length: 1, path: graphNodes.slice(0,2).map(({distance,...n})=>n) } : { found: false }) } });
+        if (body.action === "graph_orphans") return route.fulfill({ json: { ...provenance, count: 0, pages: [] } });
+        if (body.action === "graph_broken_links") return route.fulfill({ json: { ...provenance, count: 1, links: [{from:"3",from_title:"Deep page",target_id:"99",reason:"aynada yok"}] } });
+        if (body.action === "wiki_lint") return route.fulfill({ json: { errors: 0, warnings: 0, stale: 2, issues:[{page_id:"3",note:"concepts/test.md",message:"Kaynak eski"},{page_id:"4",note:"unrelated.md",message:"Unrelated"}] } });
+        if (body.action === "wiki_stale") return route.fulfill({ json: { errors: 1, warnings: 2, stale: 1, issues:[{page_id:"3",note:"concepts/test.md",message:"Kaynak eski",severity:"stale",note_version:2,mirror_version:3}] } });
         if (body.action === "diff") return route.fulfill({ json: { ...evidence, id: body.id, changed: true, added: 1, removed: 1, lines: [{ op: "=", text: "ctx" }, { op: "-", text: "old line" }, { op: "+", text: "new line" }] } });
         if (body.action === "local_page") return route.fulfill({ json: { ...evidence, page_id: body.page_id, title: "Deep page", version: 3, dirty: true, content_sha256: "a".repeat(64), start_line: 1, total_lines: 3, lines: [{ line: 1, excerpt: "local bounded", excerpt_truncated: false }] } });
         if (body.action === "search") return route.fulfill({ json: { results: [{ id: "20", title: "Remote doc", space: { key: "DOC" }, version: { number: 5 } }] } });
@@ -208,6 +214,43 @@ const path = require("node:path");
     await new Promise(r=>setTimeout(r,400));
     assert.equal(await page.locator(".cf-local-document").count(),0);
     mode = "normal";
+
+    // Advanced Graph & Wiki surfaces the actual cached provenance and graph
+    // direction with named nodes. A section points to its containing page,
+    // but only after a local read click; no remote fallback or implicit build.
+    const beforeGraph = requests.length;
+    await page.getByRole("button", { name: "Gelişmiş Graf & Wiki", exact: true }).click();
+    await page.getByLabel("Düğüm / sayfa ID", {exact:true}).fill("3");
+    await page.getByRole("button", { name: "Komşuları bul", exact: true }).click();
+    const graphResults = page.getByRole("region", { name: "Sonuçlar" });
+    await graphResults.getByText(/Kaynak sürümleri, graf üretimi ve uzak güncellik doğrulanmadı/).waitFor();
+    await graphResults.getByText("Deep page → Guides", {exact:true}).waitFor();
+    await graphResults.getByText("Sayfaya bağlantı verir", {exact:true}).waitFor();
+    await graphResults.getByText("Sayfa · page:3 · DOC · Kayıtlı v3 · Başlangıç", {exact:true}).waitFor();
+    const section = graphResults.locator(".cf-row", {hasText:"Bölüm · section:3#overview"});
+    await section.getByText("Overview", {exact:true}).waitFor();
+    const jiraNode = graphResults.locator(".cf-row", {hasText:"Jira referansı · jira:DOC-42"});
+    assert.equal(await jiraNode.getByRole("button", {name:"Yerelde oku",exact:true}).count(),0);
+    await section.getByRole("button", {name:"Yerelde oku",exact:true}).click();
+    await page.locator(".cf-local-document").getByText("Deep page",{exact:true}).waitFor();
+    assert.equal(requests.at(-1).action,"show");
+    assert.equal(requests.at(-1).id,"3");
+    await page.getByLabel("Hedef düğüm / sayfa ID").fill("99");
+    await page.getByRole("button",{name:"En kısa yol",exact:true}).click();
+    await graphResults.getByText("Kayıtlı grafta yol bulunamadı",{exact:true}).waitFor();
+    await graphResults.getByText(/uzak sistemde yol bulunmadığının kanıtı değildir/).waitFor();
+    await page.getByLabel("Hedef düğüm / sayfa ID").fill("2");
+    await page.getByRole("button",{name:"En kısa yol",exact:true}).click();
+    await graphResults.getByText("Kayıtlı grafta en kısa yol",{exact:true}).waitFor();
+    await graphResults.getByText(/İlişkiler iki yönde taranır/).waitFor();
+    await page.getByRole("button",{name:"Yetim sayfalar",exact:true}).click();
+    await graphResults.getByText(/üst-alt sayfa ilişkileri sayılmaz/).waitFor();
+    await page.getByRole("button",{name:"Kırık / eksik bağlantılar",exact:true}).click();
+    await graphResults.getByText(/Uzak sayfanın bulunmadığı veya silindiği anlamına gelmez/).waitFor();
+    await page.getByRole("button",{name:"Bayat notlar",exact:true}).click();
+    await graphResults.getByText(/Sayaçlar tüm denetimi, liste yalnız bayat uyarıları gösterir/).waitFor();
+    await graphResults.getByText("concepts/test.md",{exact:true}).waitFor();
+    assert.deepEqual(requests.slice(beforeGraph).map(r=>r.action),["graph_neighbors","show","graph_path","graph_path","graph_orphans","graph_broken_links","wiki_stale"]);
 
     await page.getByRole("button", { name: "Uzak arama", exact: true }).click();
     await page.getByLabel("Doküman adı / kelime").fill("remote");
