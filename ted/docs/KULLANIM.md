@@ -787,18 +787,17 @@ komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
   `<state_dir>/deploy.json` dosyasında tutulur.
 - Deploy kaydı Jira geçişinden **önce** yazılır. ted o sırada kapanır veya Jira'dan
   cevap gelmezse deploy açık kalır ve sonucu ted kendisi araştırır:
-  - Jira'nın statü geçmişinde geçiş varsa deploy başlamıştır; build sonucu beklenir.
-  - Gönderimden en az 5 dakika sonra geçmiş eksiksiz okunur ve geçiş yoksa deploy hiç
-    başlamamıştır; kayıt kapanır. Otomatik deploy aynı commit'i bir kez daha dener.
-  - `attempt_timeout_minutes` dolduğunda daha yeni bir build başka bir commit'le
-    bittiyse veya Jenkins build'i düştüyse deploy başarısız olarak kapanır.
-  - Bunların hiçbiri kanıtlanamazsa bir kez "sonucu doğrulanamadı" bildirimi çıkar. ted
-    araştırmayı sürdürür. Jira'yı kontrol edip deploy bittiyse görevdeki **Deploy bitti,
-    kapat** düğmesiyle veya `ted deploy resolve ENV JIRA-KEY --yes` ile kapatabilirsiniz.
+  - Jira geçmişindeki eksik veya eşleşen statü kaydı, tek başına belirli bir isteğin sonucunu
+    kanıtlamaz. Cevapsız geçiş (reset dahil) açık kalır; süre dolsa, başka build bitse veya
+    yeni commit gelse bile tekrar tetiklenmez.
+  - Jira'nın geçişi kabul ettiği biliniyorsa doğrulanmış build/commit sonucu normal akışta
+    deploy'u kapatır. Cevapsız geçişte sonuç yalnız yetkili kullanıcı doğrulamasıyla kapatılır.
+  - `attempt_timeout_minutes` dolduğunda bir kez "sonucu doğrulanamadı" bildirimi çıkar.
+    Jira'yı kontrol edip deploy bittiyse görevdeki **Deploy bitti, kapat** düğmesiyle veya
+    `ted deploy resolve ENV JIRA-KEY --yes` ile kapatabilirsiniz.
 - Açık deploy kapanmadan o göreve yeni commit dahil hiçbir deploy gönderilmez. Görev Jira
   sorgusundan çıksa da açık deploy izlenir, eski sonuçlar saklanır.
-- Statü geçmişi için radar'da `jira status-history` komutu gerekir. Eski radar'da ve statüyü
-  değiştirmeyen geçişlerde bu kanıt yoktur; sonuç yalnız build ve versiyondan anlaşılır.
+- Radar `jira status-history` komutu teşhis amacıyla okunabilir; yeni deploy izni vermez.
 - Kayıt, ted'in herhangi bir anda kapanmasına karşı korunur. Dosya gönderimden önce diske
   yazdırılır, ama elektrik kesintisi veya işletim sistemi çökmesi için garanti verilmez.
 - Daemon ve `ted deploy run` aynı anda çalışmaz: biri listeyi kullanırken diğeri

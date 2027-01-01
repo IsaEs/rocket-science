@@ -415,12 +415,11 @@ pub struct Sent {
     pub reset: bool,
     /// Unix seconds.
     pub at: i64,
-    /// How Jira's history shows whether the transition happened; `None` if it cannot.
+    /// Legacy history observation, retained for state compatibility; never proof of dispatch.
     pub proof: Option<Proof>,
 }
 
-/// A change to status `to` with an id above `after` means the transition happened. Without one
-/// in a complete history it did not.
+/// Legacy observation: a status history entry does not identify a specific request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Proof {
     pub to: String,
@@ -435,8 +434,7 @@ pub struct Outcome {
     pub ok: bool,
     pub auto: bool,
     pub message: String,
-    /// Jira's history proves that this deploy never started, so the same head may be deployed
-    /// automatically once more.
+    /// Legacy field retained for serialized state compatibility. New outcomes never set it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry: bool,
 }
@@ -569,7 +567,6 @@ impl Item {
         } else if self.build == Build::Failure
             || self.last.as_ref().is_some_and(|l| {
                 !l.ok
-                    && !l.retry
                     && self
                         .head
                         .as_deref()
@@ -606,7 +603,7 @@ impl Item {
             && !self
                 .last
                 .as_ref()
-                .is_some_and(|l| !l.retry && Self::same_commit(head, &l.target))
+                .is_some_and(|l| Self::same_commit(head, &l.target))
             && self
                 .head_seen_at
                 .is_some_and(|t| now - t >= settle_seconds as i64)
@@ -707,10 +704,6 @@ pub const DEPLOY_BUSY: Busy = Busy(
 
 /// How long a writer waits for another process before answering [`DEPLOY_BUSY`].
 const CLAIM_WAIT: Duration = Duration::from_secs(2);
-
-/// Jira may still be working on a transition whose answer was lost. Its history is taken as
-/// proof only this many seconds after sending.
-const PROOF_DELAY: i64 = 300;
 
 pub const OUTCOME_UNKNOWN: &str = "Önceki deploy'un sonucu bilinmiyor. Jira'yı kontrol edin; bittiyse Deploy ekranından veya `ted deploy resolve` ile kapatın";
 
@@ -1954,7 +1947,6 @@ async fn observe(
         }
     }
     if let Some(events) = events {
-        check_history(radar, &mut item, now, events).await;
         settle_attempt(cfg, &mut item, now, events);
     } else if item.build == Build::Running
         && let Some(attempt) = &mut item.attempt
@@ -1974,84 +1966,15 @@ async fn observe(
     item
 }
 
-/// Finds out from Jira's history what became of a transition whose answer was lost.
-async fn check_history(
-    radar: &RadarBridge<'_>,
-    item: &mut Item,
-    now: i64,
-    events: &mut Vec<Event>,
-) {
-    let Some(attempt) = item.attempt.as_mut().filter(|a| a.unconfirmed) else {
-        return;
-    };
-    let Some((sent, proof)) = attempt
-        .sent
-        .as_ref()
-        .and_then(|s| Some((s, s.proof.as_ref()?)))
-        .filter(|(s, _)| now - s.at >= PROOF_DELAY)
-    else {
-        return;
-    };
-    // Unreadable or incomplete proves nothing; the next check tries again.
-    let Ok(history) = radar
-        .read(ReadRequest::JiraStatusHistory { key: &item.key })
-        .await
-    else {
-        return;
-    };
-    if history["complete"] != true || history["last_id"].as_u64() < Some(proof.after) {
-        return;
-    }
-    let happened = history["changes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|c| {
-            c["id"].as_u64() > Some(proof.after) && c["to"].as_str() == Some(proof.to.as_str())
-        });
-    if happened && !sent.reset {
-        attempt.unconfirmed = false;
-        return;
-    }
-    // The deploy transition is not in Jira, or ted stopped before sending it.
-    let retry = attempt.auto
-        && !item
-            .last
-            .as_ref()
-            .is_some_and(|l| l.retry && Item::same_commit(&l.target, &attempt.target));
-    close_attempt(
-        item,
-        now,
-        false,
-        retry,
-        format!(
-            "Jira geçmişine göre deploy hiç başlamadı{}",
-            if retry {
-                "; bir kez daha denenecek"
-            } else {
-                ""
-            }
-        ),
-        events,
-    );
-}
-
 /// Ends the open attempt. Only evidence or the user's own decision may lead here.
-fn close_attempt(
-    item: &mut Item,
-    now: i64,
-    ok: bool,
-    retry: bool,
-    message: String,
-    events: &mut Vec<Event>,
-) {
+fn close_attempt(item: &mut Item, now: i64, ok: bool, message: String, events: &mut Vec<Event>) {
     let Some(attempt) = item.attempt.take() else {
         return;
     };
     let (env, key, service) = (item.env.clone(), item.key.clone(), item.service.clone());
     if ok {
         events.push(Event::Deployed { env, key, service });
-    } else if !retry {
+    } else {
         events.push(Event::Failed {
             env,
             key,
@@ -2065,7 +1988,7 @@ fn close_attempt(
         ok,
         auto: attempt.auto,
         message,
-        retry,
+        retry: false,
     });
 }
 
@@ -2082,7 +2005,6 @@ pub fn resolve(state: &mut State, env: &str, key: &str, now: i64) -> Result<()> 
     close_attempt(
         item,
         now,
-        false,
         false,
         "Sonuç doğrulanamadı; deploy elle kapatıldı".into(),
         &mut Vec::new(),
@@ -2104,15 +2026,16 @@ fn settle_attempt(cfg: &DeployConfig, item: &mut Item, now: i64, events: &mut Ve
         *version != attempt.previous_version || *build_url != attempt.previous_build_url;
     let new_build = attempt.saw_running || new_result || build != attempt.previous_build;
     let overdue = now - attempt.at > cfg.attempt_timeout_minutes as i64 * 60;
-    // While the history can still tell whether our transition happened, a failed build may be
-    // someone else's.
-    let started = !attempt.unconfirmed || attempt.sent.as_ref().is_none_or(|s| s.proof.is_none());
+    // A status/history/build observation without an acknowledged dispatch cannot identify
+    // this attempt. Keep an unanswered attempt open, even after unrelated builds finish.
+    let started = !attempt.unconfirmed;
     let linked_failure = item.linked_build.as_ref().and_then(|b| {
         (b.error.is_none() && b.building == Some(false))
             .then_some(b.result.as_deref()?)
             .filter(|r| matches!(*r, "FAILURE" | "ABORTED" | "NOT_BUILT"))
     });
-    let outcome = if build == Build::Success
+    let outcome = if started
+        && build == Build::Success
         && (!item.verification_required || *build_url != attempt.previous_build_url)
         && item
             .deployed
@@ -2154,7 +2077,7 @@ fn settle_attempt(cfg: &DeployConfig, item: &mut Item, now: i64, events: &mut Ve
         None
     };
     if let Some((ok, message)) = outcome {
-        close_attempt(item, now, ok, false, message, events);
+        close_attempt(item, now, ok, message, events);
     } else if overdue && !attempt.needs_review {
         attempt.needs_review = true;
         events.push(Event::NeedsReview {
@@ -2286,8 +2209,6 @@ impl From<anyhow::Error> for TransitionError {
 struct Transition {
     id: String,
     name: String,
-    /// Id of the status it leads to.
-    to: Option<String>,
 }
 
 /// Sends the transitions of one attempt and records each before it goes out.
@@ -2314,26 +2235,9 @@ impl Sender<'_, '_> {
                 Some(Transition {
                     id: t["id"].as_str()?.to_string(),
                     name: t["name"].as_str()?.to_string(),
-                    to: t["to"]["id"].as_str().map(str::to_string),
                 })
             })
             .collect())
-    }
-
-    /// What to look for in Jira's history if the answer gets lost. `None` with an older radar,
-    /// or when the transition does not change the status and so leaves no trace.
-    async fn proof(&self, transition: &Transition) -> Option<Proof> {
-        let to = transition.to.clone()?;
-        let history = self
-            .radar
-            .read(ReadRequest::JiraStatusHistory { key: self.key })
-            .await
-            .ok()?;
-        let status = history["status"]["id"].as_str()?;
-        (history["complete"] == true && status != to).then_some(Proof {
-            to,
-            after: history["last_id"].as_u64()?,
-        })
     }
 
     async fn send(
@@ -2342,12 +2246,11 @@ impl Sender<'_, '_> {
         fields: Option<&Value>,
         reset: bool,
     ) -> Result<(), TransitionError> {
-        let proof = self.proof(transition).await;
         if let Some(attempt) = &mut self.state.items[self.index].attempt {
             attempt.sent = Some(Sent {
                 reset,
                 at: attempt.at + self.started.elapsed().as_secs() as i64,
-                proof,
+                proof: None,
             });
         }
         self.claim
@@ -2619,10 +2522,11 @@ mod tests {
             assert!(!k.auto_deploy_due(i64::MAX, 0));
         }
         assert!(matches!(events[..], [Event::NeedsReview { .. }]));
-        // Late evidence still settles it.
+        // An observed deployed commit cannot identify an unanswered dispatch.
         k.deployed = Some("ddddddd".into());
         settle_attempt(&c, &mut k, 100 * 60, &mut events);
-        assert!(k.attempt.is_none() && k.last.unwrap().ok);
+        assert!(k.attempt.as_ref().unwrap().unconfirmed && k.last.is_none());
+        assert!(!k.auto_deploy_due(i64::MAX, 0));
     }
 
     #[test]

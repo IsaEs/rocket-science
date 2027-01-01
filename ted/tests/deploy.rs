@@ -893,7 +893,7 @@ impl Scene {
 }
 
 #[tokio::test]
-async fn jira_history_proves_that_a_lost_transition_never_happened() {
+async fn complete_history_without_change_never_authorizes_another_deploy() {
     for reset in [false, true] {
         let s = Scene::new().await;
         s.file("deploy-transition-mode", "lost");
@@ -901,38 +901,54 @@ async fn jira_history_proves_that_a_lost_transition_never_happened() {
             s.file("deploy-reset-needed", "");
         }
         assert!(s.trigger(true, 200).await.is_err());
-        // Jira may still be processing it.
         let (state, _) = s.refresh(300).await;
-        let sent = state.items[0].attempt.as_ref().unwrap().sent.clone();
-        assert_eq!(sent.unwrap().reset, reset);
-        assert!(!state.items[0].auto_deploy_due(i64::MAX, 0));
-        // Proven: closed without calling the user, and the same head gets one more try.
+        assert_eq!(
+            state.items[0]
+                .attempt
+                .as_ref()
+                .unwrap()
+                .sent
+                .as_ref()
+                .unwrap()
+                .reset,
+            reset
+        );
         let (state, events) = s.refresh(1000).await;
         assert!(events.is_empty());
-        assert!(state.items[0].attempt.is_none());
-        assert!(state.items[0].auto_deploy_due(1000, 60), "{state:?}");
-        assert!(s.trigger(true, 1000).await.is_err());
-        let (state, events) = s.refresh(2000).await;
-        assert!(matches!(events[..], [Event::Failed { .. }]));
+        assert!(state.items[0].attempt.as_ref().unwrap().unconfirmed);
         assert!(!state.items[0].auto_deploy_due(i64::MAX, 0));
-        assert_eq!(writes(&s.dir), 2);
+        // A fresh, apparently matching history entry is not tied to this invocation.
+        s.file("deploy-applied", if reset { "1\n" } else { "3\n" });
+        s.file("deploy-head", "ccccccc111111111111111111111111111111111");
+        s.file("deploy-build", "FAILURE");
+        let late = 200 + 61 * 60;
+        let (state, events) = s.refresh(late).await;
+        assert!(matches!(events[..], [Event::NeedsReview { .. }]));
+        assert!(state.items[0].attempt.as_ref().unwrap().unconfirmed);
+        assert!(state.items[0].last.is_none());
+        assert!(!state.items[0].auto_deploy_due(i64::MAX, 0));
+        for auto in [false, true] {
+            assert!(s.trigger(auto, late + 1).await.is_err());
+        }
+        assert_eq!(writes(&s.dir), 1);
     }
 }
 
 #[tokio::test]
-async fn jira_history_confirms_a_transition_whose_answer_was_lost() {
+async fn observed_success_does_not_clear_an_unanswered_transition() {
     let mut s = Scene::new().await;
     s.radar.timeout_seconds = 2;
     s.file("deploy-transition-mode", "hang");
     assert!(s.trigger(true, 200).await.is_err());
     s.radar.timeout_seconds = 5;
     let (state, events) = s.refresh(1000).await;
-    let attempt = state.items[0].attempt.as_ref().unwrap();
-    assert!(!attempt.unconfirmed && events.is_empty());
+    assert!(state.items[0].attempt.as_ref().unwrap().unconfirmed && events.is_empty());
     s.file("deploy-version", "app-1.1-bbbbbbb1");
     let (state, events) = s.refresh(1100).await;
-    assert!(matches!(events[..], [Event::Deployed { .. }]));
-    assert!(state.items[0].last.as_ref().unwrap().ok);
+    assert!(state.items[0].attempt.as_ref().unwrap().unconfirmed && events.is_empty());
+    assert!(state.items[0].last.is_none());
+    assert!(!state.items[0].auto_deploy_due(i64::MAX, 0));
+    assert_eq!(writes(&s.dir), 1);
 }
 
 #[tokio::test]
