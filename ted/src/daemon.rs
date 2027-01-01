@@ -1113,18 +1113,14 @@ fn request_apply(app: &App, request: &crate::update::ExpectedRelease) -> Result<
                 .map(|r| format!("agent: {}", r.name)),
         );
     }
-    crate::update_apply::request(&app.state_dir, request, &busy)?;
+    let attempt = crate::update_apply::request(&app.state_dir, request, &busy)?;
     let started =
         crate::update_apply::spawn_helper(&app.state_dir, &app.config_path, &app.radar_cwd)
             .and_then(|()| crate::update_apply::request_desktop_exit(&app.state_dir));
     if let Err(e) = started {
-        let _ = std::fs::remove_file(app.state_dir.join("update-pending.json"));
-        crate::update_apply::write_result(
-            &app.state_dir,
-            "failed",
-            &request.tag,
-            Some(e.to_string()),
-        );
+        // Withdraw only this attempt, and only while the record proves that
+        // nothing happened; another attempt's request is never touched.
+        crate::update_apply::cancel_request(&app.state_dir, &attempt, &e.to_string());
         return Err(format!("Güncelleme başlatılamadı: {e:#}"));
     }
     Ok(())

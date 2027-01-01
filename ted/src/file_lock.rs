@@ -96,6 +96,12 @@ impl FileLock {
         Ok(lock)
     }
 
+    /// Serializes admission of an in-app update request (gate check, result and
+    /// request creation, cancellation). Held briefly, never across a spawn.
+    pub fn try_acquire_update_request(state: &Path) -> Result<Option<Self>> {
+        Self::try_acquire_state_leaf(state, "update-request.lock")
+    }
+
     /// Cooperating terminal starts and the bundle updater use a second lock.
     /// It must be independent of desktop.lock: the desktop holds that lease
     /// while requesting a spawn from another (host) process.

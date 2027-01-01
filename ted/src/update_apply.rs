@@ -307,12 +307,48 @@ pub fn resolve_stuck(state_dir: &Path) -> std::result::Result<String, String> {
     Ok(detail.into())
 }
 
+fn admission(state_dir: &Path) -> std::result::Result<crate::file_lock::FileLock, String> {
+    match crate::file_lock::FileLock::try_acquire_update_request(state_dir) {
+        Ok(Some(lock)) => Ok(lock),
+        Ok(None) => Err("ertelendi: başka bir güncelleme isteği işleniyor".into()),
+        Err(e) => Err(format!("ertelendi: istek kilidi alınamadı: {e}")),
+    }
+}
+
+/// Withdraws the request of exactly this attempt, and only while the record
+/// proves nothing has happened (its own `waiting` result). Never touches a
+/// request that belongs to another attempt. Returns whether it was withdrawn.
+pub fn cancel_request(state_dir: &Path, attempt: &str, reason: &str) -> bool {
+    let Ok(_admission) = admission(state_dir) else {
+        return false;
+    };
+    let Some(p) = pending(state_dir) else {
+        return false;
+    };
+    let waiting = last_result(state_dir).is_some_and(|r| {
+        r.state == "waiting" && r.attempt.as_deref() == Some(attempt) && r.tag == p.release.tag
+    });
+    if p.requested_at != attempt || !waiting {
+        return false;
+    }
+    let (_, saved) = write_result_for(
+        state_dir,
+        "failed",
+        &p.release.tag,
+        Some(reason.into()),
+        None,
+    );
+    // The decision is recorded first; without it the request stays as it was.
+    saved && std::fs::remove_file(state_dir.join(PENDING)).is_ok()
+}
+
 /// Validates the request against the stored review and records it as pending.
+/// Returns the attempt id (`requested_at`) that now owns the request.
 pub fn request(
     state_dir: &Path,
     expected: &ExpectedRelease,
     busy: &[String],
-) -> Result<(), String> {
+) -> Result<String, String> {
     if !expected.valid() || update::status(state_dir).expected_release().as_ref() != Some(expected)
     {
         return Err(
@@ -320,6 +356,8 @@ pub fn request(
                 .into(),
         );
     }
+    // One request at a time from gate check to its pending record.
+    let _admission = admission(state_dir)?;
     gate(state_dir, busy)?;
     let pending = Pending {
         release: expected.clone(),
@@ -341,7 +379,7 @@ pub fn request(
     }
     let _ = std::fs::remove_file(state_dir.join(UPDATE_QUIT));
     crate::work::write_atomic(&state_dir.join(PENDING), &bytes).map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(pending.requested_at)
 }
 
 /// Copies this executable into the state directory and starts it as the hidden
@@ -467,19 +505,15 @@ pub fn take_exit_request(state_dir: &Path) -> Option<bool> {
 /// The desktop found a live terminal after the request: cancel it. The helper
 /// sees its request disappear and installs nothing.
 pub fn veto_exit(state_dir: &Path, live: usize) {
-    let tag = pending(state_dir)
-        .map(|p| p.release.tag)
-        .unwrap_or_default();
-    let _ = std::fs::remove_file(state_dir.join(PENDING));
-    write_result_for(
-        state_dir,
-        "failed",
-        &tag,
-        Some(format!(
-            "ertelendi: {live} açık terminal var; güncelleme yapılmadı, Hangar açık kaldı."
-        )),
-        None,
-    );
+    if let Some(p) = pending(state_dir) {
+        cancel_request(
+            state_dir,
+            &p.requested_at,
+            &format!(
+                "ertelendi: {live} açık terminal var; güncelleme yapılmadı, Hangar açık kaldı."
+            ),
+        );
+    }
 }
 
 /// Written by a desktop that was started by an update helper, once it is really
@@ -2156,6 +2190,59 @@ mod tests {
         assert!(pending(dir.path()).is_some());
         drop(held);
         assert!(resolve_stuck(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn concurrent_requests_are_serialized_and_cancellation_is_per_attempt() {
+        let dir = checked_state();
+        // Two requests at the same instant: exactly one owns the request.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                let (path, barrier) = (dir.path().to_path_buf(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    request(&path, &release(), &[])
+                })
+            })
+            .collect();
+        let results: Vec<_> = runs.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            results.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "{results:?}"
+        );
+        let owner = results.into_iter().find_map(|r| r.ok()).unwrap();
+        assert_eq!(pending(dir.path()).unwrap().requested_at, owner);
+        assert_eq!(
+            last_result(dir.path()).unwrap().attempt.as_deref(),
+            Some(owner.as_str())
+        );
+        // Another attempt's cancellation never removes the owner's request.
+        assert!(!cancel_request(dir.path(), "someone-else", "x"));
+        assert!(pending(dir.path()).is_some());
+        // While admission is busy nothing is written or removed.
+        let busy = crate::file_lock::FileLock::try_acquire_update_request(dir.path())
+            .unwrap()
+            .unwrap();
+        assert!(
+            request(dir.path(), &release(), &[])
+                .unwrap_err()
+                .contains("işleniyor")
+        );
+        assert!(!cancel_request(dir.path(), &owner, "x"));
+        assert!(pending(dir.path()).is_some());
+        drop(busy);
+        // Once the helper has begun changing things, the request can no longer be withdrawn.
+        write_result(dir.path(), "applying", "v2", None);
+        assert!(!cancel_request(dir.path(), &owner, "x"));
+        assert!(pending(dir.path()).is_some());
+        // While it is still only waiting, exactly this attempt is withdrawn and a new one may follow.
+        write_result(dir.path(), "waiting", "v2", None);
+        assert!(cancel_request(dir.path(), &owner, "başlatılamadı"));
+        assert!(pending(dir.path()).is_none());
+        assert_eq!(last_result(dir.path()).unwrap().state, "failed");
+        assert!(request(dir.path(), &release(), &[]).is_ok());
     }
 
     #[cfg(unix)]
