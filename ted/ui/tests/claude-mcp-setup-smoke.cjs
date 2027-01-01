@@ -95,7 +95,7 @@ const fs=require("node:fs"),path=require("node:path");
   assert.equal(await page.getByLabel("Deploy commit_source").inputValue(),"jenkins_tag");
   assert.equal(await page.getByLabel("Deploy build_url_field").inputValue(),"customfield_20001");
   await saveSource.click();
-  await page.getByText("Kaydedildi ve TED yeniden yüklendi. Terminal oturumları korunuyor.",{exact:true}).waitFor();
+  await page.getByText("Kaydedildi ve Hangar yeniden yüklendi. Terminal oturumları korunuyor.",{exact:true}).waitFor();
   assert.equal(saves.length,1);
   assert.equal(configCalls.length,1);
   await page.getByRole("button",{name:"Dosya",exact:true}).click();

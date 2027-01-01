@@ -47,11 +47,11 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    await page.getByRole("button",{name:"Ayarlar",exact:true}).click();
    await page.getByRole("button",{name:"Agent Manager",exact:true}).click();
    await page.getByText("3 kayıt gösteriliyor · Kısmi sonuç",{exact:true}).waitFor();
-   assert.equal(await page.getByText(/yalnız TED’in başlattığı native oturumun işletim sisteminde/).count(),1);
+   assert.equal(await page.getByText(/yalnız Hangar’ın başlattığı native oturumun işletim sisteminde/).count(),1);
    assert.equal(await page.locator("span.pill",{hasText:"Canlı (doğrulandı)"}).count(),1);
    assert.equal(await page.locator("span.pill",{hasText:"Yalnız kayıt"}).count(),1);
    await page.getByText(/Jira oturumu · DEMO-1/).first().click();
-   await page.getByText("İşletim sistemi süreci ve başlangıç zamanını TED kaydıyla doğruladı",{exact:true}).waitFor();
+   await page.getByText("İşletim sistemi süreci ve başlangıç zamanını Hangar kaydıyla doğruladı",{exact:true}).waitFor();
    await page.getByText(/PID 4242/).waitFor();
    await page.getByText(/Toplam CPU: 1 sn · RAM \(resident\): 2 MiB/).waitFor();
    await page.getByText(/Jira oturumu · DEMO-1/).first().click();

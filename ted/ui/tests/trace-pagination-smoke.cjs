@@ -28,7 +28,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   });
   await page.goto("http://ted.test/#token=fixture");
   await page.getByRole("button",{name:"Trace",exact:true}).click();
-  const panel=page.getByRole("region",{name:"TED Trace"});await panel.getByLabel("Aranacak değer").fill("synthetic");
+  const panel=page.getByRole("region",{name:"Hangar Trace"});await panel.getByLabel("Aranacak değer").fill("synthetic");
   const start=performance.now();await panel.getByRole("button",{name:"Ara",exact:true}).click();
   await panel.locator(".ev").first().waitFor();await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
   const initialMs=performance.now()-start,initialRows=await panel.locator(".ev").count();

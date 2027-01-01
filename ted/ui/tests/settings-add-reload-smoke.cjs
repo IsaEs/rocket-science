@@ -62,7 +62,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(saves,0);
   await page.getByRole("textbox",{name:"confluence.mirror_dir",exact:true}).fill("C:/fixture/second");
   await page.getByRole("button",{name:"Kaydet ve yeniden başlat",exact:true}).click();
-  await page.getByText("Kaydedildi ve TED yeniden yüklendi.",{exact:false}).waitFor();
+  await page.getByText("Kaydedildi ve Hangar yeniden yüklendi.",{exact:false}).waitFor();
   assert.equal(runtime,"new");assert.equal(saves,1);assert.equal(errors.length,0);
   console.log("Settings: absent mirror picker, safe new PR rule, unsaved draft, blur/save serialization and verified reload PASS");
  }finally{await browser.close();}

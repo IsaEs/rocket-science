@@ -7,7 +7,7 @@ type OutputSnapshot = {active:OutputEntry[]; history:OutputEntry[]};
 
 function createOutputPanel(panel:HTMLElement,onClose:()=>void,onActivity:(active:string[])=>void=()=>{}):(open:boolean)=>void {
   const channels = [["all","Tümü"],["deploy","Deploy"],["radar","Radar"],["jira","Jira"],
-    ["jenkins","Jenkins"],["bitbucket","Bitbucket"],["workflow","Workflow"],["ted","TED"]];
+    ["jenkins","Jenkins"],["bitbucket","Bitbucket"],["workflow","Workflow"],["ted","Hangar"]];
   const picker = h("select",{ariaLabel:"Output kanalı"},...channels.map(([value,textContent])=>h("option",{value,textContent})));
   const latest = h("div",{class:"output-summary",role:"status"});
   const rows = h("div",{class:"output-rows",tabIndex:0,ariaLabel:"İşlem geçmişi"});
@@ -62,7 +62,7 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void,onActivity:(active
     const entries=[...history,...active];
     const oldScroll=rows.scrollTop;
     elapsedLabels.clear();
-    rows.replaceChildren(...(entries.length?entries.map(entryRow):[h("p",{class:"muted",textContent:"Henüz kayıt yok. TED işlemleri burada görünecek."})]));
+    rows.replaceChildren(...(entries.length?entries.map(entryRow):[h("p",{class:"muted",textContent:"Henüz kayıt yok. Hangar işlemleri burada görünecek."})]));
     rows.scrollTop=follow.checked?rows.scrollHeight:oldScroll;
     // The selected row follows the newest snapshot; clear it when it left the list or filter.
     const current=entries.find(e=>e.id===selectedId);
@@ -95,7 +95,7 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void,onActivity:(active
     }catch{
       if(seq===generation&&!panel.hidden){
         fingerprint="";
-        latest.textContent="Output bilgisi alınamadı. TED bağlantısı yeniden deneniyor.";
+        latest.textContent="Output bilgisi alınamadı. Hangar bağlantısı yeniden deneniyor.";
       }
     }finally{
       clearTimeout(timeout);

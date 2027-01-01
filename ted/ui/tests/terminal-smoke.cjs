@@ -72,12 +72,12 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await page.getByRole("button",{name:"DEMO-1 · Claude"}).getAttribute("aria-selected"),"true");
   await page.evaluate(()=>{window.fixture.retainedPane=document.querySelector(".pane");window.fixture.pending=window.fixture.make(3);});
   await page.getByRole("button",{name:"Terminali ayrı pencerede aç"}).click();
-  await page.getByRole("button",{name:"Terminali TED'e sabitle"}).waitFor();
+  await page.getByRole("button",{name:"Terminali Hangar'a sabitle"}).waitFor();
   assert.equal(await page.locator("#dock-resize").isVisible(),false);
   assert.equal(await page.locator(".pane").count(),2);
   assert.equal(await page.evaluate(()=>window.fixture.retainedPane===document.querySelector(".pane")),true);
   assert.equal(await page.locator("#issue").textContent(),"DEMO-3 · Claude Code");
-  await page.getByRole("button",{name:"Terminali TED'e sabitle"}).click();
+  await page.getByRole("button",{name:"Terminali Hangar'a sabitle"}).click();
   await page.getByRole("button",{name:"Terminali ayrı pencerede aç"}).waitFor();
   assert.equal(await page.locator("#dock-resize").isVisible(),true);
   assert.equal(await page.evaluate(()=>window.fixture.retainedPane===document.querySelector(".pane")),true);
