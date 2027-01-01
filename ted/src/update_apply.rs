@@ -72,18 +72,41 @@ pub fn gate(state_dir: &Path, busy: &[String]) -> Result<(), String> {
             busy.join(", ")
         ));
     }
-    if let Some(p) = pending(state_dir) {
-        // A helper that died mid-way must not block updates forever.
-        let stale = chrono::DateTime::parse_from_rfc3339(&p.requested_at)
-            .map(|t| chrono::Utc::now().signed_duration_since(t) > chrono::Duration::minutes(15))
-            .unwrap_or(true);
-        if stale {
-            let _ = std::fs::remove_file(state_dir.join(PENDING));
-        } else {
-            return Err("ertelendi: başka bir güncelleme bekliyor".into());
-        }
+    if let Some(reason) = pending_blocks(state_dir) {
+        return Err(reason);
     }
     crate::terminal_host::gate_decision(&crate::terminal_host::status(state_dir))
+}
+
+/// A request left in `update-pending.json` is only dropped once its owner is
+/// provably gone (the helper's lease is free and it had time to start) AND the
+/// recorded state shows no install was in flight. An unknown state keeps the
+/// request, and with it the backup, exactly as they are.
+fn pending_blocks(state_dir: &Path) -> Option<String> {
+    let p = pending(state_dir)?;
+    let age = chrono::DateTime::parse_from_rfc3339(&p.requested_at)
+        .map(|t| chrono::Utc::now().signed_duration_since(t))
+        .ok();
+    let starting = age.is_none_or(|a| a < chrono::Duration::minutes(2));
+    let owner_alive = match crate::file_lock::FileLock::try_acquire_update_helper(state_dir) {
+        Ok(Some(_free)) => false,
+        Ok(None) => true,
+        Err(_) => true, // cannot tell: assume alive
+    };
+    if starting || owner_alive {
+        return Some("ertelendi: başka bir güncelleme bekliyor".into());
+    }
+    match last_result(state_dir).map(|r| r.state) {
+        Some(state) if matches!(state.as_str(), "applying" | "done") => Some(format!(
+            "ertelendi: önceki güncelleme tamamlanmadı ve sonucu doğrulanamıyor; yedek korundu ({}). Durumu inceleyin, sonra {} dosyasını silin.",
+            state_dir.join(BACKUP_DIR).display(),
+            PENDING
+        )),
+        _ => {
+            let _ = std::fs::remove_file(state_dir.join(PENDING));
+            None
+        }
+    }
 }
 
 /// Validates the request against the stored review and records it as pending.
@@ -740,12 +763,57 @@ mod tests {
         );
     }
 
+    const LONG_AGO: &str = "2020-01-01T00:00:00+00:00";
+
     #[test]
-    fn a_dead_helpers_old_request_does_not_block_updates_forever() {
+    fn a_request_is_not_dropped_by_age_alone() {
         let dir = checked_state();
-        write_pending(dir.path(), "2020-01-01T00:00:00+00:00");
+        write_pending(dir.path(), LONG_AGO);
+        write_result(dir.path(), "waiting", "v2", None);
+        // Old, but a live helper still owns it.
+        let owner = crate::file_lock::FileLock::try_acquire_update_helper(dir.path())
+            .unwrap()
+            .unwrap();
+        assert!(gate(dir.path(), &[]).is_err());
+        assert!(pending(dir.path()).is_some());
+        drop(owner);
+        // A brand-new request has not had time to start its helper yet.
+        write_pending(dir.path(), &now());
+        assert!(gate(dir.path(), &[]).is_err());
+        assert!(pending(dir.path()).is_some());
+    }
+
+    #[test]
+    fn a_dead_helper_that_never_started_installing_is_cleared() {
+        let dir = checked_state();
+        write_pending(dir.path(), LONG_AGO);
+        write_result(dir.path(), "waiting", "v2", None);
         assert!(gate(dir.path(), &[]).is_ok());
         assert!(pending(dir.path()).is_none());
+    }
+
+    #[test]
+    fn a_dead_helper_mid_install_keeps_the_request_and_the_backup_untouched() {
+        let dir = checked_state();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        backup_entries(dir.path(), &tools, Some("v1")).unwrap();
+        let backup_before = std::fs::read(dir.path().join(BACKUP_DIR).join("backup.json")).unwrap();
+        for state in ["applying", "done"] {
+            write_pending(dir.path(), LONG_AGO);
+            write_result(dir.path(), state, "v2", None);
+            let reason = gate(dir.path(), &[]).unwrap_err();
+            assert!(
+                reason.contains("doğrulanamıyor") && reason.contains(BACKUP_DIR),
+                "{reason}"
+            );
+            assert!(pending(dir.path()).is_some(), "{state}: request kept");
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join(BACKUP_DIR).join("backup.json")).unwrap(),
+            backup_before,
+            "the recovery data is never touched by the check"
+        );
     }
 
     #[test]

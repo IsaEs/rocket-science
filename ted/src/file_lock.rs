@@ -77,6 +77,12 @@ impl FileLock {
         Self::try_acquire_state_leaf(state, "desktop.lock")
     }
 
+    /// Held for the whole life of the in-app update helper, so that a leftover
+    /// request can be told apart from one whose owner is still running.
+    pub fn try_acquire_update_helper(state: &Path) -> Result<Option<Self>> {
+        Self::try_acquire_state_leaf(state, "update-helper.lock")
+    }
+
     /// Cooperating terminal starts and the bundle updater use a second lock.
     /// It must be independent of desktop.lock: the desktop holds that lease
     /// while requesting a spawn from another (host) process.

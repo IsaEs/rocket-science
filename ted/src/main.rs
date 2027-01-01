@@ -2351,6 +2351,9 @@ async fn run(command: Command) -> Result<()> {
                     target_exe.expect("clap requires target_exe"),
                     cwd.expect("clap requires cwd"),
                 );
+                // Proves this helper is alive to anything that finds its request.
+                let _owner = ted::file_lock::FileLock::try_acquire_update_helper(&state_dir)?
+                    .ok_or_else(|| anyhow::anyhow!("Başka bir güncelleme yardımcısı çalışıyor"))?;
                 ted::update::set_ted_target(target.clone());
                 let (s, d) = (settings, state_dir.clone());
                 let outcome = tokio::task::spawn_blocking(move || {
