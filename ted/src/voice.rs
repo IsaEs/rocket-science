@@ -196,6 +196,31 @@ impl Voice {
         }
     }
 
+    /// Used by the terminal's explicit model-removal action; never cancel a
+    /// distinct protected UI take while removing a shared model.
+    pub fn cancel_unless_session(&self, session: &str) -> bool {
+        let mut inner = self.lock();
+        if inner.take.as_ref().is_some_and(|t| t.session_id == session) {
+            return false;
+        }
+        if let Some(t) = inner.take.take() {
+            t.cancel.store(true, Ordering::SeqCst);
+        }
+        true
+    }
+
+    /// Cancel only the named take; a delayed UI cleanup cannot cancel its successor.
+    pub fn cancel_epoch(&self, epoch: u64) -> bool {
+        let mut inner = self.lock();
+        if !inner.take.as_ref().is_some_and(|t| t.epoch == epoch) {
+            return false;
+        }
+        if let Some(t) = inner.take.take() {
+            t.cancel.store(true, Ordering::SeqCst);
+        }
+        true
+    }
+
     pub fn session_of(&self, epoch: u64) -> Result<String, VoiceError> {
         let mut inner = self.lock();
         Self::take_mut(&mut inner, epoch).map(|t| t.session_id.clone())
@@ -585,6 +610,23 @@ mod tests {
         let e2 = v.begin("s").unwrap();
         assert_ne!(e, e2);
         assert_eq!(v.push(e, &[0.1]), Err(VoiceError::Stale));
+    }
+
+    #[test]
+    fn delayed_epoch_cancel_never_cancels_a_successor() {
+        let v = Voice::default();
+        let old = v.begin("s").unwrap();
+        feed(&v, old, &tone(1.0));
+        let job = v.stop(old).unwrap();
+        assert!(v.cancel_epoch(old));
+        assert!(job.cancel.load(Ordering::SeqCst));
+        let next = v.begin("t").unwrap();
+        assert!(!v.cancel_epoch(old));
+        assert_eq!(v.session_of(next).as_deref(), Ok("t"));
+        assert!(!v.cancel_unless_session("t"));
+        assert_eq!(v.session_of(next).as_deref(), Ok("t"));
+        assert!(v.cancel_epoch(next));
+        assert!(!v.cancel_epoch(next));
     }
 
     #[test]

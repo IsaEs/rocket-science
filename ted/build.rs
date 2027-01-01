@@ -25,6 +25,7 @@ fn main() {
             "voice_push",
             "voice_stop",
             "voice_cancel",
+            "voice_improve",
             "voice_commit",
             "analysis_approve_native",
             "prompt_review_native",

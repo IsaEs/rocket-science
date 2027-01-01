@@ -2,8 +2,22 @@
 
 > **Yeni özellik, gerçek mikrofonla denenmedi.** Sentetik konuşmayla Linux ve Windows CI'da model kurulumu ve tanıma doğrulandı; mikrofon izni (WebView2), VDI ses yönlendirmesi, Türkçe karakterlerin terminale yazılması ve düğme/kısayol akışı henüz gerçek kullanımda görülmedi.
 
-Terminal panelinin altındaki **🎙 Konuş** düğmesi (veya `Ctrl+Shift+Boşluk`) basılı tutulur,
-konuşulur, bırakılınca yerel Duyu-small modeli (cipetpet-native 0.1.0, Türkçe + İngilizce) metne çevirir.
+Terminal panelinin altındaki **🎙 Tıkla konuş** düğmesiyle mikrofon açılır;
+konuşma sonrası sessizlik (varsayılan 2 sn, kayıt panelindeki seçimle 1–5 sn) kaydı
+otomatik bitirir. Tekrar tıklama elle durdurur; İptal/Esc kaydı bırakır. İlk konuşmayı
+en fazla 10 sn bekler, kayıt 30 sn ile sınırlıdır. Yerel RMS eşikleyici konuşma
+benzeri sesi saptar; gürültülü mikrofonda yanlış tetiklenebilir. **🎙 Konuş** düğmesi
+(veya `Ctrl+Shift+Boşluk`) eski basılı tutma seçeneği olarak kalır.
+Her iki yolda da yerel Duyu-small modeli (cipetpet-native 0.1.0, Türkçe + İngilizce)
+sesi metne çevirir.
+
+Tıkla konuş yolunda tanınan ham metin otomatik olarak model iyileştirme için
+hazırlanır. Yapılandırılmış iç AI modeline yalnızca **Windows yerel onay penceresinde
+tam metin ve HTTPS hedefi onaylandıktan sonra** tek istek gönderilir; ses gönderilmez.
+Mevcut prompt iyileştirme korumaları, hedef özeti ve boyut sınırları aynen uygulanır.
+Model yoksa/başarısızsa, kullanıcı reddederse ya da korunan ifadeler değişmişse mevcut
+metin korunur. Öneriyi inceleyip düzenleyebilir veya Ham metne dön seçeneğini
+kullanabilirsiniz; hiçbir model yanıtı otomatik olarak terminale yazılmaz.
 
 - Ses bu bilgisayardan çıkmaz. Mikrofonu terminal paneli okur; tanıma TED'in içinde, çevrimdışı çalışır.
 - Kayıt en fazla 30 sn. Metin önce düzenleme kutusunda gösterilir; **Terminale yaz** yalnızca kaydın

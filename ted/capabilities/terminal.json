@@ -7,6 +7,6 @@
     "allow-terminal-snapshot", "allow-terminal-start", "allow-terminal-read", "allow-terminal-history", "allow-terminal-resume",
     "allow-terminal-write", "allow-terminal-resize", "allow-terminal-close", "allow-terminal-dock",
     "allow-voice-status", "allow-voice-install", "allow-voice-install-cancel", "allow-voice-remove",
-    "allow-voice-begin", "allow-voice-push", "allow-voice-stop", "allow-voice-cancel", "allow-voice-commit"
+    "allow-voice-begin", "allow-voice-push", "allow-voice-stop", "allow-voice-cancel", "allow-voice-improve", "allow-voice-commit"
   ]
 }

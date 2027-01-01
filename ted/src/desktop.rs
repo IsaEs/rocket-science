@@ -474,6 +474,7 @@ fn run_gui(
             crate::desktop_voice::voice_push,
             crate::desktop_voice::voice_stop,
             crate::desktop_voice::voice_cancel,
+            crate::desktop_voice::voice_improve,
             crate::desktop_voice::voice_commit,
             crate::desktop_terminal::analysis_approve_native,
             crate::desktop_terminal::prompt_review_native,
