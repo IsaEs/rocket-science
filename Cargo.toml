@@ -1,0 +1,10 @@
+[workspace]
+members = ["radar", "ted", "pist"]
+# CI builds historical TED checkouts inside these directories. They must keep
+# their own lockfile and workspace discovery, even before the root workspace existed.
+exclude = [
+    "pist/gpui",
+    ".terminal-upgrade-reference/ted",
+    ".native-perf-reference/ted",
+]
+resolver = "3"

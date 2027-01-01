@@ -40,7 +40,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: ted
+          workspaces: ". -> target"
           cache-on-failure: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -105,7 +105,7 @@ jobs:
           REFERENCE_SHA: ${{ steps.reference.outputs.sha }}
           EXTENDED_SOAK: ${{ inputs.extended_native_soak || false }}
         run: |
-          $candidate = (Resolve-Path ted/target/release/ted.exe).Path
+          $candidate = (Resolve-Path target/release/ted.exe).Path
           $reference = $candidate
           if ($env:REFERENCE_SHA) { $reference = (Resolve-Path (Join-Path $env:RUNNER_TEMP 'native-perf-reference-target/release/ted.exe')).Path }
           $referenceCommit = if ($env:REFERENCE_SHA) { $env:REFERENCE_SHA } else { $env:GITHUB_SHA }

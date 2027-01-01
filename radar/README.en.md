@@ -47,11 +47,11 @@ Configure other services only when needed.
 git clone https://github.com/IsaEs/rocket-science.git
 cd rocket-science/radar
 cargo build --release --locked
-./target/release/radar --version
-./target/release/radar doctor
+../target/release/radar --version
+../target/release/radar doctor
 ```
 
-On Windows, the output is `target\release\radar.exe`. For a full template
+On Windows, the output is `..\target\release\radar.exe`. For a full template
 when needed, run the built or installed `radar init` (or `radar init --global`).
 Use the service-specific environment variable or keyring reference for each token
 or password (e.g. `ENV:` or `KEYRING:`; see [Databases](#databases-radar-db)).

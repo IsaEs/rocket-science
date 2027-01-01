@@ -7,11 +7,15 @@ on:
     branches: [main]
     paths:
       - "radar/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "ted/**"
       - ".github/workflows/paired.yml"
   pull_request:
     paths:
       - "radar/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "ted/**"
       - ".github/workflows/paired.yml"
   workflow_dispatch:
@@ -40,17 +44,15 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: |
-            radar
-            ted
-      - run: cargo build --locked
+          workspaces: ". -> target"
+      - run: cargo build -p radar --locked
         working-directory: radar
-      - run: cargo build --locked
+      - run: cargo build -p ted --locked
         working-directory: ted
       - name: TED tests against the real radar
         working-directory: ted
         env:
-          TED_TEST_RADAR_BIN: ${{ github.workspace }}/radar/target/debug/radar.exe
+          TED_TEST_RADAR_BIN: ${{ github.workspace }}/target/debug/radar.exe
         run: cargo test --locked --test radar_bridge --test confluence_local_parity --test radar_errors_paired -- --ignored
       - name: Worklog smoke
-        run: python ted/tests/worklog_paired_smoke.py --ted ted/target/debug/ted.exe --radar radar/target/debug/radar.exe
+        run: python ted/tests/worklog_paired_smoke.py --ted target/debug/ted.exe --radar target/debug/radar.exe

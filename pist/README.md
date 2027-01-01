@@ -7,7 +7,7 @@ Nexus veya başka bir sunucu gerekmez.
 `pist` (argümansız) pencereyi açar; komut verilirse CLI olarak çalışır.
 
 ```sh
-cargo build --release
+cargo build --release --locked
 ```
 
 Gerekenler: `git`, `mvn` ve JDK; frontend için `npm`. Windows'ta ayrıca WebView2.

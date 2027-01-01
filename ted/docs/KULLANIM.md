@@ -57,7 +57,7 @@ cargo build --release --locked
 ```
 
 Kendi işletim sisteminizin derleme hedefini ve masaüstü bağımlılıklarını
-kullanın. Derleme çıktıları her aracın `target/release/` dizinindedir (Windows'ta
+kullanın. Derleme çıktıları repo kökündeki ortak `target/release/` dizinindedir (Windows'ta
 `.exe`). Hedef işletim sistemi için test sağlanmış hazır Windows paketiyle
 yerel kaynak derlemesini karıştırmayın.
 

@@ -71,11 +71,11 @@ Fortify ve veritabanları ancak gerektiğinde kurulur.
 git clone https://github.com/IsaEs/rocket-science.git
 cd rocket-science/radar
 cargo build --release --locked
-./target/release/radar --version
-./target/release/radar doctor
+../target/release/radar --version
+../target/release/radar doctor
 ```
 
-Windows'ta derlenen dosya `target\release\radar.exe` olur.
+Windows'ta derlenen dosya `..\target\release\radar.exe` olur.
 Tam şablon gerektiğinde derlenmiş/kurulu aracı çalıştırarak
 `radar init` (veya `radar init --global`) komutuyla yeni yapılandırma oluşturun.
 Diğer servisleri yalnız kullanılacağı zaman yapılandırın. Parola ve tokenlar
