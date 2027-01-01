@@ -441,6 +441,7 @@ fn available_report(f: &Fixture, manifest: &Manifest) -> crate::update::Report {
                 installed_tag: None,
                 running_tag: None,
                 installed_sha256: None,
+                original_sha256: None,
             })
             .collect(),
     }
@@ -654,6 +655,7 @@ fn stale_review_cannot_authorize_rechecked_different_target_even_same_release() 
                 installed_tag: None,
                 running_tag: None,
                 installed_sha256: None,
+                original_sha256: None,
             })
             .collect();
         report

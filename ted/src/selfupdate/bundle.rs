@@ -53,6 +53,9 @@ pub(crate) struct Installed {
     /// (the verified candidate, or the already-current original). Never read
     /// back from the disk after the swap.
     pub sha256: String,
+    /// What the bundle itself measured at this target under its locks before
+    /// the swap; a backup taken earlier must match it byte for byte.
+    pub original_sha256: String,
 }
 
 fn id(meta: &Metadata) -> Id {
@@ -1109,6 +1112,7 @@ fn run(
                     .clone()
                     .ok_or("Hazırlanan araç sürümü kanıtı yok")?,
                 sha256: t.expected.clone(),
+                original_sha256: t.original.sha256.clone(),
             }),
             None => Ok(Installed {
                 outcome: Outcome::AlreadyCurrent,
@@ -1117,6 +1121,7 @@ fn run(
                     .clone()
                     .ok_or("Kurulu araç sürümü kanıtı yok")?,
                 sha256: t.expected.clone(),
+                original_sha256: t.original.sha256.clone(),
             }),
         })
         .collect::<Result<Vec<_>>>()

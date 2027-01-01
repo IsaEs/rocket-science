@@ -358,6 +358,11 @@ pub fn request(
     }
     // One request at a time from gate check to its pending record.
     let _admission = admission(state_dir)?;
+    // A helper of an earlier (withdrawn or finished) attempt may still be on
+    // its way out: admission stays closed until its owner lease is gone.
+    if helper_active(state_dir) {
+        return Err("ertelendi: önceki güncelleme yardımcısı hâlâ çalışıyor".into());
+    }
     gate(state_dir, busy)?;
     let pending = Pending {
         release: expected.clone(),
@@ -554,12 +559,22 @@ enum Attempt {
     Unverified(String),
 }
 
-/// Compares the disk with the backup taken at the start of this attempt.
-fn disk_is_original(state_dir: &Path) -> Option<bool> {
+/// The backup record, only when it is complete and was taken for exactly this
+/// request and release. Every decision and receipt path goes through here.
+fn bound_backup(state_dir: &Path, request: &Pending) -> Option<Backup> {
     let backup: Backup = serde_json::from_slice(
         &std::fs::read(state_dir.join(BACKUP_DIR).join("backup.json")).ok()?,
     )
     .ok()?;
+    (backup.complete()
+        && backup.attempt.as_deref() == Some(request.requested_at.as_str())
+        && backup.tag.as_deref() == Some(request.release.tag.as_str()))
+    .then_some(backup)
+}
+
+/// Compares the disk with the backup taken at the start of this attempt.
+fn disk_is_original(state_dir: &Path, request: &Pending) -> Option<bool> {
+    let backup = bound_backup(state_dir, request)?;
     let mut original = true;
     for e in &backup.entries {
         original &= sha_file(&e.path).ok()? == e.sha256;
@@ -567,11 +582,11 @@ fn disk_is_original(state_dir: &Path) -> Option<bool> {
     Some(original)
 }
 
-fn after_failure(state_dir: &Path, text: String) -> Attempt {
+fn after_failure(state_dir: &Path, text: String, request: &Pending) -> Attempt {
     if text.contains("bundle_partial") {
         return Attempt::Partial(text);
     }
-    match disk_is_original(state_dir) {
+    match disk_is_original(state_dir, request) {
         Some(true) => Attempt::NoChange(text),
         _ => Attempt::Unverified(format!(
             "{text} (diskteki dosyalar önceki sürümle eşleştirilemedi; yedek korundu)"
@@ -579,8 +594,51 @@ fn after_failure(state_dir: &Path, text: String) -> Attempt {
     }
 }
 
+/// Waits briefly for the request-admission lock. Helper and request creation
+/// both hold it only for a moment.
+fn admission_wait(
+    state_dir: &Path,
+    wait: Duration,
+) -> std::result::Result<crate::file_lock::FileLock, String> {
+    let begun = Instant::now();
+    loop {
+        match admission(state_dir) {
+            Ok(lock) => return Ok(lock),
+            Err(e) if begun.elapsed() > wait => return Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// Under the admission lock: the request on disk is still exactly ours and its
+/// own `waiting` result stands. Only then does the helper move to `applying`;
+/// from then on a cancellation is refused.
+fn begin_applying(state_dir: &Path, request: &Pending) -> std::result::Result<(), String> {
+    let _admission = admission_wait(state_dir, Duration::from_secs(5))?;
+    let ours = pending(state_dir).as_ref() == Some(request)
+        && last_result(state_dir).is_some_and(|r| {
+            r.state == "waiting"
+                && r.attempt.as_deref() == Some(request.requested_at.as_str())
+                && r.tag == request.release.tag
+        });
+    if !ours {
+        return Err("Güncelleme iptal edildi; dosyalara dokunulmadı".into());
+    }
+    if !write_result_for(
+        state_dir,
+        "applying",
+        &request.release.tag,
+        None,
+        Some(request.requested_at.clone()),
+    )
+    .1
+    {
+        return Err("Güncelleme durumu kaydedilemedi; hiçbir dosyaya dokunulmadı".into());
+    }
+    Ok(())
+}
+
 fn run_attempt(config: &TedConfig, state_dir: &Path, wait: Duration, request: &Pending) -> Attempt {
-    let tag = &request.release.tag;
     let started = Instant::now();
     while desktop_lock(state_dir) != DesktopLock::Free {
         if pending(state_dir).as_ref() != Some(request) {
@@ -594,27 +652,14 @@ fn run_attempt(config: &TedConfig, state_dir: &Path, wait: Duration, request: &P
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    // The desktop is gone, so nothing can veto or cancel any more: the request
-    // must still be exactly ours before anything at all is written.
-    if pending(state_dir).as_ref() != Some(request) {
-        return Attempt::NoChange("Güncelleme iptal edildi; dosyalara dokunulmadı".into());
-    }
     // An unresolved bundle must be inspected by a person; its backup is not ours to replace.
     if update::status(state_dir).state == "partial" {
         return Attempt::Partial("bundle_partial: önceki paket kurtarma kaydı çözülmemiş".into());
     }
-    if !write_result_for(
-        state_dir,
-        "applying",
-        tag,
-        None,
-        Some(request.requested_at.clone()),
-    )
-    .1
-    {
-        return Attempt::NoChange(
-            "Güncelleme durumu kaydedilemedi; hiçbir dosyaya dokunulmadı".into(),
-        );
+    // The desktop is gone, so nothing can veto any more. Ownership is proven
+    // and "applying" recorded in one step under the admission lock.
+    if let Err(text) = begin_applying(state_dir, request) {
+        return Attempt::NoChange(text);
     }
     let targets = match update::targets(config) {
         Ok(t) => t,
@@ -634,7 +679,7 @@ fn run_attempt(config: &TedConfig, state_dir: &Path, wait: Duration, request: &P
     }
     let report = match update::run_tag(config, state_dir, false, false, Some(&request.release)) {
         Ok(report) => report,
-        Err(e) => return after_failure(state_dir, format!("{e:#}")),
+        Err(e) => return after_failure(state_dir, format!("{e:#}"), request),
     };
     let failed = report
         .tools
@@ -642,14 +687,20 @@ fn run_attempt(config: &TedConfig, state_dir: &Path, wait: Duration, request: &P
         .find(|t| t.result.starts_with("failed"))
         .map(|t| format!("{}: {}", t.tool, t.result));
     match failed {
-        Some(text) => after_failure(state_dir, text),
+        Some(text) => after_failure(state_dir, text, request),
         // What is on disk now is exactly what a later restore may replace.
         None => match record_installed(
             state_dir,
+            request,
             &report
                 .tools
                 .iter()
                 .filter_map(|t| Some((t.tool.to_string(), t.installed_sha256.clone()?)))
+                .collect::<Vec<_>>(),
+            &report
+                .tools
+                .iter()
+                .filter_map(|t| Some((t.tool.to_string(), t.original_sha256.clone()?)))
                 .collect::<Vec<_>>(),
         ) {
             Ok(()) => Attempt::Done,
@@ -664,8 +715,16 @@ fn run_attempt(config: &TedConfig, state_dir: &Path, wait: Duration, request: &P
 /// record the outcome. Never forces anything; a deferral is a reported result.
 pub fn run_pending(config: &TedConfig, state_dir: &Path, wait: Duration) -> Result<ApplyStatus> {
     let request = pending(state_dir).ok_or_else(|| anyhow!("Bekleyen güncelleme yok"))?;
+    let outcome = run_attempt(config, state_dir, wait, &request);
+    Ok(finish_attempt(state_dir, &request, outcome))
+}
+
+/// Records what the helper concluded, for exactly its own request. A helper
+/// that finishes late (its request was withdrawn, possibly replaced) reports
+/// in memory only and never touches another attempt's request or result.
+fn finish_attempt(state_dir: &Path, request: &Pending, outcome: Attempt) -> ApplyStatus {
     let tag = request.release.tag.clone();
-    let (state, detail, keep_request) = match run_attempt(config, state_dir, wait, &request) {
+    let (state, detail, keep_request) = match outcome {
         // Stays pending until the new build proved itself (or was rolled back).
         Attempt::Done => ("done", None, true),
         Attempt::NoChange(text) => ("failed", Some(text), false),
@@ -673,6 +732,25 @@ pub fn run_pending(config: &TedConfig, state_dir: &Path, wait: Duration) -> Resu
         Attempt::Partial(text) => ("partial", Some(text), true),
         Attempt::Unverified(text) => ("unverified", Some(text), true),
     };
+    let unsaved = |state: &str, detail: Option<String>| ApplyStatus {
+        state: state.into(),
+        tag: tag.clone(),
+        detail,
+        updated_at: now(),
+        attempt: keep_request.then(|| request.requested_at.clone()),
+    };
+    let Ok(_admission) = admission_wait(state_dir, Duration::from_secs(10)) else {
+        return unsaved(
+            if keep_request { "unverified" } else { state },
+            Some(format!(
+                "Sonuç kaydedilemedi ({state}); kayıt ve yedek olduğu gibi bırakıldı"
+            )),
+        );
+    };
+    if pending(state_dir).as_ref() != Some(request) {
+        // Withdrawn or replaced meanwhile: this helper no longer owns anything.
+        return unsaved(state, detail);
+    }
     if !keep_request {
         let _ = std::fs::remove_file(state_dir.join(PENDING));
     }
@@ -686,15 +764,15 @@ pub fn run_pending(config: &TedConfig, state_dir: &Path, wait: Duration) -> Resu
     if !persisted && keep_request {
         // Outcome not on disk: only an unproven state may be reported, and the
         // request (with the backup) stays so nothing is forgotten or reopened.
-        return Ok(ApplyStatus {
+        return ApplyStatus {
             state: "unverified".into(),
             detail: Some(format!(
                 "Sonuç kaydedilemedi ({state}); yedek ve kayıt korundu, Hangar yeniden açılmadı"
             )),
             ..status
-        });
+        };
     }
-    Ok(status)
+    status
 }
 
 /// Reopens the desktop from the (possibly new) executable on disk.
@@ -793,15 +871,16 @@ fn sha_file(path: &Path) -> Result<String> {
 
 /// Copies every existing target into the state directory with its SHA-256. Any
 /// earlier backup is replaced; a failure here stops the update before it starts.
+#[cfg(test)]
 pub fn backup_entries(
     state_dir: &Path,
     entries: &[(&'static str, PathBuf)],
     from_tag: Option<&str>,
 ) -> Result<()> {
-    backup_entries_for(state_dir, entries, from_tag, None)
+    backup_entries_for(state_dir, entries, from_tag, Some(("test-attempt", "v2")))
 }
 
-/// Like `backup_entries`, bound to one request so a later person-approved
+/// A backup bound to one request so a later person-approved
 /// resolution can prove that the backup belongs to it. The copies are taken
 /// while the bundle's own target locks are held.
 pub fn backup_entries_for(
@@ -855,19 +934,36 @@ pub fn backup_entries_for(
 /// After a committed install: remember what every target must be, taken from
 /// the bundle's own manifest-verified digests. The disk is never read back
 /// here, so a file changed after the swap cannot become the proof for a restore.
-pub fn record_installed(state_dir: &Path, digests: &[(String, String)]) -> Result<()> {
+/// The backup must be this request's complete one, and must equal the bytes the
+/// bundle itself measured under its target locks before the swap.
+pub fn record_installed(
+    state_dir: &Path,
+    request: &Pending,
+    installed: &[(String, String)],
+    originals: &[(String, String)],
+) -> Result<()> {
     let path = state_dir.join(BACKUP_DIR).join("backup.json");
-    let mut backup: Backup = serde_json::from_slice(&std::fs::read(&path)?)?;
-    for e in &mut backup.entries {
-        let sha = digests
+    let mut backup = bound_backup(state_dir, request)
+        .ok_or_else(|| anyhow!("yedek kaydı bu isteğe ait değil veya eksik"))?;
+    let pick = |list: &[(String, String)], tool: &str| -> Result<String> {
+        let sha = list
             .iter()
-            .find(|(tool, _)| *tool == e.tool)
+            .find(|(t, _)| t == tool)
             .map(|(_, sha)| sha.clone())
-            .ok_or_else(|| anyhow!("{}: kurulan özet raporda yok", e.tool))?;
+            .ok_or_else(|| anyhow!("{tool}: rapor özeti eksik"))?;
         if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            bail!("{}: kurulan özet geçersiz", e.tool);
+            bail!("{tool}: rapor özeti geçersiz");
         }
-        e.installed_sha256 = Some(sha);
+        Ok(sha)
+    };
+    for e in &mut backup.entries {
+        if pick(originals, &e.tool)? != e.sha256 {
+            bail!(
+                "{}: yedek, kurulumdan hemen önceki dosyayla eşleşmiyor",
+                e.tool
+            );
+        }
+        e.installed_sha256 = Some(pick(installed, &e.tool)?);
     }
     crate::work::write_atomic(&path, &serde_json::to_vec_pretty(&backup)?)?;
     Ok(())
@@ -1148,7 +1244,28 @@ mod tests {
             .iter()
             .map(|(tool, path)| Ok(((*tool).to_string(), sha_file(path)?)))
             .collect::<Result<Vec<_>>>()?;
-        record_installed(state, &digests)
+        record_installed(state, &test_request(), &digests, &originals_of(state))
+    }
+
+    /// The request `backup_entries` binds its backups to in tests.
+    fn test_request() -> Pending {
+        Pending {
+            release: release(),
+            requested_at: "test-attempt".into(),
+        }
+    }
+
+    /// What the bundle would report as the pre-swap digests: the backup's own.
+    fn originals_of(state: &Path) -> Vec<(String, String)> {
+        let backup: Backup = serde_json::from_slice(
+            &std::fs::read(state.join(BACKUP_DIR).join("backup.json")).unwrap(),
+        )
+        .unwrap();
+        backup
+            .entries
+            .into_iter()
+            .map(|e| (e.tool, e.sha256))
+            .collect()
     }
 
     /// A `done` result for the request on disk, as the helper would return it.
@@ -1770,21 +1887,25 @@ mod tests {
         let tools = two_tools(bin.path());
         // No backup at all: cannot prove anything.
         assert!(matches!(
-            after_failure(state.path(), "x".into()),
+            after_failure(state.path(), "x".into(), &test_request()),
             Attempt::Unverified(_)
         ));
         backup_entries(state.path(), &tools, Some("v1")).unwrap();
         assert!(matches!(
-            after_failure(state.path(), "x".into()),
+            after_failure(state.path(), "x".into(), &test_request()),
             Attempt::NoChange(_)
         ));
         std::fs::write(&tools[1].1, b"radar-v2").unwrap();
         assert!(matches!(
-            after_failure(state.path(), "x".into()),
+            after_failure(state.path(), "x".into(), &test_request()),
             Attempt::Unverified(_)
         ));
         assert!(matches!(
-            after_failure(state.path(), "bundle_partial: kayıt".into()),
+            after_failure(
+                state.path(),
+                "bundle_partial: kayıt".into(),
+                &test_request()
+            ),
             Attempt::Partial(_)
         ));
     }
@@ -1838,6 +1959,7 @@ mod tests {
         assert!(result.detail.unwrap().contains("2 açık terminal"));
         // A helper that was already waiting for the desktop gives up on its own.
         write_pending(dir.path(), &now());
+        write_result(dir.path(), "waiting", "v2", None);
         let _desktop = crate::file_lock::FileLock::try_acquire_desktop(dir.path())
             .unwrap()
             .unwrap();
@@ -1993,7 +2115,7 @@ mod tests {
         let config = crate::config::TedConfig::parse(include_str!("../ted.example.toml")).unwrap();
         let status = run_pending(&config, dir.path(), Duration::from_secs(1)).unwrap();
         assert_eq!(status.state, "failed");
-        assert!(status.detail.unwrap().contains("kaydedilemedi"));
+        assert!(status.detail.unwrap().contains("dokunulmadı"));
         assert!(
             !dir.path().join(BACKUP_DIR).exists(),
             "no backup, no install"
@@ -2055,9 +2177,33 @@ mod tests {
                 ("radar".to_string(), good.clone()),
             ]
         };
-        assert!(record_installed(state.path(), &digests("short")).is_err());
-        assert!(record_installed(state.path(), &digests(&good)[..1]).is_err());
-        assert!(record_installed(state.path(), &digests(&good)).is_ok());
+        assert!(
+            record_installed(
+                state.path(),
+                &test_request(),
+                &digests("short"),
+                &originals_of(state.path())
+            )
+            .is_err()
+        );
+        assert!(
+            record_installed(
+                state.path(),
+                &test_request(),
+                &digests(&good)[..1],
+                &originals_of(state.path())
+            )
+            .is_err()
+        );
+        assert!(
+            record_installed(
+                state.path(),
+                &test_request(),
+                &digests(&good),
+                &originals_of(state.path())
+            )
+            .is_ok()
+        );
         // Whatever a later process writes to the target is not what the
         // install produced, so a restore leaves it alone.
         std::fs::write(&tools[0].1, b"changed-after-the-swap").unwrap();
@@ -2243,6 +2389,116 @@ mod tests {
         assert!(pending(dir.path()).is_none());
         assert_eq!(last_result(dir.path()).unwrap().state, "failed");
         assert!(request(dir.path(), &release(), &[]).is_ok());
+    }
+
+    #[test]
+    fn an_old_helper_finishing_late_never_touches_a_later_request() {
+        let dir = checked_state();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        let old_attempt = request(dir.path(), &release(), &[]).unwrap();
+        let old = pending(dir.path()).unwrap();
+        // Its helper is alive (owner lease) but has not started changing anything.
+        let old_helper = crate::file_lock::FileLock::try_acquire_update_helper(dir.path())
+            .unwrap()
+            .unwrap();
+        assert!(cancel_request(dir.path(), &old_attempt, "başlatılamadı"));
+        // Admission stays closed until the owner of the withdrawn request is gone.
+        let refused = request(dir.path(), &release(), &[]).unwrap_err();
+        assert!(refused.contains("hâlâ çalışıyor"), "{refused}");
+        assert!(pending(dir.path()).is_none());
+        drop(old_helper);
+        std::thread::sleep(Duration::from_millis(5)); // a distinct requested_at
+        let new_attempt = request(dir.path(), &release(), &[]).unwrap();
+        assert_ne!(new_attempt, old_attempt);
+        let new_pending = std::fs::read(dir.path().join(PENDING)).unwrap();
+        let new_result = std::fs::read(dir.path().join(RESULT)).unwrap();
+        // The old helper now reports every kind of outcome: none of them may
+        // delete the new request or overwrite its result.
+        for outcome in [
+            Attempt::NoChange("eski".into()),
+            Attempt::Unverified("eski".into()),
+            Attempt::Partial("eski".into()),
+            Attempt::Done,
+        ] {
+            let status = finish_attempt(dir.path(), &old, outcome);
+            assert_ne!(status.state, "", "{status:?}");
+            assert_eq!(
+                std::fs::read(dir.path().join(PENDING)).unwrap(),
+                new_pending
+            );
+            assert_eq!(std::fs::read(dir.path().join(RESULT)).unwrap(), new_result);
+        }
+        // An old helper also cannot begin applying for a request that is gone.
+        assert!(begin_applying(dir.path(), &old).is_err());
+        assert_eq!(std::fs::read(dir.path().join(RESULT)).unwrap(), new_result);
+        // The current owner still finishes normally.
+        let current = pending(dir.path()).unwrap();
+        assert!(begin_applying(dir.path(), &current).is_ok());
+        let done = finish_attempt(dir.path(), &current, Attempt::NoChange("x".into()));
+        assert_eq!(done.state, "failed");
+        assert!(pending(dir.path()).is_none());
+        let _ = tools;
+    }
+
+    #[test]
+    fn every_receipt_path_needs_the_complete_backup_of_exactly_this_request() {
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        let good = "a".repeat(64);
+        let digests = vec![
+            ("ted".to_string(), good.clone()),
+            ("radar".to_string(), good.clone()),
+        ];
+        // No backup at all, then one taken for another attempt.
+        assert!(disk_is_original(state.path(), &test_request()).is_none());
+        backup_entries_for(state.path(), &tools, Some("v1"), Some(("other", "v2"))).unwrap();
+        assert!(disk_is_original(state.path(), &test_request()).is_none());
+        assert!(
+            record_installed(
+                state.path(),
+                &test_request(),
+                &digests,
+                &originals_of(state.path())
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            after_failure(state.path(), "x".into(), &test_request()),
+            Attempt::Unverified(_)
+        ));
+        // The right, complete backup: but only if it equals what the bundle measured just before the swap.
+        backup_entries(state.path(), &tools, Some("v1")).unwrap();
+        assert_eq!(disk_is_original(state.path(), &test_request()), Some(true));
+        let mut swapped = originals_of(state.path());
+        swapped[0].1 = "b".repeat(64);
+        let err = record_installed(state.path(), &test_request(), &digests, &swapped).unwrap_err();
+        assert!(format!("{err:#}").contains("hemen önceki"), "{err:#}");
+        assert!(
+            record_installed(
+                state.path(),
+                &test_request(),
+                &digests,
+                &originals_of(state.path())
+            )
+            .is_ok()
+        );
+        // A subset of the tools is not a complete backup.
+        let path = state.path().join(BACKUP_DIR).join("backup.json");
+        let mut b: Backup = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        b.entries.pop();
+        std::fs::write(&path, serde_json::to_vec(&b).unwrap()).unwrap();
+        assert!(disk_is_original(state.path(), &test_request()).is_none());
+        assert!(
+            record_installed(
+                state.path(),
+                &test_request(),
+                &digests,
+                &originals_of(state.path())
+            )
+            .is_err()
+        );
     }
 
     #[cfg(unix)]

@@ -31,6 +31,9 @@ pub struct ToolReport {
     /// this target; `None` unless the bundle committed.
     #[serde(skip)]
     pub installed_sha256: Option<String>,
+    /// The digest the bundle measured under its target locks before the swap.
+    #[serde(skip)]
+    pub original_sha256: Option<String>,
 }
 
 impl Report {
@@ -362,6 +365,10 @@ pub fn run_tag(
             running_tag: if tool == "ted" { current.clone() } else { None },
             installed_sha256: match &bundle {
                 Some(Ok(installed)) => Some(installed[index].sha256.clone()),
+                _ => None,
+            },
+            original_sha256: match &bundle {
+                Some(Ok(installed)) => Some(installed[index].original_sha256.clone()),
                 _ => None,
             },
         });
@@ -716,6 +723,7 @@ mod tests {
                 installed_tag: None,
                 running_tag: None,
                 installed_sha256: None,
+                original_sha256: None,
             }],
         }
     }
@@ -760,6 +768,7 @@ mod tests {
             installed_tag: None,
             running_tag: None,
             installed_sha256: None,
+            original_sha256: None,
         });
         let (state, detail) = classify(&r);
         assert_eq!(state, "partial");
@@ -777,6 +786,7 @@ mod tests {
             installed_tag: None,
             running_tag: None,
             installed_sha256: None,
+            original_sha256: None,
         });
         assert_eq!(
             classify(&r),
@@ -818,6 +828,7 @@ mod tests {
             installed_tag: None,
             running_tag: None,
             installed_sha256: None,
+            original_sha256: None,
         });
         assert_eq!(classify(&r).0, "available");
     }
