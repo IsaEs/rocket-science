@@ -27,7 +27,8 @@ pub struct Pending {
     pub requested_at: String,
 }
 
-/// `waiting` (helper started), `applying`, `done`, `failed`, `rolled_back`
+/// `waiting` (helper started), `applying`, `done`, `failed`, `partial` (the bundle
+/// recovery record must be inspected; nothing is reopened), `rolled_back`
 /// (the new build did not stay up; the previous files are back) and
 /// `rollback_failed` (they could not be restored; `detail` says where they are).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -71,8 +72,16 @@ pub fn gate(state_dir: &Path, busy: &[String]) -> Result<(), String> {
             busy.join(", ")
         ));
     }
-    if pending(state_dir).is_some() {
-        return Err("ertelendi: başka bir güncelleme bekliyor".into());
+    if let Some(p) = pending(state_dir) {
+        // A helper that died mid-way must not block updates forever.
+        let stale = chrono::DateTime::parse_from_rfc3339(&p.requested_at)
+            .map(|t| chrono::Utc::now().signed_duration_since(t) > chrono::Duration::minutes(15))
+            .unwrap_or(true);
+        if stale {
+            let _ = std::fs::remove_file(state_dir.join(PENDING));
+        } else {
+            return Err("ertelendi: başka bir güncelleme bekliyor".into());
+        }
     }
     crate::terminal_host::gate_decision(&crate::terminal_host::status(state_dir))
 }
@@ -184,20 +193,42 @@ pub fn run_pending(config: &TedConfig, state_dir: &Path, wait: Duration) -> Resu
         )
         .context("Önceki sürümün yedeği alınamadı; güncelleme yapılmadı")?;
         let report = update::run_tag(config, state_dir, false, false, Some(&pending.release))?;
-        Ok(report
+        let failed = report
             .tools
             .iter()
             .find(|t| t.result.starts_with("failed"))
-            .map(|t| format!("{}: {}", t.tool, t.result)))
+            .map(|t| format!("{}: {}", t.tool, t.result));
+        if failed.is_none() {
+            // What is on disk now is exactly what a later restore may replace.
+            record_installed(state_dir, &update::targets(config)?)?;
+        }
+        Ok(failed)
     })();
-    let _ = std::fs::remove_file(state_dir.join(PENDING));
     let (state, detail) = match outcome {
         Ok(None) => ("done", None),
-        Ok(Some(failed)) => ("failed", Some(failed)),
-        Err(e) => ("failed", Some(format!("{e:#}"))),
+        Ok(Some(failed)) => (failure_state(&failed), Some(failed)),
+        Err(e) => {
+            let text = format!("{e:#}");
+            (failure_state(&text), Some(text))
+        }
     };
+    // A finished install stays pending until the new build proved itself (or was
+    // rolled back); every other outcome ends the request here.
+    if state != "done" {
+        let _ = std::fs::remove_file(state_dir.join(PENDING));
+    }
     write_result(state_dir, state, &tag, detail);
     Ok(last_result(state_dir).expect("result just written"))
+}
+
+/// An unresolved bundle (`bundle_partial`) keeps its recovery record and is never
+/// treated as an ordinary failure.
+fn failure_state(detail: &str) -> &'static str {
+    if detail.contains("bundle_partial") {
+        "partial"
+    } else {
+        "failed"
+    }
 }
 
 /// Reopens the desktop from the (possibly new) executable on disk.
@@ -246,6 +277,9 @@ struct BackupEntry {
     path: PathBuf,
     sha256: String,
     file: String,
+    /// What the install left on disk; a restore only replaces exactly this.
+    #[serde(default)]
+    installed_sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -301,6 +335,7 @@ pub fn backup_entries(
             path: path.clone(),
             sha256,
             file,
+            installed_sha256: None,
         });
     }
     let backup = Backup {
@@ -314,6 +349,22 @@ pub fn backup_entries(
     Ok(())
 }
 
+/// After a successful install: remember the identity of every installed target.
+pub fn record_installed(state_dir: &Path, entries: &[(&'static str, PathBuf)]) -> Result<()> {
+    let path = state_dir.join(BACKUP_DIR).join("backup.json");
+    let mut backup: Backup = serde_json::from_slice(&std::fs::read(&path)?)?;
+    for e in &mut backup.entries {
+        let target = entries
+            .iter()
+            .find(|(tool, _)| *tool == e.tool)
+            .map(|(_, p)| p)
+            .ok_or_else(|| anyhow!("{}: hedef bulunamadı", e.tool))?;
+        e.installed_sha256 = Some(sha_file(target)?);
+    }
+    crate::work::write_atomic(&path, &serde_json::to_vec_pretty(&backup)?)?;
+    Ok(())
+}
+
 /// Puts every backed-up file back. Each restore is verified by SHA-256; the
 /// failed build is kept next to the target as `*.failed`. Returns the restored
 /// tools, or every problem at once (including where the backup lives).
@@ -323,6 +374,10 @@ pub fn restore_backup(state_dir: &Path) -> std::result::Result<Vec<String>, Stri
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .ok_or_else(|| format!("yedek kaydı okunamadı ({})", dir.display()))?;
+    // The same lease as an install: no desktop, no live terminals, no terminal
+    // start in flight. Held until every file is back; never forced.
+    let _guard = crate::terminal_host::UpdateGuard::acquire(state_dir)
+        .map_err(|e| format!("geri alma ertelendi, dosyalara dokunulmadı: {e}"))?;
     let mut restored = Vec::new();
     let mut problems = Vec::new();
     for e in backup.entries.iter().rev() {
@@ -331,8 +386,16 @@ pub fn restore_backup(state_dir: &Path) -> std::result::Result<Vec<String>, Stri
             if sha_file(&source)? != e.sha256 {
                 bail!("yedek dosyası bozulmuş");
             }
-            if e.path.is_file() && sha_file(&e.path)? == e.sha256 {
+            let current = if e.path.is_file() {
+                Some(sha_file(&e.path)?)
+            } else {
+                None
+            };
+            if current.as_deref() == Some(e.sha256.as_str()) {
                 return Ok(false); // nothing to undo for this tool
+            }
+            if current.is_some() && current != e.installed_sha256 {
+                bail!("diskteki dosya kurulan sürüm değil; dokunulmadı");
             }
             if e.path.exists() {
                 let failed = e.path.with_extension("failed");
@@ -438,6 +501,7 @@ pub fn reopen_verified(
             health
         });
     let Err(reason) = health else {
+        let _ = std::fs::remove_file(state_dir.join(PENDING));
         return last_result(state_dir).expect("result written by run_pending");
     };
     match restore_backup(state_dir) {
@@ -463,6 +527,7 @@ pub fn reopen_verified(
             )),
         ),
     }
+    let _ = std::fs::remove_file(state_dir.join(PENDING));
     last_result(state_dir).expect("just written")
 }
 
@@ -521,7 +586,7 @@ mod tests {
             &dir.path().join(PENDING),
             &serde_json::to_vec(&Pending {
                 release: release(),
-                requested_at: "now".into(),
+                requested_at: now(),
             })
             .unwrap(),
         )
@@ -578,6 +643,7 @@ mod tests {
         backup_entries(state.path(), &tools, Some("v1")).unwrap();
         std::fs::write(&tools[0].1, b"ted-v2-broken").unwrap();
         std::fs::write(&tools[1].1, b"radar-v2").unwrap();
+        record_installed(state.path(), &tools).unwrap();
         let restored = restore_backup(state.path()).unwrap();
         assert_eq!(restored.len(), 2);
         assert_eq!(std::fs::read(&tools[0].1).unwrap(), b"ted-v1");
@@ -596,6 +662,7 @@ mod tests {
         let tools = two_tools(bin.path());
         backup_entries(state.path(), &tools, None).unwrap();
         std::fs::write(&tools[0].1, b"ted-v2").unwrap();
+        record_installed(state.path(), &tools).unwrap();
         std::fs::write(state.path().join(BACKUP_DIR).join("ted.bak"), b"tampered").unwrap();
         let error = restore_backup(state.path()).unwrap_err();
         assert!(
@@ -608,6 +675,100 @@ mod tests {
             "nothing half-restored"
         );
         assert!(restore_backup(tempfile::tempdir().unwrap().path()).is_err());
+    }
+
+    fn write_pending(state: &Path, requested_at: &str) {
+        crate::work::write_atomic(
+            &state.join(PENDING),
+            &serde_json::to_vec(&Pending {
+                release: release(),
+                requested_at: requested_at.into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_unresolved_bundle_is_partial_not_failed_and_keeps_its_record() {
+        let dir = checked_state();
+        std::fs::write(
+            dir.path().join(update::STATUS_FILE),
+            serde_json::json!({
+                "installed_version":"v1","installed_tag":"v1","latest":"v2",
+                "state":"partial","detail":"bundle_partial: kurtarma kaydı var","tools":[]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let before = std::fs::read(dir.path().join(update::STATUS_FILE)).unwrap();
+        write_pending(dir.path(), &now());
+        let config = crate::config::TedConfig::parse(include_str!("../ted.example.toml")).unwrap();
+        let status = run_pending(&config, dir.path(), Duration::from_millis(200)).unwrap();
+        assert_eq!(status.state, "partial", "{status:?}");
+        assert_eq!(
+            std::fs::read(dir.path().join(update::STATUS_FILE)).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn the_request_stays_pending_until_the_health_check_is_over() {
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        backup_entries(state.path(), &tools, Some("v1")).unwrap();
+        record_installed(state.path(), &tools).unwrap();
+        write_pending(state.path(), &now());
+        write_result(state.path(), "done", "v2", None);
+        assert!(pending(state.path()).is_some());
+        let _ = reopen_verified(
+            state.path(),
+            &tools[0].1,
+            Path::new("ted.toml"),
+            Path::new("."),
+            "v2",
+            Timing {
+                settle: Duration::from_millis(100),
+                give_up: Duration::from_millis(300),
+                grace: Duration::from_millis(100),
+            },
+        );
+        assert!(
+            pending(state.path()).is_none(),
+            "cleared only after the outcome"
+        );
+    }
+
+    #[test]
+    fn a_dead_helpers_old_request_does_not_block_updates_forever() {
+        let dir = checked_state();
+        write_pending(dir.path(), "2020-01-01T00:00:00+00:00");
+        assert!(gate(dir.path(), &[]).is_ok());
+        assert!(pending(dir.path()).is_none());
+    }
+
+    #[test]
+    fn restore_keeps_the_install_lease_and_the_exact_target_identity() {
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        backup_entries(state.path(), &tools, Some("v1")).unwrap();
+        std::fs::write(&tools[0].1, b"ted-v2").unwrap();
+        record_installed(state.path(), &tools).unwrap();
+        // A desktop (or another updater) holds the lease: nothing is touched.
+        let lease = crate::file_lock::FileLock::try_acquire_desktop(state.path())
+            .unwrap()
+            .unwrap();
+        let refused = restore_backup(state.path()).unwrap_err();
+        assert!(refused.contains("dokunulmadı"), "{refused}");
+        assert_eq!(std::fs::read(&tools[0].1).unwrap(), b"ted-v2");
+        drop(lease);
+        // A file that is neither the backup nor what the install left is never overwritten.
+        std::fs::write(&tools[0].1, b"someone-elses-ted").unwrap();
+        let foreign = restore_backup(state.path()).unwrap_err();
+        assert!(foreign.contains("kurulan sürüm değil"), "{foreign}");
+        assert_eq!(std::fs::read(&tools[0].1).unwrap(), b"someone-elses-ted");
     }
 
     #[cfg(unix)]
@@ -713,6 +874,7 @@ mod tests {
         script("exit 0"); // the previous build
         backup_entries(state.path(), &[("ted", ted.clone())], Some("v1")).unwrap();
         script(&format!("echo $$ > {}; exec sleep 30", pidfile.display())); // new build: runs, never takes the lock
+        record_installed(state.path(), &[("ted", ted.clone())]).unwrap();
         write_result(state.path(), "applying", "v2", None);
         let status = reopen_verified(
             state.path(),
@@ -748,6 +910,7 @@ mod tests {
         let tools = two_tools(bin.path());
         backup_entries(state.path(), &tools, Some("v1")).unwrap();
         std::fs::write(&tools[0].1, b"ted-v2-does-not-start").unwrap();
+        record_installed(state.path(), &tools).unwrap();
         write_result(state.path(), "applying", "v2", None);
         // The "new build" cannot be executed at all, so it never takes the lock.
         let status = reopen_verified(
@@ -774,6 +937,7 @@ mod tests {
         let tools = two_tools(bin.path());
         backup_entries(state.path(), &tools, Some("v1")).unwrap();
         std::fs::write(&tools[0].1, b"ted-v2").unwrap();
+        record_installed(state.path(), &tools).unwrap();
         std::fs::remove_file(state.path().join(BACKUP_DIR).join("ted.bak")).unwrap();
         write_result(state.path(), "applying", "v2", None);
         let status = reopen_verified(
