@@ -46,20 +46,20 @@ Configure other services only when needed.
 ```bash
 git clone https://github.com/IsaEs/rocket-science.git
 cd rocket-science/radar
-cargo build --release --locked
-./target/release/radar --version
-./target/release/radar doctor
+cargo build --profile release-radar --locked
+../target/release-radar/radar --version
+../target/release-radar/radar doctor
 ```
 
-On Windows, the output is `target\release\radar.exe`. For a full template
+On Windows, the output is `..\target\release-radar\radar.exe`. For a full template
 when needed, run the built or installed `radar init` (or `radar init --global`).
 Use the service-specific environment variable or keyring reference for each token
 or password (e.g. `ENV:` or `KEYRING:`; see [Databases](#databases-radar-db)).
 
 Linux and Windows builds use `mimalloc` by default. To use the system allocator,
-run `cargo build --release --no-default-features`. For a binary optimized only
+run `cargo build --profile release-radar --no-default-features`. For a binary optimized only
 for the machine it is built on, use `cargo build-native`. Such a binary may not
-run on other processors; use the standard `cargo build --release` for
+run on other processors; use the standard `cargo build --profile release-radar` for
 distributable builds.
 
 On Linux, regular service commands run through a secure local daemon; the first

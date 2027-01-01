@@ -10,12 +10,12 @@ Release binary'lerini derleyip ölçümleri **seri** çalıştırın (aynı anda
 Sadece sentetik veriler; kurumsal bağlantı, gerçek token veya VDI gerekmiyor.
 
 ```powershell
-cargo build --release --locked --manifest-path radar/Cargo.toml
+cargo build --profile release-radar --locked --manifest-path radar/Cargo.toml
 cargo build --release --locked --manifest-path ted/Cargo.toml
 npm ci --prefix ted/ui/tests
 npm exec --prefix ted/ui/tests -- playwright install chromium
 node ted/ui/tests/performance-baseline.cjs
-python .github/scripts/performance-baseline.py --radar radar/target/release/radar.exe --ted ted/target/release/ted.exe
+python .github/scripts/performance-baseline.py --radar target/release-radar/radar.exe --ted target/release/ted.exe
 ```
 
 GitHub Actions içindeki **Performance baseline** workflow'u temiz Windows runner'da
@@ -201,7 +201,7 @@ Kendi Windows şirket/VDI ortamınızda çalıştırmayın. Temiz izole test
 makinesinde (Node 22, Rust, PowerShell 7 ve mevcut WebView2 runtime):
 
 ~~~powershell
-pwsh -NoProfile -File .github/scripts/smoke-windows-ted-desktop.ps1 -Exe ted/target/release/ted.exe -PerformanceResult native.json -IssueCount 2000 -IdleSeconds 60 -SoakSeconds 1800
+pwsh -NoProfile -File .github/scripts/smoke-windows-ted-desktop.ps1 -Exe target/release/ted.exe -PerformanceResult native.json -IssueCount 2000 -IdleSeconds 60 -SoakSeconds 1800
 ~~~
 
 Bu ölçümler **yerel sentetik yük**, Windows native runtime ve süreç ağacının

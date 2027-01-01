@@ -49,7 +49,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: ted
+          workspaces: ". -> target"
           cache-on-failure: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -86,7 +86,7 @@ jobs:
           RELEASE_TAG: vfixture-n1
         run: |
           $env:TED_NATIVE_UPGRADE_N_EXE = (Resolve-Path (Join-Path $env:RUNNER_TEMP 'terminal-upgrade-reference-target/release/ted.exe')).Path
-          $env:TED_NATIVE_UPGRADE_N1_EXE = (Resolve-Path ted/target/release/ted.exe).Path
+          $env:TED_NATIVE_UPGRADE_N1_EXE = (Resolve-Path target/release/ted.exe).Path
           $env:TED_NATIVE_UPGRADE_N_SHA256 = (Get-FileHash -LiteralPath $env:TED_NATIVE_UPGRADE_N_EXE -Algorithm SHA256).Hash.ToLowerInvariant()
           $env:TED_NATIVE_UPGRADE_N1_SHA256 = (Get-FileHash -LiteralPath $env:TED_NATIVE_UPGRADE_N1_EXE -Algorithm SHA256).Hash.ToLowerInvariant()
           $env:TED_NATIVE_UPGRADE_N_COMMIT = $env:REFERENCE_SHA

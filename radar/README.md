@@ -70,12 +70,12 @@ Fortify ve veritabanları ancak gerektiğinde kurulur.
 ```bash
 git clone https://github.com/IsaEs/rocket-science.git
 cd rocket-science/radar
-cargo build --release --locked
-./target/release/radar --version
-./target/release/radar doctor
+cargo build --profile release-radar --locked
+../target/release-radar/radar --version
+../target/release-radar/radar doctor
 ```
 
-Windows'ta derlenen dosya `target\release\radar.exe` olur.
+Windows'ta derlenen dosya `..\target\release-radar\radar.exe` olur.
 Tam şablon gerektiğinde derlenmiş/kurulu aracı çalıştırarak
 `radar init` (veya `radar init --global`) komutuyla yeni yapılandırma oluşturun.
 Diğer servisleri yalnız kullanılacağı zaman yapılandırın. Parola ve tokenlar
@@ -83,11 +83,11 @@ her hizmetin belgelenmiş ortam değişkeni/anahtarlık referansıyla sağlanır
 örneğin `ENV:` veya `KEYRING:` (bkz. [Veritabanı](#veritabanı-radar-db)).
 
 Linux ve Windows derlemeleri varsayılan olarak `mimalloc` kullanır. Sistem
-allocator'ına dönmek için `cargo build --release --no-default-features`
+allocator'ına dönmek için `cargo build --profile release-radar --no-default-features`
 kullanılabilir. Yalnızca derlemenin yapıldığı makinede çalıştırılacak binary
 için `cargo build-native` ile CPU'ya özgü optimizasyonlar etkinleştirilebilir.
 Bu binary farklı işlemcilerde çalışmayabilir; dağıtılacak sürümler için standart
-`cargo build --release` kullanın.
+`cargo build --profile release-radar` kullanın.
 
 Linux'ta normal servis komutları güvenli yerel daemon üzerinden çalışır; ilk
 çağrı daemon'ı başlatırken komutu mevcut süreçte çalıştırır. macOS Unix-socket

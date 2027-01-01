@@ -26,7 +26,3 @@ tauri = { version = "2", features = ["custom-protocol"], optional = true }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [], optional = true }
-
-[profile.release]
-lto = true
-strip = true

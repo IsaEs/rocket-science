@@ -1,7 +1,7 @@
 """Optional real paired TED/Radar smoke, loopback-only; no remote writes.
 
 Run with both freshly built binaries:
-  python ted/tests/worklog_paired_smoke.py --ted ted/target/debug/ted --radar radar/target/debug/radar
+  python ted/tests/worklog_paired_smoke.py --ted target/debug/ted --radar target/debug/radar
 """
 import argparse
 import json

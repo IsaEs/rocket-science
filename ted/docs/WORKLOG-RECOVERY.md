@@ -61,7 +61,7 @@ entry points. No company services, Jira/Tempo write or user data are used.
 Paired-process smoke, also run by `.github/workflows/paired.yml` (freshly built
 binaries; on Windows add .exe):
 
-    python ted/tests/worklog_paired_smoke.py --ted ted/target/debug/ted --radar radar/target/debug/radar
+    python ted/tests/worklog_paired_smoke.py --ted target/debug/ted --radar target/debug/radar
 
 It runs synthetic Jira and Tempo observations through the actual TED -> Radar
 subprocess protocol, checks the positive IDs, audits every HTTP path and

@@ -1,2 +1,2 @@
 [alias]
-build-native = ["build", "--release", "--config", "build.rustflags=[\"-C\", \"target-cpu=native\"]"]
+build-native = ["build", "--profile", "release-radar", "--config", "build.rustflags=[\"-C\", \"target-cpu=native\"]"]

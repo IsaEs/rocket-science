@@ -1,7 +1,7 @@
 # rocket-science
 
 Günlük geliştirme işlerini CLI temelli, yapay zekâ destekli ve hızlı bir akışa çeviren araçlar.
-Her araç kendi klasöründe, ayrı bir Rust projesi olarak durur.
+Her araç kendi klasöründe, ortak Cargo workspace içinde ayrı Rust paketi olarak durur.
 
 | Klasör | Ne yapar |
 | --- | --- |
@@ -46,18 +46,20 @@ aşamalı genişletilecektir. TED'in varsayılan kokpit görünümü model başl
 
 ## Build
 
-Her araç için ayrı bir GitHub Actions workflow'u vardır (`.github/workflows/radar.yml`,
-`ted.yml`, `pist.yml`). Bir workflow yalnız kendi klasöründe değişiklik olduğunda çalışır;
+Üç klasik araç ortak Cargo workspace ve kökteki tek Cargo.lock dosyasını kullanır. Pist GPUI ayrı workspace/lockfile olarak kalır. Her araç için ayrı bir GitHub Actions workflow'u vardır (`.github/workflows/radar.yml`,
+`ted.yml`, `pist.yml`). Bir workflow kendi klasörü veya ortak workspace manifest/lockfile değiştiğinde çalışır;
 Actions sekmesinden **Run workflow** ile elle de tetiklenebilir. Çıktı, Windows x86_64
 binary'si olarak workflow artifact'ına yüklenir.
 
 Yerelde:
 
 ```sh
-cd radar && cargo build --release --locked
+cargo build -p radar --profile release-radar --locked
+cargo build -p ted --release --locked
+cargo build -p pist --profile release-pist --locked
 ```
 
 ## Release
 
 Actions sekmesinde **release** workflow'u bir tag ile (ör. `v2026.12.16`) elle başlatılır.
-Üç aracı Windows için derler ve exe'leri tek bir GitHub release'e yükler.
+Üç aracı Windows için derler, açılış ve SHA256 doğrulaması sonrasında tek GitHub draft release'e yükler. Bir defada indirmek için `rocket-science-windows-x86_64.zip` (üç EXE ve aynı SHA256SUMS) kullanılır. Mevcut tekil EXE varlıkları ve güncelleme protokolü korunur. ZIP'i çıkarmadan/elle güncellemeden önce TED ve terminalleri kapatın. Dosya yapısı ve derleme profilleri: [Rust workspace](docs/RUST-WORKSPACE.md).

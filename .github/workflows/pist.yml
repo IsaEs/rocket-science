@@ -5,10 +5,14 @@ on:
     branches: [main]
     paths:
       - "pist/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/pist.yml"
   pull_request:
     paths:
       - "pist/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/pist.yml"
   workflow_dispatch:
   workflow_call:
@@ -52,7 +56,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: pist
+          workspaces: ". -> target"
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
@@ -63,17 +67,17 @@ jobs:
       - run: npm ci --prefix tests/ui
       - run: npm exec --prefix tests/ui -- playwright install chromium --only-shell
       - run: npm test --prefix tests/ui
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - run: cargo fmt -p pist -- --check
+      - run: cargo clippy -p pist --all-targets --locked -- -D warnings
+      - run: cargo test -p pist --locked
       - name: Status probe timing (informational log)
-        run: cargo test --locked --lib probe_timing_report -- --nocapture
-      - run: cargo build --release --locked
+        run: cargo test -p pist --locked --lib probe_timing_report -- --nocapture
+      - run: cargo build -p pist --profile release-pist --locked
       - name: Stage binary
         shell: bash
         run: |
           mkdir -p dist
-          cp target/release/pist.exe dist/pist.exe
+          cp ../target/release-pist/pist.exe dist/pist.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ inputs.artifact_name || 'pist-windows-x86_64' }}
@@ -98,15 +102,15 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: pist
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
-      - run: cargo build --release --locked
+          workspaces: ". -> target"
+      - run: cargo fmt -p pist -- --check
+      - run: cargo clippy -p pist --all-targets --locked -- -D warnings
+      - run: cargo test -p pist --locked
+      - run: cargo build -p pist --profile release-pist --locked
       - name: Stage binary
         run: |
           mkdir -p dist
-          cp target/release/pist dist/pist-macos-aarch64
+          cp ../target/release-pist/pist dist/pist-macos-aarch64
           chmod +x dist/pist-macos-aarch64
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

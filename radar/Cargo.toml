@@ -55,9 +55,3 @@ keyring = { version = "3.6", default-features = false, features = ["apple-native
 [dev-dependencies]
 brotli = "9.1"
 tempfile = "3"
-
-[profile.release]
-opt-level = "z"
-lto = true
-codegen-units = 1
-strip = true
