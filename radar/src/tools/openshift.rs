@@ -513,7 +513,12 @@ where
 
 fn check_response(response: Response) -> Result<Response> {
     if !response.status().is_success() {
-        bail!("OpenShift HTTP {}", response.status());
+        let status = response.status();
+        return Err(crate::client::HttpStatusError::new(
+            status.as_u16(),
+            format!("OpenShift HTTP {status}"),
+        )
+        .into());
     }
     Ok(response)
 }

@@ -2052,3 +2052,69 @@ async fn exact_malformed_write_receipts_block_retry_and_provenance() {
         assert_eq!(writes(), 1);
     }
 }
+
+/// A pass that waited for the one before it must not start once the daemon is stopping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_gate_pass_does_not_start_while_stopping() {
+    let _serial = serial().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let fake = radar(root);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let cfg = format!(
+        "version=1\n[radar]\nexecutable={}\n[daemon]\nport={port}\nstate_dir='state'\n[workflows]\ndirectory='workflows'\nrunner=false\n[worklog]\nauto_send=false\nnotify=false\n[update]\nenabled=false\n[prs]\nuser_slug='me'\n[pr_gate]\nenabled=false\nnotify=false\nworkdays=[1,2,3,4,5,6,7]\npoll_window_start='00:00'\npoll_window_end='24:00'\n[[pr_gate.rules]]\nid='fixture'\ntarget_pattern='^release/'\ndecision='auto_approve'\nlimits={{max_files=100,max_changed_lines=100}}\n",
+        toml::Value::String(fake.to_string_lossy().into_owned())
+    );
+    let config_path = root.join("ted.toml");
+    std::fs::write(&config_path, &cfg).unwrap();
+    std::fs::write(root.join("pr-approve-slow"), "3000").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(daemon::run_desktop(
+        Options {
+            config: TedConfig::parse(&cfg).unwrap(),
+            config_path,
+            radar_cwd: root.to_owned(),
+            state_dir: root.join("state"),
+            open_browser: false,
+            keep_session: false,
+        },
+        tx,
+        stop_rx,
+    ));
+    let url = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = url.split_once("#token=").unwrap().1.to_string();
+    let pass = || {
+        let token = token.clone();
+        tokio::spawn(async move { http(port, &token, "/pr-gate/run", Some(json!({}))).await })
+    };
+    let first = pass();
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while !root.join("pr-approve-writes").exists() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the first pass never approved"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let reads = || std::fs::read_to_string(root.join("dashboard-reads")).unwrap();
+    let before = reads();
+    let second = pass();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop_tx.send(()).unwrap();
+    assert_eq!(first.await.unwrap().0, 200, "a running pass finishes");
+    let (status, body) = second.await.unwrap();
+    assert_eq!(status, 502, "{body}");
+    assert!(body.to_string().contains("kapanıyor"), "{body}");
+    assert_eq!(reads(), before);
+    tokio::time::timeout(Duration::from_secs(20), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

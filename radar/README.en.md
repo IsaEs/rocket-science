@@ -79,7 +79,12 @@ other profiles. Verify the result with `radar doctor`.
 
 All commands support the global `--json` (deterministic JSON output),
 `--profile <NAME>`, and `--fresh` (skip cache reads and fetch a current network
-response) flags:
+response) flags. When a `--json` command fails while running (not for invalid
+arguments), the last line of stderr is
+`{"radar_error":{"message":"...","http_status":404}}`; `http_status` is `null` when
+no server answered with an HTTP error. A tool that acts on this line should set
+`RADAR_ERROR_NONCE` to a random value for each call and trust only a line whose
+`nonce` field repeats it. Examples:
 
 ```bash
 # Jira Data Center
@@ -93,6 +98,7 @@ radar jira create -p PROJ -s "New task" --issue-type Task --priority High
 radar jira update PROJ-123 --priority High --labels triage,ready
 radar jira assign PROJ-123 --username ada
 radar jira transitions PROJ-123
+radar jira status-history PROJ-123    # did a transition happen?
 radar jira subtasks PROJ-123
 radar jira editmeta PROJ-123
 radar jira editmeta PROJ-123 --search customfield
@@ -417,7 +423,7 @@ updates the radar next to it.
 ## MCP Server Mode (`radar mcp`)
 
 `radar mcp` starts a JSON-RPC 2.0 Model Context Protocol server over STDIO and
-exposes 63 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
+exposes 64 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
 `graylog_search`, `graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`,
 `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, and `db_execute`).
 

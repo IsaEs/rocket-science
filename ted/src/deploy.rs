@@ -17,7 +17,10 @@
 pub mod intent;
 pub mod summary;
 
-use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
+use crate::{
+    file_lock::{Busy, FileLock},
+    radar_bridge::{RadarBridge, RadarError, ReadRequest, WriteRequest},
+};
 use anyhow::{Context, Result, bail};
 use chrono::NaiveTime;
 use regex::Regex;
@@ -43,7 +46,8 @@ pub struct DeployConfig {
     pub poll_window_end: String,
     /// A new branch head must stay unchanged this long before it is deployed.
     pub settle_seconds: u64,
-    /// A deploy we started that Jira has not confirmed by then counts as failed.
+    /// After this long without a result, ted asks the user to check. It keeps looking for the
+    /// result itself, and nothing deploys the task again before there is one.
     pub attempt_timeout_minutes: u64,
     /// Bitbucket repositories (`PROJECT/repo`) searched for a task's branch.
     pub repos: Vec<String>,
@@ -380,7 +384,7 @@ pub struct Commit {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Attempt {
     pub target: String,
     /// Unix seconds.
@@ -393,6 +397,33 @@ pub struct Attempt {
     pub previous_build_url: Option<String>,
     pub saw_running: bool,
     pub auto: bool,
+    /// Saved before the Jira transitions and cleared once Jira accepted them. Still set later:
+    /// ted stopped in between or got no answer, so the deploy may or may not have started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unconfirmed: bool,
+    /// The last Jira transition sent, saved before it was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<Sent>,
+    /// The result is overdue and the user was told. Evidence still settles the attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_review: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Sent {
+    /// The reset transition, which only makes the deploy transition available.
+    pub reset: bool,
+    /// Unix seconds.
+    pub at: i64,
+    /// Legacy history observation, retained for state compatibility; never proof of dispatch.
+    pub proof: Option<Proof>,
+}
+
+/// Legacy observation: a status history entry does not identify a specific request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Proof {
+    pub to: String,
+    pub after: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -403,6 +434,9 @@ pub struct Outcome {
     pub ok: bool,
     pub auto: bool,
     pub message: String,
+    /// Legacy field retained for serialized state compatibility. New outcomes never set it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry: bool,
 }
 
 /// Persist only compact evidence, never the Jenkins console. A finished numbered
@@ -512,8 +546,12 @@ impl Item {
     fn phase(&self) -> Phase {
         if self.error.is_some() {
             Phase::Error
-        } else if self.attempt.is_some() {
-            Phase::Deploying
+        } else if let Some(attempt) = &self.attempt {
+            if attempt.needs_review {
+                Phase::Unknown
+            } else {
+                Phase::Deploying
+            }
         } else if self.build == Build::Running {
             // Keep the Jira gate and persisted phase stable, even on downgrade.
             // The UI separately displays the exact linked Jenkins result.
@@ -579,6 +617,20 @@ pub struct State {
     /// Problems of the last check that are not tied to one task.
     #[serde(default)]
     pub errors: Vec<String>,
+    /// Tasks the last check did not list, kept for what ted did with them. Never deployed or
+    /// shown; a task that is listed again continues from here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlisted: Vec<Item>,
+}
+
+impl State {
+    /// What is known about a task, whether or not the last check listed it.
+    fn known(&self, env: &str, key: &str) -> Option<&Item> {
+        self.items
+            .iter()
+            .chain(&self.unlisted)
+            .find(|i| i.env == env && i.key == key)
+    }
 }
 
 /// A display-only projection of the typed deploy state shared by HTTP, CLI
@@ -586,6 +638,9 @@ pub struct State {
 /// private persisted binding is never returned directly.
 pub fn status_projection(config: &crate::config::TedConfig, state: &State, now: i64) -> Value {
     let mut projected = serde_json::json!(state);
+    if let Some(state) = projected.as_object_mut() {
+        state.remove("unlisted");
+    }
     let mut counts = std::collections::BTreeMap::new();
     for item in &state.items {
         *counts.entry((&item.env, &item.key)).or_insert(0usize) += 1;
@@ -633,10 +688,35 @@ pub enum Event {
         service: String,
         message: String,
     },
+    /// No result in time and no evidence of one: the user has to look.
+    NeedsReview {
+        env: String,
+        key: String,
+        service: String,
+        message: String,
+    },
 }
 
+/// Another ted process (daemon, desktop or CLI) is reading or changing the deploy list.
+pub const DEPLOY_BUSY: Busy = Busy(
+    "Deploy listesi başka bir ted süreci tarafından kullanılıyor; biraz sonra yeniden deneyin",
+);
+
+/// How long a writer waits for another process before answering [`DEPLOY_BUSY`].
+const CLAIM_WAIT: Duration = Duration::from_secs(2);
+
+pub const OUTCOME_UNKNOWN: &str = "Önceki deploy'un sonucu bilinmiyor. Jira'yı kontrol edin; bittiyse Deploy ekranından veya `ted deploy resolve` ile kapatın";
+
+/// Read access to `deploy.json`. Changing it needs a [`Claim`].
 pub struct Store {
     path: PathBuf,
+}
+
+/// The exclusive right, across every ted process, to change `deploy.json` and start deploys.
+/// Held for the whole read-observe-write cycle, so no process saves over another's attempt.
+pub struct Claim {
+    path: PathBuf,
+    _lock: FileLock,
 }
 
 impl Store {
@@ -646,23 +726,63 @@ impl Store {
         }
     }
 
-    pub fn load(&self) -> State {
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+    /// A missing file is an empty state. An unreadable one is an error: treating it as empty
+    /// would forget open attempts and could start the same deploy again.
+    pub fn load(&self) -> Result<State> {
+        load(&self.path)
     }
 
-    pub fn save(&self, state: &State) -> Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).ok();
+    pub async fn claim(&self) -> Result<Claim> {
+        let until = tokio::time::Instant::now() + CLAIM_WAIT;
+        loop {
+            if let Some(lock) = FileLock::try_acquire(&self.path.with_extension("lock"))? {
+                return Ok(Claim {
+                    path: self.path.clone(),
+                    _lock: lock,
+                });
+            }
+            if tokio::time::Instant::now() >= until {
+                return Err(DEPLOY_BUSY.into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+}
+
+impl Claim {
+    pub fn load(&self) -> Result<State> {
+        load(&self.path)
+    }
+
+    /// Replaces the file as a whole, so it survives ted being stopped at any point. The content
+    /// is flushed first, which makes a loss in a power cut unlikely, but that is not guaranteed.
+    pub fn save(&self, state: &State) -> Result<()> {
+        use std::io::Write;
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(state)?)
+        let content = serde_json::to_vec_pretty(state)?;
+        std::fs::File::create(&tmp)
+            .and_then(|mut file| {
+                file.write_all(&content)?;
+                file.sync_all()
+            })
             .with_context(|| format!("Cannot write {}", tmp.display()))?;
         std::fs::rename(&tmp, &self.path)
             .with_context(|| format!("Cannot write {}", self.path.display()))
     }
+}
+
+fn load(path: &Path) -> Result<State> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
+        Err(err) => return Err(err).with_context(|| format!("Cannot read {}", path.display())),
+    };
+    serde_json::from_str(&text).with_context(|| {
+        format!(
+            "Deploy durumu okunamadı: {}. Açık deploy bilgisi kaybolmasın diye işlem yapılmadı; dosyayı düzeltin veya Jira'yı kontrol edip silin",
+            path.display()
+        )
+    })
 }
 
 pub fn now() -> i64 {
@@ -1382,9 +1502,7 @@ fn stale_task_status(
     errors: Vec<String>,
 ) -> State {
     let items = previous
-        .items
-        .iter()
-        .find(|i| i.env == env && i.key == key)
+        .known(env, key)
         .map(|old| {
             // Keep history and lifecycle; never allow old evidence to authorize a
             // deployment. checked_at still records the last successful observation.
@@ -1411,6 +1529,7 @@ fn stale_task_status(
         checked_at: Some(now),
         items,
         errors,
+        unlisted: Vec::new(),
     }
 }
 
@@ -1425,7 +1544,7 @@ async fn read_task_status_inner(
     let environment = cfg.environment(env).context("Unknown deploy environment")?;
     let jql = task_jql(&environment.jql, key)?;
     let fields = cfg.fields();
-    let old = previous.items.iter().find(|i| i.env == env && i.key == key);
+    let old = previous.known(env, key);
     let mut state = State {
         checked_at: Some(now),
         ..State::default()
@@ -1503,6 +1622,9 @@ pub fn apply_task_status(previous: &mut State, checked: &State) {
         } else {
             previous.items.push(item.clone());
         }
+        previous
+            .unlisted
+            .retain(|i| i.env != item.env || i.key != item.key);
     }
 }
 
@@ -1533,8 +1655,25 @@ pub async fn refresh(
                 limit: 100,
             })
             .await;
+        let found = found.and_then(|data| {
+            let issues = data["issues"]
+                .as_array()
+                .context("Yanıtta görev listesi yok")?;
+            if data["total"]
+                .as_u64()
+                .is_some_and(|total| total > issues.len() as u64)
+            {
+                state.errors.push(format!(
+                    "{}: Jira {} görevin yalnız {} tanesini döndürdü; kalanlar izlenmiyor",
+                    env.name,
+                    data["total"],
+                    issues.len()
+                ));
+            }
+            Ok(issues.clone())
+        });
         let issues = match found {
-            Ok(data) => data["issues"].as_array().cloned().unwrap_or_default(),
+            Ok(issues) => issues,
             Err(err) => {
                 state
                     .errors
@@ -1569,10 +1708,7 @@ pub async fn refresh(
             let Some(key) = issue["key"].as_str() else {
                 continue;
             };
-            let old = previous
-                .items
-                .iter()
-                .find(|i| i.env == env.name && i.key == key);
+            let old = previous.known(&env.name, key);
             let item = observe(
                 radar,
                 cfg,
@@ -1588,7 +1724,82 @@ pub async fn refresh(
             state.items.push(item);
         }
     }
+    for old in previous.items.iter().chain(&previous.unlisted) {
+        if state.known(&old.env, &old.key).is_some() {
+            continue;
+        }
+        if old.attempt.is_some() && cfg.environment(&old.env).is_some() {
+            // Often our own transition took the task out of the query. Follow it by its key.
+            let item = follow_unlisted(radar, cfg, old, now, &mut events, &mut jenkins_reads).await;
+            if item.attempt.is_some() {
+                state.items.push(item);
+            } else {
+                state.unlisted.push(item);
+            }
+        } else if old.attempt.is_some() || old.last.is_some() {
+            state.unlisted.push(old.clone());
+        }
+    }
     (state, events)
+}
+
+/// Checks a task with an open deploy that its environment's query no longer returns. The error
+/// it carries while the deploy is open keeps it from being deployed.
+async fn follow_unlisted(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    old: &Item,
+    now: i64,
+    events: &mut Vec<Event>,
+    jenkins_reads: &mut JenkinsReads,
+) -> Item {
+    let found = radar
+        .read(ReadRequest::JiraSearch {
+            jql: &format!("key = \"{}\"", old.key),
+            fields: &cfg.fields(),
+            limit: 2,
+        })
+        .await;
+    let issue = found.ok().and_then(|data| match data["issues"].as_array() {
+        Some(issues) if issues.len() == 1 && issues[0]["key"] == *old.key => {
+            Some(issues[0]["fields"].clone())
+        }
+        _ => None,
+    });
+    let mut item = match &issue {
+        Some(fields) => {
+            observe(
+                radar,
+                cfg,
+                &old.env,
+                &old.key,
+                fields,
+                Some(old),
+                now,
+                Some(events),
+                jenkins_reads,
+            )
+            .await
+        }
+        None => {
+            let mut item = old.clone();
+            settle_attempt(cfg, &mut item, now, events);
+            item
+        }
+    };
+    if item.attempt.is_some() {
+        item.error = Some(
+            if issue.is_some() {
+                "Görev artık ortamın Jira sorgusunda yok; açık deploy'un sonucu izleniyor"
+            } else {
+                "Görev Jira'dan okunamadı; açık deploy'un sonucu bilinmiyor"
+            }
+            .into(),
+        );
+        item.expected_commit_binding = None;
+        item.phase = item.phase();
+    }
+    item
 }
 
 /// Fresh configuration-scoped status only. No trigger, save or notifications.
@@ -1755,27 +1966,84 @@ async fn observe(
     item
 }
 
-/// Resolves a deploy ted started, from what Jira reports now.
-fn settle_attempt(cfg: &DeployConfig, item: &mut Item, now: i64, events: &mut Vec<Event>) {
-    let Some(mut attempt) = item.attempt.take() else {
+/// Ends the open attempt. Only evidence or the user's own decision may lead here.
+fn close_attempt(item: &mut Item, now: i64, ok: bool, message: String, events: &mut Vec<Event>) {
+    let Some(attempt) = item.attempt.take() else {
         return;
     };
-    if item.build == Build::Running {
+    let (env, key, service) = (item.env.clone(), item.key.clone(), item.service.clone());
+    if ok {
+        events.push(Event::Deployed { env, key, service });
+    } else {
+        events.push(Event::Failed {
+            env,
+            key,
+            service,
+            message: message.clone(),
+        });
+    }
+    item.last = Some(Outcome {
+        at: now,
+        target: attempt.target,
+        ok,
+        auto: attempt.auto,
+        message,
+        retry: false,
+    });
+}
+
+/// The user looked in Jira and says that an overdue deploy is over.
+pub fn resolve(state: &mut State, env: &str, key: &str, now: i64) -> Result<()> {
+    let item = state
+        .items
+        .iter_mut()
+        .find(|i| i.env == env && i.key == key)
+        .with_context(|| format!("{key} is not a deploy task of {env}"))?;
+    if !item.attempt.as_ref().is_some_and(|a| a.needs_review) {
+        bail!("Bu görevde sonucu elle kapatılacak bir deploy yok");
+    }
+    close_attempt(
+        item,
+        now,
+        false,
+        "Sonuç doğrulanamadı; deploy elle kapatıldı".into(),
+        &mut Vec::new(),
+    );
+    item.phase = item.phase();
+    Ok(())
+}
+
+/// Resolves a deploy ted started, from what Jira reports now. Time alone never ends it.
+fn settle_attempt(cfg: &DeployConfig, item: &mut Item, now: i64, events: &mut Vec<Event>) {
+    let (version, build, build_url) = (&item.version, item.build, &item.build_url);
+    let Some(attempt) = item.attempt.as_mut() else {
+        return;
+    };
+    if build == Build::Running {
         attempt.saw_running = true;
     }
-    let new_build = attempt.saw_running
-        || item.version != attempt.previous_version
-        || item.build != attempt.previous_build
-        || item.build_url != attempt.previous_build_url;
-    let outcome = if item.build == Build::Success
-        && (!item.verification_required || item.build_url != attempt.previous_build_url)
+    let new_result =
+        *version != attempt.previous_version || *build_url != attempt.previous_build_url;
+    let new_build = attempt.saw_running || new_result || build != attempt.previous_build;
+    let overdue = now - attempt.at > cfg.attempt_timeout_minutes as i64 * 60;
+    // A status/history/build observation without an acknowledged dispatch cannot identify
+    // this attempt. Keep an unanswered attempt open, even after unrelated builds finish.
+    let started = !attempt.unconfirmed;
+    let linked_failure = item.linked_build.as_ref().and_then(|b| {
+        (b.error.is_none() && b.building == Some(false))
+            .then_some(b.result.as_deref()?)
+            .filter(|r| matches!(*r, "FAILURE" | "ABORTED" | "NOT_BUILT"))
+    });
+    let outcome = if started
+        && build == Build::Success
+        && (!item.verification_required || *build_url != attempt.previous_build_url)
         && item
             .deployed
             .as_deref()
             .is_some_and(|d| Item::same_commit(d, &attempt.target))
     {
         Some((true, "Deploy tamamlandı".to_string()))
-    } else if item.build == Build::Failure && new_build {
+    } else if build == Build::Failure && new_build && started {
         Some((
             false,
             format!(
@@ -1783,57 +2051,72 @@ fn settle_attempt(cfg: &DeployConfig, item: &mut Item, now: i64, events: &mut Ve
                 item.build_status.as_deref().unwrap_or("?")
             ),
         ))
-    } else if now - attempt.at > cfg.attempt_timeout_minutes as i64 * 60 {
-        Some((
-            false,
-            format!(
-                "{} dakikada Jira'da doğrulanmadı",
-                cfg.attempt_timeout_minutes
-            ),
-        ))
+    } else if overdue && !attempt.unconfirmed {
+        // Jira did not name our commit in time. A newer finished build still tells the result.
+        match (&item.deployed, linked_failure) {
+            (Some(deployed), _)
+                if build == Build::Success
+                    && new_result
+                    && item.error.is_none()
+                    && item.verification_error.is_none() =>
+            {
+                Some((
+                    false,
+                    format!(
+                        "Build bitti ama başka bir commit yayında: {}",
+                        deployed.chars().take(10).collect::<String>()
+                    ),
+                ))
+            }
+            (_, Some(result)) if *build_url != attempt.previous_build_url => {
+                Some((false, format!("Jenkins build sonucu: {result}")))
+            }
+            _ => None,
+        }
     } else {
         None
     };
-    match outcome {
-        None => item.attempt = Some(attempt),
-        Some((ok, message)) => {
-            events.push(if ok {
-                Event::Deployed {
-                    env: item.env.clone(),
-                    key: item.key.clone(),
-                    service: item.service.clone(),
-                }
-            } else {
-                Event::Failed {
-                    env: item.env.clone(),
-                    key: item.key.clone(),
-                    service: item.service.clone(),
-                    message: message.clone(),
-                }
-            });
-            item.last = Some(Outcome {
-                at: now,
-                target: attempt.target,
-                ok,
-                auto: attempt.auto,
-                message,
-            });
-        }
+    if let Some((ok, message)) = outcome {
+        close_attempt(item, now, ok, message, events);
+    } else if overdue && !attempt.needs_review {
+        attempt.needs_review = true;
+        events.push(Event::NeedsReview {
+            env: item.env.clone(),
+            key: item.key.clone(),
+            service: item.service.clone(),
+            message: format!(
+                "{} dakikada sonuç kanıtı bulunamadı. Jira'yı kontrol edin; deploy bittiyse Deploy ekranından kapatın. O zamana kadar yeni deploy başlatılmaz.",
+                cfg.attempt_timeout_minutes
+            ),
+        });
     }
 }
 
-/// Starts a deploy through the configured Jira transitions and records it on `item`.
+/// Starts a deploy of `state.items[index]` through the configured Jira transitions.
+///
+/// Every transition is on disk before it is sent. If ted stops or gets no answer after that, the
+/// next check finds an open attempt and looks for its result instead of deploying again.
 pub async fn trigger(
     radar: &RadarBridge<'_>,
     cfg: &DeployConfig,
-    item: &mut Item,
+    claim: &Claim,
+    state: &mut State,
+    index: usize,
     auto: bool,
     now: i64,
 ) -> Result<String> {
+    let item = state.items.get_mut(index).context("Unknown deploy item")?;
     let env = cfg
         .environment(&item.env)
         .with_context(|| format!("Unknown deploy environment {}", item.env))?;
     let head = item.head.clone().context("Branch head is unknown")?;
+    if let Some(attempt) = &item.attempt {
+        bail!(if attempt.needs_review {
+            OUTCOME_UNKNOWN
+        } else {
+            "Bu görev için deploy zaten sürüyor"
+        });
+    }
     if cfg.commit_source == CommitSource::JenkinsTag
         && (!item.verification_required || item.error.is_some() || item.build == Build::Running)
     {
@@ -1850,21 +2133,36 @@ pub async fn trigger(
     {
         bail!("Deploy kaynağı doğrulanmadı veya branch zaten güncel; otomatik deploy engellendi");
     }
-    let result = run_transitions(radar, cfg, env, &item.key).await;
-    match result {
+    let key = item.key.clone();
+    item.expected_commit_binding = None;
+    item.attempt = Some(Attempt {
+        target: head.clone(),
+        at: now,
+        previous_version: item.version.clone(),
+        previous_build: item.build,
+        previous_build_url: item.build_url.clone(),
+        auto,
+        unconfirmed: true,
+        ..Attempt::default()
+    });
+    item.phase = Phase::Deploying;
+    let mut sender = Sender {
+        radar,
+        claim,
+        state,
+        index,
+        key: &key,
+        started: std::time::Instant::now(),
+    };
+    let result = sender.run_transitions(cfg, env).await;
+    let item = &mut state.items[index];
+    let result = match result {
         Ok(name) => {
             item.expected_commit_binding =
                 intent::ExpectedCommitBinding::accepted(cfg, item, &head, now);
-            item.attempt = Some(Attempt {
-                target: head.clone(),
-                at: now,
-                previous_version: item.version.clone(),
-                previous_build: item.build,
-                previous_build_url: item.build_url.clone(),
-                saw_running: false,
-                auto,
-            });
-            item.phase = Phase::Deploying;
+            if let Some(attempt) = &mut item.attempt {
+                attempt.unconfirmed = false;
+            }
             Ok(format!(
                 "{} {}: \"{name}\" tetiklendi ({} @ {})",
                 item.env,
@@ -1873,86 +2171,143 @@ pub async fn trigger(
                 &head[..head.len().min(10)]
             ))
         }
-        Err(err) => {
-            item.expected_commit_binding = None;
+        // The attempt stays open: Jira decides the result, and nothing repeats the deploy.
+        Err(TransitionError::Unanswered(err)) => Err(err.context(
+            "Deploy geçişinin sonucu alınamadı; başlamış olabilir, Jira'dan takip ediliyor",
+        )),
+        Err(TransitionError::NotStarted(err)) => {
+            item.attempt = None;
             item.last = Some(Outcome {
                 at: now,
                 target: head,
                 ok: false,
                 auto,
                 message: format!("Deploy başlatılamadı: {err:#}"),
+                retry: false,
             });
             item.phase = Phase::Failed;
             Err(err)
         }
+    };
+    // On failure here the file still holds the unconfirmed attempt, which blocks a repeat.
+    claim.save(state)?;
+    result
+}
+
+enum TransitionError {
+    NotStarted(anyhow::Error),
+    /// A transition was sent, but its result is unknown.
+    Unanswered(anyhow::Error),
+}
+
+impl From<anyhow::Error> for TransitionError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::NotStarted(err)
     }
 }
 
-async fn run_transitions(
-    radar: &RadarBridge<'_>,
-    cfg: &DeployConfig,
-    env: &DeployEnvironment,
-    key: &str,
-) -> Result<String> {
-    let deploy_re = Regex::new(&cfg.deploy_transition)?;
-    let list = |data: Value| -> Vec<(String, String)> {
-        data["transitions"]
+struct Transition {
+    id: String,
+    name: String,
+}
+
+/// Sends the transitions of one attempt and records each before it goes out.
+struct Sender<'a, 'r> {
+    radar: &'a RadarBridge<'r>,
+    claim: &'a Claim,
+    state: &'a mut State,
+    index: usize,
+    key: &'a str,
+    started: std::time::Instant,
+}
+
+impl Sender<'_, '_> {
+    async fn available(&self) -> Result<Vec<Transition>> {
+        let data = self
+            .radar
+            .read(ReadRequest::JiraTransitions { key: self.key })
+            .await?;
+        Ok(data["transitions"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|t| {
-                Some((
-                    t["id"].as_str()?.to_string(),
-                    t["name"].as_str()?.to_string(),
-                ))
+                Some(Transition {
+                    id: t["id"].as_str()?.to_string(),
+                    name: t["name"].as_str()?.to_string(),
+                })
             })
-            .collect()
-    };
-    let names = |l: &[(String, String)]| {
-        l.iter()
-            .map(|(_, n)| n.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut transitions = list(radar.read(ReadRequest::JiraTransitions { key }).await?);
-    let mut deploy = transitions
-        .iter()
-        .find(|(_, n)| deploy_re.is_match(n))
-        .cloned();
-    if deploy.is_none() && !cfg.reset_transition.is_empty() {
-        let reset_re = Regex::new(&cfg.reset_transition)?;
-        let reset = transitions
-            .iter()
-            .find(|(_, n)| reset_re.is_match(n))
-            .cloned()
-            .with_context(|| format!("Uygun geçiş yok (mevcut: {})", names(&transitions)))?;
-        radar
+            .collect())
+    }
+
+    async fn send(
+        &mut self,
+        transition: &Transition,
+        fields: Option<&Value>,
+        reset: bool,
+    ) -> Result<(), TransitionError> {
+        if let Some(attempt) = &mut self.state.items[self.index].attempt {
+            attempt.sent = Some(Sent {
+                reset,
+                at: attempt.at + self.started.elapsed().as_secs() as i64,
+                proof: None,
+            });
+        }
+        self.claim
+            .save(self.state)
+            .context("Deploy kaydedilemediği için geçiş gönderilmedi")?;
+        self.radar
             .write(WriteRequest::JiraTransition {
-                key,
-                transition_id: &reset.0,
-                fields: None,
+                key: self.key,
+                transition_id: &transition.id,
+                fields,
             })
             .await
-            .with_context(|| format!("\"{}\" geçişi başarısız", reset.1))?;
-        transitions = list(radar.read(ReadRequest::JiraTransitions { key }).await?);
-        deploy = transitions
-            .iter()
-            .find(|(_, n)| deploy_re.is_match(n))
-            .cloned();
+            .map(|_| ())
+            .map_err(|err| {
+                let refused = RadarError::is_refused(&err);
+                let err = err.context(format!("\"{}\" geçişi başarısız", transition.name));
+                if refused {
+                    TransitionError::NotStarted(err)
+                } else {
+                    TransitionError::Unanswered(err)
+                }
+            })
     }
-    let (id, name) =
-        deploy.with_context(|| format!("Deploy geçişi yok (mevcut: {})", names(&transitions)))?;
-    let fields =
-        (!env.transition_fields.is_empty()).then(|| Value::Object(env.transition_fields.clone()));
-    radar
-        .write(WriteRequest::JiraTransition {
-            key,
-            transition_id: &id,
-            fields: fields.as_ref(),
-        })
-        .await
-        .with_context(|| format!("\"{name}\" geçişi başarısız"))?;
-    Ok(name)
+
+    async fn run_transitions(
+        &mut self,
+        cfg: &DeployConfig,
+        env: &DeployEnvironment,
+    ) -> Result<String, TransitionError> {
+        let deploy_re = Regex::new(&cfg.deploy_transition).map_err(anyhow::Error::from)?;
+        let names = |l: &[Transition]| {
+            l.iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut transitions = self.available().await?;
+        if !cfg.reset_transition.is_empty()
+            && !transitions.iter().any(|t| deploy_re.is_match(&t.name))
+        {
+            let reset_re = Regex::new(&cfg.reset_transition).map_err(anyhow::Error::from)?;
+            let reset = transitions
+                .iter()
+                .find(|t| reset_re.is_match(&t.name))
+                .with_context(|| format!("Uygun geçiş yok (mevcut: {})", names(&transitions)))?;
+            self.send(reset, None, true).await?;
+            transitions = self.available().await?;
+        }
+        let deploy = transitions
+            .iter()
+            .find(|t| deploy_re.is_match(&t.name))
+            .with_context(|| format!("Deploy geçişi yok (mevcut: {})", names(&transitions)))?;
+        let fields = (!env.transition_fields.is_empty())
+            .then(|| Value::Object(env.transition_fields.clone()));
+        self.send(deploy, fields.as_ref(), false).await?;
+        Ok(deploy.name.clone())
+    }
 }
 
 #[cfg(test)]
@@ -2090,6 +2445,7 @@ mod tests {
             ok: false,
             auto: true,
             message: String::new(),
+            retry: false,
         });
         assert!(!f.auto_deploy_due(1000, 120));
         // ...but a newer push is.
@@ -2116,6 +2472,8 @@ mod tests {
             previous_build_url: None,
             saw_running: false,
             auto: true,
+            unconfirmed: false,
+            ..Attempt::default()
         });
         i.version = Some("v-aaaaaaa".into());
         settle_attempt(&c, &mut i, 10, &mut events);
@@ -2135,6 +2493,8 @@ mod tests {
             previous_build_url: None,
             saw_running: true,
             auto: true,
+            unconfirmed: false,
+            ..Attempt::default()
         });
         j.build = Build::Failure;
         settle_attempt(&c, &mut j, 30, &mut events);
@@ -2149,9 +2509,70 @@ mod tests {
             previous_build_url: None,
             saw_running: false,
             auto: false,
+            unconfirmed: true,
+            ..Attempt::default()
         });
-        settle_attempt(&c, &mut k, 61 * 60, &mut events);
-        assert!(!k.last.unwrap().ok);
+        // Time alone ends nothing: the user is told once, and no head may be deployed.
+        events.clear();
+        for now in [61 * 60, 99 * 60] {
+            settle_attempt(&c, &mut k, now, &mut events);
+            assert!(k.attempt.as_ref().unwrap().needs_review && k.last.is_none());
+            assert_eq!(k.phase(), Phase::Unknown);
+            k.head = Some("eeeeeee".into());
+            assert!(!k.auto_deploy_due(i64::MAX, 0));
+        }
+        assert!(matches!(events[..], [Event::NeedsReview { .. }]));
+        // An observed deployed commit cannot identify an unanswered dispatch.
+        k.deployed = Some("ddddddd".into());
+        settle_attempt(&c, &mut k, 100 * 60, &mut events);
+        assert!(k.attempt.as_ref().unwrap().unconfirmed && k.last.is_none());
+        assert!(!k.auto_deploy_due(i64::MAX, 0));
+    }
+
+    #[test]
+    fn an_overdue_attempt_is_settled_by_a_newer_finished_build() {
+        let c = cfg();
+        let overdue = 61 * 60;
+        let mut base = item("bbbbbbb1111", Some("aaaaaaa"));
+        base.version = Some("v-aaaaaaa".into());
+        base.attempt = Some(Attempt {
+            target: "bbbbbbb1111".into(),
+            previous_version: Some("v-aaaaaaa".into()),
+            previous_build: Build::Success,
+            ..Attempt::default()
+        });
+        let settle = |mut i: Item, now| {
+            settle_attempt(&c, &mut i, now, &mut Vec::new());
+            i
+        };
+        // The same build as before says nothing about ours.
+        let same = settle(base.clone(), overdue);
+        assert!(same.attempt.unwrap().needs_review);
+        // Another commit went live: our deploy is over, but not before it was due.
+        let mut other = base.clone();
+        other.version = Some("v-ccccccc".into());
+        other.deployed = Some("ccccccc".into());
+        assert!(settle(other.clone(), 60).attempt.is_some());
+        assert!(!settle(other.clone(), overdue).last.unwrap().ok);
+        // Not when it is unknown whether ours reached Jira at all.
+        other.attempt.as_mut().unwrap().unconfirmed = true;
+        assert!(settle(other, overdue).attempt.is_some());
+        // Jira still says "running", but the new Jenkins build it links has failed.
+        let mut linked = base;
+        linked.build = Build::Running;
+        linked.build_url = Some("https://ci.example/job/deploy/8/".into());
+        linked.linked_build = Some(LinkedBuildCheck {
+            base: String::new(),
+            url: String::new(),
+            checked_at: 0,
+            number: 8,
+            result: Some("FAILURE".into()),
+            building: Some(false),
+            error: None,
+        });
+        assert!(!settle(linked.clone(), overdue).last.unwrap().ok);
+        linked.linked_build.as_mut().unwrap().result = Some("SUCCESS".into());
+        assert!(settle(linked, overdue).attempt.unwrap().needs_review);
     }
     #[tokio::test]
     async fn jenkins_pretest_spelling_fallback_is_exact_and_fail_closed() {

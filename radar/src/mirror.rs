@@ -745,7 +745,8 @@ pub const STALE_DIR: &str = "_stale";
 const STALE_NOTE: &str = "stale.json";
 
 fn is_not_found(err: &anyhow::Error) -> bool {
-    format!("{err:#}").contains("HTTP 404")
+    err.downcast_ref::<crate::client::HttpStatusError>()
+        .is_some_and(|e| e.status == 404)
 }
 
 /// Kök sayfanın klasörü altında olup bu çekimde görülmeyen sayfaları Confluence'a sorar.
@@ -1260,6 +1261,23 @@ mod tests {
             "cozum-mimarisi-is-akisi"
         );
         assert_eq!(slugify("???"), "");
+    }
+
+    #[test]
+    fn only_the_transport_status_marks_a_page_as_deleted() {
+        let http = |status, text: &str| {
+            anyhow::Error::from(crate::client::HttpStatusError::new(status, text))
+        };
+        assert!(is_not_found(&http(404, "Confluence HTTP 404 Not Found")));
+        assert!(is_not_found(
+            &http(404, "Confluence HTTP 404 Not Found").context("sayfa 10")
+        ));
+        // A proxy or page body that merely mentions a 404 must not retire the local copy.
+        assert!(!is_not_found(&http(
+            502,
+            "Confluence HTTP 502 Bad Gateway: upstream said HTTP 404"
+        )));
+        assert!(!is_not_found(&anyhow::anyhow!("HTTP 404")));
     }
 
     #[test]

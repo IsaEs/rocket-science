@@ -16,6 +16,8 @@ const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 const MAX_RETRY_WAIT_SECS: u64 = 30;
 
 /// Trusted HTTP status from the transport, not text found in response bodies.
+/// `--json` reports the status in the error envelope (`error_envelope` in main.rs). The message
+/// still starts with `<service> HTTP <status>` for people and for a TED that predates it.
 #[derive(Debug)]
 pub(crate) struct HttpStatusError {
     pub status: u16,
@@ -28,6 +30,16 @@ impl std::fmt::Display for HttpStatusError {
     }
 }
 impl std::error::Error for HttpStatusError {}
+
+impl HttpStatusError {
+    pub(crate) fn new(status: u16, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            retry_after: None,
+            message: message.into(),
+        }
+    }
+}
 
 #[cfg(test)]
 pub type MockHandler = Arc<dyn Fn(&reqwest::Request) -> (u16, String) + Send + Sync>;

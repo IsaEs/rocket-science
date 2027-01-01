@@ -267,7 +267,7 @@ const CONFIG_GUIDE = [
             poll_window_start: "Arka plan kontrolünün yerel saat başlangıcı (HH:MM), örn. 08:00. İki sınır da boşsa gün boyu.",
             poll_window_end: "Arka plan kontrolünün hariç bitiş saati (HH:MM), örn. 17:00. Manuel Şimdi kontrol et her zaman çalışır.",
             settle_seconds: "Yeni dal başının sabit kalması gereken süre; 0–3600 saniye, varsayılan 120.",
-            attempt_timeout_minutes: "Başlatılan deploy Jira tarafından doğrulanmazsa başarısız sayılma süresi; 1–1440 dakika, varsayılan 60.",
+            attempt_timeout_minutes: "Başlatılan deploy'un sonucu bu sürede bulunamazsa kontrol etmeniz istenir; sonuç netleşene kadar yeniden deploy edilmez. 1–1440 dakika, varsayılan 60.",
             repos: "Dalın aranacağı Bitbucket PROJECT/repo listesi. İzleme açıksa en az bir kayıt gerekir; kurumunuza uygun isimleri girin.",
             branch_pattern: "Dal adı regex'i; {key} Jira anahtarı ile değiştirilir ve zorunludur. Örn. ^epic/{key}([_-].*)?$.",
             service_pattern: "Jira özetinden servis adını alan regex; ilk grup servis, boş değer tüm özet.",
@@ -9134,7 +9134,7 @@ async function renderDeploy() {
         if (i.error)
             lines.push(h("div", { class: "sub error", textContent: i.error }));
         if (i.attempt)
-            lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce başlatıldı (${short(i.attempt.target)}); toplu kontrol sonucu bekleniyor` }));
+            lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce ${i.attempt.unconfirmed ? "gönderildi, Jira'dan cevap alınamadı" : "başlatıldı"} (${short(i.attempt.target)}); ${i.attempt.needs_review ? "sonucu bulunamadı. Jira'yı kontrol edin; deploy bittiyse kapatın. O zamana kadar yeni deploy başlatılmaz" : "toplu kontrol sonucu bekleniyor"}` }));
         if (i.last)
             lines.push(h("div", { class: `sub ${i.last.ok || i.phase === "up_to_date" ? "" : "error"}`, textContent: `${i.phase === "up_to_date" && !i.last.ok ? "Önceki deneme" : "Son deploy"}${i.last.auto ? " (otomatik)" : ""} ${secAgo(i.last.at)} önce · ${short(i.last.target)} · ${i.last.message}` }));
         if (open && i.pending.length) {
@@ -9177,6 +9177,11 @@ async function renderDeploy() {
             });
             actions.push(b);
         }
+        if (i.attempt?.needs_review) {
+            const b = h("button", { type: "button", disabled: busy(), textContent: "Deploy bitti, kapat" });
+            b.addEventListener("click", () => void resolveDeploy(i));
+            actions.push(b);
+        }
         if (i.head && !i.attempt && i.phase !== "building" && !i.error) {
             const needs = i.phase === "pending" || i.phase === "failed" || i.phase === "unknown";
             const b = h("button", { type: "button", class: needs ? "" : "ghost", disabled: busy(), textContent: i.pending_count ? `Deploy (${i.pending_count})` : needs ? "Deploy" : "Yeniden deploy" });
@@ -9202,17 +9207,24 @@ async function renderDeploy() {
         }
         return h("div", { class: "row deploy" }, h("span", { class: "key", textContent: i.service }), pill(label, kind), h("span", { class: "actions" }, ...actions), ...lines);
     };
+    const resolveDeploy = (i) => confirm(`${i.service} · ${i.env}: önceki deploy kapatılsın mı?\n\nÖnce Jira ${i.key} üzerinde deploy'un sürmediğini kontrol edin. Kapatınca görev yeniden deploy edilebilir.`)
+        ? postDeploy(i, "/resolve") : undefined;
     const deployNow = async (i) => {
         if (busy())
             return;
         const list = i.pending.slice(0, 8).map((c) => `• ${c.message}`).join("\n");
         if (!confirm(`${i.service} · ${i.env} deploy edilsin mi?\n\nJira ${i.key} üzerinden deploy geçişi tetiklenecek.${i.verification_required && (!i.deployed || i.verification_error) ? "\nUyarı: Mevcut deploy doğrulanamadı; bu elle tetiklenen bir deploy olacak." : ""}\n${i.branch ?? ""} @ ${short(i.head)}${list ? `\n\n${list}` : ""}`))
             return;
+        await postDeploy(i, "");
+    };
+    const postDeploy = async (i, action) => {
+        if (busy())
+            return;
         deploying = true;
         draw();
         let failure = null;
         try {
-            data = await api(`/deploy/${encodeURIComponent(i.env)}/${encodeURIComponent(i.key)}`, { method: "POST" });
+            data = await api(`/deploy/${encodeURIComponent(i.env)}/${encodeURIComponent(i.key)}${action}`, { method: "POST" });
         }
         catch (error) {
             failure = error;

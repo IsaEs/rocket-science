@@ -49,7 +49,12 @@ fn deploy_save(state: &Path, now: i64, items: Vec<Value>) {
         json!({"checked_at":now-1200,"items":items,"errors":["SECRET-OTHER-ENV-ERROR"]}),
     )
     .unwrap();
-    deploy::Store::new(state).save(&source).unwrap();
+    std::fs::create_dir_all(state).unwrap();
+    std::fs::write(
+        state.join("deploy.json"),
+        serde_json::to_vec_pretty(&source).unwrap(),
+    )
+    .unwrap();
 }
 fn watch_save(state: &Path, value: &Value) {
     let source: jenkins::State = serde_json::from_value(value.clone()).unwrap();

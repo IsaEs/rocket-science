@@ -814,6 +814,15 @@ enum DeployCommand {
         #[arg(long,default_value_t=ted::deploy::summary::DEFAULT_MAX_AGE_SECONDS)]
         max_age_seconds: u32,
     },
+    /// Close a deploy whose result ted could not find out, after you checked it in Jira.
+    Resolve {
+        /// Environment name from `[[deploy.environments]]`.
+        env: String,
+        key: String,
+        /// Required: the task can be deployed again afterwards.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Start a deploy of a task now through the configured Jira transitions.
     Run {
         /// Environment name from `[[deploy.environments]]`.
@@ -2215,6 +2224,7 @@ async fn run(command: Command) -> Result<()> {
                 &settings.prs.user_slug,
                 &pr_gate::Store::new(&state_dir),
                 dry_run,
+                || false,
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&state.items)?);
@@ -2450,10 +2460,9 @@ async fn run(command: Command) -> Result<()> {
             }
             let bridge = RadarBridge::new(&settings.radar, &cwd);
             let store = ted::deploy::Store::new(&state_dir);
-            let previous = store.load();
             match command.unwrap_or(DeployCommand::Status { json: false }) {
                 DeployCommand::Status { json } => {
-                    let state = ted::deploy::read_status(&bridge, cfg, &previous).await?;
+                    let state = ted::deploy::read_status(&bridge, cfg, &store.load()?).await?;
                     if json {
                         println!(
                             "{}",
@@ -2497,7 +2506,7 @@ async fn run(command: Command) -> Result<()> {
                     let state = ted::deploy::read_task_status(
                         &bridge,
                         cfg,
-                        &previous,
+                        &store.load()?,
                         &env,
                         &key,
                         ted::deploy::now(),
@@ -2538,21 +2547,48 @@ async fn run(command: Command) -> Result<()> {
                 DeployCommand::EvidenceSummary { .. } => {
                     unreachable!("local read handled before remote adapter")
                 }
+                DeployCommand::Resolve { env, key, yes } => {
+                    if !yes {
+                        bail!("Check in Jira that the deploy is over, then repeat with --yes");
+                    }
+                    let claim = store.claim().await?;
+                    let mut state = claim.load()?;
+                    ted::deploy::resolve(&mut state, &env, &key, ted::deploy::now())?;
+                    claim.save(&state)?;
+                    println!("{env} {key}: deploy kapatıldı");
+                }
                 DeployCommand::Run { env, key, yes } => {
                     if !yes {
                         bail!("Starting a deploy changes Jira; repeat with --yes");
                     }
-                    let (mut state, _) =
+                    let claim = store.claim().await?;
+                    let previous = claim.load()?;
+                    let (mut state, events) =
                         ted::deploy::refresh(&bridge, cfg, &previous, ted::deploy::now()).await;
-                    let item = state
+                    for event in events {
+                        if let ted::deploy::Event::NeedsReview {
+                            env, key, message, ..
+                        } = event
+                        {
+                            eprintln!("{env} {key}: {message}");
+                        }
+                    }
+                    let index = state
                         .items
-                        .iter_mut()
-                        .find(|i| i.env == env && i.key == key)
+                        .iter()
+                        .position(|i| i.env == env && i.key == key)
                         .with_context(|| format!("{key} is not a deploy task of {env}"))?;
-                    let result =
-                        ted::deploy::trigger(&bridge, cfg, item, false, ted::deploy::now()).await;
-                    store.save(&state)?;
-                    println!("{}", result?);
+                    let message = ted::deploy::trigger(
+                        &bridge,
+                        cfg,
+                        &claim,
+                        &mut state,
+                        index,
+                        false,
+                        ted::deploy::now(),
+                    )
+                    .await?;
+                    println!("{message}");
                 }
             }
         }

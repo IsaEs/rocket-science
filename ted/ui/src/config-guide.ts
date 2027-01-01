@@ -88,7 +88,7 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
       poll_window_start: "Arka plan kontrolünün yerel saat başlangıcı (HH:MM), örn. 08:00. İki sınır da boşsa gün boyu.",
       poll_window_end: "Arka plan kontrolünün hariç bitiş saati (HH:MM), örn. 17:00. Manuel Şimdi kontrol et her zaman çalışır.",
       settle_seconds: "Yeni dal başının sabit kalması gereken süre; 0–3600 saniye, varsayılan 120.",
-      attempt_timeout_minutes: "Başlatılan deploy Jira tarafından doğrulanmazsa başarısız sayılma süresi; 1–1440 dakika, varsayılan 60.",
+      attempt_timeout_minutes: "Başlatılan deploy'un sonucu bu sürede bulunamazsa kontrol etmeniz istenir; sonuç netleşene kadar yeniden deploy edilmez. 1–1440 dakika, varsayılan 60.",
       repos: "Dalın aranacağı Bitbucket PROJECT/repo listesi. İzleme açıksa en az bir kayıt gerekir; kurumunuza uygun isimleri girin.",
       branch_pattern: "Dal adı regex'i; {key} Jira anahtarı ile değiştirilir ve zorunludur. Örn. ^epic/{key}([_-].*)?$.",
       service_pattern: "Jira özetinden servis adını alan regex; ilk grup servis, boş değer tüm özet.",

@@ -493,6 +493,20 @@ impl<'a> JiraClient<'a> {
             .await
     }
 
+    /// Status changes of an issue. `last_id` is the newest entry of any kind: Jira's entry ids
+    /// only grow, so a later change is recognised without comparing clocks. `complete` is false
+    /// when Jira left entries out; then a missing change proves nothing.
+    pub async fn status_history(&self, key: &str) -> Result<Value> {
+        let endpoint = format!("{}/issue/{}", self.api_base, path_segment(key));
+        let req = self
+            .http
+            .get(&endpoint)
+            .bearer_auth(&*self.token)
+            .query(&[("fields", "status"), ("expand", "changelog")]);
+        status_changes(&self.http.send_json(req, "Jira").await?)
+            .with_context(|| format!("Jira statü geçmişi okunamadı ({key})"))
+    }
+
     pub async fn edit_metadata(&self, key: &str) -> Result<Value> {
         let endpoint = format!("{}/issue/{}/editmeta", self.api_base, path_segment(key));
         self.http
@@ -1083,6 +1097,16 @@ impl<'a> ServiceTool for JiraClient<'a> {
             },
             McpToolSpec {
                 effect: crate::tools::McpEffect::RemoteRead,
+                name: "jira_status_history",
+                description: "Jira issue'nun statü değişikliği geçmişini getirir.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "key": { "type": "string" } },
+                    "required": ["key"]
+                }),
+            },
+            McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "jira_editmeta",
                 description: "Jira issue için düzenlenebilir alan metaverisini getirir.",
                 input_schema: json!({
@@ -1262,6 +1286,7 @@ impl<'a> ServiceTool for JiraClient<'a> {
             }
             "jira_subtasks" => self.subtasks(req_str(args, "key")?).await,
             "jira_transitions" => self.transitions(req_str(args, "key")?).await,
+            "jira_status_history" => self.status_history(req_str(args, "key")?).await,
             "jira_editmeta" => match opt_str(args, "search") {
                 Some(search) => {
                     self.edit_metadata_filtered(req_str(args, "key")?, search)
@@ -1812,6 +1837,72 @@ pub fn flatten_dev_prs(data: &Value) -> Vec<Value> {
             .cmp(a["updated"].as_str().unwrap_or(""))
     });
     prs
+}
+
+fn status_changes(issue: &Value) -> Result<Value> {
+    let log = &issue["changelog"];
+    let histories = log["histories"]
+        .as_array()
+        .context("Yanıtta changelog yok")?;
+    let mut last_id = 0;
+    let mut changes = Vec::new();
+    for entry in histories {
+        let id = entry["id"]
+            .as_str()
+            .and_then(|id| id.parse::<u64>().ok())
+            .context("Geçmiş kaydının numarası yok")?;
+        last_id = last_id.max(id);
+        for item in entry["items"].as_array().into_iter().flatten() {
+            if item["field"] == "status" && item["fieldtype"] == "jira" {
+                changes.push(json!({
+                    "id": id,
+                    "created": entry["created"],
+                    "from": item["from"],
+                    "to": item["to"],
+                    "to_name": item["toString"],
+                }));
+            }
+        }
+    }
+    Ok(json!({
+        "key": issue["key"],
+        "status": { "id": issue["fields"]["status"]["id"], "name": issue["fields"]["status"]["name"] },
+        "last_id": last_id,
+        "complete": log["total"].as_u64() == Some(histories.len() as u64),
+        "changes": changes,
+    }))
+}
+
+#[cfg(test)]
+mod status_history_tests {
+    use super::*;
+
+    #[test]
+    fn only_status_changes_are_listed_and_a_cut_list_is_not_complete() {
+        let mut issue = json!({
+            "key": "DEMO-1",
+            "fields": { "status": { "id": "3", "name": "Deploying" } },
+            "changelog": { "startAt": 0, "maxResults": 2, "total": 2, "histories": [
+                { "id": "100", "created": "2026-12-01T10:00:00.000+0000", "items": [
+                    { "field": "status", "fieldtype": "jira", "from": "1", "fromString": "Open", "to": "3", "toString": "Deploying" },
+                    { "field": "resolution", "fieldtype": "jira", "from": null, "to": "3" }
+                ]},
+                { "id": "99", "items": [{ "field": "status", "fieldtype": "custom", "to": "3" }] }
+            ]}
+        });
+        let data = status_changes(&issue).unwrap();
+        assert_eq!(data["last_id"], 100);
+        assert_eq!(data["complete"], true);
+        assert_eq!(data["status"]["id"], "3");
+        assert_eq!(data["changes"].as_array().unwrap().len(), 1);
+        assert_eq!(data["changes"][0]["to"], "3");
+        issue["changelog"]["total"] = json!(3);
+        assert_eq!(status_changes(&issue).unwrap()["complete"], false);
+        issue["changelog"]["histories"][0]["id"] = json!("x");
+        assert!(status_changes(&issue).is_err());
+        issue["changelog"] = Value::Null;
+        assert!(status_changes(&issue).is_err());
+    }
 }
 
 #[cfg(test)]

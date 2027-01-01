@@ -304,7 +304,12 @@ fn overview(config: &TedConfig, state_dir: &Path) -> Result<Value> {
         .filter_map(|key| sessions.iter().find(|s| s["key"] == *key).cloned())
         .collect();
     sessions.truncate(8);
-    let state = crate::deploy::Store::new(state_dir).load();
+    let state = crate::deploy::Store::new(state_dir)
+        .load()
+        .unwrap_or_else(|err| {
+            warnings.push(format!("{err:#}"));
+            crate::deploy::State::default()
+        });
     let now = chrono::Utc::now().timestamp();
     let fresh = config.deploy.enabled
         && state.errors.is_empty()

@@ -768,8 +768,8 @@ komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
 - **Deploy**: Jira'da `deploy_transition` ile eşleşen geçiş uygulanır; ortamın
   `transition_fields` alanları geçişle gönderilir. Geçiş yoksa önce
   `reset_transition` uygulanır. Sonuç Jira'dan izlenir: commit deployed
-  version'a gelince "Deploy tamamlandı", build düşerse veya
-  `attempt_timeout_minutes` içinde doğrulanmazsa "başarısız" bildirimi çıkar.
+  version'a gelince "Deploy tamamlandı", build düşerse "başarısız" bildirimi
+  çıkar. Yalnız sürenin dolması deploy'u başarısız saymaz.
 - **Otomatik deploy** (Deploy sekmesindeki anahtar, ortamda `auto = true`):
   daemon `interval_seconds`'ta bir kontrol eder ve şu kurallarla deploy eder:
   - `poll_window_start = "08:00"`, `poll_window_end = "17:00"` ve
@@ -785,11 +785,31 @@ komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
     sürpriz deploy olmaz); sonraki push deploy edilir.
 - Bildirimler genel "Bildirim göster" ayarına uyar. Durum
   `<state_dir>/deploy.json` dosyasında tutulur.
+- Deploy kaydı Jira geçişinden **önce** yazılır. ted o sırada kapanır veya Jira'dan
+  cevap gelmezse deploy açık kalır ve sonucu ted kendisi araştırır:
+  - Jira geçmişindeki eksik veya eşleşen statü kaydı, tek başına belirli bir isteğin sonucunu
+    kanıtlamaz. Cevapsız geçiş (reset dahil) açık kalır; süre dolsa, başka build bitse veya
+    yeni commit gelse bile tekrar tetiklenmez.
+  - Jira'nın geçişi kabul ettiği biliniyorsa doğrulanmış build/commit sonucu normal akışta
+    deploy'u kapatır. Cevapsız geçişte sonuç yalnız yetkili kullanıcı doğrulamasıyla kapatılır.
+  - `attempt_timeout_minutes` dolduğunda bir kez "sonucu doğrulanamadı" bildirimi çıkar.
+    Jira'yı kontrol edip deploy bittiyse görevdeki **Deploy bitti, kapat** düğmesiyle veya
+    `ted deploy resolve ENV JIRA-KEY --yes` ile kapatabilirsiniz.
+- Açık deploy kapanmadan o göreve yeni commit dahil hiçbir deploy gönderilmez. Görev Jira
+  sorgusundan çıksa da açık deploy izlenir, eski sonuçlar saklanır.
+- Radar `jira status-history` komutu teşhis amacıyla okunabilir; yeni deploy izni vermez.
+- Kayıt, ted'in herhangi bir anda kapanmasına karşı korunur. Dosya gönderimden önce diske
+  yazdırılır, ama elektrik kesintisi veya işletim sistemi çökmesi için garanti verilmez.
+- Daemon ve `ted deploy run` aynı anda çalışmaz: biri listeyi kullanırken diğeri
+  "başka bir ted süreci tarafından kullanılıyor" der ve hiçbir şey göndermez.
+- `deploy.json` okunamıyorsa deploy başlatılmaz ve dosyaya dokunulmaz; mesajdaki
+  dosyayı düzeltin veya Jira'yı kontrol edip silin.
 
 ```sh
 ted deploy --config ted.toml --cwd /path/to/radar-settings            # listeler, hiçbir şey değiştirmez
 ted deploy --config ted.toml status --json
 ted deploy --config ted.toml run dev PROJ-123 --yes                   # elle deploy
+ted deploy --config ted.toml resolve dev PROJ-123 --yes               # sonucu bilinmeyen deploy'u kapatır
 ```
 
 ## 18. Jenkins izleme (salt okunur)
