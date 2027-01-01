@@ -7,14 +7,27 @@ on:
       - "ted/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/**"
+      - "rust-toolchain*"
+      - ".github/actions/**"
+      - ".github/workflows/release.yml"
+      - ".github/scripts/ci_release_evidence.py"
+      - ".github/scripts/ci_source_proof.py"
       - ".github/workflows/ted.yml"
       - ".github/scripts/smoke-windows-ted-desktop.ps1"
       - ".github/scripts/smoke-ted-terminal.cjs"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
       - "ted/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/**"
+      - "rust-toolchain*"
+      - ".github/actions/**"
+      - ".github/workflows/release.yml"
+      - ".github/scripts/ci_release_evidence.py"
+      - ".github/scripts/ci_source_proof.py"
       - ".github/workflows/ted.yml"
       - ".github/scripts/smoke-windows-ted-desktop.ps1"
       - ".github/scripts/smoke-ted-terminal.cjs"
@@ -25,6 +38,10 @@ on:
         description: Release tag embedded in the binary for self-update (empty for CI builds)
         type: string
         default: ""
+      reuse_full_tests:
+        description: Validated recent main CI proof; only release.yml may supply this
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,7 +58,7 @@ env:
 
 jobs:
   windows:
-    name: ted (windows-x86_64)
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'ted fast (draft)' || 'ted (windows-x86_64)' }}
     runs-on: windows-latest
     defaults:
       run:
@@ -70,26 +87,68 @@ jobs:
       - name: Install Chromium for synthetic UI regressions
         run: npm exec --prefix ui/tests -- playwright install chromium
       - name: Workflow, responsive panes and timeline UI regressions
+        if: ${{ !(inputs.release_tag != '' && inputs.reuse_full_tests) }}
         run: npm test --prefix ui/tests
-      - run: cargo fmt -p ted -- --check
-      - run: cargo clippy -p ted --all-targets --locked -- -D warnings
-      - run: cargo test -p ted --locked
-      - run: cargo build -p ted --profile release --locked
+      - name: Draft Rust formatting
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+        run: cargo fmt -p ted -- --check
+      - name: Draft Rust check
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+        run: cargo clippy -p ted --all-targets --locked -- -D warnings
+      - name: Tagged updater tests (reused full-CI proof)
+        if: ${{ inputs.release_tag != '' && inputs.reuse_full_tests }}
+        run: |
+          cargo test -p ted --locked --lib selfupdate::
+          cargo test -p ted --locked --lib update::
+      - name: Release binary
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+        run: cargo build -p ted --profile release --locked
       - name: Windows desktop lifecycle smoke (isolated profile)
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         shell: pwsh
         run: ../.github/scripts/smoke-windows-ted-desktop.ps1 -Exe ../target/release/ted.exe
       - name: Stage binary
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         shell: bash
         run: |
           mkdir -p dist
           cp ../target/release/ted.exe dist/ted.exe
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ted-windows-x86_64
           path: ted/dist/ted.exe
           if-no-files-found: error
 
+  rust-tests:
+    name: ted Rust full tests (windows-x86_64)
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !(inputs.release_tag != '' && inputs.reuse_full_tests) }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: ted
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ". -> target"
+          cache-on-failure: true
+      - name: Rust formatting
+        run: cargo fmt -p ted -- --check
+      - name: Rust lint
+        run: cargo clippy -p ted --all-targets --locked -- -D warnings
+      - name: Full Rust tests
+        run: cargo test -p ted --locked
+
   voice-model:
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !(inputs.release_tag != '' && inputs.reuse_full_tests) }}
     # Proves the real speech model installs and recognises on hosted Windows (synthetic
     # speech fixture, ~70 MB download). Separate job so the main gate stays offline.
     name: ted voice model (windows-x86_64)
@@ -155,4 +214,26 @@ jobs:
         with:
           name: ted-macos-aarch64
           path: ted/dist/ted-macos-aarch64
+          if-no-files-found: error
+
+  source-proof:
+    name: Full PR source proof (ted)
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
+    needs: [windows, rust-tests, voice-model]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Record actual tested merge tree
+        env:
+          CI_COMPONENT: ted
+          CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B .github/scripts/ci_source_proof.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-source-proof-ted
+          path: proof.json
+          retention-days: 2
           if-no-files-found: error
