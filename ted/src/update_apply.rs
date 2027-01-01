@@ -57,14 +57,18 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
-pub fn write_result(state_dir: &Path, state: &str, tag: &str, detail: Option<String>) {
+/// The result that was meant to be recorded, and whether it reached the disk.
+/// Callers act on the returned status, never on a re-read of an older file.
+pub type Written = (ApplyStatus, bool);
+
+pub fn write_result(state_dir: &Path, state: &str, tag: &str, detail: Option<String>) -> Written {
     write_result_for(
         state_dir,
         state,
         tag,
         detail,
         pending(state_dir).map(|p| p.requested_at),
-    );
+    )
 }
 
 fn write_result_for(
@@ -73,7 +77,7 @@ fn write_result_for(
     tag: &str,
     detail: Option<String>,
     attempt: Option<String>,
-) {
+) -> Written {
     let status = ApplyStatus {
         state: state.into(),
         tag: tag.into(),
@@ -81,9 +85,10 @@ fn write_result_for(
         updated_at: now(),
         attempt,
     };
-    if let Ok(bytes) = serde_json::to_vec_pretty(&status) {
-        let _ = crate::work::write_atomic(&state_dir.join(RESULT), &bytes);
-    }
+    let persisted = serde_json::to_vec_pretty(&status)
+        .ok()
+        .is_some_and(|bytes| crate::work::write_atomic(&state_dir.join(RESULT), &bytes).is_ok());
+    (status, persisted)
 }
 
 pub fn last_result(state_dir: &Path) -> Option<ApplyStatus> {
@@ -92,6 +97,13 @@ pub fn last_result(state_dir: &Path) -> Option<ApplyStatus> {
 
 pub fn pending(state_dir: &Path) -> Option<Pending> {
     serde_json::from_slice(&std::fs::read(state_dir.join(PENDING)).ok()?).ok()
+}
+
+/// A request file that exists but cannot be read is an unknown state, never
+/// "no request": something may have been in flight.
+fn pending_unreadable(state_dir: &Path) -> bool {
+    let path = state_dir.join(PENDING);
+    (path.exists() || path.symlink_metadata().is_ok()) && pending(state_dir).is_none()
 }
 
 /// The conditions under which an in-app update may even be requested. The
@@ -140,6 +152,12 @@ enum PendingState {
 /// helper can take over in between.
 fn observe(state_dir: &Path) -> (PendingState, Option<crate::file_lock::FileLock>) {
     let Some(p) = pending(state_dir) else {
+        if pending_unreadable(state_dir) {
+            return match crate::file_lock::FileLock::try_acquire_update_helper(state_dir) {
+                Ok(Some(lease)) => (PendingState::Unknown, Some(lease)),
+                Ok(None) | Err(_) => (PendingState::Running, None),
+            };
+        }
         return (PendingState::None, None);
     };
     let lease = match crate::file_lock::FileLock::try_acquire_update_helper(state_dir) {
@@ -287,13 +305,17 @@ pub fn request(
     let _ = std::fs::remove_file(state_dir.join(HELPER_STARTED));
     // Result first: a crash between the two writes leaves a harmless result,
     // never a request without one.
-    write_result_for(
+    let (_, persisted) = write_result_for(
         state_dir,
         "waiting",
         &expected.tag,
         None,
         Some(pending.requested_at.clone()),
     );
+    if !persisted {
+        return Err("ertelendi: güncelleme durumu kaydedilemedi; hiçbir şey yapılmadı".into());
+    }
+    let _ = std::fs::remove_file(state_dir.join(UPDATE_QUIT));
     crate::work::write_atomic(&state_dir.join(PENDING), &bytes).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -366,8 +388,30 @@ pub fn desktop_running(state_dir: &Path) -> bool {
 /// Asks the running desktop to exit for an update. The desktop vetoes it when
 /// any terminal lives (see `TerminalHost::fence_for_exit`).
 pub fn request_desktop_exit(state_dir: &Path) -> Result<()> {
-    std::fs::write(state_dir.join(UPDATE_QUIT), b"update")?;
+    let attempt = pending(state_dir)
+        .map(|p| p.requested_at)
+        .ok_or_else(|| anyhow!("Bekleyen güncelleme yok"))?;
+    crate::work::write_atomic(&state_dir.join(UPDATE_QUIT), attempt.as_bytes())?;
     Ok(())
+}
+
+/// Consumes the exit marker. `Some(true)` only when it names the request that
+/// is pending right now and whose helper is still waiting for the desktop; a
+/// marker left over from an earlier attempt is removed and ignored, so it can
+/// never close a later desktop.
+pub fn take_exit_request(state_dir: &Path) -> Option<bool> {
+    let path = state_dir.join(UPDATE_QUIT);
+    let named = std::fs::read_to_string(&path).ok();
+    std::fs::remove_file(&path).ok()?;
+    let (Some(named), Some(p)) = (named, pending(state_dir)) else {
+        return Some(false);
+    };
+    let waiting = last_result(state_dir).is_some_and(|r| {
+        r.state == "waiting"
+            && r.attempt.as_deref() == Some(p.requested_at.as_str())
+            && r.tag == p.release.tag
+    });
+    Some(named == p.requested_at && waiting)
 }
 
 /// The desktop found a live terminal after the request: cancel it. The helper
@@ -394,8 +438,13 @@ pub fn write_desktop_ready(state_dir: &Path) {
     let Ok(attempt) = std::env::var(ATTEMPT_ENV) else {
         return;
     };
+    let pid = std::process::id();
+    let crate::agent_live::Probe::Present(process_token) = crate::agent_live::probe(pid) else {
+        return; // cannot prove who we are: never claim to be healthy
+    };
     let ready = Ready {
-        pid: std::process::id(),
+        pid,
+        process_token,
         attempt,
         tag: selfupdate::current_tag().unwrap_or_default().to_string(),
     };
@@ -407,6 +456,8 @@ pub fn write_desktop_ready(state_dir: &Path) {
 #[derive(Debug, Serialize, Deserialize)]
 struct Ready {
     pid: u32,
+    /// OS identity of that process instance (see `agent_live::probe`).
+    process_token: u64,
     attempt: String,
     tag: String,
 }
@@ -463,7 +514,11 @@ fn run_attempt(config: &TedConfig, state_dir: &Path, wait: Duration, request: &P
     if update::status(state_dir).state == "partial" {
         return Attempt::Partial("bundle_partial: önceki paket kurtarma kaydı çözülmemiş".into());
     }
-    write_result(state_dir, "applying", tag, None);
+    if !write_result(state_dir, "applying", tag, None).1 {
+        return Attempt::NoChange(
+            "Güncelleme durumu kaydedilemedi; hiçbir dosyaya dokunulmadı".into(),
+        );
+    }
     let targets = match update::targets(config) {
         Ok(t) => t,
         Err(e) => return Attempt::NoChange(format!("{e:#}")),
@@ -487,7 +542,14 @@ fn run_attempt(config: &TedConfig, state_dir: &Path, wait: Duration, request: &P
     match failed {
         Some(text) => after_failure(state_dir, text),
         // What is on disk now is exactly what a later restore may replace.
-        None => match record_installed(state_dir, &targets) {
+        None => match record_installed(
+            state_dir,
+            &report
+                .tools
+                .iter()
+                .filter_map(|t| Some((t.tool.to_string(), t.installed_sha256.clone()?)))
+                .collect::<Vec<_>>(),
+        ) {
             Ok(()) => Attempt::Done,
             Err(e) => Attempt::Unverified(format!(
                 "Kurulum tamamlandı ama kurulan dosyaların kimliği kaydedilemedi ({e:#}); doğrulanmadı, yedek korundu"
@@ -512,14 +574,25 @@ pub fn run_pending(config: &TedConfig, state_dir: &Path, wait: Duration) -> Resu
     if !keep_request {
         let _ = std::fs::remove_file(state_dir.join(PENDING));
     }
-    write_result_for(
+    let (status, persisted) = write_result_for(
         state_dir,
         state,
         &tag,
         detail,
         keep_request.then(|| request.requested_at.clone()),
     );
-    Ok(last_result(state_dir).expect("result just written"))
+    if !persisted && keep_request {
+        // Outcome not on disk: only an unproven state may be reported, and the
+        // request (with the backup) stays so nothing is forgotten or reopened.
+        return Ok(ApplyStatus {
+            state: "unverified".into(),
+            detail: Some(format!(
+                "Sonuç kaydedilemedi ({state}); yedek ve kayıt korundu, Hangar yeniden açılmadı"
+            )),
+            ..status
+        });
+    }
+    Ok(status)
 }
 
 /// Reopens the desktop from the (possibly new) executable on disk.
@@ -635,17 +708,22 @@ pub fn backup_entries(
     Ok(())
 }
 
-/// After a successful install: remember the identity of every installed target.
-pub fn record_installed(state_dir: &Path, entries: &[(&'static str, PathBuf)]) -> Result<()> {
+/// After a committed install: remember what every target must be, taken from
+/// the bundle's own manifest-verified digests. The disk is never read back
+/// here, so a file changed after the swap cannot become the proof for a restore.
+pub fn record_installed(state_dir: &Path, digests: &[(String, String)]) -> Result<()> {
     let path = state_dir.join(BACKUP_DIR).join("backup.json");
     let mut backup: Backup = serde_json::from_slice(&std::fs::read(&path)?)?;
     for e in &mut backup.entries {
-        let target = entries
+        let sha = digests
             .iter()
             .find(|(tool, _)| *tool == e.tool)
-            .map(|(_, p)| p)
-            .ok_or_else(|| anyhow!("{}: hedef bulunamadı", e.tool))?;
-        e.installed_sha256 = Some(sha_file(target)?);
+            .map(|(_, sha)| sha.clone())
+            .ok_or_else(|| anyhow!("{}: kurulan özet raporda yok", e.tool))?;
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("{}: kurulan özet geçersiz", e.tool);
+        }
+        e.installed_sha256 = Some(sha);
     }
     crate::work::write_atomic(&path, &serde_json::to_vec_pretty(&backup)?)?;
     Ok(())
@@ -738,19 +816,18 @@ pub struct Timing {
 /// The new desktop named this exact attempt and release in its ready record,
 /// that process is alive, and the desktop lock is really held (a probe error
 /// or somebody else's lock without a matching record proves nothing).
-fn ready_ok(state_dir: &Path, expect: &Expect) -> bool {
+fn ready_ok(state_dir: &Path, expect: &Expect, child_pid: u32) -> bool {
     let Some(ready) = std::fs::read(state_dir.join(READY))
         .ok()
         .and_then(|b| serde_json::from_slice::<Ready>(&b).ok())
     else {
         return false;
     };
-    ready.attempt == expect.attempt
+    ready.pid == child_pid
+        && ready.attempt == expect.attempt
         && ready.tag == expect.tag
-        && matches!(
-            crate::agent_live::probe(ready.pid),
-            crate::agent_live::Probe::Present(_)
-        )
+        && crate::agent_live::probe(ready.pid)
+            == crate::agent_live::Probe::Present(ready.process_token)
         && desktop_lock(state_dir) == DesktopLock::Held
 }
 
@@ -767,7 +844,8 @@ pub fn wait_healthy(
 ) -> std::result::Result<(), String> {
     let started = Instant::now();
     let mut exited_at: Option<Instant> = None;
-    while !ready_ok(state_dir, expect) {
+    let pid = child.id();
+    while !ready_ok(state_dir, expect, pid) {
         if started.elapsed() > timing.give_up {
             return Err(format!(
                 "yeni sürüm {} sn içinde hazır olduğunu bildirmedi",
@@ -784,7 +862,7 @@ pub fn wait_healthy(
     }
     let up = Instant::now();
     while up.elapsed() < timing.settle {
-        if !ready_ok(state_dir, expect) {
+        if !ready_ok(state_dir, expect, pid) {
             return Err("yeni sürüm açılır açılmaz kapandı".into());
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -792,22 +870,41 @@ pub fn wait_healthy(
     Ok(())
 }
 
-/// After a successful install: open the new build and make sure it is the
-/// process this attempt started and that it stays up. Otherwise restore the
-/// previous files once and open those. Never loops: a failed restore is
-/// reported with the request kept, and TED is not reopened again.
+/// After a successful install (`done` is exactly what `run_pending` returned):
+/// open the new build and make sure it is the process this attempt started and
+/// that it stays up. Otherwise restore the previous files once and open those.
+/// Never loops: a failed restore is reported with the request kept, and TED is
+/// not reopened again. Nothing is reopened, and nothing is cleared, unless the
+/// request on disk is still exactly the attempt this result belongs to.
 pub fn reopen_verified(
     state_dir: &Path,
     target_exe: &Path,
     config: &Path,
     cwd: &Path,
-    tag: &str,
+    done: &ApplyStatus,
     timing: Timing,
 ) -> ApplyStatus {
+    let tag = done.tag.as_str();
+    let exact = done.state == "done"
+        && done.attempt.is_some()
+        && pending(state_dir).is_some_and(|p| {
+            Some(p.requested_at.as_str()) == done.attempt.as_deref() && p.release.tag == done.tag
+        });
+    if !exact {
+        return write_result_for(
+            state_dir,
+            "unverified",
+            tag,
+            Some(
+                "Kurulum sonucu bekleyen istekle eşleşmiyor; yedek korundu, Hangar yeniden açılmadı"
+                    .into(),
+            ),
+            done.attempt.clone(),
+        )
+        .0;
+    }
     let expect = Expect {
-        attempt: pending(state_dir)
-            .map(|p| p.requested_at)
-            .unwrap_or_default(),
+        attempt: done.attempt.clone().unwrap_or_default(),
         tag: tag.to_string(),
     };
     let health = reopen(target_exe, config, cwd, Some(&expect.attempt))
@@ -823,7 +920,7 @@ pub fn reopen_verified(
         });
     let Err(reason) = health else {
         let _ = std::fs::remove_file(state_dir.join(PENDING));
-        return last_result(state_dir).expect("result written by run_pending");
+        return done.clone();
     };
     match restore_backup(state_dir) {
         Ok(restored) => {
@@ -837,20 +934,27 @@ pub fn reopen_verified(
             if let Err(e) = reopened {
                 detail.push_str(&format!(" Önceki sürüm de açılamadı: {e:#}"));
             }
-            let _ = std::fs::remove_file(state_dir.join(PENDING));
-            write_result_for(state_dir, "rolled_back", tag, Some(detail), None);
+            let (status, persisted) =
+                write_result_for(state_dir, "rolled_back", tag, Some(detail), None);
+            if persisted {
+                let _ = std::fs::remove_file(state_dir.join(PENDING));
+            }
+            status
         }
         // The request and the backup stay: a person decides what happens next.
-        Err(problem) => write_result(
-            state_dir,
-            "rollback_failed",
-            tag,
-            Some(format!(
-                "Yeni sürüm ({tag}) çalışmadı: {reason}. Geri alma BAŞARISIZ: {problem}. Hangar yeniden açılmadı; yedekten elle geri yükleyin."
-            )),
-        ),
+        Err(problem) => {
+            write_result_for(
+                state_dir,
+                "rollback_failed",
+                tag,
+                Some(format!(
+                    "Yeni sürüm ({tag}) çalışmadı: {reason}. Geri alma BAŞARISIZ: {problem}. Hangar yeniden açılmadı; yedekten elle geri yükleyin."
+                )),
+                done.attempt.clone(),
+            )
+            .0
+        }
     }
-    last_result(state_dir).expect("just written")
 }
 
 /// Opens the state folder that holds the prepared download in the file manager.
@@ -886,6 +990,20 @@ mod tests {
             source_id: "b".repeat(64),
             target_digest: "c".repeat(64),
         }
+    }
+
+    /// What the bundle would report for a committed install (tests read the disk).
+    fn record_from_disk(state: &Path, entries: &[(&'static str, PathBuf)]) -> Result<()> {
+        let digests = entries
+            .iter()
+            .map(|(tool, path)| Ok(((*tool).to_string(), sha_file(path)?)))
+            .collect::<Result<Vec<_>>>()?;
+        record_installed(state, &digests)
+    }
+
+    /// A `done` result for the request on disk, as the helper would return it.
+    fn done_for(state: &Path, tag: &str) -> ApplyStatus {
+        write_result(state, "done", tag, None).0
     }
 
     fn checked_state() -> tempfile::TempDir {
@@ -979,7 +1097,7 @@ mod tests {
         backup_entries(state.path(), &tools, Some("v1")).unwrap();
         std::fs::write(&tools[0].1, b"ted-v2-broken").unwrap();
         std::fs::write(&tools[1].1, b"radar-v2").unwrap();
-        record_installed(state.path(), &tools).unwrap();
+        record_from_disk(state.path(), &tools).unwrap();
         let restored = restore_backup(state.path()).unwrap();
         assert_eq!(restored.len(), 2);
         assert_eq!(std::fs::read(&tools[0].1).unwrap(), b"ted-v1");
@@ -998,7 +1116,7 @@ mod tests {
         let tools = two_tools(bin.path());
         backup_entries(state.path(), &tools, None).unwrap();
         std::fs::write(&tools[0].1, b"ted-v2").unwrap();
-        record_installed(state.path(), &tools).unwrap();
+        record_from_disk(state.path(), &tools).unwrap();
         std::fs::write(state.path().join(BACKUP_DIR).join("ted.bak"), b"tampered").unwrap();
         let error = restore_backup(state.path()).unwrap_err();
         assert!(
@@ -1054,7 +1172,7 @@ mod tests {
         let bin = tempfile::tempdir().unwrap();
         let tools = two_tools(bin.path());
         backup_entries(state.path(), &tools, Some("v1")).unwrap();
-        record_installed(state.path(), &tools).unwrap();
+        record_from_disk(state.path(), &tools).unwrap();
         write_pending(state.path(), &now());
         write_result(state.path(), "done", "v2", None);
         assert!(pending(state.path()).is_some());
@@ -1063,7 +1181,7 @@ mod tests {
             &tools[0].1,
             Path::new("ted.toml"),
             Path::new("."),
-            "v2",
+            &done_for(state.path(), "v2"),
             Timing {
                 settle: Duration::from_millis(100),
                 give_up: Duration::from_millis(300),
@@ -1245,7 +1363,7 @@ mod tests {
         let tools = two_tools(bin.path());
         backup_entries(state.path(), &tools, Some("v1")).unwrap();
         std::fs::write(&tools[0].1, b"ted-v2").unwrap();
-        record_installed(state.path(), &tools).unwrap();
+        record_from_disk(state.path(), &tools).unwrap();
         // A desktop (or another updater) holds the lease: nothing is touched.
         let lease = crate::file_lock::FileLock::try_acquire_desktop(state.path())
             .unwrap()
@@ -1261,7 +1379,6 @@ mod tests {
         assert_eq!(std::fs::read(&tools[0].1).unwrap(), b"someone-elses-ted");
     }
 
-    #[cfg(unix)]
     fn exp() -> Expect {
         Expect {
             attempt: "attempt-1".into(),
@@ -1279,12 +1396,20 @@ mod tests {
     }
 
     /// What a really started new desktop writes once its window is up.
-    #[cfg(unix)]
     fn write_ready(state: &Path, pid: u32, attempt: &str, tag: &str) {
+        let crate::agent_live::Probe::Present(process_token) = crate::agent_live::probe(pid) else {
+            // A process that is gone: a record with a token nobody can match.
+            return write_ready_token(state, pid, 0, attempt, tag);
+        };
+        write_ready_token(state, pid, process_token, attempt, tag);
+    }
+
+    fn write_ready_token(state: &Path, pid: u32, process_token: u64, attempt: &str, tag: &str) {
         std::fs::write(
             state.join(READY),
             serde_json::to_vec(&Ready {
                 pid,
+                process_token,
                 attempt: attempt.into(),
                 tag: tag.into(),
             })
@@ -1321,12 +1446,13 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let path = state.path().to_path_buf();
         let mut slow = sleeper();
+        let slow_pid = slow.id();
         let opener = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(1500));
             let lock = crate::file_lock::FileLock::try_acquire_desktop(&path)
                 .unwrap()
                 .unwrap();
-            write_ready(&path, std::process::id(), "attempt-1", "v2");
+            write_ready(&path, slow_pid, "attempt-1", "v2");
             std::thread::sleep(Duration::from_secs(3));
             drop(lock);
         });
@@ -1348,7 +1474,7 @@ mod tests {
         let lock = crate::file_lock::FileLock::try_acquire_desktop(state.path())
             .unwrap()
             .unwrap();
-        write_ready(state.path(), std::process::id(), "attempt-1", "v2");
+        write_ready(state.path(), child.id(), "attempt-1", "v2");
         let dropper = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(400));
             drop(lock);
@@ -1374,7 +1500,7 @@ mod tests {
         script("exit 0"); // the previous build
         backup_entries(state.path(), &[("ted", ted.clone())], Some("v1")).unwrap();
         script(&format!("echo $$ > {}; exec sleep 30", pidfile.display())); // new build: runs, never takes the lock
-        record_installed(state.path(), &[("ted", ted.clone())]).unwrap();
+        record_from_disk(state.path(), &[("ted", ted.clone())]).unwrap();
         write_pending(state.path(), &now());
         write_result(state.path(), "applying", "v2", None);
         let status = reopen_verified(
@@ -1382,7 +1508,7 @@ mod tests {
             &ted,
             Path::new("ted.toml"),
             Path::new("."),
-            "v2",
+            &done_for(state.path(), "v2"),
             Timing {
                 settle: Duration::from_millis(200),
                 give_up: Duration::from_millis(1500),
@@ -1411,7 +1537,7 @@ mod tests {
         let tools = two_tools(bin.path());
         backup_entries(state.path(), &tools, Some("v1")).unwrap();
         std::fs::write(&tools[0].1, b"ted-v2-does-not-start").unwrap();
-        record_installed(state.path(), &tools).unwrap();
+        record_from_disk(state.path(), &tools).unwrap();
         write_result(state.path(), "applying", "v2", None);
         write_pending(state.path(), &now());
         // The "new build" cannot be executed at all, so it never takes the lock.
@@ -1420,7 +1546,7 @@ mod tests {
             &tools[0].1,
             Path::new("ted.toml"),
             Path::new("."),
-            "v2",
+            &done_for(state.path(), "v2"),
             Timing {
                 settle: Duration::from_millis(200),
                 give_up: Duration::from_millis(500),
@@ -1439,7 +1565,7 @@ mod tests {
         let tools = two_tools(bin.path());
         backup_entries(state.path(), &tools, Some("v1")).unwrap();
         std::fs::write(&tools[0].1, b"ted-v2").unwrap();
-        record_installed(state.path(), &tools).unwrap();
+        record_from_disk(state.path(), &tools).unwrap();
         std::fs::remove_file(state.path().join(BACKUP_DIR).join("ted.bak")).unwrap();
         write_pending(state.path(), &now());
         write_result(state.path(), "applying", "v2", None);
@@ -1448,7 +1574,7 @@ mod tests {
             &tools[0].1,
             Path::new("ted.toml"),
             Path::new("."),
-            "v2",
+            &done_for(state.path(), "v2"),
             Timing {
                 settle: Duration::from_millis(200),
                 give_up: Duration::from_millis(400),
@@ -1475,7 +1601,7 @@ mod tests {
         let tools = two_tools(bin.path());
         backup_entries(state.path(), &tools, Some("v1")).unwrap();
         std::fs::write(&tools[0].1, b"ted-v2").unwrap();
-        record_installed(state.path(), &tools).unwrap();
+        record_from_disk(state.path(), &tools).unwrap();
         let held = selfupdate::bundle::lock_for_restore(&[tools[0].1.clone()]).unwrap();
         let refused = restore_backup(state.path()).unwrap_err();
         assert!(
@@ -1520,7 +1646,7 @@ mod tests {
         let tools = two_tools(bin.path());
         backup_entries(dir.path(), &tools, Some("v1")).unwrap();
         std::fs::remove_file(&tools[1].1).unwrap();
-        assert!(record_installed(dir.path(), &tools).is_err());
+        assert!(record_from_disk(dir.path(), &tools).is_err());
         // An unverified outcome is recorded as such and is never cleared.
         write_pending(dir.path(), &now());
         write_result(dir.path(), "unverified", "v2", Some("x".into()));
@@ -1591,20 +1717,43 @@ mod tests {
         let mut child = sleeper();
         let r = wait_healthy(state.path(), &mut child, &exp(), &timing(200, 800, 300));
         assert!(r.unwrap_err().contains("bildirmedi"));
-        // A ready record of another attempt or release does not count.
-        write_ready(state.path(), std::process::id(), "other-attempt", "v2");
-        assert!(wait_healthy(state.path(), &mut child, &exp(), &timing(200, 800, 300)).is_err());
-        write_ready(state.path(), std::process::id(), "attempt-1", "v9");
-        assert!(wait_healthy(state.path(), &mut child, &exp(), &timing(200, 800, 300)).is_err());
-        // A record whose process is gone does not count either.
-        let mut dead = std::process::Command::new("true").spawn().unwrap();
-        dead.wait().unwrap();
-        write_ready(state.path(), dead.id(), "attempt-1", "v2");
-        assert!(wait_healthy(state.path(), &mut child, &exp(), &timing(200, 800, 300)).is_err());
-        // The right record with a live process and a held lock is healthy.
+        // A live process that is NOT the one we launched (here: this test
+        // process) cannot vouch for it, whatever attempt it names.
         write_ready(state.path(), std::process::id(), "attempt-1", "v2");
+        assert!(wait_healthy(state.path(), &mut child, &exp(), &timing(200, 800, 300)).is_err());
+        // Another attempt or release from the right process does not count.
+        write_ready(state.path(), child.id(), "other-attempt", "v2");
+        assert!(wait_healthy(state.path(), &mut child, &exp(), &timing(200, 800, 300)).is_err());
+        write_ready(state.path(), child.id(), "attempt-1", "v9");
+        assert!(wait_healthy(state.path(), &mut child, &exp(), &timing(200, 800, 300)).is_err());
+        // A forged or recycled process identity does not count either.
+        write_ready_token(state.path(), child.id(), 1, "attempt-1", "v2");
+        assert!(wait_healthy(state.path(), &mut child, &exp(), &timing(200, 800, 300)).is_err());
+        // The right record from the launched process, lock held: healthy.
+        write_ready(state.path(), child.id(), "attempt-1", "v2");
         assert!(wait_healthy(state.path(), &mut child, &exp(), &timing(200, 2000, 300)).is_ok());
         let _ = child.kill();
+    }
+
+    /// Runs on every platform, so the Windows process probe is covered too.
+    #[test]
+    fn the_ready_record_binds_pid_and_process_identity() {
+        let state = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let _lock = crate::file_lock::FileLock::try_acquire_desktop(state.path())
+            .unwrap()
+            .unwrap();
+        assert!(!ready_ok(state.path(), &exp(), me), "no record yet");
+        write_ready(state.path(), me, "attempt-1", "v2");
+        assert!(ready_ok(state.path(), &exp(), me));
+        assert!(
+            !ready_ok(state.path(), &exp(), me.wrapping_add(1)),
+            "other pid"
+        );
+        write_ready_token(state.path(), me, 1, "attempt-1", "v2");
+        assert!(!ready_ok(state.path(), &exp(), me), "wrong identity");
+        write_ready(state.path(), me, "attempt-2", "v2");
+        assert!(!ready_ok(state.path(), &exp(), me), "other attempt");
     }
 
     #[test]
@@ -1612,6 +1761,141 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         write_desktop_ready(state.path());
         assert!(!state.path().join(READY).exists());
+    }
+
+    #[test]
+    fn an_exit_marker_only_closes_the_desktop_for_the_attempt_it_names() {
+        let dir = checked_state();
+        assert_eq!(take_exit_request(dir.path()), None);
+        // A leftover from an earlier attempt, and one with no request at all.
+        std::fs::write(dir.path().join(UPDATE_QUIT), b"old-attempt").unwrap();
+        assert_eq!(take_exit_request(dir.path()), Some(false));
+        assert!(
+            !dir.path().join(UPDATE_QUIT).exists(),
+            "stale marker is removed"
+        );
+        write_pending(dir.path(), &now());
+        write_result(dir.path(), "waiting", "v2", None);
+        std::fs::write(dir.path().join(UPDATE_QUIT), b"old-attempt").unwrap();
+        assert_eq!(take_exit_request(dir.path()), Some(false));
+        // The current request's marker is honoured once.
+        request_desktop_exit(dir.path()).unwrap();
+        assert_eq!(take_exit_request(dir.path()), Some(true));
+        assert_eq!(take_exit_request(dir.path()), None);
+        // After the helper started installing, the same marker no longer closes anything.
+        request_desktop_exit(dir.path()).unwrap();
+        write_result(dir.path(), "applying", "v2", None);
+        assert_eq!(take_exit_request(dir.path()), Some(false));
+        // A new request drops whatever marker was left behind.
+        std::fs::write(dir.path().join(UPDATE_QUIT), b"x").unwrap();
+        std::fs::remove_file(dir.path().join(PENDING)).unwrap();
+        assert!(request(dir.path(), &release(), &[]).is_ok());
+        assert!(!dir.path().join(UPDATE_QUIT).exists());
+    }
+
+    #[test]
+    fn an_unreadable_request_file_is_unknown_and_blocks_everything() {
+        let dir = checked_state();
+        std::fs::write(dir.path().join(PENDING), b"{broken").unwrap();
+        assert!(pending(dir.path()).is_none());
+        assert!(stuck(dir.path()));
+        let reason = gate(dir.path(), &[]).unwrap_err();
+        assert!(reason.contains("doğrulanamıyor"), "{reason}");
+        assert!(request(dir.path(), &release(), &[]).is_err());
+        assert!(
+            dir.path().join(PENDING).exists(),
+            "never deleted by a check"
+        );
+    }
+
+    #[test]
+    fn a_result_that_cannot_be_saved_stops_before_any_file_is_touched() {
+        let dir = checked_state();
+        // The result path is unwritable (a directory stands in its place).
+        std::fs::create_dir(dir.path().join(RESULT)).unwrap();
+        assert!(request(dir.path(), &release(), &[]).is_err());
+        assert!(
+            pending(dir.path()).is_none(),
+            "no request without its result"
+        );
+        write_pending(dir.path(), &now());
+        let config = crate::config::TedConfig::parse(include_str!("../ted.example.toml")).unwrap();
+        let status = run_pending(&config, dir.path(), Duration::from_secs(1)).unwrap();
+        assert_eq!(status.state, "failed");
+        assert!(status.detail.unwrap().contains("kaydedilemedi"));
+        assert!(
+            !dir.path().join(BACKUP_DIR).exists(),
+            "no backup, no install"
+        );
+    }
+
+    #[test]
+    fn the_desktop_is_not_reopened_from_a_result_that_is_not_this_request() {
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        backup_entries(state.path(), &tools, Some("v1")).unwrap();
+        record_from_disk(state.path(), &tools).unwrap();
+        let stale = ApplyStatus {
+            state: "done".into(),
+            tag: "v2".into(),
+            detail: None,
+            updated_at: now(),
+            attempt: Some("an-older-attempt".into()),
+        };
+        // No request at all, then a request for a different attempt.
+        for _ in 0..2 {
+            let status = reopen_verified(
+                state.path(),
+                &tools[0].1,
+                Path::new("ted.toml"),
+                Path::new("."),
+                &stale,
+                Timing {
+                    settle: Duration::from_millis(100),
+                    give_up: Duration::from_millis(200),
+                    grace: Duration::from_millis(100),
+                },
+            );
+            assert_eq!(status.state, "unverified", "{status:?}");
+            write_pending(state.path(), &now());
+        }
+        assert!(
+            pending(state.path()).is_some(),
+            "request and backup are kept"
+        );
+        assert_eq!(
+            std::fs::read(&tools[0].1).unwrap(),
+            b"ted-v1",
+            "nothing restored or run"
+        );
+    }
+
+    #[test]
+    fn the_installed_identity_comes_from_the_report_not_from_the_disk() {
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        backup_entries(state.path(), &tools, Some("v1")).unwrap();
+        let good = "a".repeat(64);
+        let digests = |ted: &str| {
+            vec![
+                ("ted".to_string(), ted.to_string()),
+                ("radar".to_string(), good.clone()),
+            ]
+        };
+        assert!(record_installed(state.path(), &digests("short")).is_err());
+        assert!(record_installed(state.path(), &digests(&good)[..1]).is_err());
+        assert!(record_installed(state.path(), &digests(&good)).is_ok());
+        // Whatever a later process writes to the target is not what the
+        // install produced, so a restore leaves it alone.
+        std::fs::write(&tools[0].1, b"changed-after-the-swap").unwrap();
+        let err = restore_backup(state.path()).unwrap_err();
+        assert!(err.contains("kurulan sürüm değil"), "{err}");
+        assert_eq!(
+            std::fs::read(&tools[0].1).unwrap(),
+            b"changed-after-the-swap"
+        );
     }
 
     #[cfg(unix)]

@@ -49,6 +49,10 @@ impl Failure {
 pub(crate) struct Installed {
     pub outcome: Outcome,
     pub version: String,
+    /// The manifest-pinned digest this target must have once the bundle is done
+    /// (the verified candidate, or the already-current original). Never read
+    /// back from the disk after the swap.
+    pub sha256: String,
 }
 
 fn id(meta: &Metadata) -> Id {
@@ -1104,6 +1108,7 @@ fn run(
                     .version
                     .clone()
                     .ok_or("Hazırlanan araç sürümü kanıtı yok")?,
+                sha256: t.expected.clone(),
             }),
             None => Ok(Installed {
                 outcome: Outcome::AlreadyCurrent,
@@ -1111,6 +1116,7 @@ fn run(
                     .original_version
                     .clone()
                     .ok_or("Kurulu araç sürümü kanıtı yok")?,
+                sha256: t.expected.clone(),
             }),
         })
         .collect::<Result<Vec<_>>>()

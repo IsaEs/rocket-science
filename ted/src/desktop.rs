@@ -832,7 +832,6 @@ fn run_gui(
     let stop = Arc::clone(&watch_stop);
     let activate = state_dir.join("desktop.activate");
     let quit_file = state_dir.join("desktop.quit");
-    let update_quit = state_dir.join("desktop.update-quit");
     let watch_state = state_dir.to_path_buf();
     let watch_hidden = Arc::clone(&hidden);
     let watch_quit = Arc::clone(&explicit_quit);
@@ -846,7 +845,7 @@ fn run_gui(
             }
             // An in-app update may only close this window when no terminal lives;
             // the same check closes admission of new ones (see fence_for_exit).
-            if fs::remove_file(&update_quit).is_ok() {
+            if ted::update_apply::take_exit_request(&watch_state) == Some(true) {
                 match watch_terminals.fence_for_exit() {
                     Ok(()) => watch_quit.store(true, Ordering::SeqCst),
                     Err(live) => ted::update_apply::veto_exit(&watch_state, live),

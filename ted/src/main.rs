@@ -2377,7 +2377,7 @@ async fn run(command: Command) -> Result<()> {
                                 &t,
                                 &c,
                                 &w,
-                                &done.tag,
+                                &done,
                                 ted::update_apply::Timing {
                                     settle: std::time::Duration::from_secs(8),
                                     give_up: std::time::Duration::from_secs(120),

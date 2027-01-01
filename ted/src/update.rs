@@ -27,6 +27,10 @@ pub struct ToolReport {
     pub installed_tag: Option<String>,
     /// Only TED's current process is measurable; companion process versions are unknown.
     pub running_tag: Option<String>,
+    /// Manifest-verified digest the bundle installed (or found current) for
+    /// this target; `None` unless the bundle committed.
+    #[serde(skip)]
+    pub installed_sha256: Option<String>,
 }
 
 impl Report {
@@ -356,6 +360,10 @@ pub fn run_tag(
             installed_version,
             installed_tag,
             running_tag: if tool == "ted" { current.clone() } else { None },
+            installed_sha256: match &bundle {
+                Some(Ok(installed)) => Some(installed[index].sha256.clone()),
+                _ => None,
+            },
         });
     }
     // A refused operation is not a fresh review. In particular, a newer
@@ -707,6 +715,7 @@ mod tests {
                 installed_version: None,
                 installed_tag: None,
                 running_tag: None,
+                installed_sha256: None,
             }],
         }
     }
@@ -750,6 +759,7 @@ mod tests {
             installed_version: None,
             installed_tag: None,
             running_tag: None,
+            installed_sha256: None,
         });
         let (state, detail) = classify(&r);
         assert_eq!(state, "partial");
@@ -766,6 +776,7 @@ mod tests {
             installed_version: None,
             installed_tag: None,
             running_tag: None,
+            installed_sha256: None,
         });
         assert_eq!(
             classify(&r),
@@ -806,6 +817,7 @@ mod tests {
             installed_version: None,
             installed_tag: None,
             running_tag: None,
+            installed_sha256: None,
         });
         assert_eq!(classify(&r).0, "available");
     }
