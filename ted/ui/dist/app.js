@@ -964,7 +964,9 @@ function shellStore(key, value) {
 }
 function shellVariantPref() {
     const saved = shellStored("ted.ui.variant");
-    return saved === "experimental" || saved === "workspace" ? saved : "classic";
+    // v0.2 is the default. An explicit stored choice (including "classic") wins;
+    // a missing or unrecognised value falls back to the default.
+    return saved === "classic" || saved === "workspace" ? saved : "experimental";
 }
 const SHELL_OPTIONAL_SHORTCUTS = [
     ["prs", "PR'lar"], ["services", "Servisler"], ["confluence", "Dokümanlar"],
@@ -1086,12 +1088,12 @@ function shellAppearancePanel() {
     const select = document.createElement("select");
     select.id = "shell-variant";
     label.htmlFor = select.id;
-    select.append(new Option("Klasik", "classic"), new Option("Deneysel (v0.2)", "experimental"), new Option("Çalışma alanı (v0.3)", "workspace"));
+    select.append(new Option("Klasik", "classic"), new Option("TED v0.2 (varsayılan)", "experimental"), new Option("Çalışma alanı (v0.3)", "workspace"));
     // The running variant is authoritative even if browser storage is unavailable.
     select.value = shellIsWorkspace() ? "workspace" : shellIsExperimental() ? "experimental" : "classic";
     const note = document.createElement("p");
     note.className = "muted small";
-    note.textContent = "Klasik varsayılandır. V3 iş akışı odaklıdır; aynı kayıtlar, kontroller ve açık oturumlar kullanılır.";
+    note.textContent = "Varsayılan v0.2’dir; klasik görünüm seçenek olarak kalır. V3 iş akışı odaklıdır; aynı kayıtlar, kontroller ve açık oturumlar kullanılır.";
     select.addEventListener("change", () => {
         const variant = select.value === "experimental" || select.value === "workspace" ? select.value : "classic";
         shellStore("ted.ui.variant", variant);

@@ -6,6 +6,7 @@ const fs = require("node:fs"), path = require("node:path");
  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {})});
  try{
   const page=await browser.newPage({viewport:{width:1440,height:950}});
+  await page.addInitScript(()=>{try{if(!localStorage.getItem("ted.ui.variant"))localStorage.setItem("ted.ui.variant","classic")}catch{}});
   const uuid="8bafb3ab-7ab1-4cd6-b0f4-ff10ff231234";
   const row={id:"s7",agent:"Claude",external_id:uuid,url:"",package:"",started_at:"2026-12-20T10:00:00+03:00",ended_at:null,note:"old note",cwd:"C:/fixture/repo",next_action:"Run tests",checkpoint:"Review ready"};
   const copilotUuid="96d4c2ad-6bda-45c2-b8ac-320000000001";
