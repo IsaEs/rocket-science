@@ -25,13 +25,16 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
     if(u.pathname.endsWith("/inventory")){
       assert.equal(req.method(),"GET");inventories.push(u.pathname);
       const e=draft.entries[0],held=e.status==="uncertain"||e.status==="blocked";
-      const next_action=held?(e.receipt.payload.backend==="jira"?"verify_exact_jira_id_separately":"verify_exact_tempo_marker_separately"):"review_saved_draft";
+      const localId=e.receipt?.local_observation?.receipt_id;
+      const next_action=localId?"recorded_local_observation_review_only":held?(e.receipt.payload.backend==="jira"?"verify_exact_jira_id_separately":"verify_exact_tempo_marker_separately"):"review_saved_draft";
       const summary={draft:held?0:1,sent:0,failed:0,blocked:e.status==="blocked"?1:0,uncertain:e.status==="uncertain"?1:0,
-        held_jira_id_review:next_action==="verify_exact_jira_id_separately"?1:0,held_tempo_marker_review:next_action==="verify_exact_tempo_marker_separately"?1:0,held_no_usable_receipt:0};
+        held_jira_id_review:next_action==="verify_exact_jira_id_separately"?1:0,held_tempo_marker_review:next_action==="verify_exact_tempo_marker_separately"?1:0,held_no_usable_receipt:0,held_local_observation_review:localId?1:0};
       if(inventoryMode==="bad-summary")summary.uncertain+=1;
       return json({date,revision:inventoryMode==="stale"?"stale":draft.revision,full_day_blocked:held,
         evidence:"saved_local_only_not_remote_proof_or_retry_permission",summary,
-        entries:[{issue:e.key,minutes:e.minutes,status:e.status,next_action}]});
+        entries:[{issue:e.key,minutes:e.minutes,status:e.status,next_action,
+          ...(localId?{local_observation_id:inventoryMode==="wrong-local-id"?"43":inventoryMode==="malformed-local-id"?"0042":localId}:{}),
+        }]});
     }
     if(u.pathname.endsWith("/reconcile/preview")){
       proofs.push(req.postDataJSON());
@@ -74,7 +77,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(inventories.length,0);
   const inventoryButton=page.getByRole("button",{name:"Yerel makbuzları incele",exact:true});
   await inventoryButton.click();
-  await page.getByText("Günün kayıt engeli: 1 satır. Jira ID incelemesi: 0 · Tempo marker incelemesi: 1 · Kullanılabilir makbuz yok: 0. Engel değişmedi.",{exact:true}).waitFor();
+  await page.getByText("Günün kayıt engeli: 1 satır. Jira ID incelemesi: 0 · Tempo marker incelemesi: 1 · Kullanılabilir makbuz yok: 0 · Yerel kanıt kaydı: 0. Engel değişmedi.",{exact:true}).waitFor();
   assert.equal(inventories.length,1);assert.equal(proofs.length,0);assert.equal(sends.length,1);
   assert.ok(await open.isDisabled());
   inventoryMode="stale";await inventoryButton.click();
@@ -134,6 +137,20 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.reload();await page.getByRole("button",{name:"Worklog",exact:true}).click();
   await page.getByText("Önceki yerel kanıt kaydı (ID 42)",{exact:false}).waitFor();
   assert.equal(await record.count(),0);assert.ok(await open.isDisabled());
+  // The previously annotated row stays held and has an exact local ID;
+  // rendering it must not initiate another remote read or permit replay.
+  await inventoryButton.click();
+  await page.getByText("Günün kayıt engeli: 1 satır. Jira ID incelemesi: 0 · Tempo marker incelemesi: 0 · Kullanılabilir makbuz yok: 0 · Yerel kanıt kaydı: 1. Engel değişmedi.",{exact:true}).waitFor();
+  await page.getByText("DEMO-1 · 60 dk · Önceki yerel kanıt kaydı; güncel uzak kanıt değil (ID 42)",{exact:true}).waitFor();
+  assert.ok(await open.isDisabled());assert.equal(proofs.length,8);assert.equal(sends.length,1);
+  for(const invalidInventory of ["wrong-local-id","malformed-local-id","bad-summary"]){
+    inventoryMode=invalidInventory;
+    await inventoryButton.click();
+    await page.getByText("Yerel envanter mevcut taslakla doğrulanamadı. Sayfayı yenileyin; hiçbir durum değişmedi.",{exact:true}).waitFor();
+    assert.equal(await page.getByText("DEMO-1 · 60 dk · Önceki yerel kanıt kaydı; güncel uzak kanıt değil (ID 42)",{exact:true}).count(),0);
+    assert.ok(await open.isDisabled());assert.equal(sends.length,1);assert.equal(proofs.length,8);
+  }
+  inventoryMode="valid";
   delete draft.entries[0].receipt.local_observation;
   // Reload a separate synthetic blocked draft (not an actual reset).
   observeMode=true;draft.entries[0].status="blocked";draft.entries[0].note="";draft.revision="blocked-fixture";

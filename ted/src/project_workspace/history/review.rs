@@ -32,7 +32,9 @@ pub(super) fn is_test_path(path: &str) -> bool {
     };
     match ext {
         "java" => {
-            dir.contains("src/test/")
+            dir.split('/')
+                .zip(dir.split('/').skip(1))
+                .any(|(a, b)| a == "src" && b == "test")
                 || ["Test", "Tests", "IT", "ITCase"]
                     .iter()
                     .any(|s| stem.len() > s.len() && stem.ends_with(s))
@@ -62,19 +64,18 @@ pub(super) fn conventional_tests(path: &str) -> Vec<(String, &'static str)> {
     let mut out: Vec<(String, &'static str)> = Vec::new();
     match ext {
         "java" => {
-            let mirrored = dir
-                .strip_prefix("src/main/java")
-                .map(|r| format!("src/test/java{r}"))
-                .or_else(|| {
-                    dir.find("/src/main/java").map(|i| {
-                        format!(
-                            "{}/src/test/java{}",
-                            &dir[..i],
-                            &dir[i + "/src/main/java".len()..]
-                        )
-                    })
+            // Match complete path components, not `src/main/javascript` or
+            // `assetsrc/main/java`. Multi-module Maven layouts are supported.
+            let components: Vec<_> = dir.split('/').collect();
+            let mirrored = components
+                .windows(3)
+                .position(|w| w == ["src", "main", "java"])
+                .map(|i| {
+                    let mut mirrored = components.clone();
+                    mirrored[i + 1] = "test";
+                    mirrored.join("/")
                 });
-            for suffix in ["Test", "Tests", "IT"] {
+            for suffix in ["Test", "Tests", "IT", "ITCase"] {
                 if let Some(m) = &mirrored {
                     out.push((
                         join(m, format!("{stem}{suffix}.java")),
@@ -110,6 +111,20 @@ fn status_name(code: &str) -> &'static str {
         "A" => "added",
         "D" => "deleted",
         _ => "modified",
+    }
+}
+
+/// Every omitted lookup reason is both file-local incomplete evidence and a
+/// summary-wide partial reason. Keeping the two markers derived from the same
+/// set prevents a lookup budget failure from looking like a completed scan.
+fn finish_test_lookup(
+    entry: &mut Value,
+    summary_reasons: &mut BTreeSet<&'static str>,
+    file_reasons: BTreeSet<&'static str>,
+) {
+    if !file_reasons.is_empty() {
+        entry["test_lookup"] = json!("incomplete");
+        summary_reasons.extend(file_reasons);
     }
 }
 
@@ -253,16 +268,17 @@ pub(super) async fn review_summary(
         // Test candidates: only for changed Java/TS source that still exists.
         if language.is_some() && !is_test && change.status != "D" {
             let mut found = Vec::new();
-            let mut lookup_failed = false;
+            let mut lookup_reasons = BTreeSet::new();
             for (candidate, rule) in conventional_tests(path) {
                 if let Some(c) = in_diff.get(candidate.as_str()) {
                     found.push(json!({"path": candidate, "basis": "name_convention", "rule": rule, "evidence": "changed_in_diff", "git_status": status_name(&c.status), "from_sha": base, "to_sha": head}));
                 } else if lookups >= MAX_HEAD_LOOKUPS {
-                    reasons.insert("lookup_limit");
+                    // The candidate was never checked. This file must say so,
+                    // not merely inherit the summary-level partial marker.
+                    lookup_reasons.insert("lookup_limit");
                 } else if out_of_time || Instant::now() >= deadline {
                     out_of_time = true;
-                    lookup_failed = true;
-                    reasons.insert("time_limit");
+                    lookup_reasons.insert("time_limit");
                 } else {
                     lookups += 1;
                     // An error or timeout is NOT absence: report it.
@@ -270,20 +286,16 @@ pub(super) async fn review_summary(
                         Ok(Ok(Some(_))) => found.push(json!({"path": candidate, "basis": "name_convention", "rule": rule, "evidence": "exists_at_to_revision", "revision": head})),
                         Ok(Ok(None)) => {}
                         Ok(Err(_)) => {
-                            lookup_failed = true;
-                            reasons.insert("lookup_failed");
+                            lookup_reasons.insert("lookup_failed");
                         }
                         Err(_) => {
                             out_of_time = true;
-                            lookup_failed = true;
-                            reasons.insert("time_limit");
+                            lookup_reasons.insert("time_limit");
                         }
                     }
                 }
             }
-            if lookup_failed {
-                entry["test_lookup"] = json!("incomplete");
-            }
+            finish_test_lookup(&mut entry, &mut reasons, lookup_reasons);
             let touched = found
                 .iter()
                 .any(|f| f["evidence"] == "changed_in_diff" && f["git_status"] != "deleted");
@@ -348,8 +360,26 @@ pub(super) async fn review_summary(
 mod tests {
     use super::*;
     #[test]
+    fn exhausted_test_lookup_is_incomplete_for_affected_file() {
+        let mut summary = BTreeSet::new();
+        for reason in ["lookup_limit", "time_limit", "lookup_failed"] {
+            let mut entry = json!({"test_candidates": []});
+            finish_test_lookup(&mut entry, &mut summary, BTreeSet::from([reason]));
+            assert_eq!(entry["test_lookup"], "incomplete");
+            assert!(summary.contains(reason));
+        }
+        let mut checked = json!({"test_candidates": []});
+        finish_test_lookup(&mut checked, &mut summary, BTreeSet::new());
+        assert!(checked.get("test_lookup").is_none());
+        assert_eq!(summary.len(), 3);
+    }
+
+    #[test]
     fn test_path_and_candidates_follow_conventions() {
         assert!(is_test_path("src/test/java/a/FooTest.java"));
+        assert!(is_test_path("src/test/Foo.java"));
+        assert!(is_test_path("svc/src/test/Foo.java"));
+        assert!(!is_test_path("svc/assetsrc/test/java/Foo.java"));
         assert!(is_test_path("a/foo.spec.ts"));
         assert!(!is_test_path("src/main/java/a/Foo.java"));
         assert!(!is_test_path("a/Test.java"));
@@ -359,6 +389,24 @@ mod tests {
                 .any(|(p, _)| p == "svc/src/test/java/a/FooTest.java")
         );
         assert!(c.iter().any(|(p, _)| p == "svc/src/main/java/a/FooIT.java"));
+        assert!(
+            c.iter()
+                .any(|(p, _)| p == "svc/src/test/java/a/FooITCase.java")
+        );
+        for path in [
+            "svc/src/main/javascript/Foo.java",
+            "assetsrc/main/java/Foo.java",
+            "svc/src/main/javaSources/Foo.java",
+        ] {
+            let candidates = conventional_tests(path);
+            assert!(!candidates.is_empty());
+            assert!(
+                candidates
+                    .iter()
+                    .all(|(_, rule)| *rule == "java_same_dir_suffix"),
+                "{path}: {candidates:?}"
+            );
+        }
         let c = conventional_tests("web/foo.ts");
         assert!(c.iter().any(|(p, _)| p == "web/foo.test.ts"));
         assert!(c.iter().any(|(p, _)| p == "web/__tests__/foo.spec.tsx"));

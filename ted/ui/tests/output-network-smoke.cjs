@@ -7,6 +7,7 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
   try{
     const page=await browser.newPage({viewport:{width:1280,height:800}});
     const errors=[];page.on("pageerror",e=>errors.push(e.message));
+    let outputState="offline";
     const root=path.join(__dirname,"..");
     const base={channel:"ai",started_at:"2027-01-01T10:00:00Z",finished_at:"2027-01-01T10:00:02Z",build:null};
     const net=(o)=>({source:"ai_gateway",operation:"prompt_improve",request_id:"r000001",stage:"http_result",sent:true,http_status:null,error:null,error_label:null,...o});
@@ -24,14 +25,25 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
       const reply=json=>r.fulfill({json});
       if(u.pathname==="/api/status")return reply({today:"2027-01-01",backend:"tempo",run_at:"16:50",auto_send:false,notify:false,version:"9.9.9",pending_approvals:0});
       if(u.pathname==="/api/activity")return reply({active:[]});
-      if(u.pathname==="/api/output")return reply({active:[],history});
+      if(u.pathname==="/api/output"){
+        if(outputState==="offline")return r.fulfill({status:503,json:{error:"fixture not reachable"}});
+        if(outputState==="malformed")return reply({active:[],history:[null]});
+        return reply({active:[],history});
+      }
       return reply({});
     });
     await page.goto("http://ted.test/#token=fixture");
     await page.locator("#sb-conn.sb-ok").waitFor();
     await page.getByRole("button",{name:"Output"}).first().click();
     const out=page.locator("#output-panel");
+    const summary=out.locator(".output-summary");
+    // No successful snapshot yet: a local daemon outage may not imply an idle queue.
+    await summary.getByText(/Output bilgisi alınamadı/).waitFor();
+    await out.getByText("Output kayıtları henüz doğrulanmadı.").waitFor();
+    assert.doesNotMatch(await summary.innerText(),/Şu anda çalışan işlem yok/);
+    outputState="online";
     await out.getByText(/HTTP 403 yasak/).first().waitFor();
+    await summary.getByText("Şu anda çalışan işlem yok.").waitFor();
     assert.equal(await out.getByText("Workflow tetikleri").count(),0,"periodic noise hidden by default");
     await out.getByLabel("Periyodik kayıtları göster").check();
     await out.getByText("Workflow tetikleri").waitFor();
@@ -47,12 +59,30 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     assert.match(detail,/Aşama: İletişim başladı/);
     assert.match(detail,/İstek kimliği \(yerel\): r000004/);
     assert.doesNotMatch(detail,/https?:\/\/|Bearer|token=/i);
+    // A bad snapshot cannot overwrite the last verified rows. Filters and
+    // detail selection must preserve the stale warning across redraws.
+    outputState="malformed";
+    await summary.getByText(/Output güncel değil/).waitFor();
     await out.getByLabel("Sonuç filtresi").selectOption("error");
+    assert.equal(await out.locator(".output-row").count(),2);
+    assert.match(await summary.innerText(),/canlı durum doğrulanmadı/);
+    assert.doesNotMatch(await summary.innerText(),/Şu anda çalışan işlem yok/);
+    assert.match(await out.getByLabel("İşlem ayrıntısı").innerText(),/Son alınan kayıt · canlı durum doğrulanmadı/);
+    // Reopening while disconnected is also not an attestation.
+    await out.getByRole("button",{name:"Output kapat"}).click();
+    await page.getByRole("button",{name:"Output"}).first().click();
+    await summary.getByText(/Output güncel değil/).waitFor();
+    assert.doesNotMatch(await summary.innerText(),/Şu anda çalışan işlem yok/);
+    // Identical bytes are new evidence when communication recovers.
+    outputState="online";
+    await summary.getByText("Şu anda çalışan işlem yok.").waitFor();
+    assert.doesNotMatch(await out.getByLabel("İşlem ayrıntısı").innerText(),/canlı durum doğrulanmadı/);
     assert.equal(await out.locator(".output-row").count(),2);
     await out.getByLabel("Sonuç filtresi").selectOption("network");
     assert.equal(await out.locator(".output-row").count(),4);
     await out.getByLabel("Output kanalı").selectOption("workflow");
     assert.equal(await out.locator(".output-row").count(),0,"workflow channel empty while periodic hidden");
+    await out.getByText("Seçili filtreye uyan kayıt yok.").waitFor();
     assert.deepEqual(errors,[]);
     console.log("output network smoke ok");
   }finally{await browser.close();}

@@ -157,6 +157,7 @@ radar bb branches --project CORE --repo payment-service --filter release --order
 radar bb diff --project CORE --repo payment-service --pr 7 --path src/main.rs --context-lines 15 --format compact
 radar bb view-pr --project CORE --repo payment-service --pr 7
 radar bb pr-comments --project CORE --repo payment-service --pr 7
+radar bb pr-comments --project CORE --repo payment-service --pr 7 --complete
 radar bb create-pr --project CORE --repo payment-service --from-ref feature/PROJ-123 --to-ref main --title "PROJ-123: update" --dry-run
 radar bb create-pr --project CORE --repo payment-service --from-ref feature/PROJ-123 --to-ref main --title "PROJ-123: update" --draft
 radar bb comment-pr --project CORE --repo payment-service --pr 7 --text "Please review this" --path src/main.rs --line 42 --line-type ADDED --dry-run
@@ -165,6 +166,7 @@ radar bb review-status --project CORE --repo payment-service --pr 7 --user-slug 
 radar bb approve --project CORE --repo payment-service --pr 7 --dry-run
 radar bb decline --project CORE --repo payment-service --pr 7 --comment "Out of scope" --dry-run
 radar bb builds abc123def
+radar bb builds abc123def --all
 
 # OpenShift / Kubernetes REST API
 radar oc pods -n prod-core
@@ -423,7 +425,7 @@ updates the radar next to it.
 ## MCP Server Mode (`radar mcp`)
 
 `radar mcp` starts a JSON-RPC 2.0 Model Context Protocol server over STDIO and
-exposes 64 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
+exposes 65 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
 `graylog_search`, `graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`,
 `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, and `db_execute`).
 
