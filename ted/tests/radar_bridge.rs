@@ -2213,6 +2213,23 @@ async fn output_records_radar_call_class_without_inventing_status_or_leaking() {
     assert!(j.contains("\"source\":\"radar.jira\""), "{j}");
     assert!(j.contains("\"status\":\"success\"") && j.contains("\"status\":\"error\""));
     assert!(j.contains("\"http_status\":null") && !j.contains("\"http_status\":7"));
+    // The successful call really reached radar: sent, not "local, not sent".
+    let v = serde_json::to_value(log.snapshot()).unwrap();
+    let ok = v["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["status"] == "success")
+        .unwrap();
+    assert_eq!(ok["net"]["sent"], true);
+    assert_eq!(ok["net"]["stage"], "response_validation");
+    let bad = v["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["status"] == "error")
+        .unwrap();
+    assert_eq!(bad["net"]["sent"], true);
     assert!(j.contains("\"error\":\"transport\""), "{j}");
     assert!(!j.contains("simulated radar error") && !j.contains("ERROR-1"));
 }

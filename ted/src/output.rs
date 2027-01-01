@@ -279,7 +279,9 @@ impl Operation {
             Ok(_) => {
                 self.with_entry(|e| {
                     if let Some(n) = e.net.as_mut() {
+                        // An answer was accepted, so communication really happened.
                         n.stage = Stage::ResponseValidation;
+                        n.sent = true;
                     }
                 });
                 self.finish(Status::Success, None);

@@ -785,6 +785,9 @@ impl<'a> RadarBridge<'a> {
                 None => op,
             }
         });
+        if let Some(op) = &operation {
+            op.stage(crate::output::Stage::CommStarted);
+        }
         let mut shape_error = false;
         let result = match self.exec_inner(args, ok_codes).await {
             Ok(data) => match validate(&data) {
