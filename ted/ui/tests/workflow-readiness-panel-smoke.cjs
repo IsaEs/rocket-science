@@ -21,6 +21,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   const request=route.request(),u=new URL(request.url());if(u.hostname!=="ted.test"){external.push(u.href);return route.abort();}
   const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]},f=files[u.pathname];if(f)return route.fulfill({contentType:f[1],body:fs.readFileSync(path.join(root,f[0]))});
   const reply=(v,status=200)=>route.fulfill({json:v,status});
+  if(u.pathname==="/api/ui/editor-state")return route.fulfill({status:204});
   if(u.pathname==="/api/workspace"){
    const req=request.postDataJSON();
    if(req.action==="overview")return reply({focus:[],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}});

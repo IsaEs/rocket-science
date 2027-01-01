@@ -11,6 +11,7 @@ const fs=require("node:fs"),path=require("node:path");
   let installBody=null, prepareBody=null, applyBody=null, checkCount=0;let status={installed_version:"0.9.0 (v2026.12.27)",installed_tag:"v2026.12.27",latest:null,state:"unknown",detail:null,notes_url:null,checked_at:null,tools:[],terminal_host:{state:"compatible",live_sessions:2,live_known:true,host_version:"0.9.0",host_protocol:1,survives_app_exit:false}};
   await page.route("**/*",async route=>{
    const url=new URL(route.request().url());if(url.hostname!=="ted.test")return route.abort();
+    if(url.pathname==="/api/ui/editor-state")return route.fulfill({status:204});
    const assets={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
    const asset=assets[url.pathname];if(asset)return route.fulfill({contentType:asset[1],body:fs.readFileSync(path.join(shell,asset[0]))});
    const send=(json,s=200)=>route.fulfill({json,status:s});
@@ -94,6 +95,13 @@ const fs=require("node:fs"),path=require("node:path");
   assert.deepEqual(calls,["GET /update","POST /update/check","POST /update/check","POST /update/install","GET /update","POST /update/check","POST /update/prepare"]);
   // Safe in-app update: two clicks, exact reviewed release, no CLI.
   const apply=nativeCard.getByRole("button",{name:"Güvenli güncelle ve yeniden aç"});
+  // Unsaved editor text lives only in this window: the update is refused and names the file.
+  await page.evaluate(()=>{projectExplorer.buffers.set("t",{key:"",tree:"t",path:"src/unsaved.rs",source:{},base:"a",draft:"b",busy:false});});
+  await apply.click();
+  await nativeCard.getByRole("button",{name:"Emin misiniz? Tekrar tıklayın"}).click();
+  await nativeCard.getByText("Kaydedilmemiş dosyalar var: src/unsaved.rs",{exact:false}).waitFor();
+  assert.equal(applyBody,null,"nothing is requested while text is unsaved");
+  await page.evaluate(()=>{projectExplorer.buffers.delete("t");});
   await apply.click();
   assert.equal(applyBody,null,"one click only arms the update");
   await nativeCard.getByRole("button",{name:"Emin misiniz? Tekrar tıklayın"}).click();

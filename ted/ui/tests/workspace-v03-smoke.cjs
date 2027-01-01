@@ -23,6 +23,7 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('n
     const asset=({'/':['index.html','text/html'],'/app.js':['dist/app.js','text/javascript'],'/style.css':['style.css','text/css']})[u.pathname];
     if(asset)return route.fulfill({contentType:asset[1],body:fs.readFileSync(path.join(root,asset[0]))});
     const reply=(json,status=200)=>route.fulfill({json,status});
+    if(u.pathname==='/api/ui/editor-state')return route.fulfill({status:204});
     calls.push({url:u.pathname,filter:u.searchParams.get('filter')});
     if(route.request().method()!=='GET'&&u.pathname!=='/api/project'){
       const req=route.request().postDataJSON();

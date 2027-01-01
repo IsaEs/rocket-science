@@ -13,6 +13,7 @@ const clone=()=>structuredClone(fixture);
   await page.route("**/*",async route=>{
    const req=route.request(),url=new URL(req.url());
    if(url.hostname!=="ted.test"){outside.push(req.url());return route.abort();}
+    if(url.pathname==="/api/ui/editor-state")return route.fulfill({status:204});
    requests.push({path:url.pathname,method:req.method(),body:req.postData()});
    const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
    const f=files[url.pathname];if(f)return route.fulfill({contentType:f[1],body:fs.readFileSync(path.join(shell,f[0]))});

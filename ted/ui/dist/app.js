@@ -1940,6 +1940,10 @@ class ProjectExplorer {
             }
         });
     }
+    /** Open files whose text differs from what was last saved; only this view knows them. */
+    unsavedFiles() {
+        return [...this.buffers.values()].filter(b => b.draft !== b.base).map(b => b.path);
+    }
     dispose() {
         this.generation++;
         this.editorEpoch++;
@@ -9803,6 +9807,13 @@ const navGroups = {
 let activeScreen = "today";
 let projectIssueKey = "";
 const projectExplorer = new ProjectExplorer(key => { projectIssueKey = key; issueTabs.open(key); renderIssueTabs(); });
+// The daemon only closes the desktop for an update after a fresh report that
+// nothing is unsaved here (an unknown state counts as unsaved).
+function reportEditorState() {
+    return api("/ui/editor-state", { method: "POST", body: JSON.stringify({ dirty: projectExplorer.unsavedFiles() }) }).catch(() => undefined);
+}
+void reportEditorState();
+window.setInterval(() => { void reportEditorState(); }, 5000);
 const issueTabs = new IssueTabHistory();
 const issueTabsElement = document.getElementById("issue-tabs");
 function canLeaveIssue() {
@@ -11067,8 +11078,14 @@ function updatesPanel() {
         if (!shownRelease)
             return;
         const confirmed = shownRelease;
+        // Unsaved editor text lives only in this window and would be lost on close.
+        const unsaved = projectExplorer.unsavedFiles();
+        if (unsaved.length) {
+            body.replaceChildren(h("p", { class: "warn", textContent: "Kaydedilmemiş dosyalar var: " + unsaved.join(", ") + ". Kaydedin veya kapatın, sonra tekrar deneyin." }));
+            return;
+        }
         body.replaceChildren(h("p", { class: "muted", textContent: "Güncelleme isteniyor; Hangar kapanıp yeniden açılacak…" }));
-        void load("/update/apply", "POST", confirmed);
+        void reportEditorState().then(() => load("/update/apply", "POST", confirmed));
     });
     resolve.addEventListener("click", () => { disarm(); void load("/update/resolve", "POST"); });
     folder.addEventListener("click", () => { void api("/update/open-folder", { method: "POST" }).catch((error) => showError(body, error)); });

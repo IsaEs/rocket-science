@@ -24,6 +24,7 @@ const bodyFor=raw=>{
   await page.addInitScript(()=>{window.__TED_DESKTOP__=true;});
   async function route(route){
     const req=route.request(),u=new URL(req.url());if(u.hostname!=="ted.test"){unexpected.push(u.href);return route.abort();}
+    if(u.pathname==="/api/ui/editor-state")return route.fulfill({status:204});
     const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
     if(files[u.pathname]){const [f,mime]=files[u.pathname];return route.fulfill({contentType:mime,body:fs.readFileSync(path.join(shell,f))});}
     const send=(json,status=200)=>route.fulfill({json,status});

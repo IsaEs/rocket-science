@@ -460,9 +460,10 @@ pub fn request_desktop_exit(state_dir: &Path) -> Result<()> {
 
 /// True while a helper holds its lease (so somebody is really waiting).
 fn helper_active(state_dir: &Path) -> bool {
-    matches!(
+    // A lock that cannot be probed counts as held: never assume nobody is there.
+    !matches!(
         crate::file_lock::FileLock::try_acquire_update_helper(state_dir),
-        Ok(None)
+        Ok(Some(_))
     )
 }
 
