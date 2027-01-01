@@ -66,8 +66,8 @@ instruction, can be sent to the existing configured default internal AI model.
 First preview the exact target and outgoing text; the send then requires the
 existing native Windows confirmation. No tool calls, ambient application
 content, issue/terminal history or audio are included. The model may abstain
-or propose exactly one of the existing typed local presentation actions:
-open/close Output, or open Agent Manager. The proposal goes through the same
+or propose exactly one of the typed local presentation actions:
+open/close Output, show Output errors, open Today, Performance or Agent Manager, show verified-live agent records, or search the local agent inventory by a single exact Jira key. The search key must appear unambiguously in the transcript and only local records are read (not Jira). The proposal goes through the same
 strict validator and individual human-reviewed application as the existing
 manual JSON UI. A model error or unsupported/ambiguous response preserves the
 transcript. No shell, deploy, PR approval, file writes or arbitrary selectors.

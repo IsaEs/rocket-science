@@ -35,7 +35,7 @@ function voiceUiTarget(value:unknown):VoiceUiTarget {
      ||typeof value.outbound_text!=="string"||value.outbound_text.length>8192)throw new Error("Invalid voice UI target");
   return value as VoiceUiTarget;
 }
-function voiceUiProposal(value:unknown,target:VoiceUiTarget):string|null {
+function voiceUiProposal(value:unknown,target:VoiceUiTarget,transcript:string):string|null {
   if(!aiUiObject(value)||!aiUiKeys(value,["schema_version","requested_model","target_sha256","proposal"])
     ||value.schema_version!==1||value.requested_model!==target.requested_model||value.target_sha256!==target.target_sha256)
     throw new Error("Invalid voice UI interpretation");
@@ -45,8 +45,12 @@ function voiceUiProposal(value:unknown,target:VoiceUiTarget):string|null {
   // Rust validator before any individual reviewed local presentation.
   const p:unknown=JSON.parse(value.proposal);
   if(!aiUiObject(p)||!aiUiKeys(p,["schema_version","actions"])||p.schema_version!==1||!Array.isArray(p.actions)
-    ||p.actions.length!==1||!aiUiObject(p.actions[0])||!aiUiKeys(p.actions[0],["action"])||!aiUiIsAction(p.actions[0].action))
+    ||p.actions.length!==1||!aiUiObject(p.actions[0])||!aiUiStepKeys(p.actions[0],["action"])||!aiUiIsAction(p.actions[0].action))
     throw new Error("Invalid voice UI action");
+  if(p.actions[0].action==="search_agent_issue"){
+    const explicit=[...new Set(transcript.split(/[^\p{L}\p{N}_-]+/u).filter(aiUiValidIssue))];
+    if(explicit.length!==1||explicit[0]!==p.actions[0].issue)throw new Error("Invalid exact transcript key");
+  }
   return value.proposal;
 }
 
@@ -211,7 +215,7 @@ function createVoiceUiInput(mount:HTMLElement,onInvalidate:()=>void,onProposal:(
       try{
         const result=await invoke("voice_ui_interpret_native",{transcript:text,model:null,expectedTarget:saved.target_sha256});
         if(!valid(id)||target!==saved||transcript.value!==text)return;
-        const proposal=voiceUiProposal(result,saved);
+        const proposal=voiceUiProposal(result,saved,text);
         target=null;reviewedText="";details.replaceChildren();
         if(proposal===null){say("Tek izinli eylem anlaşılamadı. Metni düzelt veya yeniden konuş.");return;}
         if(!onProposal(proposal)){say("Elle girilen önceki öneri korunuyor. Ses önerisi için önce JSON alanını temizle ve yeniden iste.");return;}
