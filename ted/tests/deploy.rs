@@ -810,7 +810,11 @@ fn an_unreadable_deploy_list_stops_the_deploy_and_is_kept() {
 
 #[tokio::test]
 async fn only_a_refused_transition_counts_as_not_started() {
-    for (mode, open) in [("hang", true), ("refused", false)] {
+    for (mode, open) in [
+        ("hang", true),
+        ("refused", false),
+        ("refused-old-radar", true),
+    ] {
         let cwd = tempfile::tempdir().unwrap();
         let file = |name: &str, text: &str| std::fs::write(cwd.path().join(name), text).unwrap();
         let radar = RadarConfig {

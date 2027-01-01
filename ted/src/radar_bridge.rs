@@ -36,43 +36,50 @@ pub enum RadarError {
     },
     Exit {
         status: ExitStatus,
-        /// The upstream HTTP status, when radar reported one.
+        /// The upstream HTTP status, when radar reported one. Good for telling a person why.
         http_status: Option<u16>,
+        /// Whether `http_status` is proven: radar sent it in an envelope that answers this very
+        /// call. A status read from text, as with an older radar, is not.
+        attested: bool,
         stderr: String,
     },
     InvalidJson(serde_json::Error),
 }
 
 impl RadarError {
-    fn exit(status: ExitStatus, stderr: &str) -> Self {
-        let (http_status, message) = match split_envelope(stderr) {
-            Some((envelope, message)) => (envelope.http_status, message),
-            // A radar that predates the envelope.
-            None => (reported_http_status(stderr), stderr.trim()),
+    fn exit(status: ExitStatus, stderr: &str, nonce: &str) -> Self {
+        let (http_status, attested, message) = match split_envelope(stderr, nonce) {
+            Some((envelope, message)) => (envelope.http_status, true, message),
+            // An older radar, or an envelope that did not arrive whole.
+            None => (reported_http_status(stderr), false, stderr.trim()),
         };
         Self::Exit {
             status,
             http_status,
+            attested,
             stderr: message.to_string(),
         }
     }
 
-    /// For a failed write: whether it surely changed nothing. Radar never ran, or the upstream
-    /// refused the request (4xx). After a timeout, a kill or a 5xx nobody knows.
+    /// For a failed write of a single request: whether it surely changed nothing. Radar never
+    /// ran, or proved that the upstream refused the request. After a timeout, a kill, a 5xx, a
+    /// 4xx that leaves it open (408, 409) or a status found only in text, nobody knows.
     pub fn is_refused(err: &anyhow::Error) -> bool {
         matches!(
             err.downcast_ref(),
             Some(
                 Self::Start { .. }
                     | Self::Exit {
-                        http_status: Some(400..=499),
+                        http_status: Some(400 | 401 | 403 | 404 | 405 | 413 | 415 | 422 | 429),
+                        attested: true,
                         ..
                     }
             )
         )
     }
 
-    /// Whether radar gave up because the upstream answered 429.
+    /// Whether radar gave up because the upstream answered 429. Only to stop asking; it proves
+    /// nothing about a write.
     pub fn is_rate_limited(err: &anyhow::Error) -> bool {
         matches!(
             err.downcast_ref(),
@@ -109,23 +116,40 @@ impl std::error::Error for RadarError {
     }
 }
 
-/// What radar says about a failed `--json` command in the last line of stderr.
-#[derive(serde::Deserialize)]
-struct ErrorEnvelope {
-    http_status: Option<u16>,
+/// Radar repeats the value of this variable in its error envelope. An upstream that is quoted in
+/// an error, or a radar that predates the envelope, cannot.
+const ERROR_NONCE_ENV: &str = "RADAR_ERROR_NONCE";
+
+fn error_nonce() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("Cannot create a radar call id: {e}"))?;
+    Ok(format!("{:032x}", u128::from_le_bytes(bytes)))
 }
 
-/// Splits radar's error envelope from the text for people. Only the last line counts: a quoted
-/// response body can only come before it.
-fn split_envelope(stderr: &str) -> Option<(ErrorEnvelope, &str)> {
+/// What radar says about a failed `--json` command in the last line of stderr.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ErrorEnvelope {
+    #[serde(rename = "message")]
+    _message: String,
+    // Without this a missing field would read as "no status".
+    #[serde(deserialize_with = "Option::deserialize")]
+    http_status: Option<u16>,
+    nonce: String,
+}
+
+/// Splits radar's envelope for this call from the text for people.
+fn split_envelope<'a>(stderr: &'a str, nonce: &str) -> Option<(ErrorEnvelope, &'a str)> {
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Line {
         radar_error: ErrorEnvelope,
     }
     let stderr = stderr.trim();
     let (message, last) = stderr.rsplit_once('\n').unwrap_or(("", stderr));
     let line: Line = serde_json::from_str(last).ok()?;
-    Some((line.radar_error, message.trim()))
+    (line.radar_error.nonce == nonce).then(|| (line.radar_error, message.trim()))
 }
 
 /// The status of radar's own `<service> HTTP <status>` error (its `HttpStatusError`), read only
@@ -763,8 +787,10 @@ impl<'a> RadarBridge<'a> {
         if self.config.no_daemon {
             command.arg("--no-daemon");
         }
+        let nonce = error_nonce()?;
         let mut child = command
             .args(args)
+            .env(ERROR_NONCE_ENV, &nonce)
             .current_dir(self.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -800,7 +826,7 @@ impl<'a> RadarBridge<'a> {
             }
         };
         if !status.success() && !status.code().is_some_and(|code| ok_codes.contains(&code)) {
-            return Err(RadarError::exit(status, &String::from_utf8_lossy(&stderr)).into());
+            return Err(RadarError::exit(status, &String::from_utf8_lossy(&stderr), &nonce).into());
         }
         serde_json::from_slice(&stdout).map_err(|err| RadarError::InvalidJson(err).into())
     }
@@ -1861,38 +1887,89 @@ impl MockRadar {
 
 #[cfg(test)]
 mod error_tests {
-    use super::{reported_http_status, split_envelope};
+    use super::{RadarError, reported_http_status};
+
+    fn failure(stderr: &str) -> anyhow::Error {
+        #[cfg(windows)]
+        let status = std::os::windows::process::ExitStatusExt::from_raw(1);
+        #[cfg(unix)]
+        let status = std::os::unix::process::ExitStatusExt::from_raw(1 << 8);
+        RadarError::exit(status, stderr, "n1").into()
+    }
+
+    fn envelope(http_status: &str, nonce: &str) -> String {
+        format!(
+            r#"{{"radar_error":{{"message":"m","http_status":{http_status},"nonce":"{nonce}"}}}}"#
+        )
+    }
 
     #[test]
-    fn the_envelope_on_the_last_line_decides() {
-        let split =
-            |stderr| split_envelope(stderr).map(|(envelope, text)| (envelope.http_status, text));
-        assert_eq!(
-            split(
-                "Error: a\n\nCaused by:\n    b\n{\"radar_error\":{\"message\":\"a: b\",\"http_status\":404}}\r\n"
-            ),
-            Some((Some(404), "Error: a\n\nCaused by:\n    b"))
-        );
-        // Radar knows of no status, whatever the text looks like.
-        assert_eq!(
-            split(
-                "Error: Jira HTTP 404\n{\"radar_error\":{\"message\":\"\",\"http_status\":null}}"
-            ),
-            Some((None, "Error: Jira HTTP 404"))
-        );
-        // A quoted body is not the last line of a radar that prints the envelope.
-        assert_eq!(
-            split("Error: x\n{\"radar_error\":{\"http_status\":404}}\n{\"radar_error\":{\"http_status\":500}}")
-                .unwrap()
-                .0,
-            Some(500)
-        );
-        for stderr in [
-            "",
-            "Error: Jira HTTP 404",
-            "{\"error\":{\"http_status\":404}}",
+    fn the_envelope_of_this_call_decides_and_is_taken_off_the_text() {
+        // It also wins over a different status in the text.
+        let err = failure(&format!(
+            "Error: Jira HTTP 500\n{}\r\n",
+            envelope("404", "n1")
+        ));
+        let Some(RadarError::Exit {
+            http_status,
+            stderr,
+            ..
+        }) = err.downcast_ref()
+        else {
+            panic!("{err:?}");
+        };
+        assert_eq!(*http_status, Some(404));
+        assert_eq!(stderr, "Error: Jira HTTP 500");
+        assert!(RadarError::is_refused(&err));
+        let err = failure(&format!("Error: Jira HTTP 404\n{}", envelope("null", "n1")));
+        assert!(!RadarError::is_refused(&err));
+    }
+
+    #[test]
+    fn only_a_status_that_rules_a_change_out_is_a_refusal() {
+        for (status, refused) in [
+            ("400", true),
+            ("429", true),
+            ("408", false),
+            ("409", false),
+            ("499", false),
+            ("500", false),
+            ("null", false),
         ] {
-            assert!(split(stderr).is_none(), "{stderr}");
+            let err = failure(&envelope(status, "n1"));
+            assert_eq!(RadarError::is_refused(&err), refused, "{status}");
+        }
+    }
+
+    #[test]
+    fn without_this_calls_envelope_a_write_stays_unresolved() {
+        let whole = envelope("404", "n1");
+        for last in [
+            // A radar without the envelope, alone or quoting an upstream that imitates one.
+            String::new(),
+            r#"{"radar_error":{"message":"m","http_status":404}}"#.into(),
+            envelope("404", "another"),
+            // Cut off, unknown or missing fields, wrong types, or not the last line.
+            whole[..whole.len() - 1].into(),
+            r#"{"radar_error":{"message":"m","http_status":404,"nonce":"n1","x":1}}"#.into(),
+            r#"{"radar_error":{"message":"m","nonce":"n1"}}"#.into(),
+            r#"{"radar_error":{"message":"m","http_status":"404","nonce":"n1"}}"#.into(),
+            format!("{whole}\nmore"),
+        ] {
+            let err = failure(&format!("Error: Jira HTTP 404 Not Found: body\n{last}"));
+            // The text still tells a person, but proves nothing.
+            assert!(
+                matches!(
+                    err.downcast_ref(),
+                    Some(RadarError::Exit {
+                        http_status: Some(404),
+                        attested: false,
+                        ..
+                    })
+                ),
+                "{last}"
+            );
+            assert!(!RadarError::is_refused(&err), "{last}");
         }
     }
 
