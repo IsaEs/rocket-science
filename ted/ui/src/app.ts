@@ -5362,11 +5362,14 @@ const navGroups: Record<string,[string,string][]> = {
 };
 let activeScreen = "today";
 let projectIssueKey="";
-const projectExplorer=new ProjectExplorer(key=>{projectIssueKey=key;issueTabs.open(key);renderIssueTabs();});
+const projectExplorer=new ProjectExplorer(key=>{projectIssueKey=key;issueTabs.open(key);renderIssueTabs();},()=>{void reportEditorState();});
 // The daemon only closes the desktop for an update after a fresh report that
 // nothing is unsaved here (an unknown state counts as unsaved).
+// Each window reports under its own random id, so one clean window can never
+// hide another window's unsaved text.
+const editorClientId = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
 function reportEditorState(): Promise<unknown> {
-  return api("/ui/editor-state", { method: "POST", body: JSON.stringify({ dirty: projectExplorer.unsavedFiles() }) }).catch(() => undefined);
+  return api("/ui/editor-state", { method: "POST", body: JSON.stringify({ client: editorClientId, dirty: projectExplorer.unsavedFiles() }) }).catch(() => undefined);
 }
 void reportEditorState();
 window.setInterval(() => { void reportEditorState(); }, 5000);

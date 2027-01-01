@@ -1908,8 +1908,9 @@ function changeLabel(change) {
     return "Değişti";
 }
 class ProjectExplorer {
-    constructor(onIssue) {
+    constructor(onIssue, onUnsavedChange = () => { }) {
         this.onIssue = onIssue;
+        this.onUnsavedChange = onUnsavedChange;
         this.target = null;
         this.editor = null;
         this.syncEditorState = null;
@@ -1952,6 +1953,7 @@ class ProjectExplorer {
         this.status = h("div");
         this.identity = h("div");
         this.editorAction = h("div");
+        this.dirtySignature = "";
         window.addEventListener("beforeunload", e => {
             if ([...this.buffers.values()].some(b => b.draft !== b.base)) {
                 e.preventDefault();
@@ -1962,6 +1964,14 @@ class ProjectExplorer {
     /** Open files whose text differs from what was last saved; only this view knows them. */
     unsavedFiles() {
         return [...this.buffers.values()].filter(b => b.draft !== b.base).map(b => b.path);
+    }
+    /** Tells the daemon at once when the set of unsaved files changes (no waiting for the next heartbeat). */
+    notifyUnsaved() {
+        const signature = this.unsavedFiles().join("\n");
+        if (signature === this.dirtySignature)
+            return;
+        this.dirtySignature = signature;
+        this.onUnsavedChange();
     }
     dispose() {
         this.generation++;
@@ -2812,6 +2822,7 @@ class ProjectExplorer {
                 if (b.draft !== b.base && !confirm("Bu dosyanın kaydedilmemiş değişiklikleri bırakılacak. Kapatılsın mı?"))
                     return;
                 this.buffers.delete(this.bufferId(b.tree, b.path));
+                this.notifyUnsaved();
                 if (b.path === this.activeFile) {
                     this.editorEpoch++;
                     this.editor?.destroy();
@@ -2917,6 +2928,7 @@ class ProjectExplorer {
                     const wasDirty = buffer.draft !== buffer.base;
                     buffer.draft = text;
                     update();
+                    this.notifyUnsaved();
                     if (wasDirty !== (buffer.draft !== buffer.base)) {
                         this.drawTabs();
                         this.drawHeader();
@@ -2927,7 +2939,7 @@ class ProjectExplorer {
                 return;
             // A native textarea is a bounded, safe fallback if the lazy bundle fails.
             const fallback = h("textarea", { value: buffer.draft, readOnly: !buffer.source.editable, ariaLabel: "Dosya editörü", class: "project-fallback" });
-            fallback.addEventListener("input", () => { buffer.draft = fallback.value; update(); this.drawTabs(); });
+            fallback.addEventListener("input", () => { buffer.draft = fallback.value; update(); this.notifyUnsaved(); this.drawTabs(); });
             host.replaceChildren(fallback);
             this.message(String(e) + "; temel metin editörü kullanılıyor.", true);
         });
@@ -2947,6 +2959,7 @@ class ProjectExplorer {
             buffer.base = result.text.replace(/\r\n/g, "\n");
             if (buffer.draft === sent)
                 buffer.draft = buffer.base;
+            this.notifyUnsaved();
             if (this.valid(generation)) {
                 this.message("Dosya kaydedildi. Commit veya push yapılmadı.");
                 this.drawTabs();
@@ -10176,11 +10189,14 @@ const navGroups = {
 };
 let activeScreen = "today";
 let projectIssueKey = "";
-const projectExplorer = new ProjectExplorer(key => { projectIssueKey = key; issueTabs.open(key); renderIssueTabs(); });
+const projectExplorer = new ProjectExplorer(key => { projectIssueKey = key; issueTabs.open(key); renderIssueTabs(); }, () => { void reportEditorState(); });
 // The daemon only closes the desktop for an update after a fresh report that
 // nothing is unsaved here (an unknown state counts as unsaved).
+// Each window reports under its own random id, so one clean window can never
+// hide another window's unsaved text.
+const editorClientId = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
 function reportEditorState() {
-    return api("/ui/editor-state", { method: "POST", body: JSON.stringify({ dirty: projectExplorer.unsavedFiles() }) }).catch(() => undefined);
+    return api("/ui/editor-state", { method: "POST", body: JSON.stringify({ client: editorClientId, dirty: projectExplorer.unsavedFiles() }) }).catch(() => undefined);
 }
 void reportEditorState();
 window.setInterval(() => { void reportEditorState(); }, 5000);

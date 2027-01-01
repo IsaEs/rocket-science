@@ -8,10 +8,11 @@ const fs=require("node:fs"),path=require("node:path");
   const page=await browser.newPage({viewport:{width:1280,height:900}});
   const errors=[],calls=[];page.on("pageerror",e=>errors.push(e.message));
   const shell=path.join(__dirname,"..");
+  const editorReports=[];
   let installBody=null, prepareBody=null, applyBody=null, checkCount=0;let status={installed_version:"0.9.0 (v2026.12.27)",installed_tag:"v2026.12.27",latest:null,state:"unknown",detail:null,notes_url:null,checked_at:null,tools:[],terminal_host:{state:"compatible",live_sessions:2,live_known:true,host_version:"0.9.0",host_protocol:1,survives_app_exit:false}};
   await page.route("**/*",async route=>{
    const url=new URL(route.request().url());if(url.hostname!=="ted.test")return route.abort();
-    if(url.pathname==="/api/ui/editor-state")return route.fulfill({status:204});
+    if(url.pathname==="/api/ui/editor-state"){try{editorReports.push(route.request().postDataJSON());}catch{}return route.fulfill({status:204});}
    const assets={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
    const asset=assets[url.pathname];if(asset)return route.fulfill({contentType:asset[1],body:fs.readFileSync(path.join(shell,asset[0]))});
    const send=(json,s=200)=>route.fulfill({json,status:s});
@@ -97,11 +98,20 @@ const fs=require("node:fs"),path=require("node:path");
   const apply=nativeCard.getByRole("button",{name:"Güvenli güncelle ve yeniden aç"});
   // Unsaved editor text lives only in this window: the update is refused and names the file.
   await page.evaluate(()=>{projectExplorer.buffers.set("t",{key:"",tree:"t",path:"src/unsaved.rs",source:{},base:"a",draft:"b",busy:false});});
+  // A buffer turning unsaved is reported at once (no waiting for the heartbeat), under this window's own id.
+  await page.evaluate(()=>{projectExplorer.notifyUnsaved();});
+  await page.waitForFunction(()=>true);
+  for(let i=0;i<40&&!editorReports.some(r=>r.dirty?.includes("src/unsaved.rs"));i++)await page.waitForTimeout(50);
+  const report=editorReports.find(r=>r.dirty?.includes("src/unsaved.rs"));
+  assert.ok(report&&typeof report.client==="string"&&report.client.length>8,"an immediate report names the unsaved file and the window");
   await apply.click();
   await nativeCard.getByRole("button",{name:"Emin misiniz? Tekrar tıklayın"}).click();
   await nativeCard.getByText("Kaydedilmemiş dosyalar var: src/unsaved.rs",{exact:false}).waitFor();
   assert.equal(applyBody,null,"nothing is requested while text is unsaved");
   await page.evaluate(()=>{projectExplorer.buffers.delete("t");});
+  await page.evaluate(()=>{projectExplorer.notifyUnsaved();});
+  for(let i=0;i<40&&!editorReports.some(r=>r.client===report.client&&r.dirty.length===0&&editorReports.lastIndexOf(r)>editorReports.indexOf(report));i++)await page.waitForTimeout(50);
+  assert.ok(editorReports.some(r=>r.client===report.client&&r.dirty.length===0&&editorReports.lastIndexOf(r)>editorReports.indexOf(report)),"closing the file reports the window clean again");
   await apply.click();
   assert.equal(applyBody,null,"one click only arms the update");
   await nativeCard.getByRole("button",{name:"Emin misiniz? Tekrar tıklayın"}).click();

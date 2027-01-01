@@ -854,9 +854,15 @@ fn run_gui(
             // An in-app update may only close this window when no terminal lives;
             // the same check closes admission of new ones (see fence_for_exit).
             if ted::update_apply::take_exit_request(&watch_state) == Some(true) {
-                match watch_terminals.fence_for_exit() {
-                    Ok(()) => watch_quit.store(true, Ordering::SeqCst),
-                    Err(live) => ted::update_apply::veto_exit(&watch_state, live),
+                // Decided again at the moment of closing, before anything is fenced:
+                // text typed since the request was accepted must not be lost.
+                if let Err(reason) = ted::update_apply::editor_block_now() {
+                    ted::update_apply::veto_exit_because(&watch_state, &reason);
+                } else {
+                    match watch_terminals.fence_for_exit() {
+                        Ok(()) => watch_quit.store(true, Ordering::SeqCst),
+                        Err(live) => ted::update_apply::veto_exit(&watch_state, live),
+                    }
                 }
             }
             if fs::remove_file(&activate).is_ok() {

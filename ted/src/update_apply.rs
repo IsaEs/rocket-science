@@ -467,6 +467,74 @@ fn helper_active(state_dir: &Path) -> bool {
     )
 }
 
+/// How long an editor report stays trustworthy. The UI reports at once when
+/// something becomes unsaved and every few seconds otherwise; silence means it
+/// is unknown whether something is unsaved.
+const EDITOR_REPORT_MAX_AGE: Duration = Duration::from_secs(7);
+/// Reports of windows that went away are forgotten after this long.
+const EDITOR_REPORT_FORGET: Duration = Duration::from_secs(120);
+const EDITOR_CLIENTS_MAX: usize = 16;
+
+type EditorReports = std::collections::HashMap<String, (Vec<String>, Instant)>;
+
+/// Unsaved editor text lives only in the web view. The daemon and the desktop
+/// are one process, so they share these reports.
+fn editor_reports() -> &'static std::sync::Mutex<EditorReports> {
+    static REPORTS: std::sync::OnceLock<std::sync::Mutex<EditorReports>> =
+        std::sync::OnceLock::new();
+    REPORTS.get_or_init(Default::default)
+}
+
+/// A window reports the files it holds unsaved, under its own client id.
+pub fn report_editor(client: &str, mut dirty: Vec<String>) {
+    dirty.truncate(50);
+    let client: String = client.chars().take(64).collect();
+    if let Ok(mut reports) = editor_reports().lock() {
+        let now = Instant::now();
+        reports.retain(|_, (_, at)| now.saturating_duration_since(*at) < EDITOR_REPORT_FORGET);
+        if reports.len() < EDITOR_CLIENTS_MAX || reports.contains_key(&client) {
+            reports.insert(client, (dirty, now));
+        }
+    }
+}
+
+/// An update needs at least one fresh report, and no fresh report may list an
+/// unsaved file. A window that went quiet is not trusted either way: its last
+/// report counts until it is forgotten, so a clean window cannot hide it.
+pub fn editor_block_now() -> std::result::Result<(), String> {
+    match editor_reports().lock() {
+        Ok(reports) => editor_block(&reports, Instant::now()),
+        Err(_) => Err("ertelendi: düzenleyici durumu okunamadı".into()),
+    }
+}
+
+fn editor_block(reports: &EditorReports, now: Instant) -> std::result::Result<(), String> {
+    let age = |at: &Instant| now.saturating_duration_since(*at);
+    let mut dirty: Vec<&str> = reports
+        .values()
+        .filter(|(files, at)| !files.is_empty() && age(at) < EDITOR_REPORT_FORGET)
+        .flat_map(|(files, _)| files.iter().map(String::as_str))
+        .collect();
+    dirty.sort_unstable();
+    dirty.dedup();
+    if !dirty.is_empty() {
+        return Err(format!(
+            "ertelendi: kaydedilmemiş dosyalar var ({}). Kaydedin veya kapatın, sonra tekrar deneyin.",
+            dirty.join(", ")
+        ));
+    }
+    if !reports
+        .values()
+        .any(|(_, at)| age(at) <= EDITOR_REPORT_MAX_AGE)
+    {
+        return Err(
+            "ertelendi: düzenleyici durumu bilinmiyor veya güncel değil; kaydedilmemiş metin olabilir"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Waits until the helper really runs (lease held and start marker written)
 /// before asking the desktop to close; a helper that never comes up leaves the
 /// desktop open and the caller cancels the request.
@@ -511,14 +579,16 @@ pub fn take_exit_request(state_dir: &Path) -> Option<bool> {
 /// The desktop found a live terminal after the request: cancel it. The helper
 /// sees its request disappear and installs nothing.
 pub fn veto_exit(state_dir: &Path, live: usize) {
+    veto_exit_because(
+        state_dir,
+        &format!("ertelendi: {live} açık terminal var; güncelleme yapılmadı, Hangar açık kaldı."),
+    );
+}
+
+/// Withdraws the waiting request, with the reason shown to the user.
+pub fn veto_exit_because(state_dir: &Path, reason: &str) {
     if let Some(p) = pending(state_dir) {
-        cancel_request(
-            state_dir,
-            &p.requested_at,
-            &format!(
-                "ertelendi: {live} açık terminal var; güncelleme yapılmadı, Hangar açık kaldı."
-            ),
-        );
+        cancel_request(state_dir, &p.requested_at, reason);
     }
 }
 
@@ -2500,6 +2570,61 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn editor_text_blocks_the_update_per_window_and_goes_stale_quickly() {
+        let now = Instant::now();
+        let report = |files: &[&str], age: u64| {
+            (
+                files.iter().map(|f| f.to_string()).collect::<Vec<_>>(),
+                now - Duration::from_secs(age),
+            )
+        };
+        let mut reports = EditorReports::new();
+        // Nothing reported: unknown counts as unsaved.
+        assert!(
+            editor_block(&reports, now)
+                .unwrap_err()
+                .contains("bilinmiyor")
+        );
+        // One fresh clean window is enough to know.
+        reports.insert("a".into(), report(&[], 1));
+        assert!(editor_block(&reports, now).is_ok());
+        // A second window with unsaved files refuses the update even though the first is clean.
+        reports.insert("b".into(), report(&["src/x.rs", "y.md"], 2));
+        let err = editor_block(&reports, now).unwrap_err();
+        assert!(err.contains("src/x.rs") && err.contains("y.md"), "{err}");
+        // A window that went quiet keeps counting as unsaved for a while...
+        reports.insert("b".into(), report(&["src/x.rs"], 60));
+        assert!(editor_block(&reports, now).is_err());
+        // ...and is forgotten only much later.
+        reports.insert("b".into(), report(&["src/x.rs"], 600));
+        assert!(editor_block(&reports, now).is_ok());
+        // A clean report older than the short validity is not knowledge any more.
+        reports.clear();
+        reports.insert("a".into(), report(&[], 8));
+        assert!(
+            editor_block(&reports, now)
+                .unwrap_err()
+                .contains("güncel değil")
+        );
+        reports.insert("a".into(), report(&[], 6));
+        assert!(editor_block(&reports, now).is_ok());
+    }
+
+    #[test]
+    fn a_window_report_reaches_the_shared_guard_and_clears_on_save() {
+        // The only test that touches the process-wide reports.
+        report_editor("test-window", vec!["src/unsaved.rs".into()]);
+        let err = editor_block_now().unwrap_err();
+        assert!(err.contains("src/unsaved.rs"), "{err}");
+        // Saving reports the same window clean again: nothing unsaved is left.
+        report_editor("test-window", Vec::new());
+        assert!(editor_block_now().is_ok());
+        report_editor("test-window", vec!["x".into()]);
+        assert!(editor_block_now().is_err());
+        report_editor("test-window", Vec::new());
     }
 
     #[cfg(unix)]

@@ -117,7 +117,8 @@ class ProjectExplorer {
   private identity=h("div");
   private editorAction=h("div");
 
-  constructor(private readonly onIssue:(key:string)=>void){
+  private dirtySignature="";
+  constructor(private readonly onIssue:(key:string)=>void,private readonly onUnsavedChange:()=>void=()=>{}){
     window.addEventListener("beforeunload",e=>{
       if([...this.buffers.values()].some(b=>b.draft!==b.base)){e.preventDefault();e.returnValue="";}
     });
@@ -125,6 +126,12 @@ class ProjectExplorer {
   /** Open files whose text differs from what was last saved; only this view knows them. */
   unsavedFiles():string[]{
     return [...this.buffers.values()].filter(b=>b.draft!==b.base).map(b=>b.path);
+  }
+  /** Tells the daemon at once when the set of unsaved files changes (no waiting for the next heartbeat). */
+  private notifyUnsaved():void{
+    const signature=this.unsavedFiles().join("\n");
+    if(signature===this.dirtySignature)return;
+    this.dirtySignature=signature;this.onUnsavedChange();
   }
   dispose():void{
     this.generation++;this.editorEpoch++;this.historyEpoch++;this.resetSearch();
@@ -707,7 +714,7 @@ class ProjectExplorer {
       close.addEventListener("click",()=>{
         if(b.busy)return;
         if(b.draft!==b.base&&!confirm("Bu dosyanın kaydedilmemiş değişiklikleri bırakılacak. Kapatılsın mı?"))return;
-        this.buffers.delete(this.bufferId(b.tree,b.path));
+        this.buffers.delete(this.bufferId(b.tree,b.path));this.notifyUnsaved();
         if(b.path===this.activeFile){this.editorEpoch++;this.editor?.destroy();this.editor=null;this.activeFile="";this.renderEmpty();}
         this.drawTabs();this.drawHeader();
       });
@@ -775,14 +782,14 @@ class ProjectExplorer {
       this.editor=module.mount(host,{path:buffer.path,text:buffer.draft,readOnly:!buffer.source.editable,line,nonce:document.querySelector<HTMLMetaElement>('meta[name="ted-style-nonce"]')?.content??"",
         onChange:text=>{
           const wasDirty=buffer.draft!==buffer.base;
-          buffer.draft=text;update();
+          buffer.draft=text;update();this.notifyUnsaved();
           if(wasDirty!==(buffer.draft!==buffer.base)){this.drawTabs();this.drawHeader();}
         },onSave:doSave});
     }).catch(e=>{
       if(!this.valid(gen)||epoch!==this.editorEpoch)return;
       // A native textarea is a bounded, safe fallback if the lazy bundle fails.
       const fallback=h("textarea",{value:buffer.draft,readOnly:!buffer.source.editable,ariaLabel:"Dosya editörü",class:"project-fallback"});
-      fallback.addEventListener("input",()=>{buffer.draft=fallback.value;update();this.drawTabs();});
+      fallback.addEventListener("input",()=>{buffer.draft=fallback.value;update();this.notifyUnsaved();this.drawTabs();});
       host.replaceChildren(fallback);this.message(String(e)+"; temel metin editörü kullanılıyor.",true);
     });
   }
@@ -796,6 +803,7 @@ class ProjectExplorer {
       const result=await this.request<ProjectRead>({action:"save",tree:buffer.tree,path:buffer.path,expected_revision:buffer.source.revision,content:sent,confirmed:true},buffer.key);
       buffer.source=result;buffer.base=result.text.replace(/\r\n/g,"\n");
       if(buffer.draft===sent)buffer.draft=buffer.base;
+      this.notifyUnsaved();
       if(this.valid(generation)){
         this.message("Dosya kaydedildi. Commit veya push yapılmadı.");
         this.drawTabs();this.drawHeader();
