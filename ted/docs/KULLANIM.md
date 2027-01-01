@@ -327,6 +327,35 @@ veya deploy demek değildir; build `state` ayrıca incelenmelidir. Komutun sıf�
 build veya deployment onayı değildir. Örnek ayarlar kurumunuzun alanlarını
 ve build seçimini temsil etmez.
 
+### Epic entegrasyon sırası (feature canlı sürümden, epic'ten bağımsız)
+
+Bir geliştirme branch'i DEV/TEST epic'ine girecekse sıra şudur; TED bunu yalnız
+okur ve kanıtlar, hiçbir adımı kendisi çalıştırmaz:
+
+1. Feature branch servisin doğrulanmış canlı sürümünden açılır ve epic'ten bağımsız kalır.
+   Epic branch'i feature'a merge/rebase edilmez.
+2. Kaynak branch push edilir, sonra **feature → seçili epic** PR'ı açılır ve Jira alt
+   görevine bağlanır. PR oluşmadan ve bağlanmadan epic'e hiçbir entegrasyon yapılmaz.
+   PR aramasındaki 404/500 bir kanıt hatasıdır; çakışma ya da push başarısızlığı
+   anlamına gelmez, tahmin edilmez.
+3. Entegrasyon ve POM/yapılandırma çakışması yalnız epic tarafında, epic'in tam
+   SHA'sındaki yalıtılmış yerel worktree'de çözülür ve açık onayınızla yapılır.
+4. Epic ortamına deploy, test ve kabul.
+5. Ancak bundan sonra **ayrı** bir feature → release PR'ı açılır; epic'e özgü çözüm
+   bu PR'da olmaz.
+
+Salt okunur kanıt için `[[epic_integration.allow]]` girdisi tanımlayın
+(`ted.example.toml`) ve çalıştırın:
+
+```sh
+ted epic-integration check --repo <checkout> --environment test --project PROJ \
+  --repo-slug app --pr 42 --feature-ref refs/heads/feature/x --feature-sha <tam sha> \
+  --epic-ref refs/heads/epic/example --config ted.toml
+```
+
+Durumlar ve sınırlar için `docs/EPIC-INTEGRATION.md`. Rapor `merge_permitted:false`
+döner; birleştirme izni değildir.
+
 ## 9. Yerel PR kural değerlendirmesi
 
 ```sh
