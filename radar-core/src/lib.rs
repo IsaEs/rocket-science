@@ -1,6 +1,6 @@
 //! Shared, transport-independent Radar domain logic.
 //!
-//! This initial slice owns only Jira search pagination. Callers own credentials,
+//! This crate owns Jira read descriptors and search pagination. Callers own credentials,
 //! configuration, the HTTP client, caching, diagnostics, and cancellation.
 //! No process-global environment or filesystem state is used by this crate.
 

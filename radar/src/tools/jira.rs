@@ -25,7 +25,7 @@ pub struct CreateIssueRequest<'a> {
     pub dry_run: bool,
 }
 
-use radar_core::jira::SearchPager;
+use radar_core::jira::{IssueReadRequest, SearchPager, SearchReadRequest};
 
 /// Merges `extra` into `fields`; a field given twice is an error.
 pub fn merge_extra_fields(fields: &mut Value, extra: Option<&Map<String, Value>>) -> Result<()> {
@@ -107,17 +107,16 @@ impl<'a> JiraClient<'a> {
         limit: u32,
         all: bool,
     ) -> Result<Value> {
-        let fields = fields.unwrap_or("summary,status,assignee,priority,updated");
+        let search = SearchReadRequest::new(jql, fields);
         let endpoint = format!("{}/search", self.api_base);
         let mut pager = SearchPager::new(start, limit, all);
         let mut error = None;
         while let Some(page_request) = pager.next_page() {
-            let req = self.http.get(&endpoint).bearer_auth(&*self.token).query(&[
-                ("jql", jql),
-                ("startAt", &page_request.start_at.to_string()),
-                ("maxResults", &page_request.max_results.to_string()),
-                ("fields", fields),
-            ]);
+            let req = self
+                .http
+                .get(&endpoint)
+                .bearer_auth(&*self.token)
+                .query(&search.query_for_page(page_request));
             let page = match self.http.send_json(req, "Jira").await {
                 Ok(page) => page,
                 Err(e) if pager.pages_read() == 0 => return Err(e),
@@ -318,25 +317,13 @@ impl<'a> JiraClient<'a> {
         key: &str,
         extra_fields: Option<&str>,
     ) -> Result<Value> {
-        let mut fields = "summary,status,assignee,reporter,priority,description,comment,subtasks,issuelinks,created,updated,labels,parent".to_string();
-        if let Some(extra) = extra_fields {
-            if extra.split(',').any(|field| {
-                field.is_empty()
-                    || !field
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            }) {
-                anyhow::bail!("Jira extra fields must be comma-separated field IDs");
-            }
-            fields.push(',');
-            fields.push_str(extra);
-        }
-        let endpoint = format!("{}/issue/{}", self.api_base, path_segment(key));
+        let issue = IssueReadRequest::new(key, extra_fields)?;
+        let endpoint = format!("{}/issue/{}", self.api_base, path_segment(issue.key()));
         let req = self
             .http
             .get(&endpoint)
             .bearer_auth(&*self.token)
-            .query(&[("fields", fields)]);
+            .query(&[("fields", issue.fields())]);
         self.http.send_json(req, "Jira").await
     }
 
