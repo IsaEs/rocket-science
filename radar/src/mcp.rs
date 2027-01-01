@@ -492,7 +492,7 @@ mod tests {
     #[test]
     fn all_mcp_tools_have_unique_names_and_object_schemas() {
         let tools = all_mcp_tools();
-        assert_eq!(tools.len(), 64);
+        assert_eq!(tools.len(), 65);
         let mut names = HashSet::new();
         for tool in tools {
             assert!(
@@ -508,6 +508,7 @@ mod tests {
             "confluence_create_page",
             "confluence_update_page",
             "bitbucket_create_pr",
+            "bitbucket_merge_status",
             "bitbucket_comment_pr",
             "bitbucket_review_status",
             "bitbucket_approve_pr",

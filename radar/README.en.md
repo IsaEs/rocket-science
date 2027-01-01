@@ -423,7 +423,7 @@ updates the radar next to it.
 ## MCP Server Mode (`radar mcp`)
 
 `radar mcp` starts a JSON-RPC 2.0 Model Context Protocol server over STDIO and
-exposes 64 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
+exposes 65 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
 `graylog_search`, `graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`,
 `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, and `db_execute`).
 

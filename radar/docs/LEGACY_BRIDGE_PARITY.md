@@ -82,6 +82,7 @@ commands do not change review state.
 | --- | --- | --- | --- |
 | Create PR | `bb create-pr` | `bitbucket_create_pr` | `POST /pull-requests` |
 | Get PR and changes | `bb view-pr` | `bitbucket_view_pr` | `GET /pull-requests/{id}` + changes |
+| Inspect merge status only | `bb merge-status` | `bitbucket_merge_status` | `GET /pull-requests/{id}/merge` |
 | Select diff path/context/format | `bb diff --path … --context-lines … --format …` | `bitbucket_diff` options | `GET /diff[/{path}]` |
 | List comments and review activity | `bb pr-comments` | `bitbucket_pr_comments` | paged PR activities |
 | Add comment/reply | `bb comment-pr` | `bitbucket_comment_pr` | `POST /comments` |
@@ -92,6 +93,10 @@ The follow-up adds paginated `bb commits` / `bitbucket_commits` and
 `bb branches` / `bitbucket_branches`. Commit references use Bitbucket's `until`
 parameter; branch filtering uses `filterText`. Both retain the raw server page
 and add per-item `jira_keys`, so the response shape is not the Bridge's.
+
+Merge status returns the existing raw Bitbucket response through both paths;
+missing evidence stays missing. It does not perform a merge, approve a PR,
+or establish permission to act on a particular commit.
 
 PR creation supports `--draft` / `draft: true` on Bitbucket Data Center 8.18+
 and checks the server version before creating a draft PR.

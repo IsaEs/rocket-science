@@ -1521,6 +1521,21 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
             },
             McpToolSpec {
                 effect: crate::tools::McpEffect::RemoteRead,
+                name: "bitbucket_merge_status",
+                description: "Bitbucket PR merge ön kontrolünün ham canMerge/conflicted/vetoes durumunu okur. Merge/onay yapmaz; sonuç işlem yetkisi veya kesin güncel commit kanıtı değildir.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project": { "type": "string", "minLength": 1 },
+                        "repo": { "type": "string", "minLength": 1 },
+                        "pr": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["project", "repo", "pr"],
+                    "additionalProperties": false
+                }),
+            },
+            McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "bitbucket_pr_comments",
                 description: "Pull request yorumlarını ve review aktivitelerini listeler.",
                 input_schema: json!({
@@ -1720,6 +1735,23 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                         .unwrap_or(false),
                 })
                 .await
+            }
+            "bitbucket_merge_status" => {
+                let object = args
+                    .as_object()
+                    .context("Merge durum parametreleri JSON nesnesi olmalı")?;
+                anyhow::ensure!(
+                    object
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "project" | "repo" | "pr")),
+                    "Merge durum sorgusu yalnız project, repo ve pr kabul eder"
+                );
+                let project = req_str(args, "project")?;
+                let repo = req_str(args, "repo")?;
+                let pr_id = args.get("pr").and_then(Value::as_u64).ok_or_else(|| {
+                    anyhow!("Eksik veya geçersiz parametre: 'pr' (integer bekleniyor)")
+                })?;
+                self.merge_status(project, repo, pr_id).await
             }
             "bitbucket_view_pr" | "bitbucket_pr_comments" => {
                 let project = req_str(args, "project")?;
