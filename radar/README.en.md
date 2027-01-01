@@ -79,7 +79,12 @@ other profiles. Verify the result with `radar doctor`.
 
 All commands support the global `--json` (deterministic JSON output),
 `--profile <NAME>`, and `--fresh` (skip cache reads and fetch a current network
-response) flags:
+response) flags. When a `--json` command fails while running (not for invalid
+arguments), the last line of stderr is
+`{"radar_error":{"message":"...","http_status":404}}`; `http_status` is `null` when
+no server answered with an HTTP error. A tool that acts on this line should set
+`RADAR_ERROR_NONCE` to a random value for each call and trust only a line whose
+`nonce` field repeats it. Examples:
 
 ```bash
 # Jira Data Center

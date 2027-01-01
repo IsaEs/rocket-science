@@ -1,0 +1,56 @@
+name: radar + ted
+
+# TED's own tests use a fake radar. These run the real one, so a change in either tool that
+# breaks what they say to each other fails here. Loopback servers only.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "radar/**"
+      - "ted/**"
+      - ".github/workflows/paired.yml"
+  pull_request:
+    paths:
+      - "radar/**"
+      - "ted/**"
+      - ".github/workflows/paired.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paired-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: radar + ted (windows-x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            radar
+            ted
+      - run: cargo build --locked
+        working-directory: radar
+      - run: cargo build --locked
+        working-directory: ted
+      - name: TED tests against the real radar
+        working-directory: ted
+        env:
+          TED_TEST_RADAR_BIN: ${{ github.workspace }}/radar/target/debug/radar.exe
+        run: cargo test --locked --test radar_bridge --test confluence_local_parity --test radar_errors_paired -- --ignored
+      - name: Worklog smoke
+        run: python ted/tests/worklog_paired_smoke.py --ted ted/target/debug/ted.exe --radar radar/target/debug/radar.exe

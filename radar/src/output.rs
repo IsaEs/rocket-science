@@ -85,7 +85,6 @@ pub fn stdout(args: fmt::Arguments<'_>) -> io::Result<()> {
     write(OutputStream::Stdout, args)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub fn stderr(args: fmt::Arguments<'_>) -> io::Result<()> {
     write(OutputStream::Stderr, args)
 }

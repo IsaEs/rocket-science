@@ -348,7 +348,8 @@ mod common {
             .and_then(|index| args.get(index + 1))
             .map(String::as_str)
             .or_else(|| args.iter().find_map(|arg| arg.strip_prefix("--profile=")));
-        let mut names = Vec::new();
+        // Not a secret, but the daemon must repeat the value of this call, not its own.
+        let mut names = vec![crate::ERROR_NONCE_ENV.to_owned()];
         if let Ok(contents) = std::fs::read_to_string(settings_path) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) {
                 let profile_name = selected_profile
