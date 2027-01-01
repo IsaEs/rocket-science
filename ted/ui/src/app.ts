@@ -6410,7 +6410,7 @@ type UpdateStatus = {
   tools: UpdateToolStatus[]; terminal_host: UpdateHostStatus | null;
   prepared_cache?: {tag:string;tools:string[];bytes:number}|null;
   apply_pending?: boolean; apply_stuck?: boolean; auto_prepare?: boolean; auto_install?: boolean;
-  apply?: {state:"waiting"|"applying"|"done"|"failed"|"rolled_back"|"rollback_failed"|"partial";tag:string;detail:string|null;updated_at:string}|null;
+  apply?: {state:"waiting"|"applying"|"done"|"failed"|"rolled_back"|"rollback_failed"|"partial"|"unverified";tag:string;detail:string|null;updated_at:string}|null;
 };
 const UPDATE_STATE: Record<UpdateStatus["state"], [string, string]> = {
   unknown: ["Henüz kontrol edilmedi", ""],
@@ -6499,6 +6499,7 @@ function updatesPanel(): HTMLElement {
       : status.apply?.state === "rolled_back" ? `Yeni sürüm çalışmadı, önceki sürüme geri dönüldü: ${status.apply.detail ?? ""}`
       : status.apply?.state === "rollback_failed" ? `Geri alma başarısız, Hangar yeniden açılmadı: ${status.apply.detail ?? ""}`
       : status.apply?.state === "partial" ? `Paket kurulumu yarım kaldı; kurtarma kaydı korundu ve Hangar yeniden açılmadı. Kaydı inceleyin: ${status.apply.detail ?? ""}`
+      : status.apply?.state === "unverified" ? `Kurulum doğrulanamadı; yedek ve kayıt korundu, Hangar yeniden açılmadı. Kurulu sürümü doğrulayın: ${status.apply.detail ?? ""}`
       : status.apply?.state === "failed" ? `Son güncelleme yapılmadı, mevcut sürüm korundu (geri alma uygulandı): ${status.apply.detail ?? "bilinmeyen neden"}`
       : null;
     if (status.prepared_cache) prepare.textContent = "İndirilen paketi doğrula";

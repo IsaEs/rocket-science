@@ -4,10 +4,13 @@
 //! terminals to do so. The desktop therefore only (1) verifies that the gate is
 //! open, (2) records the exact reviewed release as pending, (3) starts a hidden
 //! helper that is a temporary copy of this same executable (no extra file is
-//! shipped) and (4) asks the desktop to exit. The helper waits for the desktop
-//! lock, then installs through the unchanged `update::run_tag` path (ExpectedRelease,
-//! manifest/SHA pin, bundle, UpdateGuard, rollback) and reopens TED whatever the
-//! outcome. Nothing here bypasses a gate or forces a session closed.
+//! shipped) and (4) asks the desktop to exit; the desktop itself vetoes that exit
+//! when any terminal lives and fences new terminals once it agrees. The helper
+//! waits for the desktop lock, then installs through the unchanged
+//! `update::run_tag` path (ExpectedRelease, manifest/SHA pin, bundle,
+//! UpdateGuard, rollback) and reopens the product. Nothing here bypasses a gate
+//! or forces a session closed. An outcome that cannot be proven is never
+//! reopened and never cleaned up: the request and the backup stay as they are.
 
 use crate::config::TedConfig;
 use crate::selfupdate;
@@ -19,6 +22,13 @@ use std::time::{Duration, Instant};
 
 const PENDING: &str = "update-pending.json";
 const RESULT: &str = "update-apply.json";
+const BACKUP_DIR: &str = "update-rollback";
+const HELPER_STARTED: &str = "update-helper.started";
+const READY: &str = "desktop.ready";
+const UPDATE_QUIT: &str = "desktop.update-quit";
+/// Set by the helper on the desktop it reopens, so that desktop can say "I am
+/// the one you started" in its ready record.
+pub const ATTEMPT_ENV: &str = "TED_UPDATE_ATTEMPT";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -27,9 +37,10 @@ pub struct Pending {
     pub requested_at: String,
 }
 
-/// `waiting` (helper started), `applying`, `done`, `failed`, `partial` (the bundle
-/// recovery record must be inspected; nothing is reopened), `rolled_back`
-/// (the new build did not stay up; the previous files are back) and
+/// `waiting` (helper started), `applying`, `done`, `failed` (nothing changed),
+/// `partial` (the bundle recovery record must be inspected), `unverified`
+/// (files may have changed and could not be proven; nothing is reopened),
+/// `rolled_back` (the new build did not stay up; the previous files are back) and
 /// `rollback_failed` (they could not be restored; `detail` says where they are).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApplyStatus {
@@ -37,6 +48,9 @@ pub struct ApplyStatus {
     pub tag: String,
     pub detail: Option<String>,
     pub updated_at: String,
+    /// The request this result belongs to (its `requested_at`).
+    #[serde(default)]
+    pub attempt: Option<String>,
 }
 
 fn now() -> String {
@@ -44,11 +58,28 @@ fn now() -> String {
 }
 
 pub fn write_result(state_dir: &Path, state: &str, tag: &str, detail: Option<String>) {
+    write_result_for(
+        state_dir,
+        state,
+        tag,
+        detail,
+        pending(state_dir).map(|p| p.requested_at),
+    );
+}
+
+fn write_result_for(
+    state_dir: &Path,
+    state: &str,
+    tag: &str,
+    detail: Option<String>,
+    attempt: Option<String>,
+) {
     let status = ApplyStatus {
         state: state.into(),
         tag: tag.into(),
         detail,
         updated_at: now(),
+        attempt,
     };
     if let Ok(bytes) = serde_json::to_vec_pretty(&status) {
         let _ = crate::work::write_atomic(&state_dir.join(RESULT), &bytes);
@@ -72,13 +103,24 @@ pub fn gate(state_dir: &Path, busy: &[String]) -> Result<(), String> {
             busy.join(", ")
         ));
     }
+    // In-process terminals are invisible to the terminal host: their evidence is.
+    match crate::agent_live::unresolved(state_dir) {
+        Ok(live) if live.is_empty() => {}
+        Ok(live) => {
+            return Err(format!(
+                "ertelendi: yerel terminal oturumu açık olabilir ({}). Kapatıp tekrar deneyin.",
+                live.len()
+            ));
+        }
+        Err(e) => return Err(format!("ertelendi: yerel oturumlar doğrulanamadı: {e}")),
+    }
     if let Some(reason) = pending_blocks(state_dir) {
         return Err(reason);
     }
     crate::terminal_host::gate_decision(&crate::terminal_host::status(state_dir))
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum PendingState {
     None,
     /// The helper holds its lease right now.
@@ -87,39 +129,54 @@ enum PendingState {
     Starting,
     /// No owner, but an install may have been in flight: result unknown.
     Unknown,
-    /// No owner and nothing was installed: safe to forget.
+    /// The bundle left a recovery record; only a person may resolve it.
+    Partial,
+    /// No owner, and the record proves nothing was installed: safe to forget.
     Dead,
 }
 
-fn pending_state(state_dir: &Path) -> PendingState {
+/// The request's state together with its owner lease, when it is free. The
+/// caller keeps the lease for as long as it verifies or deletes anything, so no
+/// helper can take over in between.
+fn observe(state_dir: &Path) -> (PendingState, Option<crate::file_lock::FileLock>) {
     let Some(p) = pending(state_dir) else {
-        return PendingState::None;
+        return (PendingState::None, None);
     };
-    match crate::file_lock::FileLock::try_acquire_update_helper(state_dir) {
-        Ok(Some(_free)) => {}
-        Ok(None) | Err(_) => return PendingState::Running, // cannot tell: assume alive
-    }
-    // Lease free. A helper that ever took it (marker) is gone for good; only one
-    // that never started gets a short grace for its own launch.
+    let lease = match crate::file_lock::FileLock::try_acquire_update_helper(state_dir) {
+        Ok(Some(lease)) => lease,
+        Ok(None) | Err(_) => return (PendingState::Running, None), // cannot tell: assume alive
+    };
+    let started = state_dir.join(HELPER_STARTED).exists();
     let age = chrono::DateTime::parse_from_rfc3339(&p.requested_at)
         .map(|t| chrono::Utc::now().signed_duration_since(t))
         .ok();
-    let never_started = !state_dir.join(HELPER_STARTED).exists();
-    if never_started && age.is_none_or(|a| a < chrono::Duration::seconds(45)) {
-        return PendingState::Starting;
+    if !started && age.is_none_or(|a| a < chrono::Duration::seconds(45)) {
+        return (PendingState::Starting, Some(lease));
     }
-    match last_result(state_dir).map(|r| r.state) {
-        Some(state) if matches!(state.as_str(), "applying" | "done") => PendingState::Unknown,
-        _ => PendingState::Dead,
-    }
+    // Only a result that names exactly this request and release counts.
+    let exact = last_result(state_dir).filter(|r| {
+        r.attempt.as_deref() == Some(p.requested_at.as_str()) && r.tag == p.release.tag
+    });
+    let state = if !started {
+        // Files are only touched by a helper that started.
+        PendingState::Dead
+    } else {
+        match exact.as_ref().map(|r| r.state.as_str()) {
+            Some("waiting") => PendingState::Dead,
+            Some("partial") => PendingState::Partial,
+            // applying, done, unverified, rollback_failed, missing, foreign or corrupt
+            _ => PendingState::Unknown,
+        }
+    };
+    (state, Some(lease))
 }
 
 /// A request left in `update-pending.json` is only dropped once its owner is
-/// provably gone (the helper's lease is free and it had time to start) AND the
-/// recorded state shows no install was in flight. An unknown state keeps the
-/// request, and with it the backup, exactly as they are.
+/// provably gone AND its own result proves no install was in flight. Anything
+/// else keeps the request, and with it the backup, exactly as they are.
 fn pending_blocks(state_dir: &Path) -> Option<String> {
-    match pending_state(state_dir) {
+    let (state, _lease) = observe(state_dir);
+    match state {
         PendingState::None => None,
         PendingState::Running | PendingState::Starting => {
             Some("ertelendi: başka bir güncelleme bekliyor".into())
@@ -128,8 +185,13 @@ fn pending_blocks(state_dir: &Path) -> Option<String> {
             "ertelendi: önceki güncelleme tamamlanmadı ve sonucu doğrulanamıyor; yedek korundu ({}). Ayarlar > Güncellemeler'den kurulu sürümü doğrulayıp kaydı kapatabilirsiniz.",
             state_dir.join(BACKUP_DIR).display()
         )),
+        PendingState::Partial => Some(format!(
+            "ertelendi: önceki paket kurulumu yarım kaldı; kurtarma kaydı elle incelenmeli (yedek: {}). İncelemeden sonra {} dosyasını silin.",
+            state_dir.join(BACKUP_DIR).display(),
+            PENDING
+        )),
         PendingState::Dead => {
-            let _ = std::fs::remove_file(state_dir.join(PENDING));
+            let _ = std::fs::remove_file(state_dir.join(PENDING)); // lease still held
             None
         }
     }
@@ -137,15 +199,16 @@ fn pending_blocks(state_dir: &Path) -> Option<String> {
 
 /// True when an earlier update may have been interrupted mid-way (owner gone, result unknown).
 pub fn stuck(state_dir: &Path) -> bool {
-    pending_state(state_dir) == PendingState::Unknown
+    observe(state_dir).0 == PendingState::Unknown
 }
 
 /// The user-approved way out of `stuck`: read-only comparison of every target
-/// with the recorded identities. Only a fully consistent disk closes the
-/// record; it never writes a binary, never touches the backup, and a mixed
-/// state stays blocked with the backup location.
+/// with the recorded identities, under the helper lease. Only a fully
+/// consistent disk closes the record; it never writes a binary, never touches
+/// the backup, and a mixed state stays blocked with the backup location.
 pub fn resolve_stuck(state_dir: &Path) -> std::result::Result<String, String> {
-    match pending_state(state_dir) {
+    let (state, _lease) = observe(state_dir);
+    match state {
         PendingState::Unknown => {}
         PendingState::Running => {
             return Err("Güncelleme yardımcısı hâlâ çalışıyor; bitmesini bekleyin".into());
@@ -154,6 +217,9 @@ pub fn resolve_stuck(state_dir: &Path) -> std::result::Result<String, String> {
             return Err(
                 "Güncelleme yardımcısı başlatılıyor; birkaç saniye sonra tekrar deneyin".into(),
             );
+        }
+        PendingState::Partial => {
+            return Err("Paket kurtarma kaydı elle incelenmeli; buradan kapatılamaz".into());
         }
         PendingState::None | PendingState::Dead => {
             return Err("Doğrulanacak yarım kalmış güncelleme yok".into());
@@ -195,7 +261,7 @@ pub fn resolve_stuck(state_dir: &Path) -> std::result::Result<String, String> {
         ));
     };
     let _ = std::fs::remove_file(state_dir.join(PENDING));
-    write_result(state_dir, state, &tag, Some(detail.into()));
+    write_result_for(state_dir, state, &tag, Some(detail.into()), None);
     Ok(detail.into())
 }
 
@@ -219,8 +285,16 @@ pub fn request(
     };
     let bytes = serde_json::to_vec_pretty(&pending).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(state_dir.join(HELPER_STARTED));
+    // Result first: a crash between the two writes leaves a harmless result,
+    // never a request without one.
+    write_result_for(
+        state_dir,
+        "waiting",
+        &expected.tag,
+        None,
+        Some(pending.requested_at.clone()),
+    );
     crate::work::write_atomic(&state_dir.join(PENDING), &bytes).map_err(|e| e.to_string())?;
-    write_result(state_dir, "waiting", &expected.tag, None);
     Ok(())
 }
 
@@ -268,91 +342,204 @@ pub fn detached(program: &Path) -> std::process::Command {
     command
 }
 
-/// True while a desktop of this state directory holds its lock.
-pub fn desktop_running(state_dir: &Path) -> bool {
-    !matches!(
-        crate::file_lock::FileLock::try_acquire_desktop(state_dir),
-        Ok(Some(_))
-    )
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum DesktopLock {
+    Free,
+    Held,
+    /// The probe itself failed: never treated as either.
+    Unknown,
 }
 
-/// Asks the running desktop to exit (the same request `ted desktop --quit` writes).
+fn desktop_lock(state_dir: &Path) -> DesktopLock {
+    match crate::file_lock::FileLock::try_acquire_desktop(state_dir) {
+        Ok(Some(_free)) => DesktopLock::Free,
+        Ok(None) => DesktopLock::Held,
+        Err(_) => DesktopLock::Unknown,
+    }
+}
+
+/// True unless the desktop lock is provably free.
+pub fn desktop_running(state_dir: &Path) -> bool {
+    desktop_lock(state_dir) != DesktopLock::Free
+}
+
+/// Asks the running desktop to exit for an update. The desktop vetoes it when
+/// any terminal lives (see `TerminalHost::fence_for_exit`).
 pub fn request_desktop_exit(state_dir: &Path) -> Result<()> {
-    std::fs::write(state_dir.join("desktop.quit"), b"update")?;
+    std::fs::write(state_dir.join(UPDATE_QUIT), b"update")?;
     Ok(())
+}
+
+/// The desktop found a live terminal after the request: cancel it. The helper
+/// sees its request disappear and installs nothing.
+pub fn veto_exit(state_dir: &Path, live: usize) {
+    let tag = pending(state_dir)
+        .map(|p| p.release.tag)
+        .unwrap_or_default();
+    let _ = std::fs::remove_file(state_dir.join(PENDING));
+    write_result_for(
+        state_dir,
+        "failed",
+        &tag,
+        Some(format!(
+            "ertelendi: {live} açık terminal var; güncelleme yapılmadı, Hangar açık kaldı."
+        )),
+        None,
+    );
+}
+
+/// Written by a desktop that was started by an update helper, once it is really
+/// up (native event loop ready, lock held). Binds "healthy" to that process.
+pub fn write_desktop_ready(state_dir: &Path) {
+    let Ok(attempt) = std::env::var(ATTEMPT_ENV) else {
+        return;
+    };
+    let ready = Ready {
+        pid: std::process::id(),
+        attempt,
+        tag: selfupdate::current_tag().unwrap_or_default().to_string(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&ready) {
+        let _ = crate::work::write_atomic(&state_dir.join(READY), &bytes);
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Ready {
+    pid: u32,
+    attempt: String,
+    tag: String,
+}
+
+/// What the helper concluded. Only `NoChange` is a proven "nothing happened".
+enum Attempt {
+    Done,
+    NoChange(String),
+    Partial(String),
+    Unverified(String),
+}
+
+/// Compares the disk with the backup taken at the start of this attempt.
+fn disk_is_original(state_dir: &Path) -> Option<bool> {
+    let backup: Backup = serde_json::from_slice(
+        &std::fs::read(state_dir.join(BACKUP_DIR).join("backup.json")).ok()?,
+    )
+    .ok()?;
+    let mut original = true;
+    for e in &backup.entries {
+        original &= sha_file(&e.path).ok()? == e.sha256;
+    }
+    Some(original)
+}
+
+fn after_failure(state_dir: &Path, text: String) -> Attempt {
+    if text.contains("bundle_partial") {
+        return Attempt::Partial(text);
+    }
+    match disk_is_original(state_dir) {
+        Some(true) => Attempt::NoChange(text),
+        _ => Attempt::Unverified(format!(
+            "{text} (diskteki dosyalar önceki sürümle eşleştirilemedi; yedek korundu)"
+        )),
+    }
+}
+
+fn run_attempt(config: &TedConfig, state_dir: &Path, wait: Duration, request: &Pending) -> Attempt {
+    let tag = &request.release.tag;
+    let started = Instant::now();
+    while desktop_lock(state_dir) != DesktopLock::Free {
+        if pending(state_dir).as_ref() != Some(request) {
+            return Attempt::NoChange("Güncelleme iptal edildi; Hangar açık kaldı".into());
+        }
+        if started.elapsed() > wait {
+            return Attempt::NoChange(
+                "Hangar zamanında kapanmadı; güncelleme yapılmadı, mevcut sürüm çalışmaya devam eder"
+                    .into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // An unresolved bundle must be inspected by a person; its backup is not ours to replace.
+    if update::status(state_dir).state == "partial" {
+        return Attempt::Partial("bundle_partial: önceki paket kurtarma kaydı çözülmemiş".into());
+    }
+    write_result(state_dir, "applying", tag, None);
+    let targets = match update::targets(config) {
+        Ok(t) => t,
+        Err(e) => return Attempt::NoChange(format!("{e:#}")),
+    };
+    // Exact copies of what is about to be replaced, so a build that cannot stay
+    // up can be undone after the bundle transaction has committed.
+    if let Err(e) = backup_entries(state_dir, &targets, selfupdate::current_tag()) {
+        return Attempt::NoChange(format!(
+            "Önceki sürümün yedeği alınamadı; güncelleme yapılmadı: {e:#}"
+        ));
+    }
+    let report = match update::run_tag(config, state_dir, false, false, Some(&request.release)) {
+        Ok(report) => report,
+        Err(e) => return after_failure(state_dir, format!("{e:#}")),
+    };
+    let failed = report
+        .tools
+        .iter()
+        .find(|t| t.result.starts_with("failed"))
+        .map(|t| format!("{}: {}", t.tool, t.result));
+    match failed {
+        Some(text) => after_failure(state_dir, text),
+        // What is on disk now is exactly what a later restore may replace.
+        None => match record_installed(state_dir, &targets) {
+            Ok(()) => Attempt::Done,
+            Err(e) => Attempt::Unverified(format!(
+                "Kurulum tamamlandı ama kurulan dosyaların kimliği kaydedilemedi ({e:#}); doğrulanmadı, yedek korundu"
+            )),
+        },
+    }
 }
 
 /// Helper body: wait for the desktop to exit, install the pending release,
 /// record the outcome. Never forces anything; a deferral is a reported result.
 pub fn run_pending(config: &TedConfig, state_dir: &Path, wait: Duration) -> Result<ApplyStatus> {
-    let pending = pending(state_dir).ok_or_else(|| anyhow!("Bekleyen güncelleme yok"))?;
-    let tag = pending.release.tag.clone();
-    let outcome = (|| -> Result<Option<String>> {
-        let started = Instant::now();
-        while desktop_running(state_dir) {
-            if started.elapsed() > wait {
-                bail!(
-                    "Hangar zamanında kapanmadı; güncelleme yapılmadı, mevcut sürüm çalışmaya devam eder"
-                );
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        write_result(state_dir, "applying", &tag, None);
-        // Exact copies of what is about to be replaced, so a build that cannot
-        // stay up can be undone after the bundle transaction has committed.
-        backup_entries(
-            state_dir,
-            &update::targets(config)?,
-            selfupdate::current_tag(),
-        )
-        .context("Önceki sürümün yedeği alınamadı; güncelleme yapılmadı")?;
-        let report = update::run_tag(config, state_dir, false, false, Some(&pending.release))?;
-        let failed = report
-            .tools
-            .iter()
-            .find(|t| t.result.starts_with("failed"))
-            .map(|t| format!("{}: {}", t.tool, t.result));
-        if failed.is_none() {
-            // What is on disk now is exactly what a later restore may replace.
-            record_installed(state_dir, &update::targets(config)?)?;
-        }
-        Ok(failed)
-    })();
-    let (state, detail) = match outcome {
-        Ok(None) => ("done", None),
-        Ok(Some(failed)) => (failure_state(&failed), Some(failed)),
-        Err(e) => {
-            let text = format!("{e:#}");
-            (failure_state(&text), Some(text))
-        }
+    let request = pending(state_dir).ok_or_else(|| anyhow!("Bekleyen güncelleme yok"))?;
+    let tag = request.release.tag.clone();
+    let (state, detail, keep_request) = match run_attempt(config, state_dir, wait, &request) {
+        // Stays pending until the new build proved itself (or was rolled back).
+        Attempt::Done => ("done", None, true),
+        Attempt::NoChange(text) => ("failed", Some(text), false),
+        // Unproven outcomes keep request and backup for a person to resolve.
+        Attempt::Partial(text) => ("partial", Some(text), true),
+        Attempt::Unverified(text) => ("unverified", Some(text), true),
     };
-    // A finished install stays pending until the new build proved itself (or was
-    // rolled back); every other outcome ends the request here.
-    if state != "done" {
+    if !keep_request {
         let _ = std::fs::remove_file(state_dir.join(PENDING));
     }
-    write_result(state_dir, state, &tag, detail);
+    write_result_for(
+        state_dir,
+        state,
+        &tag,
+        detail,
+        keep_request.then(|| request.requested_at.clone()),
+    );
     Ok(last_result(state_dir).expect("result just written"))
 }
 
-/// An unresolved bundle (`bundle_partial`) keeps its recovery record and is never
-/// treated as an ordinary failure.
-fn failure_state(detail: &str) -> &'static str {
-    if detail.contains("bundle_partial") {
-        "partial"
-    } else {
-        "failed"
-    }
-}
-
 /// Reopens the desktop from the (possibly new) executable on disk.
-pub fn reopen(target_exe: &Path, config: &Path, cwd: &Path) -> Result<std::process::Child> {
-    detached(target_exe)
+pub fn reopen(
+    target_exe: &Path,
+    config: &Path,
+    cwd: &Path,
+    attempt: Option<&str>,
+) -> Result<std::process::Child> {
+    let mut command = detached(target_exe);
+    command
         .arg("desktop")
         .arg("--config")
         .arg(config)
         .arg("--cwd")
-        .arg(cwd)
+        .arg(cwd);
+    if let Some(attempt) = attempt {
+        command.env(ATTEMPT_ENV, attempt);
+    }
+    command
         .spawn()
         .with_context(|| format!("Cannot start {}", target_exe.display()))
 }
@@ -360,31 +547,6 @@ pub fn reopen(target_exe: &Path, config: &Path, cwd: &Path) -> Result<std::proce
 pub fn helper_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("update-helper")
 }
-
-/// Opens the state folder that holds the prepared download in the file manager.
-pub fn open_state_folder(state_dir: &Path) -> Result<()> {
-    if !state_dir.is_dir() {
-        bail!("Klasör bulunamadı");
-    }
-    #[cfg(windows)]
-    let result = crate::background_process::command("explorer")
-        .arg(state_dir)
-        .spawn();
-    #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("/usr/bin/open")
-        .arg(state_dir)
-        .spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open")
-        .arg(state_dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    result.map(|_| ()).context("Klasör açılamadı")
-}
-
-const BACKUP_DIR: &str = "update-rollback";
-const HELPER_STARTED: &str = "update-helper.started";
 
 /// The helper calls this once it holds its lease: from now on a free lease
 /// means it is gone, whatever the age of the request.
@@ -490,18 +652,25 @@ pub fn record_installed(state_dir: &Path, entries: &[(&'static str, PathBuf)]) -
 }
 
 /// Puts every backed-up file back. Each restore is verified by SHA-256; the
-/// failed build is kept next to the target as `*.failed`. Returns the restored
-/// tools, or every problem at once (including where the backup lives).
+/// failed build is kept next to the target as `*.failed`. It takes the same
+/// update lease as an install (desktop, terminal admission, open sessions), refuses
+/// while a bundle recovery record exists, and holds the bundle's own target locks.
+/// Returns the restored tools, or every problem at once (including where the
+/// backup lives).
 pub fn restore_backup(state_dir: &Path) -> std::result::Result<Vec<String>, String> {
     let dir = state_dir.join(BACKUP_DIR);
     let backup: Backup = std::fs::read(dir.join("backup.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .ok_or_else(|| format!("yedek kaydı okunamadı ({})", dir.display()))?;
-    // The same lease as an install: no desktop, no live terminals, no terminal
-    // start in flight. Held until every file is back; never forced.
     let _guard = crate::terminal_host::UpdateGuard::acquire(state_dir)
         .map_err(|e| format!("geri alma ertelendi, dosyalara dokunulmadı: {e}"))?;
+    selfupdate::bundle::intent_clear(state_dir).map_err(|e| {
+        format!("geri alma ertelendi, çözülmemiş paket kaydı var, dosyalara dokunulmadı: {e}")
+    })?;
+    let paths: Vec<PathBuf> = backup.entries.iter().map(|e| e.path.clone()).collect();
+    let _locks = selfupdate::bundle::lock_for_restore(&paths)
+        .map_err(|e| format!("geri alma ertelendi, hedef kilitleri alınamadı: {e}"))?;
     let mut restored = Vec::new();
     let mut problems = Vec::new();
     for e in backup.entries.iter().rev() {
@@ -551,42 +720,11 @@ pub fn restore_backup(state_dir: &Path) -> std::result::Result<Vec<String>, Stri
     }
 }
 
-/// Healthy = the new desktop took its lock and kept it for `settle`.
-/// A slow machine is fine: while the new process is still running we wait up
-/// to `give_up`. A process that is gone without a lock (after a short `grace`
-/// for a self-restart) or a lock that drops again is a crash.
-pub fn wait_healthy(
-    state_dir: &Path,
-    child: &mut std::process::Child,
-    settle: Duration,
-    give_up: Duration,
-    grace: Duration,
-) -> std::result::Result<(), String> {
-    let started = Instant::now();
-    let mut exited_at: Option<Instant> = None;
-    while !desktop_running(state_dir) {
-        if started.elapsed() > give_up {
-            return Err(format!(
-                "yeni sürüm {} sn içinde açılmadı (süreç hâlâ çalışıyordu)",
-                give_up.as_secs()
-            ));
-        }
-        if exited_at.is_none() && matches!(child.try_wait(), Ok(Some(_))) {
-            exited_at = Some(Instant::now());
-        }
-        if exited_at.is_some_and(|t| t.elapsed() > grace) {
-            return Err("yeni sürüm açılır açılmaz kapandı".into());
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    let up = Instant::now();
-    while up.elapsed() < settle {
-        if !desktop_running(state_dir) {
-            return Err("yeni sürüm açılır açılmaz kapandı".into());
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    Ok(())
+/// Which process the helper started and what it must prove about it.
+#[derive(Debug, Clone)]
+pub struct Expect {
+    pub attempt: String,
+    pub tag: String,
 }
 
 /// How long the new build is given to start and to prove it stays up.
@@ -597,9 +735,67 @@ pub struct Timing {
     pub grace: Duration,
 }
 
-/// After a successful install: open the new build and make sure it stays up.
-/// Otherwise restore the previous files once and open those. Never loops: a
-/// failed restore is reported and TED is not reopened again.
+/// The new desktop named this exact attempt and release in its ready record,
+/// that process is alive, and the desktop lock is really held (a probe error
+/// or somebody else's lock without a matching record proves nothing).
+fn ready_ok(state_dir: &Path, expect: &Expect) -> bool {
+    let Some(ready) = std::fs::read(state_dir.join(READY))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Ready>(&b).ok())
+    else {
+        return false;
+    };
+    ready.attempt == expect.attempt
+        && ready.tag == expect.tag
+        && matches!(
+            crate::agent_live::probe(ready.pid),
+            crate::agent_live::Probe::Present(_)
+        )
+        && desktop_lock(state_dir) == DesktopLock::Held
+}
+
+/// Healthy = the process this attempt started reported itself ready and stayed
+/// so for `settle`. A slow machine is fine: while the new process is still
+/// running we wait up to `give_up`. A process that is gone without reporting
+/// (after a short `grace` for a self-restart), or one that stops being ready
+/// again, is a crash.
+pub fn wait_healthy(
+    state_dir: &Path,
+    child: &mut std::process::Child,
+    expect: &Expect,
+    timing: &Timing,
+) -> std::result::Result<(), String> {
+    let started = Instant::now();
+    let mut exited_at: Option<Instant> = None;
+    while !ready_ok(state_dir, expect) {
+        if started.elapsed() > timing.give_up {
+            return Err(format!(
+                "yeni sürüm {} sn içinde hazır olduğunu bildirmedi",
+                timing.give_up.as_secs()
+            ));
+        }
+        if exited_at.is_none() && matches!(child.try_wait(), Ok(Some(_))) {
+            exited_at = Some(Instant::now());
+        }
+        if exited_at.is_some_and(|t| t.elapsed() > timing.grace) {
+            return Err("yeni sürüm açılır açılmaz kapandı".into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let up = Instant::now();
+    while up.elapsed() < timing.settle {
+        if !ready_ok(state_dir, expect) {
+            return Err("yeni sürüm açılır açılmaz kapandı".into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
+/// After a successful install: open the new build and make sure it is the
+/// process this attempt started and that it stays up. Otherwise restore the
+/// previous files once and open those. Never loops: a failed restore is
+/// reported with the request kept, and TED is not reopened again.
 pub fn reopen_verified(
     state_dir: &Path,
     target_exe: &Path,
@@ -608,15 +804,16 @@ pub fn reopen_verified(
     tag: &str,
     timing: Timing,
 ) -> ApplyStatus {
-    let Timing {
-        settle,
-        give_up,
-        grace,
-    } = timing;
-    let health = reopen(target_exe, config, cwd)
+    let expect = Expect {
+        attempt: pending(state_dir)
+            .map(|p| p.requested_at)
+            .unwrap_or_default(),
+        tag: tag.to_string(),
+    };
+    let health = reopen(target_exe, config, cwd, Some(&expect.attempt))
         .map_err(|e| format!("yeni sürüm başlatılamadı: {e:#}"))
         .and_then(|mut child| {
-            let health = wait_healthy(state_dir, &mut child, settle, give_up, grace);
+            let health = wait_healthy(state_dir, &mut child, &expect, &timing);
             if health.is_err() {
                 // Never leave the failed build running beside the restored one.
                 let _ = child.kill();
@@ -632,7 +829,7 @@ pub fn reopen_verified(
         Ok(restored) => {
             // The recorded review describes the build that was just undone.
             let _ = std::fs::remove_file(state_dir.join(update::STATUS_FILE));
-            let reopened = reopen(target_exe, config, cwd).map(|_| ());
+            let reopened = reopen(target_exe, config, cwd, None).map(|_| ());
             let mut detail = format!(
                 "Yeni sürüm ({tag}) çalışmadı: {reason}. Önceki dosyalar geri yüklendi ({}).",
                 restored.join(", ")
@@ -640,8 +837,10 @@ pub fn reopen_verified(
             if let Err(e) = reopened {
                 detail.push_str(&format!(" Önceki sürüm de açılamadı: {e:#}"));
             }
-            write_result(state_dir, "rolled_back", tag, Some(detail));
+            let _ = std::fs::remove_file(state_dir.join(PENDING));
+            write_result_for(state_dir, "rolled_back", tag, Some(detail), None);
         }
+        // The request and the backup stay: a person decides what happens next.
         Err(problem) => write_result(
             state_dir,
             "rollback_failed",
@@ -651,8 +850,29 @@ pub fn reopen_verified(
             )),
         ),
     }
-    let _ = std::fs::remove_file(state_dir.join(PENDING));
     last_result(state_dir).expect("just written")
+}
+
+/// Opens the state folder that holds the prepared download in the file manager.
+pub fn open_state_folder(state_dir: &Path) -> Result<()> {
+    if !state_dir.is_dir() {
+        bail!("Klasör bulunamadı");
+    }
+    #[cfg(windows)]
+    let result = crate::background_process::command("explorer")
+        .arg(state_dir)
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("/usr/bin/open")
+        .arg(state_dir)
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open")
+        .arg(state_dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    result.map(|_| ()).context("Klasör açılamadı")
 }
 
 #[cfg(test)]
@@ -722,15 +942,7 @@ mod tests {
     fn helper_reports_a_desktop_that_never_closes_and_installs_nothing() {
         let dir = checked_state();
         let config = crate::config::TedConfig::parse(include_str!("../ted.example.toml")).unwrap();
-        crate::work::write_atomic(
-            &dir.path().join(PENDING),
-            &serde_json::to_vec(&Pending {
-                release: release(),
-                requested_at: "now".into(),
-            })
-            .unwrap(),
-        )
-        .unwrap();
+        write_pending(dir.path(), &now());
         let _desktop = crate::file_lock::FileLock::try_acquire_desktop(dir.path())
             .unwrap()
             .unwrap();
@@ -900,7 +1112,8 @@ mod tests {
         let tools = two_tools(bin.path());
         backup_entries(dir.path(), &tools, Some("v1")).unwrap();
         let backup_before = std::fs::read(dir.path().join(BACKUP_DIR).join("backup.json")).unwrap();
-        for state in ["applying", "done"] {
+        mark_helper_started(dir.path());
+        for state in ["applying", "done", "unverified", "rollback_failed"] {
             write_pending(dir.path(), LONG_AGO);
             write_result(dir.path(), state, "v2", None);
             let reason = gate(dir.path(), &[]).unwrap_err();
@@ -923,6 +1136,7 @@ mod tests {
         let bin = tempfile::tempdir().unwrap();
         let tools = two_tools(bin.path());
         backup_entries(dir.path(), &tools, Some("v1")).unwrap();
+        mark_helper_started(dir.path());
         write_pending(dir.path(), LONG_AGO);
         write_result(dir.path(), "applying", "v2", None);
         assert!(stuck(dir.path()));
@@ -974,6 +1188,7 @@ mod tests {
     #[test]
     fn a_live_helper_is_never_resolved_from_under_it() {
         let dir = checked_state();
+        mark_helper_started(dir.path());
         write_pending(dir.path(), LONG_AGO);
         write_result(dir.path(), "applying", "v2", None);
         let _owner = crate::file_lock::FileLock::try_acquire_update_helper(dir.path())
@@ -1046,6 +1261,35 @@ mod tests {
         assert_eq!(std::fs::read(&tools[0].1).unwrap(), b"someone-elses-ted");
     }
 
+    fn exp() -> Expect {
+        Expect {
+            attempt: "attempt-1".into(),
+            tag: "v2".into(),
+        }
+    }
+
+    fn timing(settle: u64, give_up: u64, grace: u64) -> Timing {
+        Timing {
+            settle: Duration::from_millis(settle),
+            give_up: Duration::from_millis(give_up),
+            grace: Duration::from_millis(grace),
+        }
+    }
+
+    /// What a really started new desktop writes once its window is up.
+    fn write_ready(state: &Path, pid: u32, attempt: &str, tag: &str) {
+        std::fs::write(
+            state.join(READY),
+            serde_json::to_vec(&Ready {
+                pid,
+                attempt: attempt.into(),
+                tag: tag.into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
     #[cfg(unix)]
     fn sleeper() -> std::process::Child {
         std::process::Command::new("sleep")
@@ -1060,13 +1304,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let started = Instant::now();
-        let result = wait_healthy(
-            state.path(),
-            &mut child,
-            Duration::from_millis(300),
-            Duration::from_secs(60),
-            Duration::from_millis(400),
-        );
+        let result = wait_healthy(state.path(), &mut child, &exp(), &timing(300, 60_000, 400));
         assert!(result.unwrap_err().contains("açılır açılmaz kapandı"));
         assert!(
             started.elapsed() < Duration::from_secs(5),
@@ -1085,28 +1323,17 @@ mod tests {
             let lock = crate::file_lock::FileLock::try_acquire_desktop(&path)
                 .unwrap()
                 .unwrap();
+            write_ready(&path, std::process::id(), "attempt-1", "v2");
             std::thread::sleep(Duration::from_secs(3));
             drop(lock);
         });
-        let result = wait_healthy(
-            state.path(),
-            &mut slow,
-            Duration::from_millis(500),
-            Duration::from_secs(10),
-            Duration::from_millis(300),
-        );
+        let result = wait_healthy(state.path(), &mut slow, &exp(), &timing(500, 10_000, 300));
         assert!(result.is_ok(), "{result:?}");
         let _ = slow.kill();
         opener.join().unwrap();
         let mut stuck = sleeper();
-        let timeout = wait_healthy(
-            state.path(),
-            &mut stuck,
-            Duration::from_millis(300),
-            Duration::from_millis(700),
-            Duration::from_millis(300),
-        );
-        assert!(timeout.unwrap_err().contains("hâlâ çalışıyordu"));
+        let timeout = wait_healthy(state.path(), &mut stuck, &exp(), &timing(300, 700, 300));
+        assert!(timeout.unwrap_err().contains("bildirmedi"));
         let _ = stuck.kill();
     }
 
@@ -1118,17 +1345,12 @@ mod tests {
         let lock = crate::file_lock::FileLock::try_acquire_desktop(state.path())
             .unwrap()
             .unwrap();
+        write_ready(state.path(), std::process::id(), "attempt-1", "v2");
         let dropper = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(400));
             drop(lock);
         });
-        let result = wait_healthy(
-            state.path(),
-            &mut child,
-            Duration::from_secs(3),
-            Duration::from_secs(1),
-            Duration::from_millis(300),
-        );
+        let result = wait_healthy(state.path(), &mut child, &exp(), &timing(3000, 1000, 300));
         dropper.join().unwrap();
         let _ = child.kill();
         assert!(result.unwrap_err().contains("kapandı"));
@@ -1150,6 +1372,7 @@ mod tests {
         backup_entries(state.path(), &[("ted", ted.clone())], Some("v1")).unwrap();
         script(&format!("echo $$ > {}; exec sleep 30", pidfile.display())); // new build: runs, never takes the lock
         record_installed(state.path(), &[("ted", ted.clone())]).unwrap();
+        write_pending(state.path(), &now());
         write_result(state.path(), "applying", "v2", None);
         let status = reopen_verified(
             state.path(),
@@ -1164,7 +1387,7 @@ mod tests {
             },
         );
         assert_eq!(status.state, "rolled_back", "{status:?}");
-        assert!(status.detail.unwrap().contains("hâlâ çalışıyordu"));
+        assert!(status.detail.unwrap().contains("bildirmedi"));
         let pid = std::fs::read_to_string(&pidfile)
             .unwrap()
             .trim()
@@ -1187,6 +1410,7 @@ mod tests {
         std::fs::write(&tools[0].1, b"ted-v2-does-not-start").unwrap();
         record_installed(state.path(), &tools).unwrap();
         write_result(state.path(), "applying", "v2", None);
+        write_pending(state.path(), &now());
         // The "new build" cannot be executed at all, so it never takes the lock.
         let status = reopen_verified(
             state.path(),
@@ -1214,6 +1438,7 @@ mod tests {
         std::fs::write(&tools[0].1, b"ted-v2").unwrap();
         record_installed(state.path(), &tools).unwrap();
         std::fs::remove_file(state.path().join(BACKUP_DIR).join("ted.bak")).unwrap();
+        write_pending(state.path(), &now());
         write_result(state.path(), "applying", "v2", None);
         let status = reopen_verified(
             state.path(),
@@ -1229,6 +1454,161 @@ mod tests {
         );
         assert_eq!(status.state, "rollback_failed");
         assert!(status.detail.unwrap().contains("elle geri yükleyin"));
+        assert!(
+            pending(state.path()).is_some(),
+            "the request and the backup stay for a person"
+        );
+        assert_eq!(
+            std::fs::read(&tools[0].1).unwrap(),
+            b"ted-v2",
+            "nothing half-restored"
+        );
+    }
+
+    #[test]
+    fn a_restore_waits_for_a_target_lock_held_by_another_updater() {
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        backup_entries(state.path(), &tools, Some("v1")).unwrap();
+        std::fs::write(&tools[0].1, b"ted-v2").unwrap();
+        record_installed(state.path(), &tools).unwrap();
+        let held = selfupdate::bundle::lock_for_restore(&[tools[0].1.clone()]).unwrap();
+        let refused = restore_backup(state.path()).unwrap_err();
+        assert!(
+            refused.contains("dokunulmadı") || refused.contains("kilit"),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read(&tools[0].1).unwrap(), b"ted-v2");
+        drop(held);
+        assert!(restore_backup(state.path()).is_ok());
+    }
+
+    #[test]
+    fn a_failure_is_only_no_change_when_the_disk_proves_it() {
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        // No backup at all: cannot prove anything.
+        assert!(matches!(
+            after_failure(state.path(), "x".into()),
+            Attempt::Unverified(_)
+        ));
+        backup_entries(state.path(), &tools, Some("v1")).unwrap();
+        assert!(matches!(
+            after_failure(state.path(), "x".into()),
+            Attempt::NoChange(_)
+        ));
+        std::fs::write(&tools[1].1, b"radar-v2").unwrap();
+        assert!(matches!(
+            after_failure(state.path(), "x".into()),
+            Attempt::Unverified(_)
+        ));
+        assert!(matches!(
+            after_failure(state.path(), "bundle_partial: kayıt".into()),
+            Attempt::Partial(_)
+        ));
+    }
+
+    #[test]
+    fn an_unrecorded_install_keeps_the_request_and_the_backup() {
+        let dir = checked_state();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        backup_entries(dir.path(), &tools, Some("v1")).unwrap();
+        std::fs::remove_file(&tools[1].1).unwrap();
+        assert!(record_installed(dir.path(), &tools).is_err());
+        // An unverified outcome is recorded as such and is never cleared.
+        write_pending(dir.path(), &now());
+        write_result(dir.path(), "unverified", "v2", Some("x".into()));
+        mark_helper_started(dir.path());
+        assert!(gate(dir.path(), &[]).is_err());
+        assert!(pending(dir.path()).is_some());
+        assert!(dir.path().join(BACKUP_DIR).join("backup.json").exists());
+    }
+
+    #[test]
+    fn a_missing_foreign_or_corrupt_result_is_unknown_never_dead() {
+        let dir = checked_state();
+        mark_helper_started(dir.path());
+        write_pending(dir.path(), LONG_AGO);
+        // Missing.
+        assert!(stuck(dir.path()));
+        // Corrupt.
+        std::fs::write(dir.path().join(RESULT), b"{not json").unwrap();
+        assert!(stuck(dir.path()));
+        // A result for another request, even the same release.
+        write_result_for(dir.path(), "waiting", "v2", None, Some("other".into()));
+        assert!(stuck(dir.path()));
+        assert!(gate(dir.path(), &[]).is_err());
+        assert!(pending(dir.path()).is_some());
+        // The exact request's own "waiting" proves nothing was installed.
+        write_result(dir.path(), "waiting", "v2", None);
+        assert!(gate(dir.path(), &[]).is_ok());
+    }
+
+    #[test]
+    fn a_vetoed_exit_cancels_the_request_and_the_helper_touches_nothing() {
+        let dir = checked_state();
+        write_pending(dir.path(), &now());
+        write_result(dir.path(), "waiting", "v2", None);
+        veto_exit(dir.path(), 2);
+        assert!(pending(dir.path()).is_none());
+        let result = last_result(dir.path()).unwrap();
+        assert_eq!(result.state, "failed");
+        assert!(result.detail.unwrap().contains("2 açık terminal"));
+        // A helper that was already waiting for the desktop gives up on its own.
+        write_pending(dir.path(), &now());
+        let _desktop = crate::file_lock::FileLock::try_acquire_desktop(dir.path())
+            .unwrap()
+            .unwrap();
+        let path = dir.path().to_path_buf();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            veto_exit(&path, 1);
+        });
+        let config = crate::config::TedConfig::parse(include_str!("../ted.example.toml")).unwrap();
+        let status = run_pending(&config, dir.path(), Duration::from_secs(20)).unwrap();
+        canceller.join().unwrap();
+        assert_eq!(status.state, "failed");
+        assert!(
+            !dir.path().join(BACKUP_DIR).exists(),
+            "nothing was backed up or installed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_new_process_that_named_this_attempt_is_healthy() {
+        let state = tempfile::tempdir().unwrap();
+        // Someone else's desktop holds the lock; our child never reports.
+        let _other = crate::file_lock::FileLock::try_acquire_desktop(state.path())
+            .unwrap()
+            .unwrap();
+        let mut child = sleeper();
+        let r = wait_healthy(state.path(), &mut child, &exp(), &timing(200, 800, 300));
+        assert!(r.unwrap_err().contains("bildirmedi"));
+        // A ready record of another attempt or release does not count.
+        write_ready(state.path(), std::process::id(), "other-attempt", "v2");
+        assert!(wait_healthy(state.path(), &mut child, &exp(), &timing(200, 800, 300)).is_err());
+        write_ready(state.path(), std::process::id(), "attempt-1", "v9");
+        assert!(wait_healthy(state.path(), &mut child, &exp(), &timing(200, 800, 300)).is_err());
+        // A record whose process is gone does not count either.
+        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        dead.wait().unwrap();
+        write_ready(state.path(), dead.id(), "attempt-1", "v2");
+        assert!(wait_healthy(state.path(), &mut child, &exp(), &timing(200, 800, 300)).is_err());
+        // The right record with a live process and a held lock is healthy.
+        write_ready(state.path(), std::process::id(), "attempt-1", "v2");
+        assert!(wait_healthy(state.path(), &mut child, &exp(), &timing(200, 2000, 300)).is_ok());
+        let _ = child.kill();
+    }
+
+    #[test]
+    fn a_desktop_only_reports_ready_when_an_update_started_it() {
+        let state = tempfile::tempdir().unwrap();
+        write_desktop_ready(state.path());
+        assert!(!state.path().join(READY).exists());
     }
 
     #[cfg(unix)]

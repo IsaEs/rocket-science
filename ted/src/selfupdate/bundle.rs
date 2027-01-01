@@ -817,6 +817,37 @@ pub(crate) fn target_digest(
     digest_targets(&pin_targets(entries, manifest)?)
 }
 
+/// Target locks held by a restore (same `<target>.update-lock` files, same
+/// canonical order as an install), so an independent updater or a second bundle
+/// cannot replace a file while it is being put back.
+pub(crate) struct RestoreLocks(#[allow(dead_code)] Vec<HeldLock>);
+
+pub(crate) fn lock_for_restore(paths: &[PathBuf]) -> Result<RestoreLocks> {
+    let mut opened = Vec::new();
+    for path in paths {
+        if !path.is_absolute() {
+            return Err("geri alma hedefi mutlak olmalı".into());
+        }
+        let name = path
+            .file_name()
+            .ok_or("geri alma hedef adı eksik")?
+            .to_os_string();
+        if !leaf_name_valid(&name) {
+            return Err("geçersiz geri alma hedef dosya adı".into());
+        }
+        let parent = path.parent().ok_or("geri alma hedef dizini eksik")?;
+        let canonical = fs::canonicalize(parent).map_err(err)?;
+        let dir = Dir::open_ambient_dir(&canonical, ambient_authority()).map_err(err)?;
+        opened.push((canonical.join(&name), dir, name));
+    }
+    opened.sort_by_key(|(path, ..)| (path.to_string_lossy().to_lowercase(), path.clone()));
+    let mut held = Vec::new();
+    for (_, dir, name) in &opened {
+        held.push(HeldLock::acquire(dir, name)?);
+    }
+    Ok(RestoreLocks(held))
+}
+
 fn build_targets(entries: &[(&'static str, PathBuf)], manifest: &Manifest) -> Result<Vec<Target>> {
     let mut targets = pin_targets(entries, manifest)?;
     // Independent standalone updaters take one of these same locks. A

@@ -332,6 +332,9 @@ struct RemoteTab {
 
 #[derive(Default)]
 struct Inner {
+    /// Set by an in-app update once it found no live terminal: no new one may
+    /// start while the desktop exits.
+    closing: bool,
     pending: Option<Selection>,
     tabs: BTreeMap<String, Terminal>,
     /// Tabs backed by the terminal host: they survive closing this app.
@@ -374,6 +377,30 @@ impl TerminalHost {
         };
         host.attach();
         host
+    }
+
+    /// Update veto and fence in one step under the terminal lock: every live
+    /// in-process terminal, host-backed session or unreadable host answer vetoes
+    /// (returns how many); when none is live, new terminal starts are refused
+    /// from here on, so none can appear between this check and the exit.
+    pub fn fence_for_exit(&self) -> Result<(), usize> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = inner
+            .tabs
+            .values_mut()
+            .filter_map(|t| (!matches!(t.child.try_wait(), Ok(Some(_)))).then_some(()))
+            .count();
+        if let Some(client) = &inner.client {
+            live += match client.list() {
+                Ok(list) => list.iter().filter(|s| s.alive).count(),
+                Err(_) => 1,
+            };
+        }
+        if live > 0 {
+            return Err(live);
+        }
+        inner.closing = true;
+        Ok(())
     }
 
     /// `TED_TERMINAL_HOST=0` keeps every terminal inside this app.
@@ -1057,6 +1084,9 @@ fn start_terminal(
     rows: u16,
 ) -> Result<StartOutcome, String> {
     let mut inner = lock(host)?;
+    if inner.closing {
+        return Err("Hangar güncelleme için kapanıyor; yeni terminal başlatılamaz.".into());
+    }
     let selection = inner
         .pending
         .clone()

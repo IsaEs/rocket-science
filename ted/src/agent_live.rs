@@ -396,6 +396,43 @@ pub fn register(state_dir: &Path, spec: &Spec, pid: u32) -> Result<Registration>
     Ok(Registration { evidence })
 }
 
+/// Native sessions that TED started itself and whose process may still run.
+/// An in-app update must not close the desktop over any of them. A process
+/// that cannot be probed, an unreadable record or an unsafe folder counts as
+/// possibly running: the answer is only "none" when that is proven.
+pub fn unresolved(state_dir: &Path) -> std::result::Result<Vec<String>, String> {
+    let dir = match open(state_dir) {
+        Store::Absent => return Ok(Vec::new()),
+        Store::Unsafe => return Err("yerel oturum kanıtı klasörü güvenli okunamadı".into()),
+        Store::Dir(dir) => dir,
+    };
+    let entries = dir.entries().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let file = entry.file_name();
+        let Some(id) = file.to_str().and_then(|n| n.strip_suffix(".json")) else {
+            continue;
+        };
+        if !workspace::valid_claude_id(id) {
+            continue;
+        }
+        match load(Some(&dir), id) {
+            Loaded::Missing => {}
+            Loaded::Bad => out.push(id.to_string()),
+            Loaded::Found(evidence) if evidence.ended_at.is_some() => {}
+            Loaded::Found(evidence) => match probe(evidence.pid) {
+                Probe::Present(token) if token == evidence.process_token => {
+                    out.push(id.to_string());
+                }
+                Probe::Present(_) | Probe::Absent => {}
+                Probe::Unavailable => out.push(id.to_string()),
+            },
+        }
+    }
+    Ok(out)
+}
+
 /// Mark a registration ended. Call only after the OS confirmed the process
 /// exited. A newer registration for the same UUID, a different pid/token or
 /// an already ended file is left untouched.
@@ -790,5 +827,25 @@ mod tests {
     fn file_names_reject_non_uuid() {
         assert!(file_name("../x").is_err());
         assert!(file_name("11111111-1111-4111-8111-111111111111").is_ok());
+    }
+    #[test]
+    fn unresolved_lists_live_and_unverifiable_sessions_only() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(unresolved(dir.path()).unwrap(), Vec::<String>::new());
+        let mut child = sleeper();
+        let id = "11111111-1111-4111-8111-111111111111";
+        let spec = Spec {
+            native_session_id: id.into(),
+            provider: "claude".into(),
+            kind: "workspace_session".into(),
+            record_id: "r1".into(),
+            issue: None,
+            cwd: dir.path().display().to_string(),
+        };
+        register(dir.path(), &spec, child.id()).unwrap();
+        assert_eq!(unresolved(dir.path()).unwrap(), vec![id.to_string()]);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(unresolved(dir.path()).unwrap().is_empty());
     }
 }

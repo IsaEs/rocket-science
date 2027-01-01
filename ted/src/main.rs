@@ -2387,11 +2387,13 @@ async fn run(command: Command) -> Result<()> {
                         })
                         .await?
                     }
-                    // Unresolved bundle recovery: the disk state is unverified, so
-                    // nothing is reopened and the recovery record is left alone.
-                    Ok(partial) if partial.state == "partial" => partial,
+                    // Unresolved bundle recovery or unproven disk state: nothing is
+                    // reopened and the request, backup and recovery record stay.
+                    Ok(unproven) if matches!(unproven.state.as_str(), "partial" | "unverified") => {
+                        unproven
+                    }
                     other => {
-                        ted::update_apply::reopen(&target, &config_abs, &cwd_abs)?;
+                        ted::update_apply::reopen(&target, &config_abs, &cwd_abs, None)?;
                         other?
                     }
                 };
