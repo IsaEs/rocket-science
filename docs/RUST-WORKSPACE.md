@@ -28,7 +28,7 @@ Release workflow aynı üç ayrı Windows EXE'yi ve önceki sürümün SHA256SUM
 ## Sınırlar ve kabul
 
 - Varsayılan TED UI, CLI/MCP protokolleri, program isimleri, updater varlık isimleri ve sürüm tag'i korunur.
-- Kök Cargo değişiklikleri TED/Radar/Pist ve birleşik test workflow'larını tetikler; GPUI ayrı tutulur.
+- Kök Cargo değişiklikleri TED/Radar/Pist ve birleşik test workflow'larını tetikler; GPUI ayrı tutulur. Eski sürümün kaynaklarını CI'da iç içe checkout eden native performance ve terminal upgrade referansları kök workspace dışında bırakılır, kendi manifest/lockfile ile derlenir.
 - Windows CI, ses modeli, gerçek Radar+TED sentetik koşuları, native smoke, üç EXE hash ve ZIP içerik doğrulaması yapılmadan kararlı paket kabul edilmez.
 - Tek executable/işlem, yeni AI veya browser test motoru, native ONNX modeli ve Hangar marka geçişi bu kapsamın dışındadır.
 - Performans iyileşmesi vaat edilmez; aynı makinede önce/sonra derleme süresi, dosya boyutu, startup, RAM ve CPU ölçülür; gerekli durumda profiller/versiyonlar yeniden değerlendirilir.
