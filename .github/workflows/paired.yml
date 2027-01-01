@@ -9,16 +9,30 @@ on:
       - "radar/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/**"
+      - "rust-toolchain*"
+      - ".github/actions/**"
+      - ".github/workflows/release.yml"
+      - ".github/scripts/ci_release_evidence.py"
+      - ".github/scripts/ci_source_proof.py"
       - "ted/**"
       - ".github/workflows/paired.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
       - "radar/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/**"
+      - "rust-toolchain*"
+      - ".github/actions/**"
+      - ".github/workflows/release.yml"
+      - ".github/scripts/ci_release_evidence.py"
+      - ".github/scripts/ci_source_proof.py"
       - "ted/**"
       - ".github/workflows/paired.yml"
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -32,6 +46,7 @@ env:
 
 jobs:
   windows:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     name: radar + ted (windows-x86_64)
     runs-on: windows-latest
     timeout-minutes: 45
@@ -56,3 +71,25 @@ jobs:
         run: cargo test --locked --test radar_bridge --test confluence_local_parity --test radar_errors_paired -- --ignored
       - name: Worklog smoke
         run: python ted/tests/worklog_paired_smoke.py --ted target/debug/ted.exe --radar target/debug/radar.exe
+
+  source-proof:
+    name: Full PR source proof (paired)
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
+    needs: [windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Record actual tested merge tree
+        env:
+          CI_COMPONENT: paired
+          CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B .github/scripts/ci_source_proof.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-source-proof-paired
+          path: proof.json
+          retention-days: 2
+          if-no-files-found: error

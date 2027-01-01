@@ -5,14 +5,29 @@ on:
     branches: [main]
     paths:
       - "pist/**"
+      - "!pist/gpui/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/**"
+      - "rust-toolchain*"
+      - ".github/actions/**"
+      - ".github/workflows/release.yml"
+      - ".github/scripts/ci_release_evidence.py"
+      - ".github/scripts/ci_source_proof.py"
       - ".github/workflows/pist.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
       - "pist/**"
+      - "!pist/gpui/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/**"
+      - "rust-toolchain*"
+      - ".github/actions/**"
+      - ".github/workflows/release.yml"
+      - ".github/scripts/ci_release_evidence.py"
+      - ".github/scripts/ci_source_proof.py"
       - ".github/workflows/pist.yml"
   workflow_dispatch:
   workflow_call:
@@ -21,6 +36,10 @@ on:
         description: Release tag embedded in the binary for self-update (empty for CI builds)
         type: string
         default: ""
+      reuse_full_tests:
+        description: Validated recent main CI proof; only release.yml may supply this
+        type: boolean
+        default: false
       artifact_name:
         description: Name of the uploaded classic Tauri build
         type: string
@@ -41,7 +60,7 @@ env:
 
 jobs:
   windows:
-    name: pist (windows-x86_64)
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'pist fast (draft)' || 'pist (windows-x86_64)' }}
     runs-on: windows-latest
     defaults:
       run:
@@ -64,21 +83,35 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-      - run: npm ci --prefix tests/ui
-      - run: npm exec --prefix tests/ui -- playwright install chromium --only-shell
-      - run: npm test --prefix tests/ui
+      - if: ${{ !(inputs.release_tag != '' && inputs.reuse_full_tests) }}
+        run: npm ci --prefix tests/ui
+      - if: ${{ !(inputs.release_tag != '' && inputs.reuse_full_tests) }}
+        run: npm exec --prefix tests/ui -- playwright install chromium --only-shell
+      - if: ${{ !(inputs.release_tag != '' && inputs.reuse_full_tests) }}
+        run: npm test --prefix tests/ui
       - run: cargo fmt -p pist -- --check
-      - run: cargo clippy -p pist --all-targets --locked -- -D warnings
-      - run: cargo test -p pist --locked
+      - if: ${{ !(inputs.release_tag != '' && inputs.reuse_full_tests) }}
+        run: cargo clippy -p pist --all-targets --locked -- -D warnings
+      - if: ${{ !(inputs.release_tag != '' && inputs.reuse_full_tests) }}
+        run: cargo test -p pist --locked
       - name: Status probe timing (informational log)
+        if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !(inputs.release_tag != '' && inputs.reuse_full_tests) }}
         run: cargo test -p pist --locked --lib probe_timing_report -- --nocapture
-      - run: cargo build -p pist --release --locked
+      - name: Tagged updater tests (reused full-CI proof)
+        if: ${{ inputs.release_tag != '' && inputs.reuse_full_tests }}
+        run: |
+          cargo test -p pist --locked --lib selfupdate::
+      - name: Release binary
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+        run: cargo build -p pist --release --locked
       - name: Stage binary
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         shell: bash
         run: |
           mkdir -p dist
           cp ../target/release/pist.exe dist/pist.exe
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ inputs.artifact_name || 'pist-windows-x86_64' }}
           path: pist/dist/pist.exe
@@ -116,4 +149,26 @@ jobs:
         with:
           name: pist-macos-aarch64
           path: pist/dist/pist-macos-aarch64
+          if-no-files-found: error
+
+  source-proof:
+    name: Full PR source proof (pist)
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
+    needs: [windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Record actual tested merge tree
+        env:
+          CI_COMPONENT: pist
+          CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B .github/scripts/ci_source_proof.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-source-proof-pist
+          path: proof.json
+          retention-days: 2
           if-no-files-found: error

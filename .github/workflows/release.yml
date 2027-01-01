@@ -19,6 +19,14 @@ concurrency:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      reuse_radar: ${{ steps.proof.outputs.reuse_radar }}
+      reuse_ted: ${{ steps.proof.outputs.reuse_ted }}
+      reuse_pist: ${{ steps.proof.outputs.reuse_pist }}
+      reuse_paired: ${{ steps.proof.outputs.reuse_paired }}
     steps:
       - name: Validate source branch and new tag
         env:
@@ -34,26 +42,47 @@ jobs:
             exit 1
           fi
 
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify reuse policy
+        run: python3 -B -m unittest discover -s .github/scripts -p test_ci_release_evidence.py
+      - name: Look up full main CI on unchanged inputs
+        id: proof
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/ci_release_evidence.py
+
   radar:
     needs: validate
     uses: ./.github/workflows/radar.yml
     with:
       release_tag: ${{ inputs.tag }}
+      reuse_full_tests: ${{ needs.validate.outputs.reuse_radar == 'true' }}
   ted:
     needs: validate
     uses: ./.github/workflows/ted.yml
     with:
       release_tag: ${{ inputs.tag }}
+      reuse_full_tests: ${{ needs.validate.outputs.reuse_ted == 'true' }}
   # Stable releases ship the classic Tauri Pist. GPUI remains a separate beta workflow.
   pist:
     needs: validate
     uses: ./.github/workflows/pist.yml
     with:
       release_tag: ${{ inputs.tag }}
+      reuse_full_tests: ${{ needs.validate.outputs.reuse_pist == 'true' }}
       artifact_name: pist-windows-x86_64
 
+  paired:
+    needs: validate
+    if: ${{ needs.validate.outputs.reuse_paired != 'true' }}
+    uses: ./.github/workflows/paired.yml
+
   smoke:
-    needs: [radar, ted, pist]
+    needs: [validate, radar, ted, pist, paired]
+    if: ${{ always() && needs.validate.result == 'success' && needs.radar.result == 'success' && needs.ted.result == 'success' && needs.pist.result == 'success' && (needs.paired.result == 'success' || (needs.paired.result == 'skipped' && needs.validate.outputs.reuse_paired == 'true')) }}
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
