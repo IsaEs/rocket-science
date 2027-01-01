@@ -6527,7 +6527,7 @@ setInterval(() => {
         c.acc = timer.minutes * 60;
         c.start = null;
         saveTimer();
-        document.title = "✔ TED";
+        document.title = "✔ Hangar";
         void recordTimer(timer.minutes * 60);
         return;
     }
@@ -6575,7 +6575,7 @@ function drawTimer(host) {
             c.start = Date.now();
             c.began ?? (c.began = c.start);
             timerMessage = null;
-            document.title = "TED";
+            document.title = "Hangar";
         }
         saveTimer();
         drawTimer(host);
@@ -9311,11 +9311,11 @@ async function refreshStatus() {
         statusLine.className = statusCache.scheduler_error ? "error" : "";
         if (statusCache.version) {
             // The running build is always visible, so a stale background TED is easy to spot.
-            statusLine.textContent += ` · TED ${statusCache.version}`;
+            statusLine.textContent += ` · Hangar ${statusCache.version}`;
             const logo = document.querySelector("header > strong");
             if (logo)
-                logo.setAttribute("title", `TED ${statusCache.version}`);
-            document.title = `TED ${statusCache.version}`;
+                logo.setAttribute("title", `Hangar ${statusCache.version}`);
+            document.title = `Hangar ${statusCache.version}`;
         }
     }
     catch (error) {
@@ -10908,7 +10908,7 @@ function doctorPanel() {
             const otherServices = data.radar_services.filter(service => service.name !== "jira");
             const primaryTools = data.tools.filter(tool => tool.name === "ted" || tool.name === "radar");
             const otherTools = data.tools.filter(tool => !primaryTools.includes(tool));
-            local.replaceChildren(h("div", { class: "card" }, h("h3", { textContent: "İlk iş için yerel kurulum" }), ...primaryTools.map(tool => row(tool.name.toUpperCase(), tool.status, tool.version ?? undefined)), row("TED ayarları", data.ted_config), row("Radar ayarları", data.radar_config), jira ? serviceRow(jira) : row("Jira ayarı", "not_checked"), h("details", {}, h("summary", { textContent: "Pist, iş akışı ve diğer servislerin yerel durumu" }), ...otherTools.map(tool => row(tool.name.toUpperCase(), tool.status, tool.version ?? undefined)), row("İş akışı dizini", data.workflows), row("Pist ayar dosyası", data.pist_config), ...otherServices.filter(service => attention(service.status)).map(serviceRow), ...otherServices.filter(service => !attention(service.status)).map(serviceRow))));
+            local.replaceChildren(h("div", { class: "card" }, h("h3", { textContent: "İlk iş için yerel kurulum" }), ...primaryTools.map(tool => row(tool.name.toUpperCase(), tool.status, tool.version ?? undefined)), row("Hangar ayarları", data.ted_config), row("Radar ayarları", data.radar_config), jira ? serviceRow(jira) : row("Jira ayarı", "not_checked"), h("details", {}, h("summary", { textContent: "Pist, iş akışı ve diğer servislerin yerel durumu" }), ...otherTools.map(tool => row(tool.name.toUpperCase(), tool.status, tool.version ?? undefined)), row("İş akışı dizini", data.workflows), row("Pist ayar dosyası", data.pist_config), ...otherServices.filter(service => attention(service.status)).map(serviceRow), ...otherServices.filter(service => !attention(service.status)).map(serviceRow))));
         }
         catch (error) {
             showError(local, error);

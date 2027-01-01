@@ -24,6 +24,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    await page.goto("http://ted.test/#token=fixture");
    assert.equal(await page.evaluate(()=>document.documentElement.dataset.uiVariant),"experimental");
    assert.equal(await page.evaluate(()=>document.documentElement.dataset.theme),scheme);
+   assert.equal(await page.locator("header > strong").textContent(),"Hangar");assert.match(await page.title(),/^Hangar/);
    const want=scheme==="light"?{bg:"rgb(228, 234, 243)",fg:"rgb(40, 70, 111)"}:{bg:"rgb(48, 60, 78)",fg:"rgb(217, 230, 250)"};
    await page.locator('#sidebar button[data-view="issues"]').click();
    await page.locator(".issue-list-pane .row").first().click();
