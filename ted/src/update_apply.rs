@@ -81,8 +81,10 @@ pub fn gate(state_dir: &Path, busy: &[String]) -> Result<(), String> {
 #[derive(Debug, PartialEq, Eq)]
 enum PendingState {
     None,
-    /// A helper runs, or just started.
-    Live,
+    /// The helper holds its lease right now.
+    Running,
+    /// Requested moments ago; the helper has not taken its lease yet.
+    Starting,
     /// No owner, but an install may have been in flight: result unknown.
     Unknown,
     /// No owner and nothing was installed: safe to forget.
@@ -93,16 +95,18 @@ fn pending_state(state_dir: &Path) -> PendingState {
     let Some(p) = pending(state_dir) else {
         return PendingState::None;
     };
+    match crate::file_lock::FileLock::try_acquire_update_helper(state_dir) {
+        Ok(Some(_free)) => {}
+        Ok(None) | Err(_) => return PendingState::Running, // cannot tell: assume alive
+    }
+    // Lease free. A helper that ever took it (marker) is gone for good; only one
+    // that never started gets a short grace for its own launch.
     let age = chrono::DateTime::parse_from_rfc3339(&p.requested_at)
         .map(|t| chrono::Utc::now().signed_duration_since(t))
         .ok();
-    let starting = age.is_none_or(|a| a < chrono::Duration::minutes(2));
-    let owner_alive = match crate::file_lock::FileLock::try_acquire_update_helper(state_dir) {
-        Ok(Some(_free)) => false,
-        Ok(None) | Err(_) => true, // cannot tell: assume alive
-    };
-    if starting || owner_alive {
-        return PendingState::Live;
+    let never_started = !state_dir.join(HELPER_STARTED).exists();
+    if never_started && age.is_none_or(|a| a < chrono::Duration::seconds(45)) {
+        return PendingState::Starting;
     }
     match last_result(state_dir).map(|r| r.state) {
         Some(state) if matches!(state.as_str(), "applying" | "done") => PendingState::Unknown,
@@ -117,7 +121,9 @@ fn pending_state(state_dir: &Path) -> PendingState {
 fn pending_blocks(state_dir: &Path) -> Option<String> {
     match pending_state(state_dir) {
         PendingState::None => None,
-        PendingState::Live => Some("ertelendi: başka bir güncelleme bekliyor".into()),
+        PendingState::Running | PendingState::Starting => {
+            Some("ertelendi: başka bir güncelleme bekliyor".into())
+        }
         PendingState::Unknown => Some(format!(
             "ertelendi: önceki güncelleme tamamlanmadı ve sonucu doğrulanamıyor; yedek korundu ({}). Ayarlar > Güncellemeler'den kurulu sürümü doğrulayıp kaydı kapatabilirsiniz.",
             state_dir.join(BACKUP_DIR).display()
@@ -139,8 +145,19 @@ pub fn stuck(state_dir: &Path) -> bool {
 /// record; it never writes a binary, never touches the backup, and a mixed
 /// state stays blocked with the backup location.
 pub fn resolve_stuck(state_dir: &Path) -> std::result::Result<String, String> {
-    if !stuck(state_dir) {
-        return Err("Doğrulanacak yarım kalmış güncelleme yok".into());
+    match pending_state(state_dir) {
+        PendingState::Unknown => {}
+        PendingState::Running => {
+            return Err("Güncelleme yardımcısı hâlâ çalışıyor; bitmesini bekleyin".into());
+        }
+        PendingState::Starting => {
+            return Err(
+                "Güncelleme yardımcısı başlatılıyor; birkaç saniye sonra tekrar deneyin".into(),
+            );
+        }
+        PendingState::None | PendingState::Dead => {
+            return Err("Doğrulanacak yarım kalmış güncelleme yok".into());
+        }
     }
     let dir = state_dir.join(BACKUP_DIR);
     let backup: Backup = std::fs::read(dir.join("backup.json"))
@@ -201,6 +218,7 @@ pub fn request(
         requested_at: now(),
     };
     let bytes = serde_json::to_vec_pretty(&pending).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(state_dir.join(HELPER_STARTED));
     crate::work::write_atomic(&state_dir.join(PENDING), &bytes).map_err(|e| e.to_string())?;
     write_result(state_dir, "waiting", &expected.tag, None);
     Ok(())
@@ -366,6 +384,16 @@ pub fn open_state_folder(state_dir: &Path) -> Result<()> {
 }
 
 const BACKUP_DIR: &str = "update-rollback";
+const HELPER_STARTED: &str = "update-helper.started";
+
+/// The helper calls this once it holds its lease: from now on a free lease
+/// means it is gone, whatever the age of the request.
+pub fn mark_helper_started(state_dir: &Path) {
+    let _ = std::fs::write(
+        state_dir.join(HELPER_STARTED),
+        std::process::id().to_string(),
+    );
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct BackupEntry {
@@ -954,6 +982,45 @@ mod tests {
         assert!(!stuck(dir.path()));
         assert!(resolve_stuck(dir.path()).is_err());
         assert!(pending(dir.path()).is_some());
+    }
+
+    #[test]
+    fn a_helper_that_started_and_died_is_seen_as_gone_even_for_a_fresh_request() {
+        let dir = checked_state();
+        write_pending(dir.path(), &now());
+        write_result(dir.path(), "applying", "v2", None);
+        // Just requested and never started: still given time to launch.
+        assert!(!stuck(dir.path()));
+        // It took its lease (marker) and then died: unknown outcome right away.
+        mark_helper_started(dir.path());
+        assert!(stuck(dir.path()));
+        // A new request forgets the old marker.
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        backup_entries(dir.path(), &tools, None).unwrap();
+        std::fs::remove_file(dir.path().join(PENDING)).unwrap();
+        assert!(request(dir.path(), &release(), &[]).is_ok());
+        assert!(!dir.path().join(HELPER_STARTED).exists());
+    }
+
+    #[test]
+    fn resolving_says_why_it_refuses() {
+        let dir = checked_state();
+        write_pending(dir.path(), &now());
+        write_result(dir.path(), "applying", "v2", None);
+        assert!(
+            resolve_stuck(dir.path())
+                .unwrap_err()
+                .contains("başlatılıyor")
+        );
+        let _owner = crate::file_lock::FileLock::try_acquire_update_helper(dir.path())
+            .unwrap()
+            .unwrap();
+        assert!(
+            resolve_stuck(dir.path())
+                .unwrap_err()
+                .contains("hâlâ çalışıyor")
+        );
     }
 
     #[test]
