@@ -2375,7 +2375,8 @@ async fn run(command: Command) -> Result<()> {
                                 &w,
                                 &done.tag,
                                 std::time::Duration::from_secs(8),
-                                std::time::Duration::from_secs(30),
+                                std::time::Duration::from_secs(120),
+                                std::time::Duration::from_secs(5),
                             )
                         })
                         .await?

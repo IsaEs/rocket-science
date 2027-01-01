@@ -201,7 +201,7 @@ pub fn run_pending(config: &TedConfig, state_dir: &Path, wait: Duration) -> Resu
 }
 
 /// Reopens the desktop from the (possibly new) executable on disk.
-pub fn reopen(target_exe: &Path, config: &Path, cwd: &Path) -> Result<()> {
+pub fn reopen(target_exe: &Path, config: &Path, cwd: &Path) -> Result<std::process::Child> {
     detached(target_exe)
         .arg("desktop")
         .arg("--config")
@@ -209,8 +209,7 @@ pub fn reopen(target_exe: &Path, config: &Path, cwd: &Path) -> Result<()> {
         .arg("--cwd")
         .arg(cwd)
         .spawn()
-        .with_context(|| format!("Cannot start {}", target_exe.display()))?;
-    Ok(())
+        .with_context(|| format!("Cannot start {}", target_exe.display()))
 }
 
 pub fn helper_dir(state_dir: &Path) -> PathBuf {
@@ -365,20 +364,31 @@ pub fn restore_backup(state_dir: &Path) -> std::result::Result<Vec<String>, Stri
     }
 }
 
-/// Healthy = the new desktop took its lock and kept it for `settle`. Unhealthy
-/// = no lock within `give_up`, or the lock dropped again during `settle`.
+/// Healthy = the new desktop took its lock and kept it for `settle`.
+/// A slow machine is fine: while the new process is still running we wait up
+/// to `give_up`. A process that is gone without a lock (after a short `grace`
+/// for a self-restart) or a lock that drops again is a crash.
 pub fn wait_healthy(
     state_dir: &Path,
+    child: &mut std::process::Child,
     settle: Duration,
     give_up: Duration,
+    grace: Duration,
 ) -> std::result::Result<(), String> {
     let started = Instant::now();
+    let mut exited_at: Option<Instant> = None;
     while !desktop_running(state_dir) {
         if started.elapsed() > give_up {
             return Err(format!(
-                "yeni sürüm {} sn içinde açılmadı",
+                "yeni sürüm {} sn içinde açılmadı (süreç hâlâ çalışıyordu)",
                 give_up.as_secs()
             ));
+        }
+        if exited_at.is_none() && matches!(child.try_wait(), Ok(Some(_))) {
+            exited_at = Some(Instant::now());
+        }
+        if exited_at.is_some_and(|t| t.elapsed() > grace) {
+            return Err("yeni sürüm açılır açılmaz kapandı".into());
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -403,10 +413,19 @@ pub fn reopen_verified(
     tag: &str,
     settle: Duration,
     give_up: Duration,
+    grace: Duration,
 ) -> ApplyStatus {
     let health = reopen(target_exe, config, cwd)
         .map_err(|e| format!("yeni sürüm başlatılamadı: {e:#}"))
-        .and_then(|()| wait_healthy(state_dir, settle, give_up));
+        .and_then(|mut child| {
+            let health = wait_healthy(state_dir, &mut child, settle, give_up, grace);
+            if health.is_err() {
+                // Never leave the failed build running beside the restored one.
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            health
+        });
     let Err(reason) = health else {
         return last_result(state_dir).expect("result written by run_pending");
     };
@@ -414,7 +433,7 @@ pub fn reopen_verified(
         Ok(restored) => {
             // The recorded review describes the build that was just undone.
             let _ = std::fs::remove_file(state_dir.join(update::STATUS_FILE));
-            let reopened = reopen(target_exe, config, cwd);
+            let reopened = reopen(target_exe, config, cwd).map(|_| ());
             let mut detail = format!(
                 "Yeni sürüm ({tag}) çalışmadı: {reason}. Önceki dosyalar geri yüklendi ({}).",
                 restored.join(", ")
@@ -580,34 +599,133 @@ mod tests {
         assert!(restore_backup(tempfile::tempdir().unwrap().path()).is_err());
     }
 
+    #[cfg(unix)]
+    fn sleeper() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn a_desktop_that_never_appears_or_drops_again_is_unhealthy() {
+    fn a_process_that_exits_without_a_lock_is_rolled_back_without_waiting_for_the_limit() {
         let state = tempfile::tempdir().unwrap();
-        let never = wait_healthy(
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let started = Instant::now();
+        let result = wait_healthy(
             state.path(),
+            &mut child,
             Duration::from_millis(300),
-            Duration::from_millis(600),
+            Duration::from_secs(60),
+            Duration::from_millis(400),
         );
-        assert!(never.unwrap_err().contains("açılmadı"));
+        assert!(result.unwrap_err().contains("açılır açılmaz kapandı"));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "must not wait for give_up"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_but_running_start_is_healthy_and_a_stuck_one_times_out() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().to_path_buf();
+        let mut slow = sleeper();
+        let opener = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            let lock = crate::file_lock::FileLock::try_acquire_desktop(&path)
+                .unwrap()
+                .unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+            drop(lock);
+        });
+        let result = wait_healthy(
+            state.path(),
+            &mut slow,
+            Duration::from_millis(500),
+            Duration::from_secs(10),
+            Duration::from_millis(300),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let _ = slow.kill();
+        opener.join().unwrap();
+        let mut stuck = sleeper();
+        let timeout = wait_healthy(
+            state.path(),
+            &mut stuck,
+            Duration::from_millis(300),
+            Duration::from_millis(700),
+            Duration::from_millis(300),
+        );
+        assert!(timeout.unwrap_err().contains("hâlâ çalışıyordu"));
+        let _ = stuck.kill();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_that_drops_again_is_a_crash() {
+        let state = tempfile::tempdir().unwrap();
+        let mut child = sleeper();
         let lock = crate::file_lock::FileLock::try_acquire_desktop(state.path())
             .unwrap()
             .unwrap();
-        assert!(
-            wait_healthy(
-                state.path(),
-                Duration::from_millis(500),
-                Duration::from_secs(1)
-            )
-            .is_ok()
-        );
-        let path = state.path().to_path_buf();
         let dropper = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(400));
             drop(lock);
         });
-        let dropped = wait_healthy(&path, Duration::from_secs(3), Duration::from_secs(1));
+        let result = wait_healthy(
+            state.path(),
+            &mut child,
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+            Duration::from_millis(300),
+        );
         dropper.join().unwrap();
-        assert!(dropped.unwrap_err().contains("kapandı"));
+        let _ = child.kill();
+        assert!(result.unwrap_err().contains("kapandı"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_new_process_is_killed_before_the_old_build_opens() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let ted = bin.path().join("ted");
+        let pidfile = bin.path().join("pid");
+        let script = |body: &str| {
+            std::fs::write(&ted, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&ted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        script("exit 0"); // the previous build
+        backup_entries(state.path(), &[("ted", ted.clone())], Some("v1")).unwrap();
+        script(&format!("echo $$ > {}; exec sleep 30", pidfile.display())); // new build: runs, never takes the lock
+        write_result(state.path(), "applying", "v2", None);
+        let status = reopen_verified(
+            state.path(),
+            &ted,
+            Path::new("ted.toml"),
+            Path::new("."),
+            "v2",
+            Duration::from_millis(200),
+            Duration::from_millis(1500),
+            Duration::from_millis(300),
+        );
+        assert_eq!(status.state, "rolled_back", "{status:?}");
+        assert!(status.detail.unwrap().contains("hâlâ çalışıyordu"));
+        let pid = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .to_string();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the stuck new process must be gone");
+        assert!(std::fs::read_to_string(&ted).unwrap().contains("exit 0"));
     }
 
     #[test]
@@ -627,6 +745,7 @@ mod tests {
             "v2",
             Duration::from_millis(200),
             Duration::from_millis(500),
+            Duration::from_millis(200),
         );
         assert_eq!(status.state, "rolled_back", "{status:?}");
         assert!(status.detail.unwrap().contains("geri yüklendi"));
@@ -650,6 +769,7 @@ mod tests {
             "v2",
             Duration::from_millis(200),
             Duration::from_millis(400),
+            Duration::from_millis(200),
         );
         assert_eq!(status.state, "rollback_failed");
         assert!(status.detail.unwrap().contains("elle geri yükleyin"));
