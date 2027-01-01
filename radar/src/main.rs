@@ -1777,25 +1777,33 @@ fn main() -> Result<std::process::ExitCode> {
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
+/// A caller that acts on the error envelope sets this to a fresh random value and accepts only an
+/// envelope that repeats it. Neither upstream text nor a radar without this protocol knows it.
+pub(crate) const ERROR_NONCE_ENV: &str = "RADAR_ERROR_NONCE";
+
 /// The machine-readable form of an error under `--json`. The status comes from the transport's
 /// own error type, never from text, so a quoted response body cannot pose as one.
-fn error_envelope(error: &anyhow::Error) -> Value {
+fn error_envelope(error: &anyhow::Error, nonce: Option<&str>) -> Value {
     let http_status = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<client::HttpStatusError>())
         .map(|http| http.status);
-    serde_json::json!({
+    let mut envelope = serde_json::json!({
         "radar_error": { "message": format!("{error:#}"), "http_status": http_status }
-    })
+    });
+    if let Some(nonce) = nonce {
+        envelope["radar_error"]["nonce"] = nonce.into();
+    }
+    envelope
 }
 
 /// Prints a failed command's error, the same way with and without the daemon. Under `--json`
 /// the envelope follows as the last line of stderr; TED reads it (`RadarError::exit` in
 /// ted/src/radar_bridge.rs).
-fn report_error(error: &anyhow::Error, json: bool) {
+fn report_error(error: &anyhow::Error, json: bool, nonce: Option<&str>) {
     let _ = output::stderr(format_args!("Error: {error:?}\n"));
     if json {
-        let _ = output::stderr(format_args!("{}\n", error_envelope(error)));
+        let _ = output::stderr(format_args!("{}\n", error_envelope(error, nonce)));
     }
 }
 
@@ -1806,7 +1814,7 @@ async fn run() -> Result<std::process::ExitCode> {
     let json = cli.json;
     Ok(run_command(cli, raw_args).await.unwrap_or_else(|error| {
         errlog::record_error(&error.chain().map(|e| e.to_string()).collect::<Vec<_>>());
-        report_error(&error, json);
+        report_error(&error, json, std::env::var(ERROR_NONCE_ENV).ok().as_deref());
         std::process::ExitCode::FAILURE
     }))
 }
@@ -2141,12 +2149,13 @@ pub(crate) async fn execute_request(
         }
     };
     let json = cli.json;
+    let nonce = env_overrides.get(ERROR_NONCE_ENV).cloned();
     match execute_cli(cli, cwd, Some(settings_path), env_overrides).await {
         Ok(()) => 0,
         Err(error) => match error.downcast_ref::<ExitStatus>() {
             Some(status) => i32::from(status.0),
             None => {
-                report_error(&error, json);
+                report_error(&error, json, nonce.as_ref().map(|n| n.as_str()));
                 1
             }
         },

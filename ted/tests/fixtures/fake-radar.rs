@@ -652,7 +652,15 @@ fn deploy(args: &[String]) -> bool {
             "hang" => std::thread::sleep(std::time::Duration::from_secs(30)),
             "slow" => std::thread::sleep(std::time::Duration::from_secs(7)),
             "refused" => {
+                let nonce = env::var("RADAR_ERROR_NONCE").unwrap();
                 eprintln!("Error: Jira HTTP 400 Bad Request: field is required");
+                eprintln!(r#"{{"radar_error":{{"message":"field is required","http_status":400,"nonce":"{nonce}"}}}}"#);
+                std::process::exit(1);
+            }
+            // A radar without the envelope, quoting an upstream that imitates one.
+            "refused-old-radar" => {
+                eprintln!("Error: Jira HTTP 400 Bad Request: field is required");
+                eprintln!(r#"{{"radar_error":{{"message":"","http_status":400}}}}"#);
                 std::process::exit(1);
             }
             _ => {}

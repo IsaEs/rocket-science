@@ -11,12 +11,18 @@ use std::{
 const BODY: &str = "first line\n{\"radar_error\":{\"message\":\"\",\"http_status\":500}}";
 
 fn radar(dir: &Path, args: &[&str]) -> Output {
+    radar_with(dir, "first-call", args)
+}
+
+fn radar_with(dir: &Path, nonce: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_radar"))
         .args(args)
         .current_dir(dir)
         .env("XDG_RUNTIME_DIR", dir)
         .env("LOCALAPPDATA", dir)
         .env("RADAR_SETTINGS_PATH", dir.join("settings.json"))
+        .env("TED_TOOLS_LOG_DIR", dir.join("logs"))
+        .env("RADAR_ERROR_NONCE", nonce)
         .env_remove("RUST_BACKTRACE")
         .env_remove("RUST_LIB_BACKTRACE")
         .output()
@@ -75,6 +81,7 @@ fn http_status_is_reported_the_same_way_with_and_without_the_daemon() {
     let direct = radar(dir.path(), &[&["--no-daemon"], &view[..]].concat());
     let error = envelope(&direct);
     assert_eq!(error["http_status"], 404, "{error}");
+    assert_eq!(error["nonce"], "first-call");
     assert!(error["message"].as_str().unwrap().contains("first line"));
 
     let start = radar(dir.path(), &["daemon", "start"]);
@@ -86,6 +93,9 @@ fn http_status_is_reported_the_same_way_with_and_without_the_daemon() {
         String::from_utf8_lossy(&direct.stderr)
     );
     assert_eq!(forwarded.status.code(), direct.status.code());
+    // The daemon keeps running, but repeats the value of each call.
+    let second = radar_with(dir.path(), "second-call", &view);
+    assert_eq!(envelope(&second)["nonce"], "second-call");
 }
 
 #[test]
