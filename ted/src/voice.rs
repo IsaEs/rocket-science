@@ -191,6 +191,22 @@ impl Voice {
         }
     }
 
+    /// Return a non-terminal transcription directly to its exact requester.
+    /// Atomically consume the transcribing take without publishing a Ready
+    /// terminal draft that another surface could replace between calls.
+    pub fn finish_and_consume(&self, epoch: u64, session_id: &str, text: String) -> Option<String> {
+        let mut inner = self.lock();
+        let t = Self::take_mut(&mut inner, epoch).ok()?;
+        if t.session_id != session_id
+            || !matches!(t.phase, Phase::Transcribing)
+            || t.cancel.load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        inner.take = None;
+        Some(text)
+    }
+
     /// The transcription failed; free the slot (only for the same epoch).
     pub fn fail(&self, epoch: u64) {
         let mut inner = self.lock();
@@ -638,6 +654,56 @@ mod tests {
         assert_eq!(v.session_of(next).as_deref(), Ok("t"));
         assert!(v.cancel_epoch(next));
         assert!(!v.cancel_epoch(next));
+    }
+
+    #[test]
+    fn consume_ui_transcription_is_atomic_against_terminal_begin_and_cancel() {
+        let v = Voice::default();
+        // Interleaving A: terminal tries first while UI still transcribing.
+        let ui = v.begin_exclusive("ui-fixture").unwrap();
+        feed(&v, ui, &tone(1.0));
+        v.stop(ui).unwrap();
+        assert_eq!(v.begin("terminal"), Err(VoiceError::Busy));
+        assert_eq!(
+            v.finish_and_consume(ui, "ui-fixture", "UI transcript".into())
+                .as_deref(),
+            Some("UI transcript")
+        );
+        assert!(v.ready_text(ui).is_none());
+        // Interleaving B: UI consumes first, terminal begins and ready text
+        // appears; a delayed UI completion or cancellation cannot erase it.
+        let terminal = v.begin("terminal").unwrap();
+        feed(&v, terminal, &tone(1.0));
+        v.stop(terminal).unwrap();
+        assert!(v.finish(terminal, "terminal draft".into()));
+        assert!(
+            v.finish_and_consume(ui, "ui-fixture", "late".into())
+                .is_none()
+        );
+        assert!(!v.cancel_epoch(ui));
+        assert_eq!(v.ready_text(terminal).as_deref(), Some("terminal draft"));
+        assert_eq!(v.begin_exclusive("ui-fixture"), Err(VoiceError::Busy));
+        assert!(v.cancel_epoch(terminal));
+
+        // If cancelled before completion, the stale UI cannot consume a
+        // successor or another purpose's still-transcribing recording.
+        let ui = v.begin_exclusive("ui-fixture").unwrap();
+        feed(&v, ui, &tone(1.0));
+        v.stop(ui).unwrap();
+        assert!(v.cancel_epoch(ui));
+        let terminal = v.begin("terminal").unwrap();
+        feed(&v, terminal, &tone(1.0));
+        v.stop(terminal).unwrap();
+        assert!(
+            v.finish_and_consume(ui, "ui-fixture", "late".into())
+                .is_none()
+        );
+        assert!(
+            v.finish_and_consume(terminal, "ui-fixture", "wrong".into())
+                .is_none()
+        );
+        assert!(v.finish(terminal, "still mine".into()));
+        assert_eq!(v.ready_text(terminal).as_deref(), Some("still mine"));
     }
 
     #[test]

@@ -100,8 +100,16 @@
       }
       cur.epoch = await invoke("voice_begin", { sessionId: id });
       if (!current(cur)) { await cancelNative(cur); return; }
-      cur.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
+      cur.permissionPending = true;
+      try {
+        cur.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
+      } finally { cur.permissionPending = false; }
       if (!current(cur)) { await release(cur); return; }
+      // Native first-use permission may momentarily blur the webview.
+      // Never begin capture in the background if focus did not return.
+      if (document.visibilityState === "hidden" || (cur.permissionBlurred && !document.hasFocus())) {
+        failTake(cur, "Mikrofon izni tamamlandı ancak terminal aktif değil; yeniden deneyin."); return;
+      }
       cur.ctx = new AudioContext({ sampleRate: 16000 });
       if (cur.ctx.sampleRate !== 16000) throw new Error("16 kHz mikrofon örnekleme hızı kullanılamıyor.");
       await cur.ctx.audioWorklet.addModule("voice-worklet.js");
@@ -265,8 +273,13 @@
   }, true);
   window.addEventListener("keyup", e => { if (e.code === "Space" && take?.mode === "hold") stop(take); }, true);
   window.addEventListener("blur", () => { if (take && !take.stopped) {
-    if (take.mode === "hold") stop(take); else abort();
+    if (take.mode === "hold") stop(take);
+    else if (take.permissionPending) take.permissionBlurred = true;
+    else abort();
   } });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden" && take && !take.stopped) abort();
+  });
   window.addEventListener("pagehide", () => { if (take) {
     const cur = take; cur.cancelled = true; release(cur); cancelNative(cur);
   } });

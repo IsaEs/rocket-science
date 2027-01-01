@@ -17,7 +17,13 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.addInitScript(()=>{
    const f=window.fixture={calls:[],epoch:0,blocks:0,tracksStopped:0,node:null,raw:"DEMO-42 için metni yaz",proposal:"DEMO-42 için metni düzenle"};
    const sel={key:"DEMO-1",id:"s1",session_id:"fixture-1",cwd:"C:/fixture"};
-   Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUserMedia:async()=>({getTracks:()=>[{stop:()=>{f.tracksStopped++}}]})}});
+   const actualFocus=document.hasFocus.bind(document);
+   Object.defineProperty(document,"hasFocus",{value:()=>f.mockFocus??actualFocus()});
+   Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUserMedia:async()=>{
+     f.micPending=true;
+     if(f.micDelay)await new Promise(r=>setTimeout(r,f.micDelay));
+     f.micPending=false;return {getTracks:()=>[{stop:()=>{f.tracksStopped++}}]};
+   }}});
    window.AudioContext=class{
     constructor(){this.sampleRate=16000;this.audioWorklet={addModule:async()=>{}}}
     createMediaStreamSource(){return {connect(){},disconnect(){}}}
@@ -90,6 +96,22 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.evaluate(()=>{window.fixture.blocked=false;window.fixture.modelDelay=300});
   await start();await emit(.07,2);await auto.click();await edit.waitFor();await edit.fill("kendi metnim");
   await info.filter({hasText:/AI önerisi uygulanmadı/}).waitFor();assert.equal(await edit.inputValue(),"kendi metnim");await cancel();
+  // Native permission may blur briefly. Only resume if the terminal is
+  // visible and focused again; the active-capture blur still cancels.
+  await page.evaluate(()=>{window.fixture.micDelay=250;window.fixture.modelDelay=0;window.fixture.mockFocus=true});
+  await auto.click();await page.waitForFunction(()=>window.fixture.micPending);
+  await page.evaluate(()=>{window.fixture.mockFocus=false;window.dispatchEvent(new Event("blur"));window.fixture.mockFocus=true;window.dispatchEvent(new Event("focus"))});
+  await info.filter({hasText:/Dinleniyor/}).waitFor();await emit(.07,2);await auto.click();
+  await info.filter({hasText:/AI önerisi hazır/}).waitFor();await cancel();
+  const pushes=await count("voice_push");
+  await auto.click();await page.waitForFunction(()=>window.fixture.micPending);
+  await page.evaluate(()=>{window.fixture.mockFocus=false;window.dispatchEvent(new Event("blur"))});
+  await info.filter({hasText:/terminal aktif değil/}).waitFor();
+  assert.equal(await count("voice_push"),pushes,"unfocused permission result never captures PCM");
+  await page.getByRole("button",{name:"Kapat",exact:true}).click();
+  await page.evaluate(()=>{window.fixture.mockFocus=true;window.fixture.micDelay=0});
+  await start();await emit(.07,2);await page.evaluate(()=>window.dispatchEvent(new Event("blur")));
+  await page.locator("#voice").waitFor({state:"hidden"});
   // Existing press-and-hold path produces no model request.
   const improveBefore=await count("voice_improve");const hold=page.getByRole("button",{name:"Basılı tutup konuş"});
   await hold.dispatchEvent("pointerdown");await info.filter({hasText:/Dinleniyor/}).waitFor();await emit(.06,2);await hold.dispatchEvent("pointerup");

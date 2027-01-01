@@ -116,16 +116,15 @@ pub async fn voice_ui_stop(
             idle.unload_if_idle();
         });
         match result {
-            Ok(Ok(text)) if v.finish(epoch, text.clone()) => {
-                let text = v.ready_text(epoch).ok_or("Kayıt iptal edildi.")?;
-                // Consume locally; result is not a ready terminal take.
-                if !v.cancel_epoch(epoch) {
-                    return Err("Kayıt iptal edildi.".into());
-                }
+            Ok(Ok(text)) => {
+                // No shared Ready phase: return to this dashboard request
+                // atomically before a terminal can acquire the freed slot.
+                let text = v
+                    .finish_and_consume(epoch, UI_VOICE_SESSION, text)
+                    .ok_or("Kayıt iptal edildi.")?;
                 ensure_dashboard(&window)?;
                 Ok(text)
             }
-            Ok(Ok(_)) => Err("Kayıt iptal edildi.".into()),
             Ok(Err(_)) | Err(_) => {
                 v.fail(epoch);
                 Err("Yerel ses tanıma tamamlanamadı.".into())
