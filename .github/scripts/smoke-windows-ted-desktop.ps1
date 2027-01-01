@@ -38,7 +38,9 @@ public static class TedWindow {
             if (owner != pid || !IsWindowVisible(hwnd)) return true;
             var caption = new StringBuilder(256);
             GetWindowText(hwnd, caption, caption.Capacity);
-            if (!caption.ToString().StartsWith("Hangar · Rocket Science", StringComparison.Ordinal))
+            // Accept the pre-rename caption: the native-performance job also runs a reference build.
+            if (!caption.ToString().StartsWith("Hangar · Rocket Science", StringComparison.Ordinal) &&
+                !caption.ToString().StartsWith("TED · Rocket Science", StringComparison.Ordinal))
                 return true;
             found = hwnd;
             return false;
