@@ -719,6 +719,44 @@ async fn local_inventory_actual_cli_mcp_http_redacts_and_never_dispatches() {
         "{:x}",
         Sha256::digest(serde_json::to_vec(&payload).unwrap())
     ));
+    // A valid synthetic annotation as stored by the native-only flow.
+    // Its ID is local metadata only and must contribute to a distinct held bucket.
+    let mut annotated = inventory_entry(
+        "DEMO-11",
+        "jira",
+        "uncertain",
+        "attempted",
+        Value::Null,
+        Value::Null,
+    );
+    let context: ted::worklog::Identity =
+        serde_json::from_value(annotated["receipt"]["payload"]["context"].clone()).unwrap();
+    let context_digest = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&context).unwrap())
+    );
+    let revision = "a".repeat(64);
+    let token = annotated["receipt"]["token"].as_str().unwrap();
+    let evidence = (
+        "worklog.native_local_observation.v1",
+        1_u32,
+        &revision,
+        token,
+        &context_digest,
+        "jira",
+        "DEMO-11",
+        DATE,
+        "77",
+    );
+    let evidence_digest = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&evidence).unwrap())
+    );
+    annotated["receipt"]["local_observation"] = json!({
+        "schema":1, "receipt_id":"77", "original_revision":revision,
+        "receipt_token":token, "context_digest":context_digest,
+        "evidence_digest":evidence_digest, "reviewed_at":"2026-12-15T00:00:00Z"
+    });
     raw["entries"] = json!([
         inventory_entry("DEMO-1","jira","uncertain","SECRET_OUTCOME",json!("SECRET_ID"),json!("SECRET_BLOCKER")),
         inventory_entry("DEMO-2","tempo","blocked","blocked",Value::Null,json!("ambiguous_search")),
@@ -729,7 +767,8 @@ async fn local_inventory_actual_cli_mcp_http_redacts_and_never_dispatches() {
         {"key":"DEMO-7","minutes":30,"status":"sent","comment":"SECRET_LEGACY"},
         oversized,
         inventory_entry("DEMO-9","jira","uncertain","attempted",json!("42"),Value::Null),
-        {"key":"DEMO-10","minutes":30,"status":"draft","comment":"SECRET_DRAFT"}
+        {"key":"DEMO-10","minutes":30,"status":"draft","comment":"SECRET_DRAFT"},
+        annotated
     ]);
     let before = serde_json::to_vec_pretty(&raw).unwrap();
     std::fs::write(&path, &before).unwrap();
@@ -785,12 +824,12 @@ async fn local_inventory_actual_cli_mcp_http_redacts_and_never_dispatches() {
     );
     assert_eq!(http["full_day_blocked"], true);
     let rows = http["entries"].as_array().unwrap();
-    assert_eq!(rows.len(), 10);
+    assert_eq!(rows.len(), 11);
     assert_eq!(
         http["summary"],
         json!({
-            "draft":1,"sent":2,"failed":1,"blocked":1,"uncertain":5,
-            "held_jira_id_review":1,"held_tempo_marker_review":1,"held_no_usable_receipt":4
+            "draft":1,"sent":2,"failed":1,"blocked":1,"uncertain":6,
+            "held_jira_id_review":1,"held_tempo_marker_review":1,"held_no_usable_receipt":4,"held_local_observation_review":1
         })
     );
     assert_eq!(rows[0]["receipt_outcome"], "unknown_legacy");
@@ -816,6 +855,14 @@ async fn local_inventory_actual_cli_mcp_http_redacts_and_never_dispatches() {
     assert_eq!(rows[7]["next_action"], "blocked_no_usable_receipt");
     assert_eq!(rows[8]["next_action"], "verify_exact_jira_id_separately");
     assert_eq!(rows[9]["next_action"], "review_saved_draft");
+    assert_eq!(
+        rows[10]["next_action"],
+        "recorded_local_observation_review_only"
+    );
+    assert_eq!(rows[10]["status"], "uncertain");
+    assert_eq!(rows[10]["receipt_id"], Value::Null);
+    assert_eq!(rows[10]["local_observation_id"], "77");
+    assert!(rows[9].get("local_observation_id").is_none());
     let request = json!({"date":DATE,"issue":"DEMO-8","revision":http["revision"],"jira_id":"42"});
     let (status, denied) = f.http("POST", "/reconcile/preview", request.clone()).await;
     assert!(!status.contains("200"));

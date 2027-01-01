@@ -3552,6 +3552,7 @@ const worklogInventoryActions = {
     verify_exact_jira_id_separately: { statuses: ["uncertain"], label: "Jira'daki kesin pozitif ID ile ayrı doğrulama" },
     verify_exact_tempo_marker_separately: { statuses: ["uncertain", "blocked"], label: "Özgün Tempo marker ile ayrı doğrulama" },
     blocked_no_usable_receipt: { statuses: ["uncertain", "blocked"], label: "Kullanılabilir makbuz yok; ayrı inceleme" },
+    recorded_local_observation_review_only: { statuses: ["uncertain"], label: "Önceki yerel kanıt kaydı; güncel uzak kanıt değil" },
     recorded_sent_read_only: { statuses: ["sent"], label: "Yerel gönderim kaydı; uzak kanıt değil" },
     legacy_sent_unverified: { statuses: ["sent"], label: "Eski gönderim kaydı; doğrulanmadı" },
     recorded_not_dispatched_review_only: { statuses: ["failed"], label: "Yerel gönderilmedi kaydı; sadece inceleme" },
@@ -3574,7 +3575,7 @@ function worklogInventoryPanel(draft) {
                 return;
             const counts = {
                 draft: 0, sent: 0, failed: 0, blocked: 0, uncertain: 0,
-                held_jira_id_review: 0, held_tempo_marker_review: 0, held_no_usable_receipt: 0,
+                held_jira_id_review: 0, held_tempo_marker_review: 0, held_no_usable_receipt: 0, held_local_observation_review: 0,
             };
             const expected = new Map(draft.entries.map(e => [e.key, e]));
             const seen = new Set();
@@ -3592,6 +3593,14 @@ function worklogInventoryPanel(draft) {
                 if (!entry || seen.has(row.issue) || row.minutes !== entry.minutes || row.status !== entry.status ||
                     !action || !action.statuses.includes(row.status))
                     throw new Error("Inventory row mismatch");
+                const recorded = row.next_action === "recorded_local_observation_review_only";
+                const localId = entry.receipt?.local_observation?.receipt_id;
+                if (recorded ? typeof row.local_observation_id !== "string" ||
+                    !/^[1-9][0-9]{0,19}$/.test(row.local_observation_id) ||
+                    BigInt(row.local_observation_id) > 18446744073709551615n ||
+                    row.local_observation_id !== localId :
+                    row.local_observation_id !== undefined || localId !== undefined)
+                    throw new Error("Inventory local observation mismatch");
                 seen.add(row.issue);
                 counts[row.status]++;
                 if (row.next_action === "verify_exact_jira_id_separately")
@@ -3600,14 +3609,16 @@ function worklogInventoryPanel(draft) {
                     counts.held_tempo_marker_review++;
                 if (row.next_action === "blocked_no_usable_receipt")
                     counts.held_no_usable_receipt++;
-                list.append(h("li", { textContent: `${entry.key} · ${entry.minutes} dk · ${action.label}` }));
+                if (recorded)
+                    counts.held_local_observation_review++;
+                list.append(h("li", { textContent: `${entry.key} · ${entry.minutes} dk · ${action.label}${recorded ? ` (ID ${row.local_observation_id})` : ""}` }));
             }
             const held = counts.blocked + counts.uncertain;
             if (view.full_day_blocked !== (held > 0) ||
                 Object.keys(counts).some(key => view.summary[key] !== counts[key]) ||
-                counts.held_jira_id_review + counts.held_tempo_marker_review + counts.held_no_usable_receipt !== held)
+                counts.held_jira_id_review + counts.held_tempo_marker_review + counts.held_no_usable_receipt + counts.held_local_observation_review !== held)
                 throw new Error("Inventory summary mismatch");
-            result.replaceChildren(h("p", { textContent: `Taslak: ${counts.draft} · Gönderildi kaydı: ${counts.sent} · Hata: ${counts.failed} · Ön kontrol engeli: ${counts.blocked} · Belirsiz: ${counts.uncertain}` }), h("p", { class: held ? "warn" : "muted", textContent: held ? `Günün kayıt engeli: ${held} satır. Jira ID incelemesi: ${counts.held_jira_id_review} · Tempo marker incelemesi: ${counts.held_tempo_marker_review} · Kullanılabilir makbuz yok: ${counts.held_no_usable_receipt}. Engel değişmedi.` : "Kaydedilmiş revizyonda engelli veya belirsiz satır yok; bu bir gönderim izni değildir." }), list);
+            result.replaceChildren(h("p", { textContent: `Taslak: ${counts.draft} · Gönderildi kaydı: ${counts.sent} · Hata: ${counts.failed} · Ön kontrol engeli: ${counts.blocked} · Belirsiz: ${counts.uncertain}` }), h("p", { class: held ? "warn" : "muted", textContent: held ? `Günün kayıt engeli: ${held} satır. Jira ID incelemesi: ${counts.held_jira_id_review} · Tempo marker incelemesi: ${counts.held_tempo_marker_review} · Kullanılabilir makbuz yok: ${counts.held_no_usable_receipt} · Yerel kanıt kaydı: ${counts.held_local_observation_review}. Engel değişmedi.` : "Kaydedilmiş revizyonda engelli veya belirsiz satır yok; bu bir gönderim izni değildir." }), list);
         }
         catch {
             if (box.isConnected)
