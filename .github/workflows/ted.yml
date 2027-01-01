@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "ted/**"
+      - "radar-core/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
@@ -20,6 +21,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
       - "ted/**"
+      - "radar-core/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
