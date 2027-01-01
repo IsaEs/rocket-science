@@ -729,6 +729,16 @@ async fn local_inventory_actual_cli_mcp_http_redacts_and_never_dispatches() {
         Value::Null,
         Value::Null,
     );
+    // Legacy malformed IDs elsewhere in this fixture deliberately remain opaque.
+    // Use a separate synthetic context so the annotation does not conflict
+    // with an unidentified legacy receipt in the same backend/context.
+    annotated["receipt"]["payload"]["context"]["profile"] = json!("OTHER_FIXTURE_CONTEXT");
+    let payload: ted::worklog::Payload =
+        serde_json::from_value(annotated["receipt"]["payload"].clone()).unwrap();
+    annotated["receipt"]["token"] = json!(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&payload).unwrap())
+    ));
     let context: ted::worklog::Identity =
         serde_json::from_value(annotated["receipt"]["payload"]["context"].clone()).unwrap();
     let context_digest = format!(
