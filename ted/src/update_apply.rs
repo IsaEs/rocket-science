@@ -292,7 +292,7 @@ pub fn run_pending(config: &TedConfig, state_dir: &Path, wait: Duration) -> Resu
         while desktop_running(state_dir) {
             if started.elapsed() > wait {
                 bail!(
-                    "TED zamanında kapanmadı; güncelleme yapılmadı, mevcut sürüm çalışmaya devam eder"
+                    "Hangar zamanında kapanmadı; güncelleme yapılmadı, mevcut sürüm çalışmaya devam eder"
                 );
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -647,7 +647,7 @@ pub fn reopen_verified(
             "rollback_failed",
             tag,
             Some(format!(
-                "Yeni sürüm ({tag}) çalışmadı: {reason}. Geri alma BAŞARISIZ: {problem}. TED yeniden açılmadı; yedekten elle geri yükleyin."
+                "Yeni sürüm ({tag}) çalışmadı: {reason}. Geri alma BAŞARISIZ: {problem}. Hangar yeniden açılmadı; yedekten elle geri yükleyin."
             )),
         ),
     }

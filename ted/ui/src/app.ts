@@ -6421,7 +6421,7 @@ const UPDATE_STATE: Record<UpdateStatus["state"], [string, string]> = {
   partial: ["Kısmen güncellendi", "failed"],
   failed: ["Başarısız", "failed"],
 };
-const TOOL_NAMES: Record<string, string> = { ted: "TED", radar: "Radar", pist: "Pist" };
+const TOOL_NAMES: Record<string, string> = { ted: "Hangar", radar: "Radar", pist: "Pist" };
 const TOOL_RESULTS: Record<string, string> = {
   current: "Güncel", available: "Yeni sürüm var", installed: "Kuruldu",
   restart_needed: "Kuruldu, yeniden açın",
@@ -6460,7 +6460,7 @@ function updatesPanel(): HTMLElement {
           : host.live_sessions === 0 && host.spawn_admission_fenced !== true
             ? "Eski terminal hostu başlatma kilidini desteklemiyor; kendiliğinden kapanmasını bekleyin. Güncelleme ertelenir."
           : host.survives_app_exit !== true && host.live_sessions > 0
-            ? `Terminal hostu çalışıyor (${host.live_sessions} açık terminal) ama TED'den bağımsız kalacağı doğrulanmadı: terminaller TED ile birlikte kapanabilir. Açık terminal varken güncelleme ertelenir.`
+            ? `Terminal hostu çalışıyor (${host.live_sessions} açık terminal) ama Hangar'dan bağımsız kalacağı doğrulanmadı: terminaller Hangar ile birlikte kapanabilir. Açık terminal varken güncelleme ertelenir.`
             : `Terminal hostu çalışıyor: ${host.live_sessions} açık terminal. Windows üzerinde terminal koruması henüz doğrulanmadı.`;
     const notes = status.notes_url && status.notes_url.startsWith("https://")
       ? h("a", { href: status.notes_url, target: "_blank", rel: "noopener noreferrer", textContent: "Sürüm notları" })
@@ -6472,7 +6472,7 @@ function updatesPanel(): HTMLElement {
     // that legacy terminals survive. The backend also enforces the lock.
     install.hidden = shownRelease === null || isDesktop;
     // The desktop cannot replace itself: a hidden helper installs after it exits,
-    // through the same reviewed-release and guard path, and reopens TED.
+    // through the same reviewed-release and guard path, and reopens Hangar.
     apply.hidden = shownRelease === null || !isDesktop || status.apply_pending === true;
     prepare.hidden = shownRelease === null;
     const toggle = (key: "auto_prepare" | "auto_install", text: string, on: boolean | undefined) => {
@@ -6490,15 +6490,15 @@ function updatesPanel(): HTMLElement {
     };
     flags.replaceChildren(
       toggle("auto_prepare", "Yeni sürümü arka planda indir ve doğrula", status.auto_prepare),
-      toggle("auto_install", "Hazırlanan sürümü TED boştayken kur ve yeniden aç (açık terminal, çalışan işlem veya belirsiz durumda ertelenir)", status.auto_install),
+      toggle("auto_install", "Hazırlanan sürümü Hangar boştayken kur ve yeniden aç (açık terminal, çalışan işlem veya belirsiz durumda ertelenir)", status.auto_install),
     );
     resolve.hidden = status.apply_stuck !== true;
     const applyText = status.apply_stuck ? "Önceki güncelleme yarım kalmış olabilir ve sonucu doğrulanamıyor; yeni güncelleme bekletiliyor, yedek korunuyor. Doğrulama yalnız diskteki dosyaları kayıtla karşılaştırır, dosya değiştirmez."
-      : status.apply_pending ? "Güncelleme başlatıldı; TED kapanıp yeniden açılacak."
+      : status.apply_pending ? "Güncelleme başlatıldı; Hangar kapanıp yeniden açılacak."
       : status.apply?.state === "done" ? `Son güncelleme tamamlandı: ${status.apply.tag}.`
       : status.apply?.state === "rolled_back" ? `Yeni sürüm çalışmadı, önceki sürüme geri dönüldü: ${status.apply.detail ?? ""}`
-      : status.apply?.state === "rollback_failed" ? `Geri alma başarısız, TED yeniden açılmadı: ${status.apply.detail ?? ""}`
-      : status.apply?.state === "partial" ? `Paket kurulumu yarım kaldı; kurtarma kaydı korundu ve TED yeniden açılmadı. Kaydı inceleyin: ${status.apply.detail ?? ""}`
+      : status.apply?.state === "rollback_failed" ? `Geri alma başarısız, Hangar yeniden açılmadı: ${status.apply.detail ?? ""}`
+      : status.apply?.state === "partial" ? `Paket kurulumu yarım kaldı; kurtarma kaydı korundu ve Hangar yeniden açılmadı. Kaydı inceleyin: ${status.apply.detail ?? ""}`
       : status.apply?.state === "failed" ? `Son güncelleme yapılmadı, mevcut sürüm korundu (geri alma uygulandı): ${status.apply.detail ?? "bilinmeyen neden"}`
       : null;
     if (status.prepared_cache) prepare.textContent = "İndirilen paketi doğrula";
@@ -6506,9 +6506,9 @@ function updatesPanel(): HTMLElement {
     body.replaceChildren(...compact([
       h("div", { class: "srow" },
         h("div", { class: "grow" },
-          h("strong", { textContent: "Kurulu TED" }),
+          h("strong", { textContent: "Kurulu Hangar" }),
           h("div", { class: "muted small", textContent: status.installed_version || "Bilinmiyor" }),
-          h("div", { class: "muted small", textContent: "Çalışan TED: " + (status.running_version || "Bilinmiyor") }),
+          h("div", { class: "muted small", textContent: "Çalışan Hangar: " + (status.running_version || "Bilinmiyor") }),
         ),
         pill(label, tone),
       ),
@@ -6536,7 +6536,7 @@ function updatesPanel(): HTMLElement {
         ? h("p", { class: "small", textContent: "Yeni sürüm kuruldu. Açık terminalleri kontrol edin; terminal koruması doğrulanmadan yeniden başlatmayın." })
         : null,
       h("p", { class: "muted small", textContent: hostText }),
-      isDesktop ? h("p", { class: "small", textContent: "Güvenli güncelleme: açık terminal, çalışan işlem veya belirsiz terminal durumu varsa ertelenir; oturumlar kapatılmaz. Uygun olduğunda TED kapanır, paket doğrulanarak kurulur ve TED yeniden açılır. Hata olursa önceki sürüm geri yüklenir ve TED o sürümle açılır. CLI gerekmez." }) : null,
+      isDesktop ? h("p", { class: "small", textContent: "Güvenli güncelleme: açık terminal, çalışan işlem veya belirsiz terminal durumu varsa ertelenir; oturumlar kapatılmaz. Uygun olduğunda Hangar kapanır, paket doğrulanarak kurulur ve Hangar yeniden açılır. Hata olursa önceki sürüm geri yüklenir ve Hangar o sürümle açılır. CLI gerekmez." }) : null,
       flags,
       h("p", { class: "muted small", textContent: "Önceden indirme açık terminalleri etkilemez; kurulum veya yeniden başlatma yapmaz. Kurulum yalnızca yayımlanmış sürümü ve SHA256SUMS özetini doğruladıktan sonra yapılır; kendiliğinden kurulmaz ve yeniden başlatılmaz. Çevrimdışıysanız kontrol başarısız olur ve mevcut sürüm çalışmaya devam eder." }),
     ]));
@@ -6598,7 +6598,7 @@ function updatesPanel(): HTMLElement {
     disarm();
     if (!shownRelease) return;
     const confirmed = shownRelease;
-    body.replaceChildren(h("p", { class: "muted", textContent: "Güncelleme isteniyor; TED kapanıp yeniden açılacak…" }));
+    body.replaceChildren(h("p", { class: "muted", textContent: "Güncelleme isteniyor; Hangar kapanıp yeniden açılacak…" }));
     void load("/update/apply", "POST", confirmed);
   });
   resolve.addEventListener("click", () => { disarm(); void load("/update/resolve", "POST"); });
