@@ -258,15 +258,24 @@ pub fn resolve_stuck(state_dir: &Path) -> std::result::Result<String, String> {
         ));
     };
     let tag = request.release.tag.clone();
-    if backup.entries.is_empty()
+    if !backup.complete()
         || backup.attempt.as_deref() != Some(request.requested_at.as_str())
         || backup.tag.as_deref() != Some(tag.as_str())
     {
         return Err(format!(
-            "Yedek bu güncelleme isteğine ait değil veya boş; kayıt kapatılmadı. Yedek: {}",
+            "Yedek bu güncelleme isteğine ait değil veya eksik; kayıt kapatılmadı. Yedek: {}",
             dir.display()
         ));
     }
+    // Same target locks as an install or a restore, so no cooperating updater
+    // changes a file between the comparison and the decision.
+    let paths: Vec<PathBuf> = backup.entries.iter().map(|e| e.path.clone()).collect();
+    let _locks = selfupdate::bundle::lock_for_restore(&paths).map_err(|e| {
+        format!(
+            "hedef kilitleri alınamadı ({e}); kayıt kapatılmadı. Yedek: {}",
+            dir.display()
+        )
+    })?;
     let (mut installed, mut original) = (true, true);
     for e in &backup.entries {
         let current = sha_file(&e.path).map_err(|err| format!("{}: {err}", e.tool))?;
@@ -710,7 +719,22 @@ struct Backup {
     attempt: Option<String>,
     #[serde(default)]
     tag: Option<String>,
+    /// Every tool this update replaces. A backup with fewer entries than this
+    /// is incomplete and is never trusted to decide or restore anything.
+    #[serde(default)]
+    tools: Vec<String>,
     entries: Vec<BackupEntry>,
+}
+
+impl Backup {
+    fn complete(&self) -> bool {
+        !self.tools.is_empty()
+            && self.entries.len() == self.tools.len()
+            && self
+                .tools
+                .iter()
+                .all(|t| self.entries.iter().filter(|e| &e.tool == t).count() == 1)
+    }
 }
 
 fn sha_file(path: &Path) -> Result<String> {
@@ -752,11 +776,12 @@ pub fn backup_entries_for(
     from_tag: Option<&str>,
     binding: Option<(&str, &str)>,
 ) -> Result<()> {
-    let paths: Vec<PathBuf> = entries
-        .iter()
-        .filter(|(_, p)| p.is_file())
-        .map(|(_, p)| p.clone())
-        .collect();
+    // Every target must exist: a missing one cannot be backed up, so it could
+    // never be proven unchanged or restored later.
+    if let Some((tool, path)) = entries.iter().find(|(_, p)| !p.is_file()) {
+        bail!("{tool}: hedef bulunamadı ({})", path.display());
+    }
+    let paths: Vec<PathBuf> = entries.iter().map(|(_, p)| p.clone()).collect();
     let _locks = selfupdate::bundle::lock_for_restore(&paths)
         .map_err(|e| anyhow!("hedef kilitleri alınamadı: {e}"))?;
     let dir = state_dir.join(BACKUP_DIR);
@@ -764,9 +789,6 @@ pub fn backup_entries_for(
     std::fs::create_dir_all(&dir)?;
     let mut saved = Vec::new();
     for (tool, path) in entries {
-        if !path.is_file() {
-            continue;
-        }
         let file = format!("{tool}.bak");
         std::fs::copy(path, dir.join(&file))
             .with_context(|| format!("{} kopyalanamadı", path.display()))?;
@@ -786,6 +808,7 @@ pub fn backup_entries_for(
         from_tag: from_tag.map(str::to_string),
         attempt: binding.map(|(a, _)| a.to_string()),
         tag: binding.map(|(_, t)| t.to_string()),
+        tools: entries.iter().map(|(t, _)| (*t).to_string()).collect(),
         entries: saved,
     };
     crate::work::write_atomic(
@@ -828,6 +851,12 @@ pub fn restore_backup(state_dir: &Path) -> std::result::Result<Vec<String>, Stri
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .ok_or_else(|| format!("yedek kaydı okunamadı ({})", dir.display()))?;
+    if !backup.complete() {
+        return Err(format!(
+            "yedek kaydı eksik; dosyalara dokunulmadı ({})",
+            dir.display()
+        ));
+    }
     let _guard = crate::terminal_host::UpdateGuard::acquire(state_dir)
         .map_err(|e| format!("geri alma ertelendi, dosyalara dokunulmadı: {e}"))?;
     selfupdate::bundle::intent_clear(state_dir).map_err(|e| {
@@ -2085,6 +2114,48 @@ mod tests {
             last_result(dir.path()).is_none(),
             "nothing was written either"
         );
+    }
+
+    #[test]
+    fn recovery_needs_the_complete_target_set_under_the_target_locks() {
+        let dir = checked_state();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        // A missing target cannot be backed up at all: nothing starts.
+        std::fs::remove_file(&tools[1].1).unwrap();
+        let err =
+            backup_entries_for(dir.path(), &tools, Some("v1"), Some((LONG_AGO, "v2"))).unwrap_err();
+        assert!(format!("{err:#}").contains("hedef bulunamadı"));
+        std::fs::write(&tools[1].1, b"radar-v1").unwrap();
+        backup_entries_for(dir.path(), &tools, Some("v1"), Some((LONG_AGO, "v2"))).unwrap();
+        let path = dir.path().join(BACKUP_DIR).join("backup.json");
+        let full = std::fs::read(&path).unwrap();
+        // A receipt that lists fewer entries than tools is a subset: never trusted.
+        let mut subset: Backup = serde_json::from_slice(&full).unwrap();
+        subset.entries.pop();
+        std::fs::write(&path, serde_json::to_vec(&subset).unwrap()).unwrap();
+        write_pending(dir.path(), LONG_AGO);
+        write_result(dir.path(), "applying", "v2", None);
+        mark_helper_started(dir.path()).unwrap();
+        assert!(resolve_stuck(dir.path()).unwrap_err().contains("eksik"));
+        assert!(restore_backup(dir.path()).unwrap_err().contains("eksik"));
+        assert!(pending(dir.path()).is_some());
+        std::fs::write(&path, &full).unwrap();
+        // A target that vanished is neither original nor installed: kept.
+        std::fs::remove_file(&tools[1].1).unwrap();
+        assert!(resolve_stuck(dir.path()).is_err());
+        assert!(pending(dir.path()).is_some());
+        std::fs::write(&tools[1].1, b"radar-v1").unwrap();
+        // Another updater holds a target lock: no decision is taken.
+        let held = selfupdate::bundle::lock_for_restore(&[tools[0].1.clone()]).unwrap();
+        let err = resolve_stuck(dir.path()).unwrap_err();
+        assert!(
+            err.contains("kilitleri") && err.contains("kapatılmadı"),
+            "{err}"
+        );
+        assert!(pending(dir.path()).is_some());
+        drop(held);
+        assert!(resolve_stuck(dir.path()).is_ok());
     }
 
     #[cfg(unix)]
