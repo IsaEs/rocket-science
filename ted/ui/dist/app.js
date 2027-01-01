@@ -12549,7 +12549,7 @@ async function renderConfluence() {
             search('type = page AND space = "' + key + '"'); })), data)))));
     }
     else if (cfTab === "tree") {
-        const filter = input("Belge adı veya içeriği");
+        const filter = input("Belge adı, ID veya içerik");
         filter.type = "search";
         const space = h("select", { ariaLabel: "Yerel space" });
         const rootFilter = h("select", { ariaLabel: "Yerel kök proje" });
@@ -12572,13 +12572,14 @@ async function renderConfluence() {
                 rootFilter.value = oldRoot;
         }
         const inScope = (r) => (!space.value || cfText(r.space) === space.value) && (!rootFilter.value || rootOf(r) === rootFilter.value);
+        const matchesFilter = (id, title, q) => !q || title.toLocaleLowerCase("tr").includes(q) || (/^\d+$/.test(q) && id === q);
         function draw() {
             if (showingHits)
                 return;
             const scoped = rows.filter(inScope);
             roots = cfBuildTree(scoped);
             const q = filter.value.trim().toLocaleLowerCase("tr");
-            const shown = (n) => !q || n.title.toLocaleLowerCase("tr").includes(q) || n.children.some(shown);
+            const shown = (n) => matchesFilter(n.id, n.title, q) || n.children.some(shown);
             let visible = 0, limited = false;
             const nodeEl = (n, depth) => {
                 if (visible >= maxVisible || depth > 64) {
@@ -12587,7 +12588,7 @@ async function renderConfluence() {
                 }
                 visible++;
                 const kids = n.children.filter(shown);
-                const open = !!q || cfTreeOpen.has(n.id) || (depth === 0 && !cfTreeClosedRoots.has(n.id));
+                const open = !!q || (depth === 0 ? !cfTreeClosedRoots.has(n.id) : cfTreeOpen.has(n.id));
                 const toggle = h("button", { type: "button", class: "cf-toggle", ariaLabel: kids.length ? (open ? "Daralt" : "Genişlet") : "Alt sayfa yok", textContent: kids.length ? (open ? "▾" : "▸") : "·", disabled: !kids.length });
                 toggle.addEventListener("click", () => {
                     if (depth === 0) {
@@ -12605,6 +12606,8 @@ async function renderConfluence() {
                 const label = h("button", { type: "button", class: "cf-node" + (n.id === selected ? " on" : ""), title: n.missing ? "Bu üst sayfa aynada yok." : "v" + n.version + " · " + n.space, textContent: n.title, disabled: n.missing });
                 if (!n.missing)
                     label.addEventListener("click", () => showPage(n.id));
+                if (n.id === selected)
+                    label.setAttribute("aria-current", "page");
                 const marks = [];
                 if (n.missing)
                     marks.push(pill("çekilmemiş", "failed"));
@@ -12629,7 +12632,7 @@ async function renderConfluence() {
                 }
                 return li;
             };
-            const matching = scoped.filter(r => !q || cfText(r.title).toLocaleLowerCase("tr").includes(q));
+            const matching = scoped.filter(r => matchesFilter(cfText(r.id), cfText(r.title), q));
             const fragment = document.createDocumentFragment();
             if (mode === "tree") {
                 treeBox.setAttribute("role", "tree");
@@ -12643,7 +12646,11 @@ async function renderConfluence() {
             else {
                 treeBox.setAttribute("role", "list");
                 for (const r of matching.slice(0, maxVisible)) {
-                    fragment.append(h("div", { role: "listitem", class: "cf-doc-row" }, button(cfText(r.title) || cfText(r.id), () => showPage(cfText(r.id))), h("span", { class: "muted small", textContent: cfText(r.space) + " · v" + cfText(r.version) }), dirtyBadge(r.dirty)));
+                    const id = cfText(r.id);
+                    const label = button(cfText(r.title) || id, () => showPage(id));
+                    if (id === selected)
+                        label.setAttribute("aria-current", "page");
+                    fragment.append(h("div", { role: "listitem", class: "cf-doc-row" }, label, h("span", { class: "muted small", textContent: cfText(r.space) + " · ID " + id + " · v" + cfText(r.version) }), dirtyBadge(r.dirty)));
                 }
                 limited = matching.length > maxVisible;
             }
@@ -12676,17 +12683,38 @@ async function renderConfluence() {
             }
             selected = id;
             if (!showingHits) {
-                cfRows(r.ancestors).forEach(a => { cfTreeOpen.add(cfText(a.id)); cfTreeClosedRoots.delete(cfText(a.id)); });
+                // A reader/context link may select a document hidden by the active title filter.
+                if (!matchesFilter(id, cfText(r.title), filter.value.trim().toLocaleLowerCase("tr")))
+                    filter.value = "";
+                revealAncestors(r);
                 draw();
                 if (widened)
                     count.textContent += " · bağlantı için kapsam genişletildi";
             }
             openLocalPage(id, showPage);
         }
+        function revealAncestors(r) {
+            cfRows(r.ancestors).forEach(a => {
+                const id = cfText(a.id);
+                cfTreeOpen.add(id);
+                cfTreeClosedRoots.delete(id);
+            });
+        }
         function restoreTree() {
             showingHits = false;
             results.replaceChildren(evidence(localStatus), count, treeBox);
             draw();
+        }
+        function returnToBrowse() {
+            // A content match need not occur in the title. Restore the browsable
+            // catalogue, keeping the project/space and chosen document, not the query.
+            if (showingHits) {
+                filter.value = "";
+                const r = localCatalog.get(selected);
+                if (r && inScope(r))
+                    revealAncestors(r);
+            }
+            restoreTree();
         }
         async function reload() {
             if (busy)
@@ -12738,7 +12766,7 @@ async function renderConfluence() {
                 }
                 const hits = cfRows(data.hits);
                 const scopedHits = hits.filter(r => localCatalog.has(cfText(r.id)) && inScope(localCatalog.get(cfText(r.id))));
-                results.replaceChildren(heading("Yerel eşleşmeler", scopedHits.length + " kayıt"), evidence(data), ...(scopedHits.length < hits.length ? [h("p", { class: "muted small", textContent: "Yerel katalog/proje kapsamı dışında kalan sonuçlar gizlendi." })] : []), button("Listeye dön", restoreTree), items(scopedHits, r => card(cfText(r.title), "Satır " + cfText(r.line), h("pre", { class: "cf-snippet", textContent: cfText(r.text) + (r.text_truncated === true ? " … [kesildi]" : "") }), localPageButton(cfText(r.id), showPage))));
+                results.replaceChildren(heading("Yerel eşleşmeler", scopedHits.length + " kayıt"), evidence(data), ...(scopedHits.length < hits.length ? [h("p", { class: "muted small", textContent: "Yerel katalog/proje kapsamı dışında kalan sonuçlar gizlendi." })] : []), button("Listeye dön", returnToBrowse), items(scopedHits, r => card(cfText(r.title), "Satır " + cfText(r.line), h("pre", { class: "cf-snippet", textContent: cfText(r.text) + (r.text_truncated === true ? " … [kesildi]" : "") }), localPageButton(cfText(r.id), showPage))));
             });
         };
         filter.addEventListener("input", () => { if (!busy) {
@@ -12757,7 +12785,7 @@ async function renderConfluence() {
             clearSelection();
             restoreTree();
         } });
-        controls.append(row(filter, button("İçerikte ara", searchLocal), button("Yerel listeyi yenile", () => void reload(), true)), row(space, rootFilter, button("Ağaç", () => { mode = "tree"; restoreTree(); }), button("Liste", () => { mode = "list"; restoreTree(); })));
+        controls.append(row(filter, button("İçerikte ara", searchLocal), button("Yerel listeyi yenile", () => void reload(), true)), row(space, rootFilter, button("Ağaç", () => { mode = "tree"; returnToBrowse(); }), button("Liste", () => { mode = "list"; returnToBrowse(); })));
         // The config summary may lack Radar's own selected profile/environment root.
         // Attempt exactly one *local* status read; report errors without falling back remotely.
         await reload();

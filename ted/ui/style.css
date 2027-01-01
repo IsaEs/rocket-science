@@ -618,7 +618,7 @@ details.adv[open] > summary { margin-bottom: 8px; }
 .cf-treerow{display:flex;align-items:center;gap:6px;padding:2px 0;flex-wrap:wrap}
 .cf-toggle{border:0;background:none;width:22px;padding:0;cursor:pointer;color:var(--muted)}
 .cf-node{border:0;background:none;text-align:left;cursor:pointer;padding:3px 6px;border-radius:4px;color:inherit;font:inherit}
-.cf-node:hover{background:var(--soft)}.cf-node.on{background:var(--soft);font-weight:600;outline:1px solid var(--line)}
+.cf-node:hover{background:var(--soft)}.cf-node.on{background:var(--soft);font-weight:600}
 .cf-node:disabled{opacity:.6;cursor:default;font-style:italic}
 .cf-children{margin:8px 0}
 .cf-diff{margin:0;max-height:60vh;overflow:auto;font-size:12px;line-height:1.5}
@@ -1094,6 +1094,7 @@ p.error[role="alert"] { padding: 10px 14px; border: 1px solid color-mix(in srgb,
 .cf-workspace .cf-context-links{display:grid;gap:5px;align-items:start;justify-items:start}
 .cf-workspace .cf-context-links button,.cf-workspace .cf-doc-row button{max-width:100%;text-align:left;white-space:normal}
 .cf-workspace .cf-context-ref{border:1px solid var(--line);border-radius:4px;padding:2px 5px;font-size:12px}
+.cf-workspace .cf-doc-row button[aria-current=page]{background:var(--soft);font-weight:600}
 .cf-workspace .cf-doc-row{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;padding:7px 0;border-bottom:1px solid var(--line)}
 .cf-workspace .cf-local-document{max-width:75ch;margin:0 auto;line-height:1.6}
 .cf-workspace .cf-local-document pre{white-space:pre-wrap;overflow-wrap:anywhere}
