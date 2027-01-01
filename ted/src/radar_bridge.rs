@@ -91,6 +91,42 @@ impl RadarError {
     }
 }
 
+/// Static class of a failed radar call. An HTTP status is shown only when radar proved it in
+/// its envelope for this very call; otherwise it stays unknown, never guessed from text.
+fn classify_radar(err: &anyhow::Error, shape_error: bool) -> anyhow::Error {
+    use crate::output::{Classified, ErrorClass, Stage};
+    let (class, stage, http_status) = if shape_error {
+        (ErrorClass::Validation, Stage::ResponseValidation, None)
+    } else {
+        match err.downcast_ref::<RadarError>() {
+            Some(RadarError::Start { .. }) => {
+                (ErrorClass::InvalidConfig, Stage::LocalPreflight, None)
+            }
+            Some(RadarError::TimedOut { .. }) => (ErrorClass::Timeout, Stage::CommStarted, None),
+            Some(RadarError::InvalidJson(_)) => {
+                (ErrorClass::Parse, Stage::ResponseValidation, None)
+            }
+            Some(RadarError::Exit {
+                http_status: Some(code),
+                attested: true,
+                ..
+            }) => (
+                ErrorClass::from_http(*code).unwrap_or(ErrorClass::HttpOther),
+                Stage::HttpResult,
+                Some(*code),
+            ),
+            Some(RadarError::Exit { .. }) => (ErrorClass::Transport, Stage::CommStarted, None),
+            None => (ErrorClass::Unknown, Stage::CommStarted, None),
+        }
+    };
+    anyhow::Error::new(Classified {
+        class,
+        stage,
+        http_status,
+        message: String::new(),
+    })
+}
+
 impl std::fmt::Display for RadarError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -741,7 +777,17 @@ impl<'a> RadarBridge<'a> {
         validate: impl FnOnce(&Value) -> Result<()>,
     ) -> Result<Value> {
         let (channel, action, build) = crate::output::radar_action(&args);
-        let operation = self.output.map(|log| log.start(channel, action, build));
+        let source = crate::output::radar_source(channel, action);
+        let operation = self.output.map(|log| {
+            let op = log.start(channel, action, build);
+            match source {
+                Some(source) => op.network(source, action),
+                None => op,
+            }
+        });
+        if let Some(op) = &operation {
+            op.stage(crate::output::Stage::CommStarted);
+        }
         let mut shape_error = false;
         let result = match self.exec_inner(args, ok_codes).await {
             Ok(data) => match validate(&data) {
@@ -754,6 +800,13 @@ impl<'a> RadarBridge<'a> {
             Err(err) => Err(err),
         };
         if let Some(op) = operation {
+            if source.is_some() {
+                match &result {
+                    Ok(_) => op.finish_net(&Ok::<_, anyhow::Error>(())),
+                    Err(err) => op.finish_net::<()>(&Err(classify_radar(err, shape_error))),
+                }
+                return result;
+            }
             let detail = result.as_ref().err().map(|err| {
                 if shape_error {
                     return "Radar cevabı beklenen biçimde değil";
@@ -762,12 +815,7 @@ impl<'a> RadarBridge<'a> {
                     Some(RadarError::TimedOut { .. }) => "Radar zaman aşımı",
                     Some(RadarError::Start { .. }) => "Radar başlatılamadı",
                     Some(RadarError::InvalidJson(_)) => "Radar cevabı geçerli JSON değil",
-                    Some(RadarError::Exit { http_status, .. }) => match http_status {
-                        Some(404) => "HTTP 404: kaynak veya referans bulunamadı",
-                        Some(429) => "HTTP 429: istek sınırı",
-                        Some(401 | 403) => "HTTP 401/403: erişim reddedildi",
-                        _ => "Radar sıfır olmayan çıkış kodu",
-                    },
+                    Some(RadarError::Exit { .. }) => "Radar sıfır olmayan çıkış kodu",
                     None => "Radar işlem hatası",
                 }
             });
@@ -1901,6 +1949,51 @@ impl MockRadar {
             bail!("Mock radar requires non-empty command arguments");
         }
         Ok(self.response.clone())
+    }
+}
+
+#[cfg(test)]
+mod output_class_tests {
+    use super::*;
+    fn exit(http_status: Option<u16>, attested: bool) -> anyhow::Error {
+        #[cfg(unix)]
+        let status = std::os::unix::process::ExitStatusExt::from_raw(256);
+        #[cfg(windows)]
+        let status = std::os::windows::process::ExitStatusExt::from_raw(1);
+        RadarError::Exit {
+            status,
+            http_status,
+            attested,
+            stderr: "secret body https://h/?k=v".into(),
+        }
+        .into()
+    }
+    fn class_of(e: &anyhow::Error) -> (crate::output::ErrorClass, Option<u16>) {
+        let c = classify_radar(e, false);
+        let c = c.downcast_ref::<crate::output::Classified>().unwrap();
+        assert!(c.message.is_empty());
+        (c.class, c.http_status)
+    }
+    #[test]
+    fn only_an_attested_status_is_shown() {
+        use crate::output::ErrorClass as E;
+        assert_eq!(class_of(&exit(Some(403), true)), (E::Http403, Some(403)));
+        assert_eq!(class_of(&exit(Some(503), true)), (E::Http5xx, Some(503)));
+        assert_eq!(class_of(&exit(Some(403), false)), (E::Transport, None));
+        assert_eq!(class_of(&exit(None, true)), (E::Transport, None));
+        assert_eq!(
+            class_of(&RadarError::TimedOut { seconds: 1 }.into()),
+            (E::Timeout, None)
+        );
+        assert_eq!(class_of(&anyhow::anyhow!("other")), (E::Unknown, None));
+        let shape = classify_radar(&exit(Some(403), true), true);
+        assert_eq!(
+            shape
+                .downcast_ref::<crate::output::Classified>()
+                .unwrap()
+                .class,
+            E::Validation
+        );
     }
 }
 

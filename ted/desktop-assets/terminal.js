@@ -169,7 +169,7 @@ function addTab(selection,restored=false){
       t.replaying=true;
       const done=()=>{t.replaying=false;};
       if(bytes.length)term.write(Uint8Array.from(bytes),done);else done();
-      term.writeln("\r\n[TED yeniden açıldı · Süreç uygulamayla birlikte kapanmıştı. Önceki çıktı yukarıda; 'Oturumu devam ettir' ile aynı oturuma devam edebilirsin.]");
+      term.writeln("\r\n[Hangar yeniden açıldı · Süreç uygulamayla birlikte kapanmıştı. Önceki çıktı yukarıda; 'Oturumu devam ettir' ile aynı oturuma devam edebilirsin.]");
     }).catch(e=>message(e));
   }
   // Never interpret terminal output as HTML, never register a URL-opening handler.
@@ -211,7 +211,7 @@ async function snapshot(){
     maximized=!!s.dock?.maximized;
     detached=!!s.dock?.detached;
     transitioning=!!s.dock?.transitioning;
-    $("detach").setAttribute("aria-label",detached?"Terminali TED'e sabitle":"Terminali ayrı pencerede aç");
+    $("detach").setAttribute("aria-label",detached?"Terminali Hangar'a sabitle":"Terminali ayrı pencerede aç");
     $("detach").title=$("detach").getAttribute("aria-label");
     $("detach").textContent=detached?"↙":"↗";
     $("detach").disabled=transitioning;
@@ -248,7 +248,7 @@ async function poll(){
       const out=await invoke("terminal_read",{sessionId:id});
       // Ignore a late read from an earlier PTY of the same UUID.
       if(starting||tabs.get(id)!==t)continue;
-      if(out.dropped_bytes){t.term.reset();t.term.writeln("[TED · Arka plan çıktısının "+out.dropped_bytes+" baytı bellek sınırını aştı. Oturum geçmişi korunuyor.]");}
+      if(out.dropped_bytes){t.term.reset();t.term.writeln("[Hangar · Arka plan çıktısının "+out.dropped_bytes+" baytı bellek sınırını aştı. Oturum geçmişi korunuyor.]");}
       if(out.bytes.length){
         t.replaying=out.replay===true;
         try{await new Promise(resolve=>t.term.write(Uint8Array.from(out.bytes),resolve));}finally{t.replaying=false;}

@@ -120,7 +120,7 @@ function renderLocalWorkEvidence(value: unknown, key: string): HTMLElement {
   const panel=h("div",{class:"local-work-evidence"},
     h("p",{class:"muted small",textContent:"Yalnızca yerel kayıt gözlemi · canlı doğrulama veya işlem yetkisi değildir."}),
     localFacts(localFact("Kaynak",sourceLabel),localFact("Gözlem zamanı",localText(r.observed_at))),
-    localDetails("Kaynak kanıtı",localFacts(localFact("Kayıt SHA256",localDigest(source.record_sha256)),localFact("Kaynak güncelliği",source.freshness==="recorded_not_live_verified"?"Kayıtlı · canlı doğrulanmadı":LOCAL_UNKNOWN),localFact("Yapılandırma",source.configuration_basis==="loaded_ted_config_not_live_file_proof"?"Yüklü TED ayarı · canlı dosya kanıtı değil":LOCAL_UNKNOWN))),
+    localDetails("Kaynak kanıtı",localFacts(localFact("Kayıt SHA256",localDigest(source.record_sha256)),localFact("Kaynak güncelliği",source.freshness==="recorded_not_live_verified"?"Kayıtlı · canlı doğrulanmadı":LOCAL_UNKNOWN),localFact("Yapılandırma",source.configuration_basis==="loaded_ted_config_not_live_file_proof"?"Yüklü Hangar ayarı · canlı dosya kanıtı değil":LOCAL_UNKNOWN))),
     localDetails("Uzak kanıtlar (bilinmiyor)",localFacts(...externalLabels.map(([,label])=>localFact(label,LOCAL_UNKNOWN)))));
   if(source.state!=="recorded"){
     if(r.data!==null)throw new Error("Yerel kaynak ve kayıt kapsamı çelişiyor.");

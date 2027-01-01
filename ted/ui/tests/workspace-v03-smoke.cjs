@@ -59,7 +59,7 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('n
   const nav=key=>page.locator('#sidebar button[data-view="'+key+'"]');
   const select=(text)=>page.locator('.issue-list-pane .row').getByText(text,{exact:true}).click();
   const settings=()=>page.locator('header button[data-view=config]').click();
-  await page.goto('http://ted.test/#token=fixture');assert.equal(await variant(),'classic');
+  await page.goto('http://ted.test/#token=fixture');assert.equal(await variant(),'experimental');
   await settings();await page.locator('#shell-variant').selectOption('workspace');assert.equal(await variant(),'workspace');
   assert.equal(await page.locator('.v3-tools').count(),1);assert.equal(await nav('prs').isVisible(),false);
   assert.equal(await page.locator('header button[data-view=config]').getAttribute('aria-current'),'page');

@@ -47,7 +47,7 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     assert.equal(Math.round(bottom.y+bottom.height),800,"status bar is the last row");
     // Pod logs: shared split + dock
     await page.getByRole("button",{name:"Pod logları"}).click();
-    const pods=page.getByRole("region",{name:"TED Pod logları"});
+    const pods=page.getByRole("region",{name:"Hangar Pod logları"});
     await pods.getByRole("button",{name:"Pod'ları yükle"}).click();
     await pods.getByText(/svc-a.*Running/).click();
     assert.match(await pods.getByLabel("Pod logu").innerText(),/container seçin/);
@@ -164,7 +164,7 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"dock-pods.png")});
     // Polling stops when the tab is left
     await page.getByRole("button",{name:"Output",exact:true}).click();
-    const output=page.getByRole("region",{name:"TED Output"});
+    const output=page.getByRole("region",{name:"Hangar Output"});
     await output.locator(".output-row",{hasText:"Deploy kontrolü"}).click();
     assert.match(await output.getByLabel("İşlem ayrıntısı").innerText(),/fixture detail/);
     assert.equal(await output.locator('[data-split-scope="output"] .split-handle').count(),1,"Output uses the same split");
@@ -184,7 +184,7 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     const n=logCalls();await page.waitForTimeout(3500);
     assert.equal(logCalls(),n,"pod log polling stops when another tab is shown");
     await page.getByRole("button",{name:"Trace",exact:true}).click();
-    const trace=page.getByRole("region",{name:"TED Trace"});
+    const trace=page.getByRole("region",{name:"Hangar Trace"});
     await trace.getByLabel("Aranacak değer").waitFor();
     assert.equal(await trace.locator('[data-split-scope="trace"] .split-handle').count(),1,"Trace uses the same split");
     await page.locator("#sb-ops").click();

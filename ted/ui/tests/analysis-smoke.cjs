@@ -7,6 +7,7 @@ const path=require("node:path"),fs=require("node:fs");
  try{
   for(const same of [false,true]){
   const page=await browser.newPage({viewport:{width:1440,height:950}});
+  await page.addInitScript(()=>{try{if(!localStorage.getItem("ted.ui.variant"))localStorage.setItem("ted.ui.variant","classic")}catch{}});
   const key="DEMO-1",cwd="C:/fixture/analysis repo";
   const work={sessions:[],packages:[],plan_updated_at:null};
   const issue={key,summary:"Fixture story without analysis subtask",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};

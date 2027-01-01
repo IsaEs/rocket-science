@@ -59,7 +59,7 @@ function deployCardEvidence(item:DeployItem,unique:boolean):HTMLDetailsElement{
       sha.readOnly=useRecorded;
       sha.value=useRecorded?intent!.expected_sha:"";
       source.textContent=useRecorded?
-        "TED'in kabul edilen deploy isteğinde kaydettiği kesin hedef · "+evidenceEpoch(intent!.accepted_at)+". Güncel HEAD, PR merge SHA veya deploy sonucu değildir.":
+        "Hangar'ın kabul edilen deploy isteğinde kaydettiği kesin hedef · "+evidenceEpoch(intent!.accepted_at)+". Güncel HEAD, PR merge SHA veya deploy sonucu değildir.":
         "Bu görev için güncel, kesin kayıtlı hedef yok veya başka SHA seçildi. Hedefi task/PR kaydından doğrula; HEAD ve deploy sonucu otomatik kullanılmaz.";
       changeSource.hidden=!intent;
       changeSource.textContent=useRecorded?"Başka SHA karşılaştır":"Kayıtlı hedefe dön";

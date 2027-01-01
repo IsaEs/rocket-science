@@ -4,6 +4,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
  try{
  const page=await browser.newPage({viewport:{width:1440,height:1000}}),root=path.join(__dirname,".."),errors=[],external=[],reads=[],unexpected=[];
+  await page.addInitScript(()=>{try{if(!localStorage.getItem("ted.ui.variant"))localStorage.setItem("ted.ui.variant","classic")}catch{}});
  page.on("pageerror",e=>errors.push(e.message));
  const issue={key:"DEMO-1",summary:"Workflow fixture",status:"Open",status_category:"new",issue_type:"Story",children:[]};
  const draft={problem:"P",requirements:"R",acceptance_criteria:"A",assumptions:"",open_questions:"",decisions_risks:""};

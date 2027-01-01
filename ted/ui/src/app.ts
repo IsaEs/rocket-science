@@ -202,7 +202,7 @@ function friendlyError(message: string): string {
   const m = message.trim();
   if (/invalid tempo worklogs/i.test(m)) return "Tempo yanıtı okunamadı. Ayarlar'daki [worklog] ve radar Tempo bağlantısını kontrol edin, sonra yeniden deneyin.";
   if (/timed? ?out|timeout/i.test(m)) return "İstek zaman aşımına uğradı. Bağlantıyı kontrol edip yeniden deneyin. (" + m + ")";
-  if (/failed to fetch|networkerror/i.test(m)) return "TED daemon'una ulaşılamadı. Uygulamanın çalıştığını kontrol edip sayfayı yenileyin.";
+  if (/failed to fetch|networkerror/i.test(m)) return "Hangar daemon'una ulaşılamadı. Uygulamanın çalıştığını kontrol edip sayfayı yenileyin.";
   return m;
 }
 
@@ -1010,7 +1010,7 @@ function copilotHandoffForm(key:string,s:AgentSession,reload:()=>void,blocked=fa
       if(current(version))reload();
     }catch(e){if(current(version)){if(guard)deny(version,e);else{showError(msg,e);saving=false;busy(false);summary.readOnly=false;reviewed.disabled=false;reviewed.checked=false;check();}}}});
     body.replaceChildren(h("p",{class:"muted small session-path",textContent:"Çalışma dizini: "+draft.cwd}),
-      h("p",{class:"muted small",textContent:"Copilot ile Claude farklı oturumlardır. Yerel kayıt önerisini düzenle, istersen Copilot’un özetini buraya yapıştır. Gizli bilgileri çıkar. TED bu metni hiçbir servise otomatik göndermez."}),
+      h("p",{class:"muted small",textContent:"Copilot ile Claude farklı oturumlardır. Yerel kayıt önerisini düzenle, istersen Copilot’un özetini buraya yapıştır. Gizli bilgileri çıkar. Hangar bu metni hiçbir servise otomatik göndermez."}),
       summary,h("label",{class:"handoff-check"},reviewed,h("span",{textContent:"Metni ve dizini gözden geçirdim; yeni bir Claude UUID’si oluşturulsun."})),save);
    }catch(e){if(active(version))deny(version,e);}finally{if(current(version)){working=false;button.disabled=unavailable();}}
  });
@@ -1051,7 +1051,7 @@ function sessionCard(key:string,s:AgentSession,reload:()=>void,analysisReady=tru
     const spec=await workspaceRequest<ResumeInfo>({action:"resume_info",key,id:s.id});
     msg.replaceChildren(h("div",{class:"mono",textContent:spec.cwd||"Çalışma dizini bilinmiyor. Aynı ID'yi aşağıdan orijinal klasörle bağlayın."}),h("pre",{class:"code",textContent:[spec.program,...spec.args].join(" ")}),...(spec.initial_prompt?[h("p",{class:"muted small",textContent:"İlk açılış yönergesi: canlı sürüm başlangıç referansını doğrula."}), h("details",{},h("summary",{textContent:"İlk açılış yönergesi (harici terminal için kopyalanabilir)"}),h("textarea",{readOnly:true,rows:5,value:spec.initial_prompt,ariaLabel:"İlk açılış yönergesi"}))]:[]));
     if ((window as Window & { __TED_DESKTOP__?: boolean }).__TED_DESKTOP__ && spec.cwd) {
-     msg.append(h("p",{textContent:"TED terminal panelinden oturumu açın."}));
+     msg.append(h("p",{textContent:"Hangar terminal panelinden oturumu açın."}));
      openNativeTerminal("/__ted_terminal?key="+encodeURIComponent(key)+"&id="+encodeURIComponent(s.id));
     } else if(spec.can_launch&&confirm(spec.new_session?"Aynı dizinde yeni, ayrılmış "+provider+" oturumu başlatılsın mı? Özet otomatik gönderilmez.":"Bu "+provider+" oturumu aynı çalışma dizininde bir terminalde açılsın mı? Yeni session oluşturulmaz.")){
      const r=await workspaceRequest<{launched:boolean}>({action:"resume",key,id:s.id,confirmed:true});
@@ -1060,7 +1060,7 @@ function sessionCard(key:string,s:AgentSession,reload:()=>void,analysisReady=tru
    }catch(e){showError(msg,e);}finally{resume.disabled=false;}
  });
  const close=h("button",{type:"button",textContent:"Kaydı kapat",disabled:!!s.ended_at});
- close.addEventListener("click",async()=>{if(!confirm("Sadece TED oturum kaydı kapanır; sağlayıcı sohbeti silinmez veya durdurulmaz."))return;try{await workspaceRequest({action:"session_end",key,id:s.id});reload();}catch(e){showError(msg,e);}});
+ close.addEventListener("click",async()=>{if(!confirm("Sadece Hangar oturum kaydı kapanır; sağlayıcı sohbeti silinmez veya durdurulmaz."))return;try{await workspaceRequest({action:"session_end",key,id:s.id});reload();}catch(e){showError(msg,e);}});
  shell.append(...compact([h("div",{class:"session-head"},h("strong",{textContent:s.agent+" · "+s.id}),status),
    h("div",{class:"session-id mono",textContent:s.external_id||"Harici ID yok"}),
    h("div",{class:"meta"},h("span",{textContent:"Son kayıt: "+(s.last_seen_at||s.ended_at||s.started_at).slice(0,16).replace("T"," ")}),s.package&&h("span",{textContent:"Paket "+s.package}),s.repo&&h("span",{textContent:s.repo}),s.branch&&h("span",{textContent:s.branch})),
@@ -1147,7 +1147,7 @@ function analysisPrompt(key:string,stage:"analysis"|"development",provider="Clau
    if(!valid(token))return;
    const text=stage==="analysis"?info.analysis_prompt:info.development_prompt;
    if(!text)throw new Error(info.development_error||"Güncel analiz onayı yok; önce revizyonu onaylayın.");
-   preview.value=text;preview.hidden=false;copy.disabled=false;msg.textContent="Metni kontrol et, "+provider+" terminaline kendin yapıştır. TED otomatik göndermez.";
+   preview.value=text;preview.hidden=false;copy.disabled=false;msg.textContent="Metni kontrol et, "+provider+" terminaline kendin yapıştır. Hangar otomatik göndermez.";
  }catch(e){preview.value="";preview.hidden=true;copy.disabled=true;showError(msg,e);}finally{prepare.disabled=false;}});
  copy.addEventListener("click",async()=>{const token=gate?.generation();if(!valid(token))return;
  if(stage==="development"){
@@ -1430,7 +1430,7 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
     approve.textContent=needsContent?"Analiz içeriğini onayla":devMode.value==="same_session"?"Aynı oturumda development’a geç":"Yeni development oturumu onayla";
     refreshActions();
     approve.disabled=!draftDigest||!bindingDigest||!(window as any).__TAURI__?.core?.invoke||approvalConflict||saving||remoteChanged||!source||changed||approved||!required||!review.checked||(!needsContent&&devMode.value==="same_session"&&!sameEligible)||(hasQuestions&&(!accept.checked||!reason.value.trim()));
-    hint.textContent=!(window as any).__TAURI__?.core?.invoke?"Development onayı yalnız TED masaüstünün yerel onay penceresinde verilir.":approvalConflict?"Çelişkili analiz onay kayıtları; development bloke.":changed?"Onaylamadan önce değişiklikleri kaydet.":!required?"Amaç, gereksinimler ve kabul kriterleri gerekli.":approved?(bindingPending?"Analiz onayı korundu; paket bağlarını yeniden incele.":"Bu revizyon onaylandı."):needsContent?"Güncel analizi onayla; development hedefini sonraki adımda seçebilirsin.":contentReady?"Analiz içeriği onaylandı. Aynı veya ayrı development hedefini ayrıca inceleyip onayla.":"Development’a geçmeden önce güncel taslağı incele.";
+    hint.textContent=!(window as any).__TAURI__?.core?.invoke?"Development onayı yalnız Hangar masaüstünün yerel onay penceresinde verilir.":approvalConflict?"Çelişkili analiz onay kayıtları; development bloke.":changed?"Onaylamadan önce değişiklikleri kaydet.":!required?"Amaç, gereksinimler ve kabul kriterleri gerekli.":approved?(bindingPending?"Analiz onayı korundu; paket bağlarını yeniden incele.":"Bu revizyon onaylandı."):needsContent?"Güncel analizi onayla; development hedefini sonraki adımda seçebilirsin.":contentReady?"Analiz içeriği onaylandı. Aynı veya ayrı development hedefini ayrıca inceleyip onayla.":"Development’a geçmeden önce güncel taslağı incele.";
     renderStep();
   };
   for(const field of fields.values())field.addEventListener("input",()=>{review.checked=false;if(!contentReady)accept.checked=false;update();});
@@ -1440,7 +1440,7 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
   save.addEventListener("click",()=>void saveDraft());
   approve.addEventListener("click",async()=>{approve.disabled=true;try{
     const invoke=(window as any).__TAURI__?.core?.invoke;
-    if(!invoke||!draftDigest||!bindingDigest||!review.checked)throw new Error("Onay için güncel taslağı TED masaüstünde incele.");
+    if(!invoke||!draftDigest||!bindingDigest||!review.checked)throw new Error("Onay için güncel taslağı Hangar masaüstünde incele.");
     const questions=!!state.draft.open_questions.trim();
     const common={expected_revision:state.revision,expected_draft_digest:draftDigest,expected_package_digest:bindingDigest,accept_questions:questions&&accept.checked,question_reason:questions?reason.value:""};
     msg.textContent="Yerel onay penceresinde r"+state.revision+" taslak özetini doğrula: "+draftDigest;
@@ -1484,7 +1484,7 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
   const continuation=h("section",{class:"analysis-continuation"},
     h("h4",{textContent:"Aynı analiz oturumunda development"}),
     h("p",{class:"muted small session-path",textContent:"Onay hedefi: "+same.provider+" · "+same.record_id+" · "+same.external_id+" · "+same.cwd+" · "+same.canonical_cwd}),
-    h("p",{class:"muted small",textContent:"Onaylı geliştirme yönergesini göster/kopyala, aynı açık analiz terminalinde devam et. TED terminal açmaz veya metni otomatik göndermez; oturumun açık olduğu ve sohbet geçmişi doğrulanmış sayılmaz."}));
+    h("p",{class:"muted small",textContent:"Onaylı geliştirme yönergesini göster/kopyala, aynı açık analiz terminalinde devam et. Hangar terminal açmaz veya metni otomatik göndermez; oturumun açık olduğu ve sohbet geçmişi doğrulanmış sayılmaz."}));
   const currentActions=h("div",{});
   if(approved&&record)continuation.append(postApprovalTargetPreview("same_session",work.sessions,ready&&verifiedReady===true,current=>{currentActions.hidden=!current;refreshContinuation();}));
   continuation.append(currentActions);
@@ -1630,7 +1630,7 @@ async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement,
     }catch(e){showError(msg,e);prepareSession.disabled=false;}});
     const sessions = h("section",{class:"session-section"},
       h("div",{class:"session-head"},h("h3",{textContent:"Claude ve Copilot oturumları"}),pill(String(work.sessions.filter(s=>!s.analysis_session).length)+" kayıt")),
-      h("p",{class:"muted small",textContent:"Sohbet geçmişleri kendi sağlayıcılarında kalır. TED oturum bağlantılarını ve yalnız onayladığın aktarım metnini saklar."}),
+      h("p",{class:"muted small",textContent:"Sohbet geçmişleri kendi sağlayıcılarında kalır. Hangar oturum bağlantılarını ve yalnız onayladığın aktarım metnini saklar."}),
       h("div",{class:"bar"},sessionProvider,prepareSession),
       h("details",{class:"session-attach"},h("summary",{textContent:"Farklı çalışma dizini (isteğe bağlı)"}),newCwd),
       ...[...work.sessions].reverse().filter(s=>!s.analysis_session).map(s=>sessionCard(key,s,()=>void reload())),
@@ -1816,7 +1816,7 @@ setInterval(() => {
     c.acc = timer.minutes * 60;
     c.start = null;
     saveTimer();
-    document.title = "✔ TED";
+    document.title = "✔ Hangar";
     void recordTimer(timer.minutes * 60);
     return;
   }
@@ -1865,7 +1865,7 @@ function drawTimer(host: HTMLElement): void {
       c.start = Date.now();
       c.began ??= c.start;
       timerMessage = null;
-      document.title = "TED";
+      document.title = "Hangar";
     }
     saveTimer();
     drawTimer(host);
@@ -2538,7 +2538,7 @@ async function renderLive(): Promise<void> {
         check && h("span", { class: "muted", textContent: `Son kontrol: ${check.checked_at.slice(0, 16).replace("T", " ")}` }),
         checkButton,
       ),
-      h("p", { class: "muted small", textContent: "Yeni Jira işlerinde ajan yönergesi, doğru servis ve ortam kaydını seçip başlangıç commit SHA’sını doğrulamayı ister. Örn. order-dev ve order-test ayrı kayıtlar olabilir. Liste otomatik deploy kanıtı değildir; TED mevcut işlere dokunmaz." }),
+      h("p", { class: "muted small", textContent: "Yeni Jira işlerinde ajan yönergesi, doğru servis ve ortam kaydını seçip başlangıç commit SHA’sını doğrulamayı ister. Örn. order-dev ve order-test ayrı kayıtlar olabilir. Liste otomatik deploy kanıtı değildir; Hangar mevcut işlere dokunmaz." }),
       rows.length === 0
         ? h("p", { class: "muted", textContent: "Liste boş." })
         : h(
@@ -3960,7 +3960,7 @@ function myApprovalText(p:PrItem):string {
     default:return "✓ Hesabın onaylı";
   }
 }
-function myApprovalTitle(p:PrItem):string { return p.approval_source==="historical_automatic"?"TED geçmişinde otomatik onay var; son commit’in onay kaynağı kesin doğrulanmadı.":p.approval_source==="unknown"||!p.approval_source?"Bitbucket hesabın onaylı; onay yöntemi bilinmiyor.":""; }
+function myApprovalTitle(p:PrItem):string { return p.approval_source==="historical_automatic"?"Hangar geçmişinde otomatik onay var; son commit’in onay kaynağı kesin doğrulanmadı.":p.approval_source==="unknown"||!p.approval_source?"Bitbucket hesabın onaylı; onay yöntemi bilinmiyor.":""; }
 function reviewerNames(p: PrItem): string {
   const approved = (p.review_people ?? []).filter(r => r.status === "approved");
   return approved.map(r => r.is_me ? `${r.name} (Sen)` : r.name).join(", ");
@@ -4275,7 +4275,7 @@ async function drawDrafts(base: string, d: PrDetail, box: HTMLElement): Promise<
       open.addEventListener("click",()=>{openNativeTerminal("/__ted_terminal?review="+encodeURIComponent(t.id));});
       taskButtons.replaceChildren(open,h("span",{class:"muted",textContent:"Aynı göreve özel Claude oturumu; yorumlar yalnız yerel taslak olarak kaydedilir."}));
     } else {
-      taskButtons.replaceChildren(h("span",{class:"muted",textContent:"Claude oturumunu TED masaüstünden açabilir veya bu görev klasöründe harici ajan çalıştırabilirsin."}));
+      taskButtons.replaceChildren(h("span",{class:"muted",textContent:"Claude oturumunu Hangar masaüstünden açabilir veya bu görev klasöründe harici ajan çalıştırabilirsin."}));
     }
     const waiting = t.status === "waiting";
     taskBox.replaceChildren(
@@ -4511,7 +4511,7 @@ async function renderLegacyAgents(): Promise<void> {
     const back=h("button",{type:"button",textContent:"Agent Manager’a dön"});
     back.addEventListener("click",()=>void renderAgents());
     body.replaceChildren(
-      h("div", { class: "bar" }, back, h("span", { class: "muted small", textContent: "Eski TED çalışma geçmişi · Yeni işler Claude/Copilot MCP üzerinden yönetilir." }), h("span", { class: "grow" }), refresh),
+      h("div", { class: "bar" }, back, h("span", { class: "muted small", textContent: "Eski Hangar çalışma geçmişi · Yeni işler Claude/Copilot MCP üzerinden yönetilir." }), h("span", { class: "grow" }), refresh),
       list,
     );
     draw(st.runs);
@@ -4539,10 +4539,10 @@ const inventoryKinds:Record<AgentInventoryKind,string> = {
 };
 const liveStates:Record<string,string> = {live:"Canlı (doğrulandı)",recorded:"Yalnız kayıt",unknown:"Bilinmiyor"};
 const liveReasons:Record<string,string> = {
-  process_verified:"İşletim sistemi süreci ve başlangıç zamanını TED kaydıyla doğruladı",
+  process_verified:"İşletim sistemi süreci ve başlangıç zamanını Hangar kaydıyla doğruladı",
   live_shared_worktree:"Doğrulandı · aynı worktree’de birden fazla canlı oturum var",
   no_process_evidence:"Bu kayıt için süreç kanıtı yok",
-  ended_by_ted:"TED süreci bitirdi",
+  ended_by_ted:"Hangar süreci bitirdi",
   process_not_found:"Kayıtlı süreç artık çalışmıyor",
   pid_reused:"PID başka bir süreç tarafından kullanılıyor · eski kayıt canlı sayılmaz",
   evidence_mismatch:"Kanıt bu kayıtla (sağlayıcı/iş/worktree/UUID) eşleşmiyor",
@@ -4607,7 +4607,7 @@ async function renderAgents():Promise<void>{
   const refresh=h("button",{type:"button",textContent:"Yenile / filtrele"});
   const old=h("button",{type:"button",textContent:"Eski çalışma geçmişi"});
   old.addEventListener("click",()=>void renderLegacyAgents());
-  const info=h("p",{class:"muted small",textContent:"TED’de kaydedilmiş oturum ve iş kanıtları. “Canlı” yalnız TED’in başlattığı native oturumun işletim sisteminde şu an doğrulanmış süreci demektir (PID + süreç başlangıç zamanı); eski PID/UUID veya başka işe ait kanıt canlı sayılmaz. Yalnız doğrulanmış tek PID için anlık RAM ve birikimli CPU zamanı okunabilir; çocuk süreçler, CPU yüzdesi ve token maliyeti ölçülmez. UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır."});
+  const info=h("p",{class:"muted small",textContent:"Hangar’da kaydedilmiş oturum ve iş kanıtları. “Canlı” yalnız Hangar’ın başlattığı native oturumun işletim sisteminde şu an doğrulanmış süreci demektir (PID + süreç başlangıç zamanı); eski PID/UUID veya başka işe ait kanıt canlı sayılmaz. Yalnız doğrulanmış tek PID için anlık RAM ve birikimli CPU zamanı okunabilir; çocuk süreçler, CPU yüzdesi ve token maliyeti ölçülmez. UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır."});
   const filterNote=h("p",{class:"muted small"});
   const warning=h("div",{role:"status"});
   const overlapSlot=h("div");
@@ -4633,7 +4633,7 @@ async function renderAgents():Promise<void>{
         ...capped.map(c=>h("p",{class:"warn small",textContent:inventoryKinds[c.kind]+" · "+c.enumerated+" dizin girdisi, "+c.selected_records+" kayıt seçildi · kaynak tarama sınırı"})),
         ...data.warnings.map(textContent=>h("p",{class:"warn small",textContent})));
       overlapSlot.replaceChildren(localAgentOverlapPanel(data.rows));
-      list.replaceChildren(...(data.rows.length?data.rows.map(inventoryCard):[h("p",{class:"muted",textContent:"Bu kapsamda TED kayıtlı oturum veya görev yok."})]));
+      list.replaceChildren(...(data.rows.length?data.rows.map(inventoryCard):[h("p",{class:"muted",textContent:"Bu kapsamda Hangar kayıtlı oturum veya görev yok."})]));
     }catch(error){if(seq===generation)showError(list,error);}
   };
   refresh.addEventListener("click",()=>void load());
@@ -5016,10 +5016,10 @@ async function refreshStatus(): Promise<void> {
     statusLine.className = statusCache.scheduler_error ? "error" : "";
     if (statusCache.version) {
       // The running build is always visible, so a stale background TED is easy to spot.
-      statusLine.textContent += ` · TED ${statusCache.version}`;
+      statusLine.textContent += ` · Hangar ${statusCache.version}`;
       const logo = document.querySelector("header > strong");
-      if (logo) logo.setAttribute("title", `TED ${statusCache.version}`);
-      document.title = `TED ${statusCache.version}`;
+      if (logo) logo.setAttribute("title", `Hangar ${statusCache.version}`);
+      document.title = `Hangar ${statusCache.version}`;
     }
   } catch (error) {
     statusLine.textContent =
@@ -5300,7 +5300,7 @@ async function renderDay():Promise<void>{
       const data=await workspaceRequest<DayState>({action:"overview"});
       if(!day.isConnected||redrawPending)return;
       focus.replaceChildren(h("div",{class:"day-title"},h("h2",{textContent:"Odak işlerim"}),pill(data.focus.length+"/3")),
-       h("p",{class:"muted small",textContent:"Sıralamayı sen belirlersin. TED başka bir işi sessizce öne almaz."}),
+       h("p",{class:"muted small",textContent:"Sıralamayı sen belirlersin. Hangar başka bir işi sessizce öne almaz."}),
        ...data.focus.map((key,index)=>{
         const info=data.focus_sessions.find(s=>s.key===key);
         const rm=h("button",{type:"button",class:"ghost",textContent:"Kaldır",ariaLabel:key+" odaktan kaldır"});
@@ -6594,7 +6594,7 @@ function doctorPanel(): HTMLElement {
       local.replaceChildren(h("div", { class: "card" },
         h("h3", { textContent: "İlk iş için yerel kurulum" }),
         ...primaryTools.map(tool => row(tool.name.toUpperCase(), tool.status, tool.version ?? undefined)),
-        row("TED ayarları", data.ted_config), row("Radar ayarları", data.radar_config),
+        row("Hangar ayarları", data.ted_config), row("Radar ayarları", data.radar_config),
         jira ? serviceRow(jira) : row("Jira ayarı", "not_checked"),
         h("details", {}, h("summary", { textContent: "Pist, iş akışı ve diğer servislerin yerel durumu" }),
           ...otherTools.map(tool => row(tool.name.toUpperCase(), tool.status, tool.version ?? undefined)),
@@ -6638,7 +6638,7 @@ function doctorPanel(): HTMLElement {
   });
   const section = h("section", { class: "card" },
     h("h2", { textContent: "Kurulum teşhisi" }),
-    h("p", { class: "muted small", textContent: "İlk Jira işini açmak için yalnız TED, Radar ve Jira ayarı gerekir. Yerel kontrol bağlantı veya token geçerliliğini kanıtlamaz." }),
+    h("p", { class: "muted small", textContent: "İlk Jira işini açmak için yalnız Hangar, Radar ve Jira ayarı gerekir. Yerel kontrol bağlantı veya token geçerliliğini kanıtlamaz." }),
     h("div", { class: "bar" }, checkLocal, checkJira),
     jiraCheck,
     h("details", {}, h("summary", { textContent: "Diğer kurulum kontrolleri" }),
@@ -6675,7 +6675,7 @@ function claudeMcpPanel():HTMLElement {
   ]));
  }
  check.addEventListener("click",async()=>{
-  current=null;apply.disabled=true;check.disabled=true;status.textContent="Yalnız TED/Radar/Pist kayıtları okunuyor…";
+  current=null;apply.disabled=true;check.disabled=true;status.textContent="Yalnız Hangar/Radar/Pist kayıtları okunuyor…";
   try{draw(await api<ClaudeMcpPreview>("/config/claude-mcp"));status.textContent="Yerel yapılandırma okundu. Sunucular başlatılmadı; bağlantı denetlenmedi.";}
   catch(e){showError(status,e);}finally{check.disabled=false;}
  });
@@ -6691,8 +6691,8 @@ function claudeMcpPanel():HTMLElement {
   }catch(e){current=null;apply.disabled=true;showError(status,e);}finally{check.disabled=false;}
  });
  box.append(h("h2",{textContent:"Claude CLI · MCP kurulumu"}),
-  h("p",{textContent:"TED, Radar ve Pist’in yerel STDIO araçlarını Claude CLI’ye ekle. Yalnız kullanıcı kapsamına, eksik sabit kayıtlar eklenir; diğer sunucular ve kurum/proje ayarları korunur."}),
-  h("p",{class:"muted small",textContent:"Çalışan TED’in kaydedilmiş ayar yolu ve çalışma dizini kullanılır. Token/parola kopyalanmaz; sunucular başlatılmaz. Kullanıcı kapsamındaki araçlar yeni Claude oturumlarında görünür."}),
+  h("p",{textContent:"Hangar, Radar ve Pist’in yerel STDIO araçlarını Claude CLI’ye ekle. Yalnız kullanıcı kapsamına, eksik sabit kayıtlar eklenir; diğer sunucular ve kurum/proje ayarları korunur."}),
+  h("p",{class:"muted small",textContent:"Çalışan Hangar’ın kaydedilmiş ayar yolu ve çalışma dizini kullanılır. Token/parola kopyalanmaz; sunucular başlatılmaz. Kullanıcı kapsamındaki araçlar yeni Claude oturumlarında görünür."}),
   h("div",{class:"bar"},check,apply),rows,status);
  return box;
 }
@@ -7201,10 +7201,10 @@ async function renderConfig(): Promise<void> {
       saved = editor.value;
       fillSections(r.sections);
       if(r.requires_reopen){
-        say("Kaydedildi. Port veya state_dir değişti; açık ajanları korumak için TED'i kendin kapatıp yeniden aç. Eski kayıtlar taşınmadı.","warn small");
+        say("Kaydedildi. Port veya state_dir değişti; açık ajanları korumak için Hangar'ı kendin kapatıp yeniden aç. Eski kayıtlar taşınmadı.","warn small");
       }else if(r.restarting){
         const previous=r.runtime_id??file.runtime_id;
-        say("Kaydedildi. TED ayarları yeniden yükleniyor; terminal oturumları açık kalacak.");
+        say("Kaydedildi. Hangar ayarları yeniden yükleniyor; terminal oturumları açık kalacak.");
         let changed=false;
         for(let i=0;i<40;i++){
           await new Promise(resolve=>setTimeout(resolve,750));
@@ -7215,8 +7215,8 @@ async function renderConfig(): Promise<void> {
             }
           }catch{/* Listener is temporarily unavailable during reload. */}
         }
-        if(!changed)throw new Error("Ayar kaydedildi fakat yeniden yükleme doğrulanamadı. TED durumunu kontrol edin.");
-        say("Kaydedildi ve TED yeniden yüklendi. Terminal oturumları korunuyor.","ok small");
+        if(!changed)throw new Error("Ayar kaydedildi fakat yeniden yükleme doğrulanamadı. Hangar durumunu kontrol edin.");
+        say("Kaydedildi ve Hangar yeniden yüklendi. Terminal oturumları korunuyor.","ok small");
         void refreshStatus();
       }else say("Kaydedildi. Değişiklikler yeniden başlatılınca geçerli olur.","ok small");
     } catch (error) {
@@ -7525,9 +7525,9 @@ async function renderFiles(): Promise<void> {
   const desk = h("div", { class: "filedesk" },
     h("section", { class: "filedesk-banner" },
       h("div", {},
-        h("p", { class: "filedesk-kicker", textContent: "TED çalışma alanı" }),
+        h("p", { class: "filedesk-kicker", textContent: "Hangar çalışma alanı" }),
         h("h1", { textContent: "Dosyalar" }),
-        h("p", { class: "muted", textContent: "TED’in oluşturduğu çalışma dosyalarını, inceleme notlarını ve analiz çıktılarını tek yerden aç." }),
+        h("p", { class: "muted", textContent: "Hangar’ın oluşturduğu çalışma dosyalarını, inceleme notlarını ve analiz çıktılarını tek yerden aç." }),
       ),
       h("div", { class: "filedesk-actions" }, up, refresh, open),
     ),
@@ -8049,7 +8049,7 @@ async function renderConfluence(): Promise<void> {
       target.replaceChildren(heading("Gönderim önizlemesi", cfText(data.status)), h("p", { textContent: cfText(data.title) || cfText(data.message) }), kpis([["Temel sürüm", data.base_version], ["Blok", data.blocks], ["Korunan ham blok", data.raw_kept]]), h("pre", { class: "cf-document", textContent: cfText(data.preview_markdown) || cfText(data.message) }), h("details", { class: "cf-raw" }, h("summary", { textContent: "Gönderilecek XHTML (metin)" }), h("pre", { class: "code", textContent: cfText(data.preview_storage) })), raw(data));
       if (data.status === "dry-run" && /^[0-9a-f]{64}$/.test(fingerprint)) {
         if (config.allow_push) target.append(button("Onayla ve Confluence'a gönder", () => { if (confirm("ID " + id + " sayfasına bu önizlemenin içeriği gönderilsin mi? Yereldeki page.md'yi incelemiş olmalısınız. Değişmiş içerik/sürüm reddedilir.")) void run({ action: "push", id, preview_sha256: fingerprint, confirmed: true }, target, d => target.replaceChildren(heading("Gönderildi", "Yeni sürüm " + cfText(d.new_version)), raw(d))); }, true));
-        else target.append(h("p", { class: "muted", textContent: "Gerçek gönderim kapalı: [confluence].allow_push = true yapıp TED'i yeniden başlatın. Önizleme hiçbir şeyi göndermez." }));
+        else target.append(h("p", { class: "muted", textContent: "Gerçek gönderim kapalı: [confluence].allow_push = true yapıp Hangar'ı yeniden başlatın. Önizleme hiçbir şeyi göndermez." }));
       }
     });
   }

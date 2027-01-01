@@ -62,7 +62,7 @@ async function renderPromptReview(): Promise<void> {
   const intro = h("p",{class:"muted",textContent:"Yalnız elle girilen metni incele. Jira, dosyalar, terminal geçmişi veya seçili oturum okunmaz. Model sonucu bir öneridir, onay veya komut değildir."});
   const availability = h("p", {class:"muted small",textContent:invoke
     ? "Hazırlık, hedef önizleme ve karşılaştırma yerel çalışır. Windows masaüstünde yalnız bir yerel sistem onayıyla modele gönder; uzun metinlerde CLI yolunu kullan."
-    : "Yerel önizleme için TED masaüstünü aç. Tarayıcıda bu işlemler ve ağ gönderimi kapalı."});
+    : "Yerel önizleme için Hangar masaüstünü aç. Tarayıcıda bu işlemler ve ağ gönderimi kapalı."});
   const original = h("textarea", {rows:8, spellcheck:false, autocomplete:"off", ariaLabel:"Orijinal prompt", placeholder:"İyileştirmek istediğin metni buraya gir."});
   const anchors = h("textarea", {rows:3, spellcheck:false, autocomplete:"off", ariaLabel:"Korunacak ifadeler", placeholder:"Her satıra bir birebir korunacak ifade"});
   const model = h("input", {type:"text", spellcheck:false, autocomplete:"off", ariaLabel:"Model adı", placeholder:"Boş: yapılandırılmış varsayılan model"});
@@ -262,7 +262,7 @@ async function renderPromptReview(): Promise<void> {
         drawComparison(c);
         statusText(c.decision==="blocked"?"Model önerisi bloke; kullanma.":"Model önerisi hazır. İnsan incelemesi gerekli.");
       }catch{
-        if(alive(ticket))statusText("Model isteği reddedildi, tamamlanamadı veya yanıt doğrulanamadı. Onay verildiyse veri ulaşmış olabilir. Otomatik yeniden deneme yok.");
+        if(alive(ticket))statusText("Model isteği reddedildi, tamamlanamadı veya yanıt doğrulanamadı. Onay verildiyse veri ulaşmış olabilir. Otomatik yeniden deneme yok. Aşama ve hata sınıfı için Output ekranında AI kanalına bak.");
       }finally{
         if(status.isConnected && mount.contains(status)){sending=false;pending=false;controls();}
       }
@@ -294,9 +294,9 @@ async function renderPromptReview(): Promise<void> {
     });
     exportOut.append(
       h("h3",{textContent:"Elle CLI adımı · gönderilmedi"}),
-      h("p",{class:"muted small",textContent:"JSON'u UTF-8 improve.json olarak kaydet. Ayarlar ekranındaki aynı TED ayar dosyasının tam yolunu kullan. Bu dosya hassas olabilir; saklama/silme sana ait. Açık --send olmadan gönderim yok."}),
+      h("p",{class:"muted small",textContent:"JSON'u UTF-8 improve.json olarak kaydet. Ayarlar ekranındaki aynı Hangar ayar dosyasının tam yolunu kullan. Bu dosya hassas olabilir; saklama/silme sana ait. Açık --send olmadan gönderim yok."}),
       json,copy,
-      textBlock(`ted agent prompt improve --config "<aynı TED ayar dosyası>" --model=${t.requested_model} --send < improve.json`),
+      textBlock(`ted agent prompt improve --config "<aynı Hangar ayar dosyası>" --model=${t.requested_model} --send < improve.json`),
       h("p",{class:"small",textContent:"PowerShell'de UTF-8 dosya yönlendirmesi için cmd /d /c kullan veya cmd terminalinde çalıştır. Çıktıdaki comparison.proposal metnini elle yukarıya yapıştırıp karşılaştır. Hedef değişirse komut reddedilir; yeniden önizle."}),
     );
     statusText("CLI JSON hazır. Hiçbir veri modele gönderilmedi.");
@@ -315,7 +315,7 @@ async function renderPromptReview(): Promise<void> {
       h("label",{},h("span",{textContent:"Önerilen prompt (16 KiB / 512 satır)"}),proposal),compareBtn,compareOut),
     h("details",{class:"card"},h("summary",{textContent:"Serbest metin sohbeti · mevcut CLI"}),
       h("p",{textContent:"Yalnız kayıtlı HTTPS kurumsal model; varsayılan kapalı. Serbest sohbet için metnini kendin gözden geçirip UTF-8 dosyaya kaydet; aynı ayarı ve model adını seç."}),
-      textBlock('ted agent chat --config "<TED ayar dosyası>" --model <model> --send < reviewed-prompt.txt'),
+      textBlock('ted agent chat --config "<Hangar ayar dosyası>" --model <model> --send < reviewed-prompt.txt'),
       h("p",{class:"muted small",textContent:"Yanıt yalnız metin. Araç, terminal, Jira veya başka işlem otomatik çalışmaz."})));
   controls();
 }
