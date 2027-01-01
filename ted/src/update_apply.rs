@@ -10,6 +10,7 @@
 //! outcome. Nothing here bypasses a gate or forces a session closed.
 
 use crate::config::TedConfig;
+use crate::selfupdate;
 use crate::update::{self, ExpectedRelease};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,9 @@ pub struct Pending {
     pub requested_at: String,
 }
 
-/// `waiting` (helper started), `applying`, `done`, `failed`.
+/// `waiting` (helper started), `applying`, `done`, `failed`, `rolled_back`
+/// (the new build did not stay up; the previous files are back) and
+/// `rollback_failed` (they could not be restored; `detail` says where they are).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApplyStatus {
     pub state: String,
@@ -172,6 +175,14 @@ pub fn run_pending(config: &TedConfig, state_dir: &Path, wait: Duration) -> Resu
             std::thread::sleep(Duration::from_millis(500));
         }
         write_result(state_dir, "applying", &tag, None);
+        // Exact copies of what is about to be replaced, so a build that cannot
+        // stay up can be undone after the bundle transaction has committed.
+        backup_entries(
+            state_dir,
+            &update::targets(config)?,
+            selfupdate::current_tag(),
+        )
+        .context("Önceki sürümün yedeği alınamadı; güncelleme yapılmadı")?;
         let report = update::run_tag(config, state_dir, false, false, Some(&pending.release))?;
         Ok(report
             .tools
@@ -226,6 +237,203 @@ pub fn open_state_folder(state_dir: &Path) -> Result<()> {
         .stderr(std::process::Stdio::null())
         .spawn();
     result.map(|_| ()).context("Klasör açılamadı")
+}
+
+const BACKUP_DIR: &str = "update-rollback";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BackupEntry {
+    tool: String,
+    path: PathBuf,
+    sha256: String,
+    file: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Backup {
+    from_tag: Option<String>,
+    entries: Vec<BackupEntry>,
+}
+
+fn sha_file(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// Copies every existing target into the state directory with its SHA-256. Any
+/// earlier backup is replaced; a failure here stops the update before it starts.
+pub fn backup_entries(
+    state_dir: &Path,
+    entries: &[(&'static str, PathBuf)],
+    from_tag: Option<&str>,
+) -> Result<()> {
+    let dir = state_dir.join(BACKUP_DIR);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let mut saved = Vec::new();
+    for (tool, path) in entries {
+        if !path.is_file() {
+            continue;
+        }
+        let file = format!("{tool}.bak");
+        std::fs::copy(path, dir.join(&file))
+            .with_context(|| format!("{} kopyalanamadı", path.display()))?;
+        let sha256 = sha_file(path)?;
+        if sha_file(&dir.join(&file))? != sha256 {
+            bail!("{tool}: yedek özeti özgün dosyayla eşleşmiyor");
+        }
+        saved.push(BackupEntry {
+            tool: (*tool).into(),
+            path: path.clone(),
+            sha256,
+            file,
+        });
+    }
+    let backup = Backup {
+        from_tag: from_tag.map(str::to_string),
+        entries: saved,
+    };
+    crate::work::write_atomic(
+        &dir.join("backup.json"),
+        &serde_json::to_vec_pretty(&backup)?,
+    )?;
+    Ok(())
+}
+
+/// Puts every backed-up file back. Each restore is verified by SHA-256; the
+/// failed build is kept next to the target as `*.failed`. Returns the restored
+/// tools, or every problem at once (including where the backup lives).
+pub fn restore_backup(state_dir: &Path) -> std::result::Result<Vec<String>, String> {
+    let dir = state_dir.join(BACKUP_DIR);
+    let backup: Backup = std::fs::read(dir.join("backup.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| format!("yedek kaydı okunamadı ({})", dir.display()))?;
+    let mut restored = Vec::new();
+    let mut problems = Vec::new();
+    for e in backup.entries.iter().rev() {
+        let source = dir.join(&e.file);
+        let step = || -> Result<bool> {
+            if sha_file(&source)? != e.sha256 {
+                bail!("yedek dosyası bozulmuş");
+            }
+            if e.path.is_file() && sha_file(&e.path)? == e.sha256 {
+                return Ok(false); // nothing to undo for this tool
+            }
+            if e.path.exists() {
+                let failed = e.path.with_extension("failed");
+                let _ = std::fs::remove_file(&failed);
+                std::fs::rename(&e.path, &failed).context("başarısız sürüm kenara alınamadı")?;
+            }
+            let staged = e.path.with_extension("restore");
+            std::fs::copy(&source, &staged)?;
+            std::fs::rename(&staged, &e.path)?;
+            if sha_file(&e.path)? != e.sha256 {
+                bail!("geri yüklenen dosya doğrulanamadı");
+            }
+            Ok(true)
+        };
+        match step() {
+            Ok(true) => restored.push(e.tool.clone()),
+            Ok(false) => {}
+            Err(error) => problems.push(format!("{}: {error:#}", e.tool)),
+        }
+    }
+    if problems.is_empty() {
+        Ok(restored)
+    } else {
+        Err(format!(
+            "{}; yedek klasörü: {}",
+            problems.join("; "),
+            dir.display()
+        ))
+    }
+}
+
+/// Healthy = the new desktop took its lock and kept it for `settle`. Unhealthy
+/// = no lock within `give_up`, or the lock dropped again during `settle`.
+pub fn wait_healthy(
+    state_dir: &Path,
+    settle: Duration,
+    give_up: Duration,
+) -> std::result::Result<(), String> {
+    let started = Instant::now();
+    while !desktop_running(state_dir) {
+        if started.elapsed() > give_up {
+            return Err(format!(
+                "yeni sürüm {} sn içinde açılmadı",
+                give_up.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let up = Instant::now();
+    while up.elapsed() < settle {
+        if !desktop_running(state_dir) {
+            return Err("yeni sürüm açılır açılmaz kapandı".into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
+/// After a successful install: open the new build and make sure it stays up.
+/// Otherwise restore the previous files once and open those. Never loops: a
+/// failed restore is reported and TED is not reopened again.
+pub fn reopen_verified(
+    state_dir: &Path,
+    target_exe: &Path,
+    config: &Path,
+    cwd: &Path,
+    tag: &str,
+    settle: Duration,
+    give_up: Duration,
+) -> ApplyStatus {
+    let health = reopen(target_exe, config, cwd)
+        .map_err(|e| format!("yeni sürüm başlatılamadı: {e:#}"))
+        .and_then(|()| wait_healthy(state_dir, settle, give_up));
+    let Err(reason) = health else {
+        return last_result(state_dir).expect("result written by run_pending");
+    };
+    match restore_backup(state_dir) {
+        Ok(restored) => {
+            // The recorded review describes the build that was just undone.
+            let _ = std::fs::remove_file(state_dir.join(update::STATUS_FILE));
+            let reopened = reopen(target_exe, config, cwd);
+            let mut detail = format!(
+                "Yeni sürüm ({tag}) çalışmadı: {reason}. Önceki dosyalar geri yüklendi ({}).",
+                restored.join(", ")
+            );
+            if let Err(e) = reopened {
+                detail.push_str(&format!(" Önceki sürüm de açılamadı: {e:#}"));
+            }
+            write_result(state_dir, "rolled_back", tag, Some(detail));
+        }
+        Err(problem) => write_result(
+            state_dir,
+            "rollback_failed",
+            tag,
+            Some(format!(
+                "Yeni sürüm ({tag}) çalışmadı: {reason}. Geri alma BAŞARISIZ: {problem}. TED yeniden açılmadı; yedekten elle geri yükleyin."
+            )),
+        ),
+    }
+    last_result(state_dir).expect("just written")
 }
 
 #[cfg(test)]
@@ -322,6 +530,129 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::config::TedConfig::parse(include_str!("../ted.example.toml")).unwrap();
         assert!(run_pending(&config, dir.path(), Duration::from_millis(10)).is_err());
+    }
+
+    fn two_tools(dir: &Path) -> Vec<(&'static str, PathBuf)> {
+        let ted = dir.join("ted.exe");
+        let radar = dir.join("radar.exe");
+        std::fs::write(&ted, b"ted-v1").unwrap();
+        std::fs::write(&radar, b"radar-v1").unwrap();
+        vec![("ted", ted), ("radar", radar)]
+    }
+
+    #[test]
+    fn a_backed_up_release_is_restored_byte_for_byte() {
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        backup_entries(state.path(), &tools, Some("v1")).unwrap();
+        std::fs::write(&tools[0].1, b"ted-v2-broken").unwrap();
+        std::fs::write(&tools[1].1, b"radar-v2").unwrap();
+        let restored = restore_backup(state.path()).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(std::fs::read(&tools[0].1).unwrap(), b"ted-v1");
+        assert_eq!(std::fs::read(&tools[1].1).unwrap(), b"radar-v1");
+        assert_eq!(
+            std::fs::read(bin.path().join("ted.failed")).unwrap(),
+            b"ted-v2-broken",
+            "the failed build is kept for inspection"
+        );
+    }
+
+    #[test]
+    fn a_corrupt_backup_is_never_restored_and_says_where_it_is() {
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        backup_entries(state.path(), &tools, None).unwrap();
+        std::fs::write(&tools[0].1, b"ted-v2").unwrap();
+        std::fs::write(state.path().join(BACKUP_DIR).join("ted.bak"), b"tampered").unwrap();
+        let error = restore_backup(state.path()).unwrap_err();
+        assert!(
+            error.contains("bozulmuş") && error.contains(BACKUP_DIR),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(&tools[0].1).unwrap(),
+            b"ted-v2",
+            "nothing half-restored"
+        );
+        assert!(restore_backup(tempfile::tempdir().unwrap().path()).is_err());
+    }
+
+    #[test]
+    fn a_desktop_that_never_appears_or_drops_again_is_unhealthy() {
+        let state = tempfile::tempdir().unwrap();
+        let never = wait_healthy(
+            state.path(),
+            Duration::from_millis(300),
+            Duration::from_millis(600),
+        );
+        assert!(never.unwrap_err().contains("açılmadı"));
+        let lock = crate::file_lock::FileLock::try_acquire_desktop(state.path())
+            .unwrap()
+            .unwrap();
+        assert!(
+            wait_healthy(
+                state.path(),
+                Duration::from_millis(500),
+                Duration::from_secs(1)
+            )
+            .is_ok()
+        );
+        let path = state.path().to_path_buf();
+        let dropper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(lock);
+        });
+        let dropped = wait_healthy(&path, Duration::from_secs(3), Duration::from_secs(1));
+        dropper.join().unwrap();
+        assert!(dropped.unwrap_err().contains("kapandı"));
+    }
+
+    #[test]
+    fn an_unstartable_new_build_is_rolled_back_once_and_the_reason_is_recorded() {
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        backup_entries(state.path(), &tools, Some("v1")).unwrap();
+        std::fs::write(&tools[0].1, b"ted-v2-does-not-start").unwrap();
+        write_result(state.path(), "applying", "v2", None);
+        // The "new build" cannot be executed at all, so it never takes the lock.
+        let status = reopen_verified(
+            state.path(),
+            &tools[0].1,
+            Path::new("ted.toml"),
+            Path::new("."),
+            "v2",
+            Duration::from_millis(200),
+            Duration::from_millis(500),
+        );
+        assert_eq!(status.state, "rolled_back", "{status:?}");
+        assert!(status.detail.unwrap().contains("geri yüklendi"));
+        assert_eq!(std::fs::read(&tools[0].1).unwrap(), b"ted-v1");
+    }
+
+    #[test]
+    fn a_failed_restore_is_reported_and_does_not_reopen() {
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        backup_entries(state.path(), &tools, Some("v1")).unwrap();
+        std::fs::write(&tools[0].1, b"ted-v2").unwrap();
+        std::fs::remove_file(state.path().join(BACKUP_DIR).join("ted.bak")).unwrap();
+        write_result(state.path(), "applying", "v2", None);
+        let status = reopen_verified(
+            state.path(),
+            &tools[0].1,
+            Path::new("ted.toml"),
+            Path::new("."),
+            "v2",
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+        );
+        assert_eq!(status.state, "rollback_failed");
+        assert!(status.detail.unwrap().contains("elle geri yükleyin"));
     }
 
     #[cfg(unix)]

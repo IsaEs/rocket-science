@@ -633,6 +633,16 @@ async fn auto_update_step(app: &Arc<App>) {
     let Some(expected) = crate::update::status(&app.state_dir).expected_release() else {
         return;
     };
+    // A release that already failed, or was rolled back, is never retried by itself.
+    if crate::update_apply::last_result(&app.state_dir).is_some_and(|r| {
+        r.tag == expected.tag
+            && matches!(
+                r.state.as_str(),
+                "failed" | "rolled_back" | "rollback_failed"
+            )
+    }) {
+        return;
+    }
     let prepared = crate::update::status(&app.state_dir)
         .prepared_cache
         .is_some();

@@ -10834,8 +10834,10 @@ function updatesPanel() {
         flags.replaceChildren(toggle("auto_prepare", "Yeni sürümü arka planda indir ve doğrula", status.auto_prepare), toggle("auto_install", "Hazırlanan sürümü TED boştayken kur ve yeniden aç (açık terminal, çalışan işlem veya belirsiz durumda ertelenir)", status.auto_install));
         const applyText = status.apply_pending ? "Güncelleme başlatıldı; TED kapanıp yeniden açılacak."
             : status.apply?.state === "done" ? `Son güncelleme tamamlandı: ${status.apply.tag}.`
-                : status.apply?.state === "failed" ? `Son güncelleme yapılmadı, mevcut sürüm korundu (geri alma uygulandı): ${status.apply.detail ?? "bilinmeyen neden"}`
-                    : null;
+                : status.apply?.state === "rolled_back" ? `Yeni sürüm çalışmadı, önceki sürüme geri dönüldü: ${status.apply.detail ?? ""}`
+                    : status.apply?.state === "rollback_failed" ? `Geri alma başarısız, TED yeniden açılmadı: ${status.apply.detail ?? ""}`
+                        : status.apply?.state === "failed" ? `Son güncelleme yapılmadı, mevcut sürüm korundu (geri alma uygulandı): ${status.apply.detail ?? "bilinmeyen neden"}`
+                            : null;
         if (status.prepared_cache)
             prepare.textContent = "İndirilen paketi doğrula";
         else

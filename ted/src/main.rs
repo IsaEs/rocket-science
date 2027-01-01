@@ -2357,15 +2357,34 @@ async fn run(command: Command) -> Result<()> {
                     ted::update_apply::run_pending(&s, &d, std::time::Duration::from_secs(120))
                 })
                 .await?;
-                // Reopen whatever happened: the new build on success, the
-                // unchanged or rolled-back one otherwise.
-                let reopened = ted::update_apply::reopen(
-                    &target,
-                    &std::path::absolute(&config).unwrap_or(config.clone()),
-                    &std::path::absolute(&cwd).unwrap_or(cwd.clone()),
+                let (config_abs, cwd_abs) = (
+                    std::path::absolute(&config).unwrap_or(config.clone()),
+                    std::path::absolute(&cwd).unwrap_or(cwd.clone()),
                 );
-                let status = outcome?;
-                reopened?;
+                // A finished install is reopened and watched: a build that does
+                // not stay up is replaced by the saved previous files (once).
+                // Anything else just reopens the unchanged or rolled-back build.
+                let status = match outcome {
+                    Ok(done) if done.state == "done" => {
+                        let (d, t, c, w) = (state_dir.clone(), target.clone(), config_abs, cwd_abs);
+                        tokio::task::spawn_blocking(move || {
+                            ted::update_apply::reopen_verified(
+                                &d,
+                                &t,
+                                &c,
+                                &w,
+                                &done.tag,
+                                std::time::Duration::from_secs(8),
+                                std::time::Duration::from_secs(30),
+                            )
+                        })
+                        .await?
+                    }
+                    other => {
+                        ted::update_apply::reopen(&target, &config_abs, &cwd_abs)?;
+                        other?
+                    }
+                };
                 if status.state != "done" {
                     anyhow::bail!(status.detail.unwrap_or_default());
                 }

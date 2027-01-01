@@ -6410,7 +6410,7 @@ type UpdateStatus = {
   tools: UpdateToolStatus[]; terminal_host: UpdateHostStatus | null;
   prepared_cache?: {tag:string;tools:string[];bytes:number}|null;
   apply_pending?: boolean; auto_prepare?: boolean; auto_install?: boolean;
-  apply?: {state:"waiting"|"applying"|"done"|"failed";tag:string;detail:string|null;updated_at:string}|null;
+  apply?: {state:"waiting"|"applying"|"done"|"failed"|"rolled_back"|"rollback_failed";tag:string;detail:string|null;updated_at:string}|null;
 };
 const UPDATE_STATE: Record<UpdateStatus["state"], [string, string]> = {
   unknown: ["Henüz kontrol edilmedi", ""],
@@ -6493,6 +6493,8 @@ function updatesPanel(): HTMLElement {
     );
     const applyText = status.apply_pending ? "Güncelleme başlatıldı; TED kapanıp yeniden açılacak."
       : status.apply?.state === "done" ? `Son güncelleme tamamlandı: ${status.apply.tag}.`
+      : status.apply?.state === "rolled_back" ? `Yeni sürüm çalışmadı, önceki sürüme geri dönüldü: ${status.apply.detail ?? ""}`
+      : status.apply?.state === "rollback_failed" ? `Geri alma başarısız, TED yeniden açılmadı: ${status.apply.detail ?? ""}`
       : status.apply?.state === "failed" ? `Son güncelleme yapılmadı, mevcut sürüm korundu (geri alma uygulandı): ${status.apply.detail ?? "bilinmeyen neden"}`
       : null;
     if (status.prepared_cache) prepare.textContent = "İndirilen paketi doğrula";
