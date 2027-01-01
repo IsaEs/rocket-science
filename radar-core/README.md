@@ -1,11 +1,16 @@
 # radar-core (internal)
 
 Private library crate in the Rocket Science Cargo workspace. Do not publish to a
-registry. The initial slice exposes one transport-independent domain operation:
-Jira search pagination and assembly of Radar's existing JSON response.
+registry. The crate exposes transport-independent Jira read descriptors, search pagination
+and assembly of Radar's existing JSON response.
 
 - `jira::SearchPager`: constructs page requests from explicit start, limit and
   `all`; consumes already fetched JSON pages and returns a typed `SearchResult`.
+- `jira::IssueReadRequest` / `jira::SearchReadRequest`: preserve existing issue
+  fields (including extra field-ID validation) and ordered search query values;
+  keys remain opaque path-segment values and JQL remains server-validated.
+  They cannot choose an arbitrary URL, method or credential. Radar continues to
+  encode issue keys as one segment and query values with its existing client.
 - Radar CLI/MCP/daemon continue to use the existing `JiraClient` and HTTP
   implementation, including authentication, TLS, caching, error semantics and
   diagnostics. A first-page transport error remains an error; later errors

@@ -1,18 +1,103 @@
-//! Transport-independent Jira search pagination and result assembly.
+//! Transport-independent Jira read descriptors, search pagination and result assembly.
 
 use serde::Serialize;
 use serde_json::Value;
+use std::{borrow::Cow, fmt};
 
 /// Jira page size limit (servers commonly impose a maximum of 100).
 pub const SEARCH_PAGE_SIZE: u32 = 100;
 /// Maximum total number of results requested by `--all` or a single search.
 pub const SEARCH_ALL_CAP: u32 = 5000;
 
-/// Next page to fetch. The transport owns how these parameters are sent.
+/// Next bounded page to fetch, obtainable only from SearchPager.
+/// The transport owns how these parameters are sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchPageRequest {
-    pub start_at: u64,
-    pub max_results: u32,
+    start_at: u64,
+    max_results: u32,
+}
+
+const ISSUE_FIELDS: &str = "summary,status,assignee,reporter,priority,description,comment,subtasks,issuelinks,created,updated,labels,parent";
+const SEARCH_FIELDS: &str = "summary,status,assignee,priority,updated";
+
+/// Invalid extra field IDs on a single-issue read. This is a local input
+/// error, not a transport refusal or evidence of remote authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidIssueFields;
+
+impl fmt::Display for InvalidIssueFields {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Jira extra fields must be comma-separated field IDs")
+    }
+}
+
+impl std::error::Error for InvalidIssueFields {}
+
+/// A single read-only Jira issue request. The key remains opaque to preserve
+/// existing Jira key/ID handling; adapters MUST encode it as one path segment,
+/// never treat it as a URL or concatenate it into a multi-segment path.
+/// Extra fields use Radar's existing strict comma-separated-ID validation.
+pub struct IssueReadRequest<'a> {
+    key: &'a str,
+    fields: Cow<'static, str>,
+}
+
+impl<'a> IssueReadRequest<'a> {
+    pub fn new(key: &'a str, extra_fields: Option<&str>) -> Result<Self, InvalidIssueFields> {
+        let fields = match extra_fields {
+            None => Cow::Borrowed(ISSUE_FIELDS),
+            Some(extra) => {
+                if extra.split(',').any(|field| {
+                    field.is_empty()
+                        || !field
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                }) {
+                    return Err(InvalidIssueFields);
+                }
+                Cow::Owned(format!("{ISSUE_FIELDS},{extra}"))
+            }
+        };
+        Ok(Self { key, fields })
+    }
+
+    /// Opaque key or numeric ID, not an encoded path or URL.
+    pub fn key(&self) -> &'a str {
+        self.key
+    }
+
+    /// Exact single-issue fields query, in existing order.
+    pub fn fields(&self) -> &str {
+        &self.fields
+    }
+}
+
+/// The static parameters of a read-only paged Jira search. JQL and field
+/// selection are opaque query values (Jira validates their syntax); adapters
+/// must use query parameter encoding rather than parse/interpolate them.
+pub struct SearchReadRequest<'a> {
+    jql: &'a str,
+    fields: &'a str,
+}
+
+impl<'a> SearchReadRequest<'a> {
+    pub fn new(jql: &'a str, fields: Option<&'a str>) -> Self {
+        Self {
+            jql,
+            fields: fields.unwrap_or(SEARCH_FIELDS),
+        }
+    }
+
+    /// Bind precisely the next page produced by SearchPager. Excludes method,
+    /// endpoint, auth, and all write actions from the descriptor.
+    pub fn query_for_page(&self, page: SearchPageRequest) -> [(&'static str, Cow<'_, str>); 4] {
+        [
+            ("jql", Cow::Borrowed(self.jql)),
+            ("startAt", Cow::Owned(page.start_at.to_string())),
+            ("maxResults", Cow::Owned(page.max_results.to_string())),
+            ("fields", Cow::Borrowed(self.fields)),
+        ]
+    }
 }
 
 /// Existing Radar search-result wire shape. Unknown totals stay unknown.
@@ -127,6 +212,61 @@ mod tests {
 
     fn page(total: Option<u64>, count: usize) -> Value {
         json!({"total": total, "issues": vec![json!({"key": "EXAMPLE-1"}); count]})
+    }
+
+    #[test]
+    fn issue_read_descriptor_keeps_opaque_key_and_exact_fields() {
+        let request = IssueReadRequest::new("PROJ-7", None).unwrap();
+        assert_eq!(request.key(), "PROJ-7");
+        assert_eq!(request.fields(), ISSUE_FIELDS);
+        let request =
+            IssueReadRequest::new("numeric/id", Some("customfield_10000,labels")).unwrap();
+        assert_eq!(request.key(), "numeric/id");
+        assert_eq!(
+            request.fields(),
+            "summary,status,assignee,reporter,priority,description,comment,subtasks,issuelinks,created,updated,labels,parent,customfield_10000,labels"
+        );
+        for invalid in [
+            "",
+            "label,",
+            ",label",
+            "l abel",
+            "some-field",
+            "é",
+            "label,,status",
+        ] {
+            assert_eq!(
+                IssueReadRequest::new("PROJ-7", Some(invalid)).err(),
+                Some(InvalidIssueFields)
+            );
+        }
+        assert_eq!(
+            InvalidIssueFields.to_string(),
+            "Jira extra fields must be comma-separated field IDs"
+        );
+    }
+
+    #[test]
+    fn search_read_descriptor_preserves_query_order_defaults_and_opaque_values() {
+        let page = SearchPager::new(100, 42, false).next_page().unwrap();
+        let request = SearchReadRequest::new("project = PROJ AND text ~ \"x&y\"", None);
+        let query = request.query_for_page(page);
+        assert_eq!(
+            query,
+            [
+                ("jql", Cow::Borrowed("project = PROJ AND text ~ \"x&y\"")),
+                ("startAt", Cow::Borrowed("100")),
+                ("maxResults", Cow::Borrowed("42")),
+                (
+                    "fields",
+                    Cow::Borrowed("summary,status,assignee,priority,updated")
+                ),
+            ]
+        );
+        for fields in ["*all,-comment", ""] {
+            let request = SearchReadRequest::new("", Some(fields));
+            assert_eq!(request.query_for_page(page)[3].1, fields);
+        }
     }
 
     #[test]

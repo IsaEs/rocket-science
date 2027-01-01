@@ -92,11 +92,16 @@ async fn jira_view_requests_parent_and_supports_extra_field_ids() {
             .find(|(key, _)| key == "fields")
             .unwrap()
             .1;
-        assert!(fields.split(',').any(|field| field == "parent"));
-        assert_eq!(
-            fields.split(',').any(|field| field == "customfield_12345"),
-            index == 1
-        );
+        let expected = "summary,status,assignee,reporter,priority,description,comment,subtasks,issuelinks,created,updated,labels,parent";
+        let expected = if index == 1 {
+            format!("{expected},customfield_12345")
+        } else {
+            expected.to_string()
+        };
+        assert_eq!(fields, expected);
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.auth.as_deref(), Some("Bearer jira-pat"));
+        assert_eq!(url.path(), "/rest/api/2/issue/PROJ-101");
     }
 }
 
@@ -2026,6 +2031,28 @@ async fn jira_search_pages_and_reports_completeness() {
 
     let big = jira.search_paged("x", None, 0, 150, false).await.unwrap();
     assert_eq!(big["returned"], 150, "limit above one page is honoured");
+}
+
+#[tokio::test]
+async fn jira_search_preserves_order_and_query_encoding() {
+    let (http, recorded) = paged_jira(None);
+    let profile = mock_profile("https://jira.local");
+    let jira = JiraClient::new(&http, profile.jira.as_ref().unwrap()).unwrap();
+    let result = jira
+        .search_paged(
+            "project = PROJ AND text ~ \"x&y\"",
+            Some("*all,-comment"),
+            7,
+            2,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["returned"], 2);
+    assert_eq!(
+        recorded.lock().unwrap().as_slice(),
+        ["jql=project+%3D+PROJ+AND+text+%7E+%22x%26y%22&startAt=7&maxResults=2&fields=*all%2C-comment"]
+    );
 }
 
 #[tokio::test]
