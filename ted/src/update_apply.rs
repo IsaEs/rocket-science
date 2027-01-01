@@ -175,16 +175,14 @@ fn observe(state_dir: &Path) -> (PendingState, Option<crate::file_lock::FileLock
     let exact = last_result(state_dir).filter(|r| {
         r.attempt.as_deref() == Some(p.requested_at.as_str()) && r.tag == p.release.tag
     });
-    let state = if !started {
-        // Files are only touched by a helper that started.
-        PendingState::Dead
-    } else {
-        match exact.as_ref().map(|r| r.state.as_str()) {
-            Some("waiting") => PendingState::Dead,
-            Some("partial") => PendingState::Partial,
-            // applying, done, unverified, rollback_failed, missing, foreign or corrupt
-            _ => PendingState::Unknown,
-        }
+    // Only this request's own "waiting" proves that no file was touched (the
+    // helper persists "applying" before its first change), whether or not its
+    // start marker survived. Anything else is uncertain and is never discarded.
+    let state = match exact.as_ref().map(|r| r.state.as_str()) {
+        Some("waiting") => PendingState::Dead,
+        Some("partial") => PendingState::Partial,
+        // applying, done, unverified, rollback_failed, missing, foreign or corrupt
+        _ => PendingState::Unknown,
     };
     (state, Some(lease))
 }
@@ -253,9 +251,22 @@ pub fn resolve_stuck(state_dir: &Path) -> std::result::Result<String, String> {
                 dir.display()
             )
         })?;
-    let tag = pending(state_dir)
-        .map(|p| p.release.tag)
-        .unwrap_or_default();
+    let Some(request) = pending(state_dir) else {
+        return Err(format!(
+            "İstek dosyası okunamıyor; kayıt kapatılmadı. Yedek: {}",
+            dir.display()
+        ));
+    };
+    let tag = request.release.tag.clone();
+    if backup.entries.is_empty()
+        || backup.attempt.as_deref() != Some(request.requested_at.as_str())
+        || backup.tag.as_deref() != Some(tag.as_str())
+    {
+        return Err(format!(
+            "Yedek bu güncelleme isteğine ait değil veya boş; kayıt kapatılmadı. Yedek: {}",
+            dir.display()
+        ));
+    }
     let (mut installed, mut original) = (true, true);
     for e in &backup.entries {
         let current = sha_file(&e.path).map_err(|err| format!("{}: {err}", e.tool))?;
@@ -278,8 +289,12 @@ pub fn resolve_stuck(state_dir: &Path) -> std::result::Result<String, String> {
             dir.display()
         ));
     };
+    // The decision must be durable before the request (and with it the only
+    // pointer to the backup) is forgotten.
+    if !write_result_for(state_dir, state, &tag, Some(detail.into()), None).1 {
+        return Err("Sonuç kaydedilemedi; kayıt kapatılmadı".into());
+    }
     let _ = std::fs::remove_file(state_dir.join(PENDING));
-    write_result_for(state_dir, state, &tag, Some(detail.into()), None);
     Ok(detail.into())
 }
 
@@ -388,6 +403,28 @@ pub fn desktop_running(state_dir: &Path) -> bool {
 /// Asks the running desktop to exit for an update. The desktop vetoes it when
 /// any terminal lives (see `TerminalHost::fence_for_exit`).
 pub fn request_desktop_exit(state_dir: &Path) -> Result<()> {
+    request_desktop_exit_within(state_dir, Duration::from_secs(10))
+}
+
+/// True while a helper holds its lease (so somebody is really waiting).
+fn helper_active(state_dir: &Path) -> bool {
+    matches!(
+        crate::file_lock::FileLock::try_acquire_update_helper(state_dir),
+        Ok(None)
+    )
+}
+
+/// Waits until the helper really runs (lease held and start marker written)
+/// before asking the desktop to close; a helper that never comes up leaves the
+/// desktop open and the caller cancels the request.
+pub fn request_desktop_exit_within(state_dir: &Path, wait: Duration) -> Result<()> {
+    let begun = Instant::now();
+    while !(helper_active(state_dir) && state_dir.join(HELPER_STARTED).exists()) {
+        if begun.elapsed() > wait {
+            bail!("Güncelleme yardımcısı başlamadı; Hangar kapatılmadı");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let attempt = pending(state_dir)
         .map(|p| p.requested_at)
         .ok_or_else(|| anyhow!("Bekleyen güncelleme yok"))?;
@@ -406,6 +443,10 @@ pub fn take_exit_request(state_dir: &Path) -> Option<bool> {
     let (Some(named), Some(p)) = (named, pending(state_dir)) else {
         return Some(false);
     };
+    // An interrupted request (no helper alive) must never close a later desktop.
+    if !helper_active(state_dir) {
+        return Some(false);
+    }
     let waiting = last_result(state_dir).is_some_and(|r| {
         r.state == "waiting"
             && r.attempt.as_deref() == Some(p.requested_at.as_str())
@@ -510,11 +551,24 @@ fn run_attempt(config: &TedConfig, state_dir: &Path, wait: Duration, request: &P
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+    // The desktop is gone, so nothing can veto or cancel any more: the request
+    // must still be exactly ours before anything at all is written.
+    if pending(state_dir).as_ref() != Some(request) {
+        return Attempt::NoChange("Güncelleme iptal edildi; dosyalara dokunulmadı".into());
+    }
     // An unresolved bundle must be inspected by a person; its backup is not ours to replace.
     if update::status(state_dir).state == "partial" {
         return Attempt::Partial("bundle_partial: önceki paket kurtarma kaydı çözülmemiş".into());
     }
-    if !write_result(state_dir, "applying", tag, None).1 {
+    if !write_result_for(
+        state_dir,
+        "applying",
+        tag,
+        None,
+        Some(request.requested_at.clone()),
+    )
+    .1
+    {
         return Attempt::NoChange(
             "Güncelleme durumu kaydedilemedi; hiçbir dosyaya dokunulmadı".into(),
         );
@@ -525,7 +579,12 @@ fn run_attempt(config: &TedConfig, state_dir: &Path, wait: Duration, request: &P
     };
     // Exact copies of what is about to be replaced, so a build that cannot stay
     // up can be undone after the bundle transaction has committed.
-    if let Err(e) = backup_entries(state_dir, &targets, selfupdate::current_tag()) {
+    if let Err(e) = backup_entries_for(
+        state_dir,
+        &targets,
+        selfupdate::current_tag(),
+        Some((&request.requested_at, &request.release.tag)),
+    ) {
         return Attempt::NoChange(format!(
             "Önceki sürümün yedeği alınamadı; güncelleme yapılmadı: {e:#}"
         ));
@@ -623,11 +682,13 @@ pub fn helper_dir(state_dir: &Path) -> PathBuf {
 
 /// The helper calls this once it holds its lease: from now on a free lease
 /// means it is gone, whatever the age of the request.
-pub fn mark_helper_started(state_dir: &Path) {
-    let _ = std::fs::write(
-        state_dir.join(HELPER_STARTED),
-        std::process::id().to_string(),
-    );
+pub fn mark_helper_started(state_dir: &Path) -> Result<()> {
+    crate::work::write_atomic(
+        &state_dir.join(HELPER_STARTED),
+        std::process::id().to_string().as_bytes(),
+    )
+    .context("Yardımcı başlangıç işareti yazılamadı")?;
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -644,6 +705,11 @@ struct BackupEntry {
 #[derive(Debug, Serialize, Deserialize)]
 struct Backup {
     from_tag: Option<String>,
+    /// The request this backup was taken for (`requested_at`) and its release.
+    #[serde(default)]
+    attempt: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
     entries: Vec<BackupEntry>,
 }
 
@@ -674,6 +740,25 @@ pub fn backup_entries(
     entries: &[(&'static str, PathBuf)],
     from_tag: Option<&str>,
 ) -> Result<()> {
+    backup_entries_for(state_dir, entries, from_tag, None)
+}
+
+/// Like `backup_entries`, bound to one request so a later person-approved
+/// resolution can prove that the backup belongs to it. The copies are taken
+/// while the bundle's own target locks are held.
+pub fn backup_entries_for(
+    state_dir: &Path,
+    entries: &[(&'static str, PathBuf)],
+    from_tag: Option<&str>,
+    binding: Option<(&str, &str)>,
+) -> Result<()> {
+    let paths: Vec<PathBuf> = entries
+        .iter()
+        .filter(|(_, p)| p.is_file())
+        .map(|(_, p)| p.clone())
+        .collect();
+    let _locks = selfupdate::bundle::lock_for_restore(&paths)
+        .map_err(|e| anyhow!("hedef kilitleri alınamadı: {e}"))?;
     let dir = state_dir.join(BACKUP_DIR);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
@@ -699,6 +784,8 @@ pub fn backup_entries(
     }
     let backup = Backup {
         from_tag: from_tag.map(str::to_string),
+        attempt: binding.map(|(a, _)| a.to_string()),
+        tag: binding.map(|(_, t)| t.to_string()),
         entries: saved,
     };
     crate::work::write_atomic(
@@ -1230,7 +1317,7 @@ mod tests {
         let tools = two_tools(bin.path());
         backup_entries(dir.path(), &tools, Some("v1")).unwrap();
         let backup_before = std::fs::read(dir.path().join(BACKUP_DIR).join("backup.json")).unwrap();
-        mark_helper_started(dir.path());
+        mark_helper_started(dir.path()).unwrap();
         for state in ["applying", "done", "unverified", "rollback_failed"] {
             write_pending(dir.path(), LONG_AGO);
             write_result(dir.path(), state, "v2", None);
@@ -1253,8 +1340,8 @@ mod tests {
         let dir = checked_state();
         let bin = tempfile::tempdir().unwrap();
         let tools = two_tools(bin.path());
-        backup_entries(dir.path(), &tools, Some("v1")).unwrap();
-        mark_helper_started(dir.path());
+        backup_entries_for(dir.path(), &tools, Some("v1"), Some((LONG_AGO, "v2"))).unwrap();
+        mark_helper_started(dir.path()).unwrap();
         write_pending(dir.path(), LONG_AGO);
         write_result(dir.path(), "applying", "v2", None);
         assert!(stuck(dir.path()));
@@ -1306,7 +1393,7 @@ mod tests {
     #[test]
     fn a_live_helper_is_never_resolved_from_under_it() {
         let dir = checked_state();
-        mark_helper_started(dir.path());
+        mark_helper_started(dir.path()).unwrap();
         write_pending(dir.path(), LONG_AGO);
         write_result(dir.path(), "applying", "v2", None);
         let _owner = crate::file_lock::FileLock::try_acquire_update_helper(dir.path())
@@ -1325,7 +1412,7 @@ mod tests {
         // Just requested and never started: still given time to launch.
         assert!(!stuck(dir.path()));
         // It took its lease (marker) and then died: unknown outcome right away.
-        mark_helper_started(dir.path());
+        mark_helper_started(dir.path()).unwrap();
         assert!(stuck(dir.path()));
         // A new request forgets the old marker.
         let bin = tempfile::tempdir().unwrap();
@@ -1650,7 +1737,7 @@ mod tests {
         // An unverified outcome is recorded as such and is never cleared.
         write_pending(dir.path(), &now());
         write_result(dir.path(), "unverified", "v2", Some("x".into()));
-        mark_helper_started(dir.path());
+        mark_helper_started(dir.path()).unwrap();
         assert!(gate(dir.path(), &[]).is_err());
         assert!(pending(dir.path()).is_some());
         assert!(dir.path().join(BACKUP_DIR).join("backup.json").exists());
@@ -1659,7 +1746,7 @@ mod tests {
     #[test]
     fn a_missing_foreign_or_corrupt_result_is_unknown_never_dead() {
         let dir = checked_state();
-        mark_helper_started(dir.path());
+        mark_helper_started(dir.path()).unwrap();
         write_pending(dir.path(), LONG_AGO);
         // Missing.
         assert!(stuck(dir.path()));
@@ -1776,6 +1863,26 @@ mod tests {
         );
         write_pending(dir.path(), &now());
         write_result(dir.path(), "waiting", "v2", None);
+        // No helper alive: the exit is never requested, and a marker is ignored.
+        assert!(request_desktop_exit_within(dir.path(), Duration::from_millis(200)).is_err());
+        std::fs::write(
+            dir.path().join(UPDATE_QUIT),
+            dir.path().join("x").to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(take_exit_request(dir.path()), Some(false));
+        let attempt = pending(dir.path()).unwrap().requested_at;
+        std::fs::write(dir.path().join(UPDATE_QUIT), &attempt).unwrap();
+        assert_eq!(
+            take_exit_request(dir.path()),
+            Some(false),
+            "an interrupted request cannot close a later desktop"
+        );
+        // A live helper that wrote its start marker.
+        let _helper = crate::file_lock::FileLock::try_acquire_update_helper(dir.path())
+            .unwrap()
+            .unwrap();
+        mark_helper_started(dir.path()).unwrap();
         std::fs::write(dir.path().join(UPDATE_QUIT), b"old-attempt").unwrap();
         assert_eq!(take_exit_request(dir.path()), Some(false));
         // The current request's marker is honoured once.
@@ -1787,6 +1894,7 @@ mod tests {
         write_result(dir.path(), "applying", "v2", None);
         assert_eq!(take_exit_request(dir.path()), Some(false));
         // A new request drops whatever marker was left behind.
+        drop(_helper);
         std::fs::write(dir.path().join(UPDATE_QUIT), b"x").unwrap();
         std::fs::remove_file(dir.path().join(PENDING)).unwrap();
         assert!(request(dir.path(), &release(), &[]).is_ok());
@@ -1895,6 +2003,87 @@ mod tests {
         assert_eq!(
             std::fs::read(&tools[0].1).unwrap(),
             b"changed-after-the-swap"
+        );
+    }
+
+    #[test]
+    fn a_start_marker_that_cannot_be_written_is_an_error_not_a_silent_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(HELPER_STARTED)).unwrap();
+        assert!(mark_helper_started(dir.path()).is_err());
+    }
+
+    #[test]
+    fn a_missing_marker_never_makes_an_uncertain_outcome_dead() {
+        let dir = checked_state();
+        for state in ["applying", "done", "unverified", "rollback_failed"] {
+            write_pending(dir.path(), LONG_AGO);
+            write_result(dir.path(), state, "v2", None);
+            assert!(!dir.path().join(HELPER_STARTED).exists());
+            assert!(gate(dir.path(), &[]).is_err(), "{state}");
+            assert!(pending(dir.path()).is_some(), "{state}: request kept");
+        }
+        write_pending(dir.path(), LONG_AGO);
+        write_result(dir.path(), "partial", "v2", None);
+        assert!(gate(dir.path(), &[]).is_err());
+        assert!(pending(dir.path()).is_some());
+    }
+
+    #[test]
+    fn a_record_is_only_closed_for_the_backup_of_this_exact_request() {
+        let dir = checked_state();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        let unsafe_to_close = |why: &str| {
+            write_pending(dir.path(), LONG_AGO);
+            write_result(dir.path(), "applying", "v2", None);
+            let err = resolve_stuck(dir.path()).unwrap_err();
+            assert!(err.contains("kayıt kapatılmadı"), "{why}: {err}");
+            assert!(pending(dir.path()).is_some(), "{why}: request kept");
+        };
+        // A backup of no request, of another attempt, of another release.
+        backup_entries(dir.path(), &tools, Some("v1")).unwrap();
+        unsafe_to_close("unbound");
+        backup_entries_for(dir.path(), &tools, Some("v1"), Some(("other", "v2"))).unwrap();
+        unsafe_to_close("other attempt");
+        backup_entries_for(dir.path(), &tools, Some("v1"), Some((LONG_AGO, "v9"))).unwrap();
+        unsafe_to_close("other release");
+        // An empty target set proves nothing.
+        backup_entries_for(dir.path(), &[], Some("v1"), Some((LONG_AGO, "v2"))).unwrap();
+        unsafe_to_close("empty");
+        // The matching backup closes it, but only once the decision is durable.
+        backup_entries_for(dir.path(), &tools, Some("v1"), Some((LONG_AGO, "v2"))).unwrap();
+        write_pending(dir.path(), LONG_AGO);
+        write_result(dir.path(), "applying", "v2", None);
+        std::fs::remove_file(dir.path().join(RESULT)).unwrap();
+        std::fs::create_dir(dir.path().join(RESULT)).unwrap();
+        assert!(resolve_stuck(dir.path()).is_err());
+        assert!(
+            pending(dir.path()).is_some(),
+            "not forgotten without a saved decision"
+        );
+        std::fs::remove_dir(dir.path().join(RESULT)).unwrap();
+        write_result(dir.path(), "applying", "v2", None);
+        assert!(resolve_stuck(dir.path()).is_ok());
+        assert!(pending(dir.path()).is_none());
+    }
+
+    #[test]
+    fn a_request_cancelled_before_the_desktop_went_is_fenced_at_admission() {
+        let dir = checked_state();
+        let config = crate::config::TedConfig::parse(include_str!("../ted.example.toml")).unwrap();
+        write_pending(dir.path(), &now());
+        let request = pending(dir.path()).unwrap();
+        // The desktop lock is free, but the request was cancelled meanwhile.
+        std::fs::remove_file(dir.path().join(PENDING)).unwrap();
+        match run_attempt(&config, dir.path(), Duration::from_secs(1), &request) {
+            Attempt::NoChange(text) => assert!(text.contains("iptal"), "{text}"),
+            _ => panic!("must not proceed"),
+        }
+        assert!(!dir.path().join(BACKUP_DIR).exists());
+        assert!(
+            last_result(dir.path()).is_none(),
+            "nothing was written either"
         );
     }
 
