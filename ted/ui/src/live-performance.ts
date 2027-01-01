@@ -90,7 +90,7 @@ function livePerformancePanel():HTMLElement {
   const results=h("div",{class:"performance-table-wrap"});
   const section=h("section",{class:"performance-panel performance-card live-performance",ariaLabel:"Gerçek yerel gözlem"},
     h("h2",{textContent:"Gerçek yerel gözlem · en çok 30 sn"}),
-    h("p",{class:"muted",textContent:"Yalnız TED daemon süreci CPU ve yerleşik bellek (Windows Working Set / diğer platform RSS). WebView, terminal, çocuk süreçler, toplam VDI kaynakları ve private bellek dahil değil. Ekranlar arasında geçiş yapabilirsiniz; aynı pencere içinde süre dolana kadar gözlem devam eder. Otomatik iş yükü, dosyaya yazma veya dış ağ isteği yok."}),
+    h("p",{class:"muted",textContent:"Yalnız Hangar daemon süreci CPU ve yerleşik bellek (Windows Working Set / diğer platform RSS). WebView, terminal, çocuk süreçler, toplam VDI kaynakları ve private bellek dahil değil. Ekranlar arasında geçiş yapabilirsiniz; aynı pencere içinde süre dolana kadar gözlem devam eder. Otomatik iş yükü, dosyaya yazma veya dış ağ isteği yok."}),
     h("p",{class:"muted",textContent:"CPU: tek mantıksal çekirdek %100, çok çekirdekte aşabilir. Zamanlayıcı gecikmesi tarayıcı/VDI planlamasını da içerir; işlem ya da girdi gecikmesi değildir. Örnek tepe değerleri kesin tepe veya bellek kaçağı kanıtı değildir."}),
     h("div",{class:"bar"},start,cancel,clear),status,results);
   const draw=()=>{

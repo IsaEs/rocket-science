@@ -47,6 +47,8 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   }
   await page.goto("http://ted.test/#token=fixture");
   await page.locator("#sidebar .tab").first().waitFor();
+  assert.equal(await variant(),"experimental","v0.2 is the default when no preference was stored");
+  await openSettings();await page.locator("#shell-variant").selectOption("classic");
   assert.equal(await variant(),"classic");
   assert.equal(await nav("issues").locator(".ted-v02-icon").isVisible(),false);
   assert.equal(await nav("issues").locator("svg.ico").count(),1);
@@ -116,7 +118,9 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await page.locator("#output-toggle svg").count(),0);
   await page.reload();assert.equal(await variant(),"classic");
   await page.evaluate(()=>localStorage.setItem("ted.ui.variant","unrecognized"));
-  await page.reload();assert.equal(await variant(),"classic","invalid preference falls back safely");
+  await page.reload();assert.equal(await variant(),"experimental","invalid preference falls back to the v0.2 default");
+  await page.evaluate(()=>localStorage.setItem("ted.ui.variant","classic"));
+  await page.reload();assert.equal(await variant(),"classic","explicit classic preference is never overridden");
   assert.deepEqual(writes,[],"presentation selection must not mutate config/project");
   assert.deepEqual(errors,[]);
   console.log("TED experimental UI preference, neutral selection, shared issue/project and classic rollback PASS");

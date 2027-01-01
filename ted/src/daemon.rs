@@ -300,7 +300,7 @@ async fn run_loop(
     let stop = stop.map(|receiver| Arc::new(Mutex::new(receiver)));
     let launcher = Arc::new(crate::agent_run::Launcher::new(&options.state_dir));
     let pending_config = Arc::new(Mutex::new(None));
-    let output = crate::output::OutputLog::default();
+    let output = crate::output::OutputLog::shared();
     loop {
         let exit = run_inner(
             options.clone(),
@@ -2826,11 +2826,14 @@ async fn workflow_loop(app: Arc<App>) {
             radar_cwd: &app.radar_cwd,
             launcher: Some(&app.launcher),
         };
-        let operation = app.output.start(
-            crate::output::Channel::Workflow,
-            "Workflow tetikleri ve bekleyen adımlar",
-            None,
-        );
+        let operation = app
+            .output
+            .start(
+                crate::output::Channel::Workflow,
+                "Workflow tetikleri ve bekleyen adımlar",
+                None,
+            )
+            .periodic();
         let report = runner.tick_observed(Local::now(), Some(&app.output)).await;
         operation.finish(
             if report.errors.is_empty() {

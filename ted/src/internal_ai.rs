@@ -2,6 +2,7 @@
 //! persistence, automatic dispatch, or provider discovery. Reuses the configured
 //! model's environment token and the platform curl/TLS stack.
 use crate::agent_run::{AiConfig, AiModel};
+use crate::output::{Classified, ErrorClass, Operation, Stage};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, process::Stdio, time::Duration};
@@ -25,6 +26,53 @@ pub struct TextReply {
 /// request; deliberately not registered as an MCP tool or daemon endpoint.
 pub async fn chat(ai: &AiConfig, choice: Option<&str>, prompt: &str) -> Result<TextReply> {
     chat_impl(ai, choice, prompt, false, token).await
+}
+
+/// Same request, but reports reliable stages and a static error class to the
+/// Output log. The operation never sees URLs, headers, bodies or error text.
+pub async fn chat_observed(
+    ai: &AiConfig,
+    choice: Option<&str>,
+    prompt: &str,
+    op: &Operation,
+) -> Result<TextReply> {
+    chat_impl_obs(ai, choice, prompt, false, token, Some(op)).await
+}
+
+fn fail(class: ErrorClass, stage: Stage, status: Option<u16>, msg: &str) -> anyhow::Error {
+    anyhow::Error::new(Classified {
+        class,
+        stage,
+        http_status: status,
+        message: msg.into(),
+    })
+}
+
+/// A failure before any byte left this machine.
+pub fn classify_preflight(e: anyhow::Error) -> anyhow::Error {
+    preflight(ErrorClass::InvalidConfig)(e)
+}
+
+/// A reply arrived but this app's own checks refused to use it.
+pub fn classify_validation(e: anyhow::Error) -> anyhow::Error {
+    if e.downcast_ref::<Classified>().is_some() {
+        return e;
+    }
+    fail(
+        ErrorClass::Validation,
+        Stage::ResponseValidation,
+        Some(200),
+        &e.to_string(),
+    )
+}
+
+fn preflight(class: ErrorClass) -> impl Fn(anyhow::Error) -> anyhow::Error {
+    move |e| {
+        if e.downcast_ref::<Classified>().is_some() {
+            return e;
+        }
+        fail(class, Stage::LocalPreflight, None, &e.to_string())
+    }
 }
 
 fn valid_text(s: &str) -> bool {
@@ -164,14 +212,38 @@ async fn chat_impl(
     synthetic_loopback: bool,
     resolve_token: impl FnOnce(&AiModel) -> Result<String>,
 ) -> Result<TextReply> {
-    let model = model(ai, choice)?;
-    let url = endpoint(&ai.base_url, synthetic_loopback)?;
+    chat_impl_obs(ai, choice, prompt, synthetic_loopback, resolve_token, None).await
+}
+
+async fn chat_impl_obs(
+    ai: &AiConfig,
+    choice: Option<&str>,
+    prompt: &str,
+    synthetic_loopback: bool,
+    resolve_token: impl FnOnce(&AiModel) -> Result<String>,
+    obs: Option<&Operation>,
+) -> Result<TextReply> {
+    let invalid = preflight(ErrorClass::InvalidConfig);
+    let model = model(ai, choice).map_err(&invalid)?;
+    let url = endpoint(&ai.base_url, synthetic_loopback).map_err(&invalid)?;
     if prompt.len() > MAX_PROMPT_BYTES || !valid_text(prompt) {
-        bail!("Text chat prompt is empty, invalid, or exceeds 64 KiB");
+        return Err(fail(
+            ErrorClass::InvalidConfig,
+            Stage::LocalPreflight,
+            None,
+            "Text chat prompt is empty, invalid, or exceeds 64 KiB",
+        ));
     }
-    let token = checked_token(resolve_token(model)?)?;
+    let token = resolve_token(model)
+        .map_err(preflight(ErrorClass::MissingEnv))
+        .and_then(|t| checked_token(t).map_err(&invalid))?;
     if prompt.contains(&token) || model.name.contains(&token) || url.contains(&token) {
-        bail!("Text chat input contains the configured credential");
+        return Err(fail(
+            ErrorClass::InvalidConfig,
+            Stage::LocalPreflight,
+            None,
+            "Text chat input contains the configured credential",
+        ));
     }
     let body = serde_json::json!({
         "model": model.name,
@@ -195,9 +267,25 @@ async fn chat_impl(
     if config.len() > MAX_CONFIG_BYTES {
         bail!("Text chat encoded request config exceeds its size limit");
     }
+    if let Some(op) = obs {
+        op.stage(Stage::CommStarted);
+    }
     let response = tokio::time::timeout(DEADLINE, run_curl(&config, synthetic_loopback))
         .await
-        .map_err(|_| anyhow!("Text chat deadline exceeded; request not retried"))??;
+        .map_err(|_| {
+            fail(
+                ErrorClass::Timeout,
+                Stage::CommStarted,
+                None,
+                "Text chat deadline exceeded; request not retried",
+            )
+        })??;
+    if let Some(op) = obs {
+        op.stage(Stage::HttpResult);
+        if let Some(code) = received_status(&response) {
+            op.http_status(code);
+        }
+    }
     let text = decode_reply(&response, &token)?;
     Ok(TextReply {
         requested_model: model.name.clone(),
@@ -290,9 +378,14 @@ fn curl_command(synthetic_loopback: bool) -> Result<tokio::process::Command> {
 }
 
 async fn run_curl(config: &str, synthetic_loopback: bool) -> Result<Vec<u8>> {
-    let mut child = curl_command(synthetic_loopback)?
-        .spawn()
-        .map_err(|_| anyhow!("System curl could not start"))?;
+    let mut child = curl_command(synthetic_loopback)?.spawn().map_err(|_| {
+        fail(
+            ErrorClass::Transport,
+            Stage::LocalPreflight,
+            None,
+            "System curl could not start",
+        )
+    })?;
     let mut stdin = child
         .stdin
         .take()
@@ -319,7 +412,12 @@ async fn run_curl(config: &str, synthetic_loopback: bool) -> Result<Vec<u8>> {
             break;
         }
         if response.len() + n > MAX_REPLY_BYTES + 4 {
-            bail!("Text chat response exceeds 1 MiB");
+            return Err(fail(
+                ErrorClass::TooLarge,
+                Stage::CommStarted,
+                None,
+                "Text chat response exceeds 1 MiB",
+            ));
         }
         response.extend_from_slice(&buf[..n]);
     }
@@ -328,9 +426,12 @@ async fn run_curl(config: &str, synthetic_loopback: bool) -> Result<Vec<u8>> {
         .await
         .map_err(|_| anyhow!("Text chat transport failed"))?;
     if !status.success() {
-        bail!(
-            "Text chat transport failed or response was incomplete/too large; request not retried"
-        );
+        return Err(fail(
+            ErrorClass::from_curl_exit(status.code()),
+            Stage::CommStarted,
+            None,
+            "Text chat transport failed or response was incomplete/too large; request not retried",
+        ));
     }
     Ok(response)
 }
@@ -358,29 +459,58 @@ struct Message {
     function_call: Option<serde_json::Value>,
 }
 
-fn decode_reply(raw: &[u8], token: &str) -> Result<String> {
-    let body_end = raw
-        .len()
-        .checked_sub(4)
-        .context("Text chat response has no HTTP status")?;
-    let (body, suffix) = raw.split_at(body_end);
+/// The status is trusted only when curl exited cleanly and appended a real code.
+fn received_status(raw: &[u8]) -> Option<u16> {
+    let body_end = raw.len().checked_sub(4)?;
+    let suffix = &raw[body_end..];
     if suffix[0] != b'\n' || !suffix[1..].iter().all(u8::is_ascii_digit) {
-        bail!("Text chat response has an invalid HTTP status");
+        return None;
     }
-    let code = std::str::from_utf8(&suffix[1..])
+    std::str::from_utf8(&suffix[1..])
+        .ok()?
+        .parse::<u16>()
         .ok()
-        .and_then(|s| s.parse::<u16>().ok())
-        .context("Text chat response has an invalid HTTP status")?;
+        .filter(|c| *c >= 100)
+}
+
+fn decode_reply(raw: &[u8], token: &str) -> Result<String> {
+    let Some(code) = received_status(raw) else {
+        return Err(fail(
+            ErrorClass::Parse,
+            Stage::HttpResult,
+            None,
+            "Text chat response has an invalid HTTP status",
+        ));
+    };
+    let body = &raw[..raw.len() - 4];
     if code != 200 {
-        bail!("Text chat request refused (HTTP {code}); request not retried");
+        return Err(fail(
+            ErrorClass::from_http(code).unwrap_or(ErrorClass::HttpOther),
+            Stage::HttpResult,
+            Some(code),
+            &format!("Text chat request refused (HTTP {code}); request not retried"),
+        ));
     }
     if body.len() > MAX_REPLY_BYTES {
-        bail!("Text chat response exceeds 1 MiB");
+        return Err(fail(
+            ErrorClass::TooLarge,
+            Stage::ResponseValidation,
+            Some(code),
+            "Text chat response exceeds 1 MiB",
+        ));
     }
-    let mut envelope: Envelope = serde_json::from_slice(body)
-        .map_err(|_| anyhow!("Text chat response is not a complete single text completion"))?;
+    let reject = |class, m: &str| fail(class, Stage::ResponseValidation, Some(code), m);
+    let mut envelope: Envelope = serde_json::from_slice(body).map_err(|_| {
+        reject(
+            ErrorClass::Parse,
+            "Text chat response is not a complete single text completion",
+        )
+    })?;
     if envelope.choices.len() != 1 || envelope.error.is_some() {
-        bail!("Text chat response is not a single choice");
+        return Err(reject(
+            ErrorClass::Validation,
+            "Text chat response is not a single choice",
+        ));
     }
     let choice = envelope
         .choices
@@ -394,9 +524,10 @@ fn decode_reply(raw: &[u8], token: &str) -> Result<String> {
         || !valid_text(&choice.message.content)
         || choice.message.content.contains(token)
     {
-        bail!(
-            "Text chat response is incomplete, contains a credential/tool action, or is not plain text"
-        );
+        return Err(reject(
+            ErrorClass::Validation,
+            "Text chat response is incomplete, contains a credential/tool action, or is not plain text",
+        ));
     }
     Ok(choice.message.content)
 }
@@ -772,5 +903,111 @@ mod tests {
             let error = token(&m).unwrap_err().to_string();
             assert!(!error.contains(name));
         }
+    }
+
+    use crate::output::{Channel, OutputLog};
+
+    fn observed_op(log: &OutputLog) -> Operation {
+        log.start(Channel::Ai, "Model isteği", None)
+            .network("ai_gateway", "prompt_improve")
+    }
+
+    async fn observed_exchange(reply: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ai = settings(format!("http://{}/v1", listener.local_addr().unwrap()));
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            request(&mut stream).await;
+            let _ = stream.write_all(&reply).await;
+        });
+        let log = OutputLog::default();
+        let op = observed_op(&log);
+        let result =
+            chat_impl_obs(&ai, None, "hey", true, |_| Ok(TEST_TOKEN.into()), Some(&op)).await;
+        handle.await.unwrap();
+        op.finish_net(&result);
+        serde_json::to_string(&log.snapshot()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn output_records_real_http_results_without_leaking() {
+        let ok = observed_exchange(http(200, SUCCESS)).await;
+        assert!(ok.contains("\"status\":\"success\"") && ok.contains("\"http_status\":200"));
+        assert!(ok.contains("\"sent\":true") && ok.contains("\"error\":null"));
+        for (code, class) in [
+            (401, "http401"),
+            (403, "http403"),
+            (404, "http404"),
+            (429, "http429"),
+            (503, "http5xx"),
+        ] {
+            let j = observed_exchange(http(code, TEST_TOKEN)).await;
+            assert!(j.contains(&format!("\"http_status\":{code}")), "{j}");
+            assert!(j.contains(&format!("\"error\":\"{class}\"")), "{j}");
+            assert!(j.contains("\"stage\":\"http_result\"") && j.contains("\"status\":\"error\""));
+            assert!(!j.contains(TEST_TOKEN) && !j.contains("127.0.0.1") && !j.contains("/v1"));
+        }
+        // Reachable, but not a completion: status is real, class is parse/validation.
+        let parse = observed_exchange(http(200, "not json")).await;
+        assert!(parse.contains("\"error\":\"parse\"") && parse.contains("\"http_status\":200"));
+        assert!(parse.contains("response_validation") && !parse.contains("not json"));
+        let tool = r#"{"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"x","tool_calls":null}}]}"#;
+        let bad = observed_exchange(http(200, tool)).await;
+        assert!(bad.contains("\"error\":\"validation\""));
+    }
+
+    #[tokio::test]
+    async fn output_has_no_status_when_nothing_was_received_and_keeps_local_failures_local() {
+        // Closed port: communication started, but there is no HTTP status to invent.
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let ai = settings(format!("http://127.0.0.1:{port}/v1"));
+        let log = OutputLog::default();
+        let op = observed_op(&log);
+        let r = chat_impl_obs(&ai, None, "hey", true, |_| Ok(TEST_TOKEN.into()), Some(&op)).await;
+        op.finish_net(&r);
+        let j = serde_json::to_string(&log.snapshot()).unwrap();
+        assert!(
+            j.contains("\"http_status\":null") && j.contains("\"error\":\"connect\""),
+            "{j}"
+        );
+        assert!(j.contains("comm_started") && j.contains("\"sent\":true"));
+        // Missing environment variable: never left the machine.
+        let log = OutputLog::default();
+        let op = observed_op(&log);
+        let r = chat_impl_obs(
+            &ai,
+            None,
+            "hey",
+            true,
+            |_| Err(anyhow!("TED_TEST_SYNTHETIC_TOKEN missing")),
+            Some(&op),
+        )
+        .await;
+        op.finish_net(&r);
+        let j = serde_json::to_string(&log.snapshot()).unwrap();
+        assert!(j.contains("\"error\":\"missing_env\"") && j.contains("local_preflight"));
+        assert!(j.contains("\"sent\":false") && !j.contains("TED_TEST_SYNTHETIC_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn output_marks_a_cancelled_request_as_cancelled_not_failed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ai = settings(format!("http://{}/v1", listener.local_addr().unwrap()));
+        let log = OutputLog::default();
+        let op = observed_op(&log);
+        let fut = chat_impl_obs(&ai, None, "hey", true, |_| Ok(TEST_TOKEN.into()), Some(&op));
+        // The fixture accepts but never answers; the caller gives up.
+        let _ = tokio::time::timeout(Duration::from_millis(600), fut).await;
+        drop(op);
+        let j = serde_json::to_string(&log.snapshot()).unwrap();
+        assert!(
+            j.contains("\"status\":\"cancelled\"") && j.contains("\"http_status\":null"),
+            "{j}"
+        );
+        assert!(j.contains("\"stage\":\"comm_started\""));
+        drop(listener);
     }
 }

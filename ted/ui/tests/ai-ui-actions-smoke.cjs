@@ -107,7 +107,7 @@ const bodyFor=raw=>{
   await reviewedPreview();await check.check();await step("Output panelini aç").click();
   await page.getByText(/Yalnız seçilen yerel eylem uygulandı/).waitFor();
   await check.check();await step("Agent Manager ekranını aç").click();
-  await page.getByText("Bu kapsamda TED kayıtlı oturum veya görev yok.",{exact:true}).waitFor();
+  await page.getByText("Bu kapsamda Hangar kayıtlı oturum veya görev yok.",{exact:true}).waitFor();
   assert(reads.includes("inventory"));assert(await page.locator("#output-panel").isVisible(),"unselected close step not applied");
   await page.getByRole("button",{name:"Output kapat",exact:true}).click();
   await show(page);
