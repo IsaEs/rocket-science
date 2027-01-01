@@ -2131,12 +2131,34 @@ pub async fn prompt_review_native(
         return Err("Prompt review input exceeds its limits".into());
     }
     let config = host.config_path.clone();
+    // Only the destination preview is recorded, clearly marked as local.
+    let op = matches!(action, PromptReviewAction::Target).then(|| {
+        ted::output::OutputLog::shared()
+            .start(
+                ted::output::Channel::Ai,
+                "Model hedef önizlemesi · yerel, gönderim yok",
+                None,
+            )
+            .network("ai_gateway", "prompt_target_preview")
+    });
     let result = tauri::async_runtime::spawn_blocking(move || {
         prompt_review_local(&config, action, &input, model.as_deref())
     })
     .await
-    .map_err(|_| "Prompt review task failed".to_string())?
-    .map_err(|e| e.to_string())?;
+    .map_err(|_| "Prompt review task failed".to_string())
+    .and_then(|r| r.map_err(|e| e.to_string()));
+    if let Some(op) = op {
+        match &result {
+            Ok(_) => op.finish(
+                ted::output::Status::Success,
+                Some("Yerel önizleme; ağ isteği yok"),
+            ),
+            Err(_) => op.finish_net::<()>(&Err(ted::internal_ai::classify_preflight(
+                anyhow::anyhow!("preview"),
+            ))),
+        }
+    }
+    let result = result?;
     if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
         return Err("Prompt önizleme hedefi değişti.".into());
     }
@@ -2196,34 +2218,85 @@ pub async fn prompt_improve_native(
         return Err("Prompt input exceeds its limits".into());
     }
     let _slot = PromptSendSlot::acquire()?;
+    // Real send: a local, safe operational record; never text, URL or headers.
+    let op = ted::output::OutputLog::shared()
+        .start(
+            ted::output::Channel::Ai,
+            "Model isteği · prompt iyileştirme",
+            None,
+        )
+        .network("ai_gateway", "prompt_improve");
     let config_path = host.config_path.clone();
     let preview_path = config_path.clone();
     let selected = model.clone();
-    let (request, summary) = tauri::async_runtime::spawn_blocking(move || {
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
         let request = prompt::read_input(input.as_bytes())?;
         let loaded = prompt::load_target(&preview_path)?;
         let summary = prompt::native_confirmation_summary(&loaded, selected.as_deref(), &request)?;
         Ok::<_, anyhow::Error>((request, summary))
     })
-    .await
-    .map_err(|_| "Prompt review task failed".to_string())?
-    .map_err(|e| e.to_string())?;
+    .await;
+    let (request, summary) = match prepared {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            let text = e.to_string();
+            op.finish_net::<()>(&Err(ted::internal_ai::classify_preflight(e)));
+            return Err(text);
+        }
+        Err(_) => {
+            op.finish_net::<()>(&Err(anyhow::anyhow!("join")));
+            return Err("Prompt review task failed".into());
+        }
+    };
 
-    confirm_native_dialog(&window, "TED · Prompt modeline gönderim", summary).await?;
+    op.stage(ted::output::Stage::AwaitingPermission);
+    if let Err(text) =
+        confirm_native_dialog(&window, "TED · Prompt modeline gönderim", summary).await
+    {
+        // Nothing was sent: a refusal is a cancellation, not a failure.
+        op.finish(
+            ted::output::Status::Cancelled,
+            Some("Yerel onay verilmedi; hiçbir şey gönderilmedi"),
+        );
+        return Err(text);
+    }
 
     // Re-read after the blocking human decision: changes to the configured
     // recipient or draft fingerprint fail closed before resolving a token.
     // The immutable snapshot returned here is the one the transport uses.
-    let loaded = tauri::async_runtime::spawn_blocking(move || prompt::load_target(&config_path))
-        .await
-        .map_err(|_| "Prompt target could not be reloaded".to_string())?
-        .map_err(|e| e.to_string())?;
+    let loaded =
+        match tauri::async_runtime::spawn_blocking(move || prompt::load_target(&config_path)).await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                let text = e.to_string();
+                op.finish_net::<()>(&Err(ted::internal_ai::classify_preflight(e)));
+                return Err(text);
+            }
+            Err(_) => {
+                op.finish_net::<()>(&Err(anyhow::anyhow!("join")));
+                return Err("Prompt target could not be reloaded".into());
+            }
+        };
     if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
+        op.finish(
+            ted::output::Status::Cancelled,
+            Some("Pencere değişti; gönderilmedi"),
+        );
         return Err("Prompt hedefi değişti.".into());
     }
-    let reply = prompt::improve(&loaded, model.as_deref(), request, true)
-        .await
-        .map_err(|e| e.to_string())?;
+    let reply = prompt::improve_observed(&loaded, model.as_deref(), request, true, Some(&op)).await;
+    let reply = match reply {
+        Ok(v) => {
+            op.finish_net(&Ok::<_, anyhow::Error>(()));
+            v
+        }
+        Err(e) => {
+            let text = e.to_string();
+            op.finish_net::<()>(&Err(e));
+            return Err(text);
+        }
+    };
     if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
         return Err("Prompt hedefi değişti; model isteği zaten ulaşmış olabilir.".into());
     }
