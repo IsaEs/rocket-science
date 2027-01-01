@@ -9007,16 +9007,28 @@ async function renderAgents() {
     body.append(h("div", { class: "bar" }, h("strong", { textContent: "Agent Manager" }), h("span", { class: "grow" }), old), info, h("div", { class: "bar" }, filter, kind, live, refresh), filterNote, warning, overlapSlot, list);
     target.replaceChildren(body);
     let generation = 0;
+    let queriedIssue = "";
+    const inputIssue = () => filter.value.trim().toUpperCase();
+    const updateFilterNote = () => {
+        const scope = queriedIssue
+            ? "Tam Jira filtresi yalnız kayıtlı Jira bağı olan oturum/çalıştırıcı kayıtlarını kapsar; inceleme ve workflow bağları tahmin edilmez. Sorgulanan: " + queriedIssue + "."
+            : "";
+        const pending = inputIssue() !== queriedIssue
+            ? " Jira filtresi henüz uygulanmadı; sonuç kapsamı: " + (queriedIssue || "tüm Jira işleri") + ". Enter veya Yenile / filtrele ile uygula."
+            : "";
+        filterNote.textContent = (scope + pending).trim();
+    };
     const load = async () => {
         const seq = ++generation;
         const q = new URLSearchParams();
-        if (filter.value.trim())
-            q.set("issue", filter.value.trim().toUpperCase());
+        queriedIssue = inputIssue();
+        if (queriedIssue)
+            q.set("issue", queriedIssue);
         if (kind.value)
             q.set("kind", kind.value);
         if (live.value)
             q.set("state", live.value);
-        filterNote.textContent = q.has("issue") ? "Tam Jira filtresi yalnız kayıtlı Jira bağı olan oturum/çalıştırıcı kayıtlarını kapsar; inceleme ve workflow bağları tahmin edilmez." : "";
+        updateFilterNote();
         warning.replaceChildren();
         overlapSlot.replaceChildren();
         list.replaceChildren(h("p", { class: "muted", textContent: "Kayıtlar okunuyor…" }));
@@ -9027,7 +9039,10 @@ async function renderAgents() {
             const capped = (data.coverage ?? []).filter(c => c.enumeration_capped || c.record_cap_reached || c.byte_cap_reached || c.row_cap_reached);
             warning.replaceChildren(h("p", { class: "muted small", textContent: data.rows.length + " kayıt gösteriliyor" + (data.partial ? " · Kısmi sonuç" : "") }), ...(data.latest_records_complete === false ? [h("p", { class: "warn", textContent: "En yeni kayıtların tümü doğrulanamadı; yalnız gözlemlenebilen kayıtlar sıralanır." })] : []), ...capped.map(c => h("p", { class: "warn small", textContent: inventoryKinds[c.kind] + " · " + c.enumerated + " dizin girdisi, " + c.selected_records + " kayıt seçildi · kaynak tarama sınırı" })), ...data.warnings.map(textContent => h("p", { class: "warn small", textContent })));
             overlapSlot.replaceChildren(localAgentOverlapPanel(data.rows));
-            list.replaceChildren(...(data.rows.length ? data.rows.map(inventoryCard) : [h("p", { class: "muted", textContent: "Bu kapsamda Hangar kayıtlı oturum veya görev yok." })]));
+            const complete = data.partial === false && data.latest_records_complete === true && capped.length === 0;
+            list.replaceChildren(...(data.rows.length ? data.rows.map(inventoryCard) : [h("p", { class: complete ? "muted" : "warn", textContent: complete
+                        ? "Bu kapsamda Hangar kayıtlı oturum veya görev yok."
+                        : "Bu sorguda kayıt gözlenmedi; tarama tamamlanmadığı için kayıt bulunmadığı doğrulanamadı. Daha dar filtreyle yeniden oku." })]));
         }
         catch (error) {
             if (seq === generation)
@@ -9035,6 +9050,7 @@ async function renderAgents() {
         }
     };
     refresh.addEventListener("click", () => void load());
+    filter.addEventListener("input", updateFilterNote);
     filter.addEventListener("keydown", event => { if (event.key === "Enter")
         void load(); });
     kind.addEventListener("change", () => void load());
