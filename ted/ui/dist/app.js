@@ -4377,7 +4377,7 @@ async function renderPromptReview() {
             }
             catch {
                 if (alive(ticket))
-                    statusText("Model isteği reddedildi, tamamlanamadı veya yanıt doğrulanamadı. Onay verildiyse veri ulaşmış olabilir. Otomatik yeniden deneme yok.");
+                    statusText("Model isteği reddedildi, tamamlanamadı veya yanıt doğrulanamadı. Onay verildiyse veri ulaşmış olabilir. Otomatik yeniden deneme yok. Aşama ve hata sınıfı için Output ekranında AI kanalına bak.");
             }
             finally {
                 if (status.isConnected && mount.contains(status)) {

@@ -358,6 +358,20 @@ impl Drop for Operation {
     }
 }
 
+/// Fixed source name of an external service reached through radar, or None for
+/// local-only commands (capabilities, live versions, endpoint lookup) and unknown ones.
+pub fn radar_source(channel: Channel, action: &str) -> Option<&'static str> {
+    match (channel, action) {
+        (_, "Aktif Jenkins adresi çözülüyor") => None,
+        (Channel::Jira, _) => Some("radar.jira"),
+        (Channel::Jenkins, _) => Some("radar.jenkins"),
+        (Channel::Bitbucket, _) => Some("radar.bitbucket"),
+        (Channel::Radar, "Graylog sorgusu") => Some("radar.graylog"),
+        (Channel::Radar, "Confluence işlemi") => Some("radar.confluence"),
+        _ => None,
+    }
+}
+
 /// Only recognized fixed command names may be displayed, never dynamic argv.
 pub fn radar_action(args: &[String]) -> (Channel, &'static str, Option<u64>) {
     let a = args.first().map(String::as_str).unwrap_or("");

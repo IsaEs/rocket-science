@@ -578,7 +578,8 @@ async fn output_records_running_and_timeout_without_raw_arguments() {
     let v = serde_json::to_value(log.snapshot()).unwrap();
     assert_eq!(v["active"], serde_json::json!([]));
     assert_eq!(v["history"][0]["status"], "error");
-    assert_eq!(v["history"][0]["detail"], "Radar zaman aşımı");
+    assert_eq!(v["history"][0]["detail"], "Zaman aşımı");
+    assert_eq!(v["history"][0]["net"]["error"], "timeout");
     assert!(!v.to_string().contains("SLOW-1"));
 }
 
@@ -2073,10 +2074,8 @@ async fn output_marks_a_wrongly_shaped_answer_as_error_not_success() {
     assert!(bad.is_err());
     let v = serde_json::to_value(log.snapshot()).unwrap();
     assert_eq!(v["history"][0]["status"], "error");
-    assert_eq!(
-        v["history"][0]["detail"],
-        "Radar cevabı beklenen biçimde değil"
-    );
+    assert_eq!(v["history"][0]["detail"], "Yanıt doğrulaması reddetti");
+    assert_eq!(v["history"][0]["net"]["error"], "validation");
     assert!(
         !v["history"]
             .as_array()
@@ -2191,4 +2190,29 @@ async fn generic_read_rejects_known_mutators_even_with_stale_radar_read_labels()
         .unwrap(),
         "confluence sync-preview"
     );
+}
+
+#[tokio::test]
+async fn output_records_radar_call_class_without_inventing_status_or_leaking() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let log = ted::output::OutputLog::default();
+    let bridge = RadarBridge::new(&cfg, cwd.path()).observed(Some(&log));
+    bridge
+        .read(ReadRequest::JiraIssue { key: "DEMO-1" })
+        .await
+        .unwrap();
+    // Fails with an unattested exit: no HTTP status may be shown.
+    assert!(
+        bridge
+            .read(ReadRequest::JiraIssue { key: "ERROR-1" })
+            .await
+            .is_err()
+    );
+    let j = serde_json::to_string(&log.snapshot()).unwrap();
+    assert!(j.contains("\"source\":\"radar.jira\""), "{j}");
+    assert!(j.contains("\"status\":\"success\"") && j.contains("\"status\":\"error\""));
+    assert!(j.contains("\"http_status\":null") && !j.contains("\"http_status\":7"));
+    assert!(j.contains("\"error\":\"transport\""), "{j}");
+    assert!(!j.contains("simulated radar error") && !j.contains("ERROR-1"));
 }
