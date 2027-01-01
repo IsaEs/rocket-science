@@ -56,10 +56,15 @@ sentetik konuşmadır; gerçek kişi sesi içermez.
 In Settings → AI · Arayüz eylemleri, **Konuş** starts microphone capture
 only on an explicit click, after verifying the installed local model. Speech
 recognition uses the same Cipetpet runtime as terminal dictation; no audio is
-sent to a provider. The UI stops after about two seconds of detected quiet
-after speech, after ten seconds without detected speech, on manual stop/cancel,
-or at the hard 30-second recording limit. Silence detection is based on PCM
-energy, not semantic speech; background noise may require the manual stop.
+sent to a provider. Model/microphone setup (including permission) has its own
+30-second deadline; only authorized, visible, focused capture starts the
+10-second no-speech clock and 30-second total recording budget. The UI stops
+after about two seconds of detected quiet after speech, on manual stop/cancel,
+or at the hard 30-second capture limit. A temporary visible native permission
+dialog blur is allowed only before capture; hiding or losing focus during
+capture cancels its exact epoch and releases the microphone. Queued PCM cannot
+cross that focus boundary. Silence detection uses PCM energy, not semantic
+speech; background noise may require manual stop.
 
 The editable transcript alone, wrapped in a fixed local-action classification
 instruction, can be sent to the existing configured default internal AI model.

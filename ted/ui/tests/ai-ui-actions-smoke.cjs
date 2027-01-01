@@ -195,9 +195,23 @@ const bodyFor=raw=>{
   spoken.on("pageerror",e=>errors.push(e.message));
   await spoken.addInitScript(()=>{
     window.__TED_DESKTOP__=true;
-    const f=window.voiceFixture={calls:[],mic:0,stopped:0,epoch:40,mode:"valid",failMic:false,node:null};
+    const f=window.voiceFixture={calls:[],mic:0,stopped:0,epoch:40,mode:"valid",failMic:false,node:null,
+      focused:true,visibility:"visible",holdPermission:false,permissionResolve:null,holdPush:false,pushResolve:null,probeTimers:false,timers:[]};
+    Object.defineProperty(document,"hasFocus",{value:()=>f.focused});
+    Object.defineProperty(document,"visibilityState",{get:()=>f.visibility});
+    // Observe/fake only the voice deadlines while the fixture opts in; no
+    // actual ten/30 second wait in the final browser batch.
+    const realTimeout=window.setTimeout.bind(window),realClear=window.clearTimeout.bind(window);
+    window.setTimeout=(callback,delay,...args)=>{
+      if(!f.probeTimers||typeof callback!=="function"||delay<9900||delay>30000)return realTimeout(callback,delay,...args);
+      const item={id:0,delay,active:true,fire:()=>{if(item.active){item.active=false;realClear(item.id);callback(...args);}}};
+      item.id=realTimeout(item.fire,delay);f.timers.push(item);return item.id;
+    };
+    window.clearTimeout=id=>{for(const item of f.timers)if(item.id===id)item.active=false;realClear(id);};
     Object.defineProperty(navigator,"mediaDevices",{value:{getUserMedia:async()=>{
       ++f.mic;if(f.failMic)throw new Error("no mic");
+      if(f.holdPermission)await new Promise(resolve=>{f.permissionResolve=resolve;});
+      f.permissionResolve=null;
       return {getTracks:()=>[{stop:()=>++f.stopped}]};
     }}});
     class FixtureContext{
@@ -215,7 +229,10 @@ const bodyFor=raw=>{
       f.calls.push({command,args:args instanceof Uint8Array?args.length:args,opts});
       if(command==="voice_ui_status")return {available:true,installed:true};
       if(command==="voice_ui_begin")return ++f.epoch;
-      if(command==="voice_ui_push")return {seconds:1,full:false};
+      if(command==="voice_ui_push"){
+        if(f.holdPush)await new Promise(resolve=>{f.pushResolve=resolve;});
+        f.pushResolve=null;return {seconds:1,full:false};
+      }
       if(command==="voice_ui_stop")return "Output panelini aç";
       if(command==="voice_ui_cancel")return null;
       if(command==="voice_ui_target_native")return {schema_version:1,requested_model:"fixture-internal",canonical_endpoint:"https://fixture.invalid/v1/chat/completions",target_sha256:"7".repeat(64),outbound_text:"fixed schema + "+args.transcript};
@@ -278,6 +295,89 @@ const bodyFor=raw=>{
   assert.equal(await text.inputValue(),"Output aç");
   const pushCalls=await spoken.evaluate(()=>window.voiceFixture.calls.filter(c=>c.command==="voice_ui_push"));
   assert(pushCalls.every(c=>c.args===8000&&c.opts.headers["x-voice-epoch"]==="41"));
+  // Permission setup has its own deadline. Temporary blur during the real
+  // permission wait is not treated as speech silence; capture starts only
+  // after focus returns and the authorized audio graph is resumed.
+  await spoken.evaluate(()=>{const f=window.voiceFixture;f.failMic=false;f.holdPermission=true;f.probeTimers=true;f.timers=[];});
+  await talk.click();await spoken.waitForFunction(()=>!!window.voiceFixture.permissionResolve);
+  assert.deepEqual(await spoken.evaluate(()=>window.voiceFixture.timers.filter(x=>x.active).map(x=>x.delay)),[30000]);
+  await spoken.evaluate(()=>{const f=window.voiceFixture;f.focused=false;window.dispatchEvent(new Event("blur"));});
+  await spoken.getByText("Mikrofon izni bekleniyor…",{exact:true}).waitFor();
+  await spoken.evaluate(()=>{const f=window.voiceFixture;f.focused=true;window.dispatchEvent(new Event("focus"));f.permissionResolve();});
+  await spoken.getByText("Dinleniyor…",{exact:true}).waitFor();
+  assert.deepEqual(await spoken.evaluate(()=>window.voiceFixture.timers.filter(x=>x.active).map(x=>x.delay)),[10000]);
+  await spoken.evaluate(()=>window.voiceFixture.node.port.onmessage({data:new Float32Array(4000).fill(.08)}));
+  await spoken.waitForFunction(()=>window.voiceFixture.calls.some(x=>x.command==="voice_ui_push"&&x.opts.headers["x-voice-epoch"]==="43"));
+  const total=await spoken.evaluate(()=>window.voiceFixture.timers.filter(x=>x.active).map(x=>x.delay));
+  assert.equal(total.length,1);assert(total[0]>10000&&total[0]<=30000,"30-second budget starts with authorized capture");
+  await spoken.getByRole("button",{name:"Dinlemeyi bitir"}).click();
+  await spoken.getByText(/Metin hazır. Düzenle/).waitFor();
+  assert.equal(await spoken.evaluate(()=>window.voiceFixture.timers.filter(x=>x.active).length),0);
+
+  // Permission can settle while the app stays unfocused; it must release the
+  // late stream and cancel exactly its own epoch, with no frame or STT.
+  const pushesBeforeUnfocused=await spoken.evaluate(()=>window.voiceFixture.calls.filter(x=>x.command==="voice_ui_push").length);
+  await talk.click();await spoken.waitForFunction(()=>!!window.voiceFixture.permissionResolve);
+  await spoken.evaluate(()=>{const f=window.voiceFixture;f.focused=false;window.dispatchEvent(new Event("blur"));f.permissionResolve();});
+  await spoken.getByText(/Mikrofon izni tamamlandı ancak Hangar penceresi aktif değil/).waitFor();
+  await spoken.waitForFunction(()=>window.voiceFixture.calls.some(x=>x.command==="voice_ui_cancel"&&x.args.epoch===44));
+  assert.equal(await spoken.evaluate(()=>window.voiceFixture.calls.filter(x=>x.command==="voice_ui_push").length),pushesBeforeUnfocused);
+  assert.equal(await text.inputValue(),"Output panelini aç");
+
+  // Hiding during pending permission always stops, even though a temporary
+  // visible permission blur is allowed.
+  await spoken.evaluate(()=>{window.voiceFixture.focused=true;});
+  await talk.click();await spoken.waitForFunction(()=>!!window.voiceFixture.permissionResolve);
+  const tracksBeforeHidden=await spoken.evaluate(()=>window.voiceFixture.stopped);
+  await spoken.evaluate(()=>{const f=window.voiceFixture;f.visibility="hidden";document.dispatchEvent(new Event("visibilitychange"));});
+  await spoken.getByText(/Hangar penceresi gizlendi; ses kaydı iptal edildi/).waitFor();
+  await spoken.waitForFunction(()=>window.voiceFixture.calls.some(x=>x.command==="voice_ui_cancel"&&x.args.epoch===45));
+  await spoken.evaluate(()=>{const f=window.voiceFixture;f.visibility="visible";f.permissionResolve();});
+  await spoken.waitForFunction(n=>window.voiceFixture.stopped>n,tracksBeforeHidden);
+
+  // A stalled permission dialog expires as setup, not "no speech". Its late
+  // successful stream closes and native cancellation does not hit a newer take.
+  await spoken.evaluate(()=>{window.voiceFixture.timers=[];});
+  await talk.click();await spoken.waitForFunction(()=>!!window.voiceFixture.permissionResolve);
+  const tracksBeforeDeadline=await spoken.evaluate(()=>window.voiceFixture.stopped);
+  await spoken.evaluate(()=>window.voiceFixture.timers.find(x=>x.active&&x.delay===30000).fire());
+  await spoken.getByText(/Mikrofon kurulumu zamanında tamamlanmadı/).waitFor();
+  await spoken.waitForFunction(()=>window.voiceFixture.calls.some(x=>x.command==="voice_ui_cancel"&&x.args.epoch===46));
+  await spoken.evaluate(()=>window.voiceFixture.permissionResolve());
+  await spoken.waitForFunction(n=>window.voiceFixture.stopped>n,tracksBeforeDeadline);
+
+  // No-speech clock starts only after capture activation, including devices
+  // that produce no frames at all; no STT on expiration.
+  await spoken.evaluate(()=>{const f=window.voiceFixture;f.holdPermission=false;f.timers=[];});
+  const stopsBeforeQuiet=await spoken.evaluate(()=>window.voiceFixture.calls.filter(x=>x.command==="voice_ui_stop").length);
+  await talk.click();await spoken.getByText("Dinleniyor…",{exact:true}).waitFor();
+  await spoken.evaluate(()=>window.voiceFixture.timers.find(x=>x.active&&x.delay===10000).fire());
+  await spoken.getByText(/Konuşma duyulmadı/).waitFor();
+  await spoken.waitForFunction(()=>window.voiceFixture.calls.some(x=>x.command==="voice_ui_cancel"&&x.args.epoch===47));
+  assert.equal(await spoken.evaluate(()=>window.voiceFixture.calls.filter(x=>x.command==="voice_ui_stop").length),stopsBeforeQuiet);
+
+  // An unfocused PCM callback is rejected even without a blur event.
+  const pushesBeforeFrame=await spoken.evaluate(()=>window.voiceFixture.calls.filter(x=>x.command==="voice_ui_push").length);
+  await talk.click();await spoken.getByText("Dinleniyor…",{exact:true}).waitFor();
+  await spoken.evaluate(()=>{const f=window.voiceFixture;f.focused=false;f.node.port.onmessage({data:new Float32Array(4000).fill(.08)});});
+  await spoken.getByText(/Hangar penceresi aktif değil; ses kaydı iptal edildi/).waitFor();
+  await spoken.waitForFunction(()=>window.voiceFixture.calls.some(x=>x.command==="voice_ui_cancel"&&x.args.epoch===48));
+  assert.equal(await spoken.evaluate(()=>window.voiceFixture.calls.filter(x=>x.command==="voice_ui_push").length),pushesBeforeFrame);
+
+  // Queued frames cannot cross the focus boundary. The only in-flight IPC
+  // began while focused; a blur cancels its exact epoch and later frames.
+  await spoken.evaluate(()=>{const f=window.voiceFixture;f.focused=true;f.holdPush=true;});
+  await talk.click();await spoken.getByText("Dinleniyor…",{exact:true}).waitFor();
+  await spoken.evaluate(()=>{const f=window.voiceFixture;const handler=f.node.port.onmessage;
+    f.lateFrame=handler;handler({data:new Float32Array(4000).fill(.08)});handler({data:new Float32Array(4000).fill(.08)});});
+  await spoken.waitForFunction(()=>!!window.voiceFixture.pushResolve);
+  await spoken.evaluate(()=>{const f=window.voiceFixture;f.focused=false;window.dispatchEvent(new Event("blur"));
+    f.lateFrame({data:new Float32Array(4000).fill(.08)});f.pushResolve();});
+  await spoken.getByText(/Hangar penceresi aktif değil; ses kaydı iptal edildi/).waitFor();
+  await spoken.waitForFunction(()=>window.voiceFixture.calls.some(x=>x.command==="voice_ui_cancel"&&x.args.epoch===49));
+  await spoken.evaluate(async()=>{await Promise.resolve();await Promise.resolve();});
+  assert.equal(await spoken.evaluate(()=>window.voiceFixture.calls.filter(x=>x.command==="voice_ui_push"&&x.opts.headers["x-voice-epoch"]==="49").length),1);
+  await spoken.evaluate(()=>{const f=window.voiceFixture;f.focused=true;f.holdPush=false;f.probeTimers=false;});
   // A substituted/guessed key is rejected even at the final UI boundary.
   await text.fill("DEMO-43 ajan kayıtlarını ara");
   await targetButton.click();await spoken.getByText("Model: fixture-internal",{exact:true}).waitFor();
