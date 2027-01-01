@@ -38,7 +38,7 @@ public static class TedWindow {
             if (owner != pid || !IsWindowVisible(hwnd)) return true;
             var caption = new StringBuilder(256);
             GetWindowText(hwnd, caption, caption.Capacity);
-            if (!caption.ToString().StartsWith("TED · Rocket Science", StringComparison.Ordinal))
+            if (!caption.ToString().StartsWith("Hangar · Rocket Science", StringComparison.Ordinal))
                 return true;
             found = hwnd;
             return false;

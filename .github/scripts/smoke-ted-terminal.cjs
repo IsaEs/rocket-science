@@ -113,7 +113,7 @@ public static class FooterProbe {
       uint p;GetWindowThreadProcessId(hwnd,out p);
       if(p!=pid||!IsWindowVisible(hwnd))return true;
       var title=new StringBuilder(256);GetWindowText(hwnd,title,title.Capacity);
-      if(title.ToString()=="TED · Rocket Science"){owner=hwnd;return false;}
+      if(title.ToString()=="Hangar · Rocket Science"){owner=hwnd;return false;}
       return true;
     },IntPtr.Zero);
     if(owner==IntPtr.Zero)throw new Exception("Main TED window missing");
