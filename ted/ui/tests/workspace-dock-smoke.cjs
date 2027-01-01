@@ -40,8 +40,8 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     await page.goto("http://ted.test/#token=fixture");
     const button=name=>page.getByRole("button",{name,exact:true});
     const tab=name=>page.getByRole("tab",{name,exact:true});
-    const tracePanel=page.getByRole("region",{name:"TED Trace"});
-    const output=page.getByRole("region",{name:"TED Output"});
+    const tracePanel=page.getByRole("region",{name:"Hangar Trace"});
+    const output=page.getByRole("region",{name:"Hangar Output"});
     assert.equal(calls.filter(p=>p.includes("/trace/")).length,0,"Trace is lazy");
     await button("İşler").click();
     await page.getByText("Fixture story",{exact:true}).waitFor();
@@ -53,7 +53,7 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     const sessionsPanel=page.locator("#"+await tab("Oturumlar").getAttribute("aria-controls"));
     await sessionsPanel.getByText("Fixture package",{exact:true}).waitFor({state:"attached"});
     assert.equal(await sessionsPanel.isVisible(),false,"package editor is mounted only in the hidden Oturumlar panel");
-    if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-gercek-calisma-alani.png")});
+    if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"Hangar-gercek-calisma-alani.png")});
     assert.equal(calls.includes("/api/issues/DEMO-1/dev"),false,"PR lookup is lazy");
     await tab("Deploy").click();
     await page.getByText("epic/DEPLOY-1",{exact:true}).waitFor();
@@ -71,7 +71,7 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     await tracePanel.getByRole("button",{name:"Ara",exact:true}).click();
     await tracePanel.getByText("Fixture request payload",{exact:true}).click();
     await tracePanel.getByText(/trace body/).first().waitFor();
-    if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-gercek-trace.png")});
+    if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"Hangar-gercek-trace.png")});
     await tracePanel.getByLabel("Aranacak değer").fill("unsent-query");
     const traceBounds=await page.locator("#utility-dock").boundingBox();
     const tabBounds=await page.locator(".utility-toolbar").boundingBox();

@@ -18,7 +18,7 @@ function render(){
   line.textContent=!s.connected?"Daemon'a ulaşılamıyor.":s.scheduler_error?"Worklog hatası (ayrıntı Worklog ekranında)":s.auto_send
     ?"Worklog "+s.run_at+"'da girilir · "+s.backend
     :"Worklog taslağı "+s.run_at+"'da hazırlanır, gönderim sizde · "+s.backend;
-  if(s.connected&&s.version)line.textContent+=" · TED "+s.version;
+  if(s.connected&&s.version)line.textContent+=" · Hangar "+s.version;
   line.classList.toggle("sb-bad",!s.connected||s.scheduler_error);
 }
 window.addEventListener("ted:status-model",render);

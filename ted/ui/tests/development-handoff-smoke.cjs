@@ -5,6 +5,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
  try{
  const page=await browser.newPage({viewport:{width:1440,height:950}}),key="DEMO-1",cwd="C:/fixture/repo";
+  await page.addInitScript(()=>{try{if(!localStorage.getItem("ted.ui.variant"))localStorage.setItem("ted.ui.variant","classic")}catch{}});
  const draft={problem:"Problem",requirements:"Rule",acceptance_criteria:"Expected",assumptions:"",open_questions:"",decisions_risks:""};
  const approval={revision:2,reviewed_at:"2026-12-29T09:00:00Z",draft:{...draft},accepted_questions:false,question_reason:""};
  const analysis={revision:2,draft:{...draft},approval};

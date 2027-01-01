@@ -598,7 +598,7 @@ fn run_gui(
         }
     });
     let window = Window::builder(&app, WINDOW)
-        .title("TED · Rocket Science")
+        .title("Hangar · Rocket Science")
         .inner_size(1420.0, 880.0)
         .min_inner_size(840.0, 560.0)
         // Avoid flicker while laying out the three non-overlapping child webviews.

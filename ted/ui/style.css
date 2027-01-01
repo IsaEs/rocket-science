@@ -1118,10 +1118,10 @@ html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .ted-v02
 .shell-appearance label { font-weight:600; }
 .shell-appearance p { margin:0; min-width:180px; flex:1; }
 html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) {
-  --v-shell:#17181b; --v-nav:#1b1c20; --v-surface:#1e2024; --v-selected:#303239;
+  --v-shell:#17181b; --v-nav:#1b1c20; --v-surface:#1e2024; --v-selected:#303C4E; --v-selected-fg:#D9E6FA;
   --v-hover:#282a2f; --v-line:#303238; --v-control:#25272b; --v-quiet:#a3a5ae;
   --v-primary:#e1e3e9; --v-primary-fg:#202126; --v-focus:#8daee4;
-  --v-gap:12px; --v-radius:4px;
+  --v-gap:12px; --v-radius:5px;
   --bg:var(--v-surface); --soft:var(--v-nav); --rail:var(--v-shell); --line:var(--v-line);
   --fg:#e5e5e8; --muted:var(--v-quiet); --accent:var(--v-focus); --on-accent:var(--v-primary-fg);
   --ok:#86bc9b; --warn:#e0bc78; --bad:#e19898; --purple:#c4b0e0;
@@ -1129,7 +1129,7 @@ html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) {
   --r-ctl:var(--v-radius); --r-card:var(--v-radius);
 }
 html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"])[data-theme="light"] {
-  --v-shell:#f7f7f8; --v-nav:#f0f1f3; --v-surface:#ffffff; --v-selected:#e1e3e8;
+  --v-shell:#f7f7f8; --v-nav:#f0f1f3; --v-surface:#ffffff; --v-selected:#E4EAF3; --v-selected-fg:#28466F;
   --v-hover:#eceef1; --v-line:#d8dae0; --v-control:#f7f7f8; --v-quiet:#606570;
   --v-primary:#303239; --v-primary-fg:#ffffff; --v-focus:#385e98;
   --fg:#25272b; --ok:#327b50; --warn:#805b0a; --bad:#a32f36; --purple:#69519a;
@@ -1303,3 +1303,81 @@ html[data-ui-variant="workspace"] .v3-package-note {grid-column:1/-1;margin:0;ov
 html[data-ui-variant="workspace"] .project-explorer {padding:8px}
 html[data-ui-variant="workspace"] button.issue-close-detail {border-color:var(--line);color:var(--fg);padding:4px 9px}
 html[data-ui-variant="workspace"] header .settings-icon.active {background:var(--v-selected);border-color:var(--line);color:var(--fg)}
+
+/* v0.2 selection system (shared with v0.3): tonal fill + foreground only.
+   No underline, side bar, double frame or outline. Only keyboard focus-visible
+   draws a separate ring. Selection is also exposed via aria-selected/current/pressed. */
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #sidebar .tab,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #workspace-nav button.chip,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #issue-tabs .issue-tab,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .issue-section-tabs button,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .utility-toolbar button,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .project-workbench .project-file-tab,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .project-workbench .project-list-toolbar button,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-stages li button,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-repo-choice,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) header .settings-icon,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-tools>summary { border-radius:var(--v-radius); border-color:transparent; box-shadow:none; background:none; color:var(--muted); font-weight:500; }
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #sidebar .tab:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #workspace-nav button.chip:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #issue-tabs .issue-tab:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .issue-section-tabs button:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .utility-toolbar button:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .project-workbench .project-file-tab:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .project-workbench .project-list-toolbar button:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-stages li button:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-repo-choice:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) header .settings-icon:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-tools>summary:hover { background:var(--v-hover); color:var(--fg); }
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #sidebar .tab.active,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #workspace-nav button.chip.on,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #issue-tabs .issue-tab.active,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .issue-section-tabs button[aria-selected="true"],
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .utility-toolbar button.active,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .project-workbench .project-file-tab.active,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .project-workbench .project-list-toolbar button.on,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-stages li.current button,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-repo-choice[aria-pressed="true"],
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) header .settings-icon.active,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-tools:has(button.active)>summary,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .row.selected,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .project-workbench .project-file.active,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #sidebar .tab.active:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #workspace-nav button.chip.on:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #issue-tabs .issue-tab.active:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .issue-section-tabs button[aria-selected="true"]:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .utility-toolbar button.active:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .project-workbench .project-file-tab.active:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .project-workbench .project-list-toolbar button.on:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-stages li.current button:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-repo-choice[aria-pressed="true"]:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) header .settings-icon.active:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-tools:has(button.active)>summary:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .row.selected:hover,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .project-workbench .project-file.active:hover { background:var(--v-selected); color:var(--v-selected-fg); font-weight:600; border-color:transparent; box-shadow:none; border-radius:var(--v-radius); }
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .row.selected .summary,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .row.selected .key { color:var(--v-selected-fg); }
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #sidebar .tab:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #workspace-nav button.chip:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #issue-tabs .issue-tab:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .issue-section-tabs button:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .utility-toolbar button:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .project-workbench .project-file-tab:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .project-workbench .project-list-toolbar button:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-stages li button:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-repo-choice:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) header .settings-icon:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-tools>summary:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #sidebar .tab.active:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #workspace-nav button.chip.on:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) #issue-tabs .issue-tab.active:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .issue-section-tabs button[aria-selected="true"]:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .utility-toolbar button.active:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .project-workbench .project-file-tab.active:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .project-workbench .project-list-toolbar button.on:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-stages li.current button:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-repo-choice[aria-pressed="true"]:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) header .settings-icon.active:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .v3-tools:has(button.active)>summary:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .row.selected:focus-visible,
+html:is([data-ui-variant="experimental"],[data-ui-variant="workspace"]) .project-workbench .project-file.active:focus-visible { outline:2px solid var(--v-focus); outline-offset:-2px; }

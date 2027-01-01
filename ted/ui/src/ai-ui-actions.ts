@@ -149,14 +149,14 @@ async function renderAiUiActions():Promise<void> {
   })());
   mount.replaceChildren(
     h("h2",{textContent:"AI · Arayüz eylemleri"}),
-    h("p",{class:"muted",textContent:"Modelden aldığın öneri JSON'unu elle yapıştır. TED modeli çağırmaz veya öneriyi otomatik çalıştırmaz. Yalnız yerel görünüm değişiklikleri, dış sistem, terminal, dosya ve onay işlemleri yok."}),
+    h("p",{class:"muted",textContent:"Modelden aldığın öneri JSON'unu elle yapıştır. Hangar modeli çağırmaz veya öneriyi otomatik çalıştırmaz. Yalnız yerel görünüm değişiklikleri, dış sistem, terminal, dosya ve onay işlemleri yok."}),
     h("section",{class:"card ai-ui-card"},h("h3",{textContent:"İzinli yerel eylemler"}),
       ...Object.entries(AI_UI_ACTIONS).map(([id,label])=>h("p",{class:"small"},h("code",{textContent:id})," · ",label.description)),
       h("p",{class:"small",textContent:"JSON biçimi: schema_version 1, actions dizisi (en çok 3 benzersiz öğe); ek alan yok. Öneri en çok 4096 UTF-8 bayt."}),
       raw,h("div",{class:"bar"},example,previewBtn,cancel,clear),status),
     h("section",{class:"card ai-ui-card"},h("h3",{textContent:"İnsan incelemesi"}),
       h("label",{class:"ai-ui-consent"},reviewed,"Tüm öneriyi inceledim. Yalnız tıklayacağım tek yerel görünüm eylemine izin veriyorum."),
-      h("p",{class:"muted small",textContent:isDesktop?"Yerel görünüm değişikliği dışında işlem yok.":"Tarayıcıda yalnız önizleme kullanılabilir. Uygulama için TED masaüstünü aç."}),
+      h("p",{class:"muted small",textContent:isDesktop?"Yerel görünüm değişikliği dışında işlem yok.":"Tarayıcıda yalnız önizleme kullanılabilir. Uygulama için Hangar masaüstünü aç."}),
       steps));
   controls();
 }
