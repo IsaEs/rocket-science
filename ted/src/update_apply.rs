@@ -402,6 +402,14 @@ pub fn wait_healthy(
     Ok(())
 }
 
+/// How long the new build is given to start and to prove it stays up.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    pub settle: Duration,
+    pub give_up: Duration,
+    pub grace: Duration,
+}
+
 /// After a successful install: open the new build and make sure it stays up.
 /// Otherwise restore the previous files once and open those. Never loops: a
 /// failed restore is reported and TED is not reopened again.
@@ -411,10 +419,13 @@ pub fn reopen_verified(
     config: &Path,
     cwd: &Path,
     tag: &str,
-    settle: Duration,
-    give_up: Duration,
-    grace: Duration,
+    timing: Timing,
 ) -> ApplyStatus {
+    let Timing {
+        settle,
+        give_up,
+        grace,
+    } = timing;
     let health = reopen(target_exe, config, cwd)
         .map_err(|e| format!("yeni sürüm başlatılamadı: {e:#}"))
         .and_then(|mut child| {
@@ -709,9 +720,11 @@ mod tests {
             Path::new("ted.toml"),
             Path::new("."),
             "v2",
-            Duration::from_millis(200),
-            Duration::from_millis(1500),
-            Duration::from_millis(300),
+            Timing {
+                settle: Duration::from_millis(200),
+                give_up: Duration::from_millis(1500),
+                grace: Duration::from_millis(300),
+            },
         );
         assert_eq!(status.state, "rolled_back", "{status:?}");
         assert!(status.detail.unwrap().contains("hâlâ çalışıyordu"));
@@ -743,9 +756,11 @@ mod tests {
             Path::new("ted.toml"),
             Path::new("."),
             "v2",
-            Duration::from_millis(200),
-            Duration::from_millis(500),
-            Duration::from_millis(200),
+            Timing {
+                settle: Duration::from_millis(200),
+                give_up: Duration::from_millis(500),
+                grace: Duration::from_millis(200),
+            },
         );
         assert_eq!(status.state, "rolled_back", "{status:?}");
         assert!(status.detail.unwrap().contains("geri yüklendi"));
@@ -767,9 +782,11 @@ mod tests {
             Path::new("ted.toml"),
             Path::new("."),
             "v2",
-            Duration::from_millis(200),
-            Duration::from_millis(400),
-            Duration::from_millis(200),
+            Timing {
+                settle: Duration::from_millis(200),
+                give_up: Duration::from_millis(400),
+                grace: Duration::from_millis(200),
+            },
         );
         assert_eq!(status.state, "rollback_failed");
         assert!(status.detail.unwrap().contains("elle geri yükleyin"));

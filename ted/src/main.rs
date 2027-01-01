@@ -2374,9 +2374,11 @@ async fn run(command: Command) -> Result<()> {
                                 &c,
                                 &w,
                                 &done.tag,
-                                std::time::Duration::from_secs(8),
-                                std::time::Duration::from_secs(120),
-                                std::time::Duration::from_secs(5),
+                                ted::update_apply::Timing {
+                                    settle: std::time::Duration::from_secs(8),
+                                    give_up: std::time::Duration::from_secs(120),
+                                    grace: std::time::Duration::from_secs(5),
+                                },
                             )
                         })
                         .await?
