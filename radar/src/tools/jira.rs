@@ -25,10 +25,7 @@ pub struct CreateIssueRequest<'a> {
     pub dry_run: bool,
 }
 
-/// Jira sayfa boyutu üst sınırı (sunucular genelde 100'e kırpar).
-pub const SEARCH_PAGE_SIZE: u32 = 100;
-/// `--all` için güvenlik sınırı.
-pub const SEARCH_ALL_CAP: u32 = 5000;
+use radar_core::jira::SearchPager;
 
 /// Merges `extra` into `fields`; a field given twice is an error.
 pub fn merge_extra_fields(fields: &mut Value, extra: Option<&Map<String, Value>>) -> Result<()> {
@@ -98,7 +95,7 @@ impl<'a> JiraClient<'a> {
     }
 
     /// JQL search over several pages. `limit` results from `start` (or up to
-    /// [`SEARCH_ALL_CAP`] with `all`). The result keeps Jira's shape (`startAt`,
+    /// [`radar_core::jira::SEARCH_ALL_CAP`] with `all`). The result keeps Jira's shape (`startAt`,
     /// `total`, `issues`) and says whether it is complete: `complete` is true
     /// only when nothing after the returned issues remains and no page failed.
     /// A failure after the first page returns what was read with `error` set.
@@ -111,62 +108,27 @@ impl<'a> JiraClient<'a> {
         all: bool,
     ) -> Result<Value> {
         let fields = fields.unwrap_or("summary,status,assignee,priority,updated");
-        let wanted = if all {
-            SEARCH_ALL_CAP
-        } else {
-            limit.clamp(1, SEARCH_ALL_CAP)
-        };
         let endpoint = format!("{}/search", self.api_base);
-        let mut issues: Vec<Value> = Vec::new();
-        let mut total: Option<u64> = None;
-        let mut pages = 0u32;
+        let mut pager = SearchPager::new(start, limit, all);
         let mut error = None;
-        let mut cursor = u64::from(start);
-        while (issues.len() as u32) < wanted {
-            let size = (wanted - issues.len() as u32).min(SEARCH_PAGE_SIZE);
+        while let Some(page_request) = pager.next_page() {
             let req = self.http.get(&endpoint).bearer_auth(&*self.token).query(&[
                 ("jql", jql),
-                ("startAt", &cursor.to_string()),
-                ("maxResults", &size.to_string()),
+                ("startAt", &page_request.start_at.to_string()),
+                ("maxResults", &page_request.max_results.to_string()),
                 ("fields", fields),
             ]);
             let page = match self.http.send_json(req, "Jira").await {
                 Ok(page) => page,
-                Err(e) if pages == 0 => return Err(e),
+                Err(e) if pager.pages_read() == 0 => return Err(e),
                 Err(e) => {
                     error = Some(format!("{e:#}"));
                     break;
                 }
             };
-            pages += 1;
-            total = page["total"].as_u64().or(total);
-            let batch = page["issues"].as_array().cloned().unwrap_or_default();
-            if batch.is_empty() {
-                break;
-            }
-            let short = (batch.len() as u32) < size;
-            cursor += batch.len() as u64;
-            issues.extend(batch);
-            // Without `total`, a short page is the last one.
-            if total.map_or(short, |t| cursor >= t) {
-                break;
-            }
+            pager.accept_page(page);
         }
-        issues.truncate(wanted as usize);
-        let end = u64::from(start) + issues.len() as u64;
-        let remaining = total.map(|t| t.saturating_sub(end));
-        let complete = error.is_none() && remaining == Some(0);
-        Ok(json!({
-            "startAt": start,
-            "maxResults": wanted,
-            "total": total,
-            "issues": issues,
-            "returned": issues.len(),
-            "pages": pages,
-            "complete": complete,
-            "next_start": if complete { Value::Null } else { json!(end) },
-            "error": error,
-        }))
+        Ok(serde_json::to_value(pager.finish(error))?)
     }
 
     /// Read-only evidence of field names and presence against one complete, fresh

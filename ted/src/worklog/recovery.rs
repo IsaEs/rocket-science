@@ -715,6 +715,12 @@ mod native_observation_tests {
         assert_eq!(receipt.local_observation.as_ref().unwrap().receipt_id, "42");
         let inventory = inventory::inventory(&store, DATE).unwrap();
         assert!(inventory.full_day_blocked);
+        assert_eq!(inventory.summary.held_local_observation_review, 1);
+        assert_eq!(inventory.summary.uncertain, 1);
+        assert_eq!(
+            inventory.entries[0].next_action,
+            "recorded_local_observation_review_only"
+        );
         assert_eq!(
             inventory.entries[0].local_observation_id.as_deref(),
             Some("42")

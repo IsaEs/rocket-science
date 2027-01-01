@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "radar/**"
+      - "radar-core/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
@@ -18,6 +19,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
       - "radar/**"
+      - "radar-core/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
@@ -75,6 +77,14 @@ jobs:
         run: cargo clippy -p radar --all-targets --locked -- -D warnings
       - if: ${{ !(inputs.release_tag != '' && inputs.reuse_full_tests) }}
         run: cargo test -p radar --locked
+      - name: Radar core formatting
+        run: cargo fmt -p radar-core -- --check
+      - name: Radar core lint
+        if: ${{ !(inputs.release_tag != '' && inputs.reuse_full_tests) }}
+        run: cargo clippy -p radar-core --all-targets --locked -- -D warnings
+      - name: Radar core tests
+        if: ${{ !(inputs.release_tag != '' && inputs.reuse_full_tests) }}
+        run: cargo test -p radar-core --locked
       - name: Tagged updater tests (reused full-CI proof)
         if: ${{ inputs.release_tag != '' && inputs.reuse_full_tests }}
         run: |
@@ -117,6 +127,12 @@ jobs:
       - run: cargo fmt -p radar -- --check
       - run: cargo clippy -p radar --all-targets --locked -- -D warnings
       - run: cargo test -p radar --locked
+      - name: Radar core formatting
+        run: cargo fmt -p radar-core -- --check
+      - name: Radar core lint
+        run: cargo clippy -p radar-core --all-targets --locked -- -D warnings
+      - name: Radar core tests
+        run: cargo test -p radar-core --locked
       - run: cargo build -p radar --release --locked
       - name: Stage binary
         run: |

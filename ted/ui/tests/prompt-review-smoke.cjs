@@ -9,7 +9,7 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
   const page=await browser.newPage({viewport:{width:1250,height:800},userAgent:"Mozilla/5.0 (Windows NT 10.0; Win64; x64)"});
   const shell=path.join(__dirname,".."),errors=[],calls=[],outbound=[];
   page.on("pageerror",e=>errors.push(e.message));
-  let targetVersion=1,credential=false,delay=false,pending,modelReplyBlocked=false;
+  let targetVersion=1,credential=false,delay=false,pending,modelReplyBlocked=false,targetFailure=null,nativeFailure=null;
   await page.exposeFunction("syntheticReview", async (command,args)=>{
     calls.push({command,args});
     if(command==="prompt_improve_native"){
@@ -19,6 +19,7 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
       assert.equal(value.expected_outbound_sha256,out);
       assert.equal(value.expected_target_sha256,targetVersion===1?digest:"5".repeat(64));
       assert.equal(args.model,"fixture-model");
+      if(nativeFailure)throw new Error(nativeFailure);
       if(delay){await new Promise(resolve=>{pending=resolve;});}
       return {requested_model:"fixture-model",comparison:{
         schema_version:1,revision:rev,original:value.draft.original,
@@ -42,6 +43,7 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
     }
     if(args.action==="target"){
       assert.deepEqual(value.protected,["DEMO-42"]);
+      if(targetFailure)throw new Error(targetFailure);
       return {schema_version:1,config_identity:config,requested_model:args.model||"fixture-model",canonical_endpoint:"https://fixture.invalid/v"+targetVersion+"/chat/completions",
         token_env:"SYNTHETIC_TOKEN_NAME",text_chat_enabled:true,draft_revision:rev,outbound_sha256:out,target_sha256:targetVersion===1?digest:"5".repeat(64)};
     }
@@ -94,6 +96,8 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
   const proposal=page.getByRole("textbox",{name:"Önerilen prompt"});
   const model=page.getByRole("textbox",{name:"Model adı"});
   assert(await prepare.isDisabled());assert(await target.isDisabled());assert(await exportBtn.isDisabled());
+  await page.getByText("Önce Taslak bölümünde Yerel önizle işlemini tamamla.",{exact:true}).waitFor();
+  const targetCard=page.locator("section.ai-review-card").filter({has:page.getByRole("heading",{name:"2 · İsteğe bağlı model hedefi"})});
   // A huge UTF-8 paste must not become a silently shortened draft or invoke IPC.
   await original.fill("z".repeat(200000));assert(await prepare.isDisabled());
   assert.equal((await original.inputValue()).length,200000);assert.equal(calls.length,0);
@@ -115,6 +119,24 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
   assert.equal((await model.inputValue()).length,513);
   await page.getByText(/Model adı 512 UTF-8 bayt sınırını aştı/).waitFor();
   await model.fill("fixture-model");
+  // Exact known local errors become safe static hints in the target card;
+  // unknown IPC error strings must never be displayed.
+  for(const [failure,hint] of [
+    ["Prompt model configuration could not be loaded","Kayıtlı Hangar ayarı okunamadı veya doğrulanamadı"],
+    ["Text chat is disabled; enable [agent.ai] text_chat_enabled explicitly","Metin sohbeti kapalı"],
+    ["Text chat model is not configured","Model bulunamadı"],
+    ["Text chat model configuration is invalid or ambiguous","Model kaydı geçersiz veya birden fazla eşleşiyor"],
+    ["Text chat requires a configured HTTPS base URL without credentials, query or fragment","base_url geçerli HTTPS temel adresi"],
+    ["VERY_PRIVATE_NATIVE_ERROR","Kayıtlı AI ayarını ve taslağı kontrol et"]
+  ]){
+    targetFailure=failure;await target.click();
+    await targetCard.getByText(/modele ağ isteği gönderilmedi/).waitFor();
+    assert((await targetCard.getByRole("status").textContent()).includes(hint));
+    assert(!(await page.locator("body").innerText()).includes("VERY_PRIVATE_NATIVE_ERROR"));
+    assert(await exportBtn.isDisabled());assert(await improve.isDisabled());
+    assert.equal(nativeCalls().length,0);
+  }
+  targetFailure=null;
   await target.click();await page.getByText("Model hedefi hazır. Her iki önizlemeyi incele.",{exact:true}).waitFor();
   assert(await exportBtn.isDisabled());assert(await improve.isDisabled());await check.check();
   targetVersion=2;
@@ -127,6 +149,17 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
   assert.deepEqual(request,{draft:{original:await original.inputValue(),protected:["DEMO-42"]},expected_revision:rev,expected_outbound_sha256:out,expected_target_sha256:"5".repeat(64)});
   assert.equal(await page.getByText(/--model=fixture-model --send/).count(),1);
   assert.equal(nativeCalls().length,0);
+  // Failed local rechecks invalidate stale consent and are never reported as
+  // possibly sent. A native send-boundary failure is still uncertain.
+  targetFailure="Prompt model configuration could not be loaded";
+  await improve.click();await targetCard.getByText(/modele ağ isteği gönderilmedi/).waitFor();
+  assert.equal(nativeCalls().length,0);assert(await improve.isDisabled());assert(await exportBtn.isDisabled());assert(!await check.isChecked());
+  assert.equal(await page.getByRole("textbox",{name:"CLI istek JSON"}).count(),0);
+  targetFailure=null;await target.click();await page.getByText("Model hedefi hazır. Her iki önizlemeyi incele.").waitFor();
+  await check.check();targetFailure="Text chat model is not configured";
+  await exportBtn.click();await targetCard.getByText(/modele ağ isteği gönderilmedi.*Model bulunamadı/).waitFor();
+  assert.equal(nativeCalls().length,0);assert(await exportBtn.isDisabled());assert(!await check.isChecked());
+  targetFailure=null;await target.click();await page.getByText("Model hedefi hazır. Her iki önizlemeyi incele.").waitFor();await check.check();
   // A changed target refuses before calling the native send boundary.
   targetVersion=3;await improve.click();
   await page.getByText("Model hedefi değişti. Hedefi yeniden önizle ve incele.").waitFor();
@@ -140,6 +173,11 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
   await page.getByText("Model önerisi bloke; kullanma.").waitFor();
   assert.equal(await proposal.inputValue(),"DEMO-99 model suggestion");
   assert.equal(nativeCalls().length,2);assert(await improve.isDisabled());
+  nativeFailure="VERY_PRIVATE_NATIVE_ERROR";await check.check();await improve.click();
+  await targetCard.getByText(/Onay verildiyse veri ulaşmış olabilir/).waitFor();
+  assert.equal(nativeCalls().length,3);assert(await improve.isDisabled());
+  assert(!(await page.locator("body").innerText()).includes("VERY_PRIVATE_NATIVE_ERROR"));
+  nativeFailure=null;
   await proposal.fill("ü".repeat(9000));assert(await compare.isDisabled());
   assert.equal((await proposal.inputValue()).length,9000);
   await page.getByText(/Öneri sınırı aşıldı/).waitFor();
@@ -185,6 +223,7 @@ const rev="1".repeat(64),out="2".repeat(64),config="3".repeat(64),digest="4".rep
   await plain.getByRole("textbox",{name:"Orijinal prompt"}).fill("test");
   assert(await plain.getByRole("button",{name:"Yerel önizle",exact:true}).isDisabled());
   assert(await plain.getByRole("button",{name:"Modelden iyileştirme iste"}).isDisabled());
+  await plain.getByText("Hedef önizleme yalnız masaüstünde kullanılabilir.",{exact:true}).waitFor();
   console.log("Prompt review: actual dashboard local preview, explicit target recheck, exact JSON export, compare/block, credential gate, cancel/stale and browser refusal PASS");
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -443,6 +443,9 @@ function render() {
   filter.replaceChildren(el("option", { value: "", textContent: "Tüm servisler" }),
     ...data.services.filter(shown).map((s) => el("option", { value: s.name, textContent: s.name })));
   filter.value = data.services.some((s) => s.name === chosen && shown(s)) ? chosen : "";
+  // A service may disappear after a snapshot refresh. Its now-reset filter
+  // must redraw retained rows, not leave a narrower stale view behind.
+  if (filter.value !== chosen) draw(lines, true);
 }
 
 async function refresh() {
@@ -460,19 +463,42 @@ async function refresh() {
   loadSourcePreviews();
 }
 
-function visible(line) {
+function logVisibility() {
   const service = $("serviceFilter").value;
   const text = $("search").value.toLowerCase();
-  if (service && line.service !== service) return false;
-  if ($("errorsOnly").ariaPressed === "true" && !["ERROR", "FATAL"].includes(line.level)) return false;
-  return !text || line.text.toLowerCase().includes(text);
+  const errorsOnly = $("errorsOnly").ariaPressed === "true";
+  if (!service && !text && !errorsOnly) return null;
+  return (line) => {
+    if (service && line.service !== service) return false;
+    if (errorsOnly && line.level !== "ERROR" && line.level !== "FATAL") return false;
+    return !text || line.text.toLowerCase().includes(text);
+  };
 }
 
 // Framework satırları aynı servisin kesintisiz blokları olarak katlanır;
 // kendi kodumuz, hata başlığı ve "Caused by" daima ayrı satır kalır.
 const FRAME = /^\s+(at (java\.|javax\.|jakarta\.|jdk\.|sun\.|org\.springframework|org\.apache|org\.hibernate)|\.\.\. \d+ )/;
 const LOG_RENDER_LIMIT = 3000;
+const LOG_HISTORY_LIMIT = 6000;
 let displayedLogCount = 0;
+let missedLogCount = 0; // native polling skipped earlier sequence numbers
+let evictedLogCount = 0; // received, then dropped from the browser history
+const logCount = new Intl.NumberFormat("tr-TR");
+function updateLogWindowStatus(matches) {
+  const status = $("logWindowStatus");
+  const notes = [];
+  if (missedLogCount) notes.push(`Canlı akışta ${logCount.format(missedLogCount)} satır alınamadı`);
+  if (evictedLogCount) notes.push(`${logCount.format(evictedLogCount)} eski satır tampon dışında`);
+  // Filtering searches retained rows, while the DOM only renders the latest
+  // 3000 matches. Count the hidden matches only if that limit can be exceeded.
+  if (lines.length > LOG_RENDER_LIMIT && displayedLogCount === LOG_RENDER_LIMIT) {
+    const extra = (matches ? lines.reduce((count, line) => count + Number(matches(line)), 0) : lines.length) - displayedLogCount;
+    if (extra > 0) notes.push(`Son ${logCount.format(LOG_RENDER_LIMIT)} eşleşme gösteriliyor (${logCount.format(extra)} daha tamponda)`);
+  }
+  const text = notes.join(" · ");
+  if (status.textContent !== text) status.textContent = text;
+  status.hidden = !text;
+}
 const expandedFrames = new Set(); // seq: filtre değişince açılmış satırları hatırla
 const logLine = (line) =>
   el("div", { className: `log-line ${line.level} ${FRAME.test(line.text) ? "frame" : ""} ${line.text.startsWith("Caused by") ? "cause" : ""}` },
@@ -544,7 +570,8 @@ function draw(added, reset) {
     displayedLogCount = 0;
   }
   // A large polling batch need not allocate thousands of soon-to-be-trimmed rows.
-  appendLogRows(log, added.filter(visible).slice(-LOG_RENDER_LIMIT));
+  const matches = logVisibility();
+  appendLogRows(log, (matches ? added.filter(matches) : added).slice(-LOG_RENDER_LIMIT));
 
   // Limit RAW rows, not folded DOM groups. If the oldest group straddles the
   // limit, trim its oldest rows and update its count rather than losing the group.
@@ -562,6 +589,7 @@ function draw(added, reset) {
     }
   }
   for (const seq of expandedFrames) if (seq < oldestSeq) expandedFrames.delete(seq);
+  updateLogWindowStatus(matches);
   if (atEnd || reset) log.scrollTop = log.scrollHeight;
 }
 
@@ -605,8 +633,12 @@ if (localStorage.getItem("split")) resizeServices(Number(localStorage.getItem("s
 async function pull() {
   const added = await invoke("lines", { after: lastSeq }).catch(() => []);
   if (!added.length) return;
+  // The native runner returns at most 3000 newest rows. Sequence gaps mark
+  // omitted UI records, not lost disk data, and cannot be searched locally.
+  missedLogCount += Math.max(0, added[0].seq - lastSeq - 1);
   lastSeq = added[added.length - 1].seq;
-  lines = lines.concat(added).slice(-6000);
+  evictedLogCount += Math.max(0, lines.length + added.length - LOG_HISTORY_LIMIT);
+  lines = lines.concat(added).slice(-LOG_HISTORY_LIMIT);
   draw(added, false);
 }
 
@@ -615,7 +647,12 @@ $("errorsOnly").onclick = () => {
   $("errorsOnly").ariaPressed = String($("errorsOnly").ariaPressed !== "true");
   draw(lines, true);
 };
-$("clear").onclick = () => { lines = []; draw(lines, true); };
+$("clear").onclick = () => {
+  lines = [];
+  missedLogCount = 0;
+  evictedLogCount = 0;
+  draw(lines, true);
+};
 $("copyLogs").onclick = async () => {
   // The DOM contains all rendered raw rows, even when folded; exclude labels.
   const text = Array.from($("log").querySelectorAll(".log-line"), (row) => row.textContent).join("\n");

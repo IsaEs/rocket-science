@@ -40,6 +40,34 @@ class Evidence(unittest.TestCase):
     def test_shared_unknown_changes(self):
         for path in ('Cargo.lock','Cargo.toml','.github/workflows/ted.yml','.cargo/config.toml','future/src/lib.rs','README.md','ted'):
             for component in COMPONENTS: self.assertIsNone(self.choose(component,paths=[path]))
+    def test_radar_core_shared_paths_require_fresh_proof(self):
+        for path in ('radar-core/src/lib.rs','radar-core/src/jira.rs','radar-core/Cargo.toml','radar-core/tests/parity.rs'):
+            for component in (*COMPONENTS, 'paired'):
+                self.assertFalse(same_inputs(component,[path]))
+                self.assertIsNone(self.choose(component,paths=[path]))
+    def test_legacy_radar_proof_without_core_checks_is_rejected(self):
+        # Old successful jobs that had no core steps cannot authorize a tagged
+        # build even when the selector is given an otherwise exact candidate.
+        core_steps={'Radar core formatting','Radar core lint','Radar core tests'}
+        j=jobs('radar')
+        j[0]['steps']=[step for step in j[0]['steps'] if step['name'] not in core_steps]
+        self.assertFalse(full_job(j,'radar'))
+        self.assertIsNone(self.choose('radar',job_list=j))
+        r=run(event='pull_request',head_branch='feature',run_attempt=1)
+        tree='c'*40
+        j.append(dict(name='Full PR source proof (radar)',status='completed',conclusion='success',steps=[dict(name='Record actual tested merge tree',conclusion='success')]))
+        proof=dict(version=1,component='radar',repository=REPO,head=OLD,checkout='d'*40,tree=tree,run=123,attempt=1)
+        def pick():
+            return select_pr('radar',REPO,NEW,tree,[r],lambda _: j,lambda *_: proof,lambda *_: [],NOW)
+        self.assertIsNone(pick())
+        for name in core_steps:
+            j[0]['steps'].append(dict(name=name,conclusion='success'))
+        self.assertEqual(pick(),'123')
+        for name in core_steps:
+            action=next(step for step in j[0]['steps'] if step['name']==name)
+            action['conclusion']='skipped'
+            self.assertIsNone(pick())
+            action['conclusion']='success'
     def test_no_untrusted_or_incomplete(self):
         for change in ({'event':'pull_request'},{'head_branch':'feature'},{'head_repository':{'full_name':'other/project'}},{'status':'in_progress'},{'conclusion':'failure'},{'created_at':(NOW-dt.timedelta(hours=25)).isoformat()},{'head_sha':'bad'}):
             self.assertIsNone(self.choose(runs=[run(**change)]))
@@ -100,6 +128,19 @@ class Evidence(unittest.TestCase):
             self.assertIn(f'ci-source-proof-{component}',source)
             self.assertIn(f'CI_COMPONENT: {component}',source)
             self.assertIn('github.event_name == \'pull_request\' && !github.event.pull_request.draft',source)
+        for component in ('radar','ted','paired'):
+            source=(workflow/f'{component}.yml').read_text()
+            self.assertEqual(source.count('      - "radar-core/**"'),2)
+        radar=(workflow/'radar.yml').read_text()
+        self.assertIn('needs: [windows]',radar)
+        for step, command in (
+            ('Radar core formatting', 'cargo fmt -p radar-core -- --check'),
+            ('Radar core lint', 'cargo clippy -p radar-core --all-targets --locked -- -D warnings'),
+            ('Radar core tests', 'cargo test -p radar-core --locked'),
+        ):
+            self.assertIn('name: '+step,radar)
+            self.assertIn('run: '+command,radar)
+            self.assertIn(step,FULL_STEPS['radar'])
         ted=(workflow/'ted.yml').read_text()
         self.assertIn('needs: [windows, rust-tests, voice-model]',ted)
         self.assertIn('name: ted Rust full tests (windows-x86_64)',ted)

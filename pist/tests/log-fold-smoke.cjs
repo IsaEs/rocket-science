@@ -20,7 +20,7 @@ const path = require("node:path");
       return route.fulfill({ contentType: file.endsWith(".js") ? "text/javascript" : file.endsWith(".css") ? "text/css" : "text/html", body: fs.readFileSync(file) });
     });
     await page.addInitScript(() => {
-      const data = { rows: [], copied: null, seq: 0 };
+      const data = { rows: [], copied: null, seq: 0, hidden: [] };
       data.add = (service, level, text) => data.rows.push({ service, level, text, seq: ++data.seq });
       data.add("demo-api", "ERROR", "Exception: synthetic failure");
       data.add("demo-api", "ERROR", "\tat java.base/java.lang.reflect.Method.invoke(Method.java:1)");
@@ -28,8 +28,8 @@ const path = require("node:path");
       window.fixture = data;
       Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => { data.copied = text; } } });
       window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
-        if (command === "snapshot") return { services: [{ name: "demo-api", port: 8001 }, { name: "demo-ui", port: 8002 }], live: {}, profiles: {}, groups: {}, hidden: [], status: {} };
-        if (command === "lines") return data.rows.filter(row => row.seq > args.after);
+        if (command === "snapshot") return { services: [{ name: "demo-api", port: 8001 }, { name: "demo-ui", port: 8002 }], live: {}, profiles: {}, groups: {}, hidden: data.hidden, status: {} };
+        if (command === "lines") return data.rows.filter(row => row.seq > args.after).slice(-3000);
         if (command === "worktrees") return {};
         throw new Error("Unexpected command: " + command);
       } } };
@@ -88,6 +88,8 @@ const path = require("node:path");
     await page.locator("#serviceFilter").selectOption("");
     await page.locator("#clear").click();
     assert.equal(await rows.count(), 0);
+    const windowStatus = page.locator("#logWindowStatus");
+    assert.equal(await windowStatus.isVisible(), false);
 
     // Cap raw rows, including hidden groups; don't lose an entire group at the cap.
     await page.evaluate(() => {
@@ -97,13 +99,56 @@ const path = require("node:path");
     assert.equal(await groups.count(), 1);
     assert.match(await first.locator("summary").textContent(), /3000 framework/);
     assert.match(await rows.first().textContent(), /Frame5\.invoke/);
+    assert.match(await windowStatus.textContent(), /Canlı akışta 5 satır alınamadı/);
+    assert.doesNotMatch(await windowStatus.textContent(), /tampon dışında|eşleşme gösteriliyor/);
     await page.evaluate(() => window.fixture.add("demo-api", "ERROR", "final visible error"));
     await page.waitForFunction(() => document.querySelector("#log")?.lastElementChild?.textContent.includes("final visible error"));
     assert.equal(await rows.count(), 3000);
     assert.match(await first.locator("summary").textContent(), /2999 framework/);
     assert.match(await rows.first().textContent(), /Frame6\.invoke/);
     assert.equal(await rows.last().isVisible(), true);
+    assert.match(await windowStatus.textContent(), /Son 3\.000 eşleşme gösteriliyor \(1 daha tamponda\)/);
+
+    // A narrowing search finds an older retained row; it no longer shows a
+    // false display-cap note. The original native gap remains explicit.
+    await page.locator("#search").fill("Frame5.invoke");
+    assert.equal(await rows.count(), 1);
+    assert.match(await rows.first().textContent(), /Frame5\.invoke/);
+    assert.match(await windowStatus.textContent(), /Canlı akışta 5 satır alınamadı/);
+    assert.doesNotMatch(await windowStatus.textContent(), /eşleşme gösteriliyor/);
+    await page.getByRole("button", { name: "Kopyala", exact: true }).click();
+    assert.match(await page.evaluate(() => window.fixture.copied), /Frame5\.invoke/);
+    assert.doesNotMatch(await page.evaluate(() => window.fixture.copied), /alınamadı|tampon/);
+    await page.locator("#search").fill("");
+    await page.evaluate(() => {
+      for (let i = 0; i < 3000; i++) window.fixture.add("demo-ui", "INFO", `Tail${i}`);
+    });
+    await page.waitForFunction(() => document.querySelector("#log")?.lastElementChild?.textContent.includes("Tail2999"));
+    assert.equal(await rows.count(), 3000);
+    assert.match(await windowStatus.textContent(), /1 eski satır tampon dışında/);
+    assert.match(await windowStatus.textContent(), /Son 3\.000 eşleşme gösteriliyor \(3\.000 daha tamponda\)/);
+    await page.locator("#search").fill("Frame5.invoke");
+    assert.equal(await rows.count(), 0, "evicted history is no longer search evidence");
+    assert.match(await windowStatus.textContent(), /1 eski satır tampon dışında/);
+    assert.doesNotMatch(await windowStatus.textContent(), /eşleşme gösteriliyor/);
+    await page.locator("#search").fill("");
+    await page.locator("#clear").click();
+    assert.equal(await rows.count(), 0);
+    assert.equal(await windowStatus.isVisible(), false);
+    await page.evaluate(() => window.fixture.add("demo-api", "INFO", "AfterClear"));
+    await page.getByText("AfterClear", { exact: false }).waitFor();
+    assert.equal(await rows.count(), 1);
+    assert.equal(await windowStatus.isVisible(), false);
+    await page.evaluate(() => window.fixture.add("demo-ui", "INFO", "OtherService"));
+    await page.getByText("OtherService", { exact: false }).waitFor();
+    await page.locator("#serviceFilter").selectOption("demo-ui");
+    assert.equal(await rows.count(), 1);
+    // Snapshot changes can invalidate the selected filter. It must redraw
+    // immediately even without a new log batch.
+    await page.evaluate(() => { window.fixture.hidden = ["demo-ui"]; });
+    await page.waitForFunction(() => document.querySelector("#serviceFilter").value === "" && document.querySelectorAll("#log .log-line").length === 2);
+    assert.equal(await windowStatus.isVisible(), false);
     assert.deepEqual(errors, []);
-    console.log("Pist log UI: folded ranges, streamed continuation, keyboard, search/filter, exact copy, cap, text-only PASS");
+    console.log("Pist log UI: folded ranges, streamed continuation, keyboard, search/filter, exact copy, cap/gap/eviction evidence, text-only PASS");
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

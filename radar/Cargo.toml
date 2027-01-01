@@ -13,6 +13,7 @@ default = ["mimalloc"]
 mimalloc = ["dep:mimalloc"]
 
 [dependencies]
+radar-core = { path = "../radar-core" }
 clap = { version = "4.5", features = ["derive", "env"] }
 tokio = { version = "1.40", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["brotli", "gzip", "http2", "json", "rustls-tls-native-roots"] }

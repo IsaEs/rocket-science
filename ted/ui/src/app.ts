@@ -4616,13 +4616,25 @@ async function renderAgents():Promise<void>{
     info,h("div",{class:"bar"},filter,kind,live,refresh),filterNote,warning,overlapSlot,list);
   target.replaceChildren(body);
   let generation=0;
+  let queriedIssue="";
+  const inputIssue=()=>filter.value.trim().toUpperCase();
+  const updateFilterNote=()=>{
+    const scope=queriedIssue
+      ?"Tam Jira filtresi yalnız kayıtlı Jira bağı olan oturum/çalıştırıcı kayıtlarını kapsar; inceleme ve workflow bağları tahmin edilmez. Sorgulanan: "+queriedIssue+"."
+      :"";
+    const pending=inputIssue()!==queriedIssue
+      ?" Jira filtresi henüz uygulanmadı; sonuç kapsamı: "+(queriedIssue||"tüm Jira işleri")+". Enter veya Yenile / filtrele ile uygula."
+      :"";
+    filterNote.textContent=(scope+pending).trim();
+  };
   const load=async()=>{
     const seq=++generation;
     const q=new URLSearchParams();
-    if(filter.value.trim())q.set("issue",filter.value.trim().toUpperCase());
+    queriedIssue=inputIssue();
+    if(queriedIssue)q.set("issue",queriedIssue);
     if(kind.value)q.set("kind",kind.value);
     if(live.value)q.set("state",live.value);
-    filterNote.textContent=q.has("issue")?"Tam Jira filtresi yalnız kayıtlı Jira bağı olan oturum/çalıştırıcı kayıtlarını kapsar; inceleme ve workflow bağları tahmin edilmez.":"";
+    updateFilterNote();
     warning.replaceChildren();overlapSlot.replaceChildren();list.replaceChildren(h("p",{class:"muted",textContent:"Kayıtlar okunuyor…"}));
     try{
       const data=await api<AgentInventory>("/agent/inventory"+(q.size?"?"+q.toString():""));
@@ -4633,10 +4645,14 @@ async function renderAgents():Promise<void>{
         ...capped.map(c=>h("p",{class:"warn small",textContent:inventoryKinds[c.kind]+" · "+c.enumerated+" dizin girdisi, "+c.selected_records+" kayıt seçildi · kaynak tarama sınırı"})),
         ...data.warnings.map(textContent=>h("p",{class:"warn small",textContent})));
       overlapSlot.replaceChildren(localAgentOverlapPanel(data.rows));
-      list.replaceChildren(...(data.rows.length?data.rows.map(inventoryCard):[h("p",{class:"muted",textContent:"Bu kapsamda Hangar kayıtlı oturum veya görev yok."})]));
+      const complete=data.partial===false&&data.latest_records_complete===true&&capped.length===0;
+      list.replaceChildren(...(data.rows.length?data.rows.map(inventoryCard):[h("p",{class:complete?"muted":"warn",textContent:complete
+        ?"Bu kapsamda Hangar kayıtlı oturum veya görev yok."
+        :"Bu sorguda kayıt gözlenmedi; tarama tamamlanmadığı için kayıt bulunmadığı doğrulanamadı. Daha dar filtreyle yeniden oku."})]));
     }catch(error){if(seq===generation)showError(list,error);}
   };
   refresh.addEventListener("click",()=>void load());
+  filter.addEventListener("input",updateFilterNote);
   filter.addEventListener("keydown",event=>{if(event.key==="Enter")void load();});
   kind.addEventListener("change",()=>void load());
   live.addEventListener("change",()=>void load());
@@ -8069,7 +8085,7 @@ async function renderConfluence(): Promise<void> {
         button("Space ayrıntısı", () => void run({ action: "space", key: space.value.trim() }, detail, data => detail.replaceChildren(heading(cfText(data.name) || cfText(data.key), cfText(data.type)), raw(data)))),
         button("Space listesi", () => void run({ action: "spaces", limit: 100 }, results, data => listResult("Space listesi", cfRows(data.results), r => card(cfText(r.name), cfText(r.key), button("Sayfalar", () => { const key = cfText(r.key); if (/^[A-Za-z0-9~_-]+$/.test(key)) search('type = page AND space = "' + key + '"'); })), data)))));
   } else if (cfTab === "tree") {
-    const filter = input("Belge adı veya içeriği");
+    const filter = input("Belge adı, ID veya içerik");
     filter.type = "search";
     const space = h("select", { ariaLabel: "Yerel space" });
     const rootFilter = h("select", { ariaLabel: "Yerel kök proje" });
@@ -8091,18 +8107,20 @@ async function renderConfluence(): Promise<void> {
       if (projects.includes(oldRoot)) rootFilter.value = oldRoot;
     }
     const inScope = (r: CfRecord): boolean => (!space.value || cfText(r.space) === space.value) && (!rootFilter.value || rootOf(r) === rootFilter.value);
+    const matchesFilter = (id: string, title: string, q: string): boolean =>
+      !q || title.toLocaleLowerCase("tr").includes(q) || (/^\d+$/.test(q) && id === q);
     function draw(): void {
       if (showingHits) return;
       const scoped = rows.filter(inScope);
       roots = cfBuildTree(scoped);
       const q = filter.value.trim().toLocaleLowerCase("tr");
-      const shown = (n: CfTreeNode): boolean => !q || n.title.toLocaleLowerCase("tr").includes(q) || n.children.some(shown);
+      const shown = (n: CfTreeNode): boolean => matchesFilter(n.id, n.title, q) || n.children.some(shown);
       let visible = 0, limited = false;
       const nodeEl = (n: CfTreeNode, depth: number): HTMLElement | null => {
         if (visible >= maxVisible || depth > 64) { limited = true; return null; }
         visible++;
         const kids = n.children.filter(shown);
-        const open = !!q || cfTreeOpen.has(n.id) || (depth === 0 && !cfTreeClosedRoots.has(n.id));
+        const open = !!q || (depth === 0 ? !cfTreeClosedRoots.has(n.id) : cfTreeOpen.has(n.id));
         const toggle = h("button", { type: "button", class: "cf-toggle", ariaLabel: kids.length ? (open ? "Daralt" : "Genişlet") : "Alt sayfa yok", textContent: kids.length ? (open ? "▾" : "▸") : "·", disabled: !kids.length });
         toggle.addEventListener("click", () => {
           if (depth === 0) { if (cfTreeClosedRoots.has(n.id)) cfTreeClosedRoots.delete(n.id); else cfTreeClosedRoots.add(n.id); }
@@ -8111,6 +8129,7 @@ async function renderConfluence(): Promise<void> {
         });
         const label = h("button", { type: "button", class: "cf-node" + (n.id === selected ? " on" : ""), title: n.missing ? "Bu üst sayfa aynada yok." : "v" + n.version + " · " + n.space, textContent: n.title, disabled: n.missing });
         if (!n.missing) label.addEventListener("click", () => showPage(n.id));
+        if (n.id === selected) label.setAttribute("aria-current", "page");
         const marks: Node[] = [];
         if (n.missing) marks.push(pill("çekilmemiş", "failed"));
         if (n.dirty === true) marks.push(pill("Yerel değişiklik", "indeterminate"));
@@ -8126,7 +8145,7 @@ async function renderConfluence(): Promise<void> {
         }
         return li;
       };
-      const matching = scoped.filter(r => !q || cfText(r.title).toLocaleLowerCase("tr").includes(q));
+      const matching = scoped.filter(r => matchesFilter(cfText(r.id), cfText(r.title), q));
       const fragment = document.createDocumentFragment();
       if (mode === "tree") {
         treeBox.setAttribute("role", "tree");
@@ -8134,8 +8153,11 @@ async function renderConfluence(): Promise<void> {
       } else {
         treeBox.setAttribute("role", "list");
         for (const r of matching.slice(0, maxVisible)) {
+          const id = cfText(r.id);
+          const label = button(cfText(r.title) || id, () => showPage(id));
+          if (id === selected) label.setAttribute("aria-current", "page");
           fragment.append(h("div", { role: "listitem", class: "cf-doc-row" },
-            button(cfText(r.title) || cfText(r.id), () => showPage(cfText(r.id))), h("span", { class: "muted small", textContent: cfText(r.space) + " · v" + cfText(r.version) }), dirtyBadge(r.dirty)));
+            label, h("span", { class: "muted small", textContent: cfText(r.space) + " · ID " + id + " · v" + cfText(r.version) }), dirtyBadge(r.dirty)));
         }
         limited = matching.length > maxVisible;
       }
@@ -8162,16 +8184,35 @@ async function renderConfluence(): Promise<void> {
       }
       selected = id;
       if (!showingHits) {
-        cfRows(r.ancestors).forEach(a => { cfTreeOpen.add(cfText(a.id)); cfTreeClosedRoots.delete(cfText(a.id)); });
+        // A reader/context link may select a document hidden by the active title filter.
+        if (!matchesFilter(id, cfText(r.title), filter.value.trim().toLocaleLowerCase("tr"))) filter.value = "";
+        revealAncestors(r);
         draw();
         if (widened) count.textContent += " · bağlantı için kapsam genişletildi";
       }
       openLocalPage(id, showPage);
     }
+    function revealAncestors(r: CfRecord): void {
+      cfRows(r.ancestors).forEach(a => {
+        const id = cfText(a.id);
+        cfTreeOpen.add(id);
+        cfTreeClosedRoots.delete(id);
+      });
+    }
     function restoreTree(): void {
       showingHits = false;
       results.replaceChildren(evidence(localStatus), count, treeBox);
       draw();
+    }
+    function returnToBrowse(): void {
+      // A content match need not occur in the title. Restore the browsable
+      // catalogue, keeping the project/space and chosen document, not the query.
+      if (showingHits) {
+        filter.value = "";
+        const r = localCatalog.get(selected);
+        if (r && inScope(r)) revealAncestors(r);
+      }
+      restoreTree();
     }
     async function reload(): Promise<void> {
       if (busy) return;
@@ -8210,7 +8251,7 @@ async function renderConfluence(): Promise<void> {
         const scopedHits = hits.filter(r => localCatalog.has(cfText(r.id)) && inScope(localCatalog.get(cfText(r.id))!));
         results.replaceChildren(heading("Yerel eşleşmeler", scopedHits.length + " kayıt"), evidence(data),
           ...(scopedHits.length < hits.length ? [h("p", { class: "muted small", textContent: "Yerel katalog/proje kapsamı dışında kalan sonuçlar gizlendi." })] : []),
-          button("Listeye dön", restoreTree), items(scopedHits, r => card(cfText(r.title), "Satır " + cfText(r.line),
+          button("Listeye dön", returnToBrowse), items(scopedHits, r => card(cfText(r.title), "Satır " + cfText(r.line),
             h("pre", { class: "cf-snippet", textContent: cfText(r.text) + (r.text_truncated === true ? " … [kesildi]" : "") }), localPageButton(cfText(r.id), showPage))));
       });
     };
@@ -8219,7 +8260,7 @@ async function renderConfluence(): Promise<void> {
     space.addEventListener("change", () => { if (!busy) { clearSelection(); rootFilter.value = ""; fillFilters(); restoreTree(); } });
     rootFilter.addEventListener("change", () => { if (!busy) { clearSelection(); restoreTree(); } });
     controls.append(row(filter, button("İçerikte ara", searchLocal), button("Yerel listeyi yenile", () => void reload(), true)),
-      row(space, rootFilter, button("Ağaç", () => { mode = "tree"; restoreTree(); }), button("Liste", () => { mode = "list"; restoreTree(); })));
+      row(space, rootFilter, button("Ağaç", () => { mode = "tree"; returnToBrowse(); }), button("Liste", () => { mode = "list"; returnToBrowse(); })));
     // The config summary may lack Radar's own selected profile/environment root.
     // Attempt exactly one *local* status read; report errors without falling back remotely.
     await reload();
@@ -8252,14 +8293,64 @@ async function renderConfluence(): Promise<void> {
     const from = input("Düğüm / sayfa ID");
     const to = input("Hedef düğüm / sayfa ID");
     const depth = input("Derinlik 1–3", "1", "number"); depth.min = "1"; depth.max = "3";
-    const graphNode = (r: CfRecord) => card(cfText(r.title) || cfText(r.key) || cfText(r.id), cfText(r.type) + " · " + cfText(r.id), localPageButton(cfText(r.id).replace(/^page:/, "")));
+    // Graph reads are derived from the retained legacy snapshot. Its source
+    // revisions/generation are not verified by Radar. Keep that limitation in
+    // the visible result, not only in the collapsed raw JSON.
+    const graphNotice = () => h("p", { class: "warn small", textContent: "Kayıtlı yerel graf · Kaynak sürümleri, graf üretimi ve uzak güncellik doğrulanmadı. Sonuçlar kanıt değil, araştırma adaylarıdır." });
+    const nodeLabel = (r: CfRecord) => cfText(r.title) || cfText(r.key) || cfText(r.host) || cfText(r.id);
+    const nodeKind = (r: CfRecord): string => {
+      switch (cfText(r.type)) {
+        case "page": return "Sayfa";
+        case "section": return "Bölüm";
+        case "jira": return "Jira referansı";
+        case "site": return "Dış kaynak";
+        default: return "Düğüm türü belirsiz";
+      }
+    };
+    const graphNode = (r: CfRecord): HTMLElement => {
+      const id = cfText(r.id), kind = cfText(r.type);
+      const meta = [nodeKind(r), id];
+      if (kind === "page") {
+        if (cfText(r.space)) meta.push(cfText(r.space));
+        if (cfText(r.version)) meta.push("Kayıtlı v" + cfText(r.version));
+      }
+      if (typeof r.distance === "number" && Number.isInteger(r.distance) && r.distance >= 0) meta.push(r.distance === 0 ? "Başlangıç" : r.distance + " adım");
+      const pageId = kind === "page" && /^page:\d{1,30}$/.test(id) ? id.slice(5)
+        : kind === "section" && /^\d{1,30}$/.test(cfText(r.page)) && id.startsWith("section:" + cfText(r.page) + "#") ? cfText(r.page) : "";
+      return card(nodeLabel(r), meta.join(" · "), localPageButton(pageId));
+    };
+    function graphList(title: string, rows: CfRecord[], render: (r: CfRecord) => HTMLElement, data: CfRecord, note?: string): void {
+      results.replaceChildren(heading(title, rows.length + " kayıt"), graphNotice(), ...(note ? [h("p", { class: "muted small", textContent: note })] : []), items(rows, render, "Kayıtlı grafta gösterilecek sonuç yok."), raw(data));
+    }
+    function graphEdges(nodes: CfRecord[], edges: CfRecord[]): HTMLElement {
+      const names = new Map(nodes.map(r => [cfText(r.id), nodeLabel(r)]));
+      const relationship = (kind: string): string => {
+        switch (kind) {
+          case "parent_of": return "Üst sayfa ilişkisi";
+          case "contains": return "Bölüm içerir";
+          case "links_to": return "Sayfaya bağlantı verir";
+          case "mentions_jira": return "Jira anahtarını anıyor";
+          case "links_site": return "Dış kaynağa bağlantı verir";
+          default: return "İlişki türü belirsiz";
+        }
+      };
+      return items(edges, r => {
+        const f = cfText(r.from), t = cfText(r.to);
+        return card((names.get(f) || f) + " → " + (names.get(t) || t), relationship(cfText(r.type)), h("small", { class: "muted", textContent: f + " → " + t }));
+      }, "Kayıtlı bağlantı yok.");
+    }
     const projects = input("Jira proje anahtarları (isteğe bağlı)");
-    controls.append(row(projects, button("Grafı oluştur", () => void run({ action: "graph_build", jira_projects: projects.value.split(",").map(x => x.trim().toUpperCase()).filter(Boolean) }, results, data => results.replaceChildren(heading("Graf oluşturuldu"), kpis([["Düğüm", data.nodes], ["Bağlantı", data.edges], ["Aynada olmayan bağlantı", data.broken_links]]), raw(data))), true),
-      button("Yetim sayfalar", () => void run({ action: "graph_orphans" }, results, data => listResult("Yetim sayfalar", cfRows(data.pages), graphNode, data))),
-      button("Kırık / eksik bağlantılar", () => void run({ action: "graph_broken_links" }, results, data => listResult("Aynada olmayan bağlantılar", cfRows(data.links), r => card(cfText(r.from_title), cfText(r.target_title) || cfText(r.target_id), localPageButton(cfText(r.from))), data)))),
-      row(from, depth, button("Komşuları bul", () => void run({ action: "graph_neighbors", id: from.value.trim(), depth: Number(depth.value) }, results, data => results.replaceChildren(heading("Komşular"), kpis([["Düğüm", cfRows(data.nodes).length], ["Bağlantı", cfRows(data.edges).length]]), items(cfRows(data.nodes), graphNode), h("h4", { textContent: "Bağlantılar" }), items(cfRows(data.edges), r => card(cfText(r.type), cfText(r.from) + " → " + cfText(r.to))), raw(data)))), to,
-        button("En kısa yol", () => void run({ action: "graph_path", from: from.value.trim(), to: to.value.trim() }, results, data => listResult(data.found ? "En kısa yol" : "Bağlantı yolu yok", cfRows(data.path), graphNode, data)))),
+    controls.append(h("p", { class: "muted small", textContent: "Graf, yerel aynadaki sayfa, bölüm ve metin referanslarından oluşur. Wiki ise türetilmiş notların kaynak uyarılarını denetler; uzak Confluence/Jira durumunu doğrulamaz." }),
+      row(projects, button("Grafı oluştur", () => void run({ action: "graph_build", jira_projects: projects.value.split(",").map(x => x.trim().toUpperCase()).filter(Boolean) }, results, data => results.replaceChildren(heading("Graf oluşturuldu"), graphNotice(), kpis([["Düğüm", data.nodes], ["Bağlantı", data.edges], ["Aynada olmayan bağlantı", data.broken_links]]), raw(data))), true),
+      button("Yetim sayfalar", () => void run({ action: "graph_orphans" }, results, data => graphList("Kayıtlı grafta yetim sayfalar", cfRows(data.pages), graphNode, data, "Yalnız sayfadan sayfaya bağlantılar dikkate alınır; üst-alt sayfa ilişkileri sayılmaz."))),
+      button("Kırık / eksik bağlantılar", () => void run({ action: "graph_broken_links" }, results, data => graphList("Graf oluşturulurken aynada olmayan bağlantılar", cfRows(data.links), r => card(cfText(r.from_title), cfText(r.target_title) || cfText(r.target_id), localPageButton(cfText(r.from))), data, "Uzak sayfanın bulunmadığı veya silindiği anlamına gelmez.")))),
+      row(from, depth, button("Komşuları bul", () => void run({ action: "graph_neighbors", id: from.value.trim(), depth: Number(depth.value) }, results, data => {
+        const nodes = cfRows(data.nodes), edges = cfRows(data.edges);
+        results.replaceChildren(heading("Kayıtlı graf komşuları"), graphNotice(), h("p", { class: "muted small", textContent: "Başlangıç: " + cfText(data.start) + " · İlişkiler iki yönde taranır; oklar kayıtlı bağlantı yönünü gösterir." }), kpis([["Düğüm", nodes.length], ["Bağlantı", edges.length]]), items(nodes, graphNode), h("h4", { textContent: "Bağlantılar" }), graphEdges(nodes, edges), raw(data));
+      })), to,
+        button("En kısa yol", () => void run({ action: "graph_path", from: from.value.trim(), to: to.value.trim() }, results, data => graphList(data.found === true ? "Kayıtlı grafta en kısa yol" : data.found === false ? "Kayıtlı grafta yol bulunamadı" : "Yol sonucu belirsiz", cfRows(data.path), graphNode, data, "İlişkiler iki yönde taranır. Yol, yönlü bir bağımlılık veya uzak sistemde yol bulunmadığının kanıtı değildir.")))),
       row(button("Wiki iskeleti", () => void run({ action: "wiki_init" }, results, data => results.replaceChildren(heading("Wiki iskeleti"), h("p", { textContent: cfText(data.wiki) }), raw(data)))),
-        ...[["wiki_lint", "Wiki denetle"], ["wiki_stale", "Bayat notlar"]].map(([action, label]) => button(label, () => void run({ action }, results, data => results.replaceChildren(heading(label), kpis([["Hata", data.errors], ["Uyarı", data.warnings], ["Bayat", data.stale]]), items(cfRows(data.issues), r => card(cfText(r.note), cfText(r.message) + (r.page_id ? " · kaynak sayfa " + cfText(r.page_id) + ": nottaki sürüm v" + cfText(r.note_version) + ", aynadaki v" + cfText(r.mirror_version) : ""), pill(cfText(r.severity), r.severity === "error" ? "failed" : "indeterminate"), localPageButton(cfText(r.page_id))), "Bu kategoride kayıt yok."), raw(data)))))));
+        ...[["wiki_lint", "Wiki denetle"], ["wiki_stale", "Bayat notlar"]].map(([action, label]) => button(label, () => void run({ action }, results, data => results.replaceChildren(heading(label), h("p", { class: "muted small", textContent: "Yerel not ve kaynak sürümü denetimi · Uzak güncellik veya notların doğruluğu doğrulanmadı." }), ...(action === "wiki_stale" ? [h("p", { class: "muted small", textContent: "Sayaçlar tüm denetimi, liste yalnız bayat uyarıları gösterir." })] : []), kpis([["Hata", data.errors], ["Uyarı", data.warnings], ["Bayat", data.stale]]), items(cfRows(data.issues), r => card(cfText(r.note), cfText(r.message) + (r.page_id ? " · kaynak sayfa " + cfText(r.page_id) + ": nottaki sürüm v" + cfText(r.note_version) + ", aynadaki v" + cfText(r.mirror_version) : ""), pill(cfText(r.severity), r.severity === "error" ? "failed" : "indeterminate"), localPageButton(cfText(r.page_id))), "Bu yerel sonuçta uyarı yok; not doğruluğu doğrulanmadı."), raw(data)))))));
+
   }
 }

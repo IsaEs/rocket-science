@@ -33,7 +33,10 @@ Framework stack trace satırları aynı servisin kesintisiz bloklarında `⋯ N 
 olarak katlanır; hata başlığı, uygulama kodu ve kök neden görünür kalır. Bloğa tıklayarak
 veya klavyeyle açıp kapatabilirsin. Arama eşleşen satırları doğrudan gösterir. **Kopyala**,
 katlanmış blokların içeriği dahil son 3000 görüntülenen (filtreye uyan) satırı panoya alır;
-diskteki log dosyasını değiştirmez.
+diskteki log dosyasını değiştirmez. Arama en son alınan 6000 satırla sınırlıdır;
+canlı sorguda atlanan, eski tampon dışında kalan veya ekran sınırına takılan satırlar
+log ekranında ayrı ayrı belirtilir. Bu sayılar yalnız canlı görünüm içindir;
+diskteki kaydın eksiksiz olup olmadığını göstermez. Temizle görünüm sayaçlarını da sıfırlar.
 
 `pist logs` ve MCP `logs` diskteki son çalıştırmanın son N **eşleşen** satırını
 sondan bloklar halinde arar (dosyayı baştan belleğe almaz). Arama literal ve

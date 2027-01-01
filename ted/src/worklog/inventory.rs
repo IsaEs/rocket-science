@@ -35,6 +35,7 @@ pub struct InventorySummary {
     pub held_jira_id_review: usize,
     pub held_tempo_marker_review: usize,
     pub held_no_usable_receipt: usize,
+    pub held_local_observation_review: usize,
 }
 
 impl InventorySummary {
@@ -52,6 +53,9 @@ impl InventorySummary {
                 "verify_exact_jira_id_separately" => summary.held_jira_id_review += 1,
                 "verify_exact_tempo_marker_separately" => summary.held_tempo_marker_review += 1,
                 "blocked_no_usable_receipt" => summary.held_no_usable_receipt += 1,
+                "recorded_local_observation_review_only" => {
+                    summary.held_local_observation_review += 1
+                }
                 _ => {}
             }
         }

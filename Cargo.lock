@@ -3866,6 +3866,7 @@ dependencies = [
  "keyring",
  "mimalloc",
  "nix 0.29.0",
+ "radar-core",
  "redb",
  "reqwest 0.12.28",
  "rpassword",
@@ -3882,6 +3883,14 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "radar-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

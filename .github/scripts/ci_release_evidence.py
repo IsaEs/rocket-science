@@ -24,7 +24,7 @@ def remaining():
         raise TimeoutError('CI proof lookup budget exhausted')
     return left
 FULL_STEPS = {
-    'radar': {'Run cargo fmt -p radar -- --check', 'Run cargo clippy -p radar --all-targets --locked -- -D warnings', 'Run cargo test -p radar --locked', 'Release binary', 'Stage binary'},
+    'radar': {'Run cargo fmt -p radar -- --check', 'Run cargo clippy -p radar --all-targets --locked -- -D warnings', 'Run cargo test -p radar --locked', 'Radar core formatting', 'Radar core lint', 'Radar core tests', 'Release binary', 'Stage binary'},
     'paired': {'Run cargo build -p radar --locked', 'Run cargo build -p ted --locked', 'TED tests against the real radar', 'Worklog smoke'},
     'ted': {'UI build is up to date', 'Workflow, responsive panes and timeline UI regressions', 'Release binary', 'Windows desktop lifecycle smoke (isolated profile)', 'Stage binary'},
     'pist': {'Run cargo fmt -p pist -- --check', 'Run cargo clippy -p pist --all-targets --locked -- -D warnings', 'Run cargo test -p pist --locked', 'Run npm test --prefix tests/ui', 'Release binary', 'Stage binary'},
@@ -33,7 +33,9 @@ FULL_STEPS = {
 
 def same_inputs(component, paths):
     # Only positively identified other product directories can be ignored. All
-    # shared/build/config/workflow/unknown paths invalidate reuse. Git reports
+    # shared/build/config/workflow/unknown paths invalidate reuse. In particular,
+    # radar-core/ is shared: do not assume any component (including Pist) is
+    # unaffected by future additions to this crate. Git reports
     # deletes and both rename endpoints via --no-renames.
     others = ('pist/',) if component == 'paired' else tuple(p + '/' for p in COMPONENTS if p != component)
     return all(isinstance(p, str) and p.startswith(others) for p in paths)

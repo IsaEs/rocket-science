@@ -76,6 +76,7 @@ header { border-bottom: 1px solid var(--line); }
 #log .frame-group[open] summary { background: var(--accent-soft); color: var(--accent); }
 #log .frame-lines { border-left: 2px solid var(--line); padding-left: 7px; }
 #logs .bar { flex-wrap: wrap; }
+.log-window-status { color: var(--muted); font-size: 12px; padding: 0 16px 5px; overflow-wrap: anywhere; }
 .copy-buffer { position: fixed; left: -9999px; top: 0; }
 
 #log .cause { font-weight: 700; }
