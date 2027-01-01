@@ -4188,6 +4188,25 @@ function aiReviewSameTarget(a, b) {
         && a.token_env === b.token_env && a.draft_revision === b.draft_revision
         && a.outbound_sha256 === b.outbound_sha256;
 }
+// The local Rust selector returns these fixed preflight messages. Match only
+// exact known errors and never display raw IPC/config/provider error strings.
+function aiReviewTargetHint(error) {
+    const message = typeof error === "string" ? error : error instanceof Error ? error.message : "";
+    switch (message) {
+        case "Prompt model configuration could not be loaded":
+            return "Kayıtlı Hangar ayarı okunamadı veya doğrulanamadı. Ayarlar ekranında kaydet ve doğrula.";
+        case "Text chat is disabled; enable [agent.ai] text_chat_enabled explicitly":
+            return "Metin sohbeti kapalı. Kayıtlı [agent.ai] ayarında text_chat_enabled seçeneğini kontrol et.";
+        case "Text chat model is not configured":
+            return "Model bulunamadı. Model adını [[agent.ai.models]] kaydıyla birebir eşleştir veya geçerli varsayılan modeli tanımla.";
+        case "Text chat model configuration is invalid or ambiguous":
+            return "Model kaydı geçersiz veya birden fazla eşleşiyor. Tekil model adı ve token_env ortam değişkeni adını kontrol et (token değeri değil).";
+        case "Text chat requires a configured HTTPS base URL without credentials, query or fragment":
+            return "[agent.ai] base_url geçerli HTTPS temel adresi olmalı; kimlik bilgisi, sorgu veya parça içermemeli.";
+        default:
+            return "Kayıtlı AI ayarını ve taslağı kontrol et; ayrıntılı aşama bilgisi için Output ekranında AI kanalına bak.";
+    }
+}
 async function renderPromptReview() {
     const mount = view;
     const invoke = aiReviewInvoke();
@@ -4202,12 +4221,15 @@ async function renderPromptReview() {
     const model = h("input", { type: "text", spellcheck: false, autocomplete: "off", ariaLabel: "Model adı", placeholder: "Boş: yapılandırılmış varsayılan model" });
     const proposal = h("textarea", { rows: 8, spellcheck: false, autocomplete: "off", ariaLabel: "Önerilen prompt", placeholder: "Herhangi bir kaynaktan aldığın öneriyi elle yapıştır." });
     const status = h("p", { role: "status", class: "muted small" });
+    const targetStatus = h("p", { role: "status", class: "muted small", hidden: true });
+    const targetHelp = h("p", { id: "prompt-target-help", class: "muted small" });
     const draftOut = h("div", { class: "ai-review-result" });
     const targetOut = h("div", { class: "ai-review-result" });
     const compareOut = h("div", { class: "ai-review-result" });
     const exportOut = h("div", { class: "ai-review-result" });
     const prepare = h("button", { type: "button", textContent: "Yerel önizle" });
     const targetBtn = h("button", { type: "button", textContent: "Model hedefini önizle" });
+    targetBtn.setAttribute("aria-describedby", "prompt-target-help");
     const compareBtn = h("button", { type: "button", textContent: "Yerel karşılaştır" });
     const exportBtn = h("button", { type: "button", textContent: "CLI istek JSON'unu hazırla" });
     const improveBtn = h("button", { type: "button", class: "primary", textContent: "Modelden iyileştirme iste" });
@@ -4225,7 +4247,15 @@ async function renderPromptReview() {
         return { original: original.value, protected: anchors.value.split(/\r?\n/).filter(line => line.length > 0) };
     }
     function choice() { return model.value === "" ? null : model.value; }
-    function statusText(message) { status.textContent = message; }
+    function statusText(message, area = "draft") {
+        status.textContent = area === "draft" ? message : "";
+        targetStatus.textContent = area === "target" ? message : "";
+        targetStatus.hidden = area !== "target";
+    }
+    function targetFailure(error) {
+        resetTarget();
+        statusText("Model hedefi doğrulanamadı; modele ağ isteği gönderilmedi. " + aiReviewTargetHint(error), "target");
+    }
     function alive(ticket) { return ticket === epoch && status.isConnected && mount.contains(status); }
     function textLimit(text) {
         return aiReviewBytes(text, AI_REVIEW_TEXT_LIMIT) <= AI_REVIEW_TEXT_LIMIT
@@ -4244,6 +4274,13 @@ async function renderPromptReview() {
         const busy = pending || sending;
         prepare.disabled = !invoke || busy || !valid;
         targetBtn.disabled = !invoke || busy || !prepared || prepared.possible_credential || aiReviewBytes(model.value, 512) > 512;
+        const help = !invoke ? "Hedef önizleme yalnız masaüstünde kullanılabilir."
+            : !prepared ? "Önce Taslak bölümünde Yerel önizle işlemini tamamla."
+                : prepared.possible_credential ? "Taslakta olası kimlik bilgisi var; metinden çıkar ve yeniden önizle."
+                    : aiReviewBytes(model.value, 512) > 512 ? "Model adını 512 UTF-8 bayt veya altına indir."
+                        : "";
+        targetHelp.textContent = help;
+        targetHelp.hidden = !help;
         compareBtn.disabled = !invoke || busy || !prepared || !textLimit(proposal.value) || !proposal.value.trim();
         reviewed.disabled = busy || !prepared || !target || prepared.possible_credential;
         exportBtn.disabled = reviewed.disabled || !reviewed.checked;
@@ -4264,7 +4301,7 @@ async function renderPromptReview() {
         compareOut.replaceChildren();
         resetTarget();
     }
-    function invalidate(message) { ++epoch; pending = false; statusText(message); controls(); }
+    function invalidate(message, area = "draft") { ++epoch; pending = false; statusText(message, area); controls(); }
     function textBlock(text) { return h("pre", { class: "ai-review-text", textContent: text }); }
     function detailText(label, value) {
         return h("p", { class: "small" }, h("strong", { textContent: label + " · " }), h("span", { textContent: value }));
@@ -4297,19 +4334,23 @@ async function renderPromptReview() {
             throw new Error("Girdi sınırı aşıldı");
         return await invoke("prompt_review_native", { action, input, model: selected });
     }
-    async function run(work) {
+    async function run(work, area = "draft") {
         if (sending)
             return;
         const ticket = ++epoch;
         pending = true;
-        statusText("Yerel inceleme sürüyor…");
+        statusText("Yerel inceleme sürüyor…", area);
         controls();
         try {
             await work(ticket);
         }
-        catch {
-            if (alive(ticket))
-                statusText("Yerel inceleme yapılamadı. Metin sınırlarını, birebir korunan ifadeleri ve kayıtlı AI ayarını kontrol et.");
+        catch (error) {
+            if (alive(ticket)) {
+                if (area === "target")
+                    targetFailure(error);
+                else
+                    statusText("Yerel inceleme yapılamadı. Metin sınırlarını, birebir korunan ifadeleri ve kayıtlı AI ayarını kontrol et.");
+            }
         }
         finally {
             if (alive(ticket)) {
@@ -4320,7 +4361,7 @@ async function renderPromptReview() {
     }
     original.addEventListener("input", () => { resetDraft(); invalidate(textLimit(original.value) ? "Taslak değişti. Yeniden önizle." : "Orijinal prompt sınırı aşıldı (16 KiB / 512 satır). Metin kesilmedi."); });
     anchors.addEventListener("input", () => { resetDraft(); invalidate(anchorsLimit() ? "Korunan ifadeler değişti. Yeniden önizle." : "Korunan ifadeler sınırı aşıldı (32 satır, her biri 256 UTF-8 bayt). Metin kesilmedi."); });
-    model.addEventListener("input", () => { resetTarget(); invalidate(aiReviewBytes(model.value, 512) <= 512 ? "Model değişti. Hedefi yeniden önizle." : "Model adı 512 UTF-8 bayt sınırını aştı. Metin kesilmedi."); });
+    model.addEventListener("input", () => { resetTarget(); invalidate(aiReviewBytes(model.value, 512) <= 512 ? "Model değişti. Hedefi yeniden önizle." : "Model adı 512 UTF-8 bayt sınırını aştı. Metin kesilmedi.", "target"); });
     proposal.addEventListener("input", () => { compareOut.replaceChildren(); invalidate(textLimit(proposal.value) ? "Öneri değişti. Yeniden karşılaştır." : "Öneri sınırı aşıldı (16 KiB / 512 satır). Metin kesilmedi."); });
     reviewed.addEventListener("change", () => { exportOut.replaceChildren(); controls(); });
     cancel.addEventListener("click", () => { resetDraft(); invalidate("Önizleme iptal edildi. Geç sonuçlar gösterilmeyecek."); });
@@ -4358,8 +4399,8 @@ async function renderPromptReview() {
             throw new Error("Invalid target preview");
         target = t;
         drawTarget(t);
-        statusText("Model hedefi hazır. Her iki önizlemeyi incele.");
-    }));
+        statusText("Model hedefi hazır. Her iki önizlemeyi incele.", "target");
+    }, "target"));
     compareBtn.addEventListener("click", () => void run(async (ticket) => {
         const p = prepared, d = draft, value = proposal.value;
         compareOut.replaceChildren();
@@ -4384,16 +4425,17 @@ async function renderPromptReview() {
         pending = true;
         resetExport();
         compareOut.replaceChildren();
-        statusText("Gönderim için hedef yeniden doğrulanıyor…");
+        statusText("Gönderim için hedef yeniden doğrulanıyor…", "target");
         controls();
         void (async () => {
+            let sendInvoked = false;
             try {
                 const fresh = await local("target", d, selected);
                 if (!alive(ticket))
                     return;
                 if (!aiReviewTargetMatches(p, fresh, selected) || !aiReviewSameTarget(t, fresh)) {
                     resetTarget();
-                    statusText("Model hedefi değişti. Hedefi yeniden önizle ve incele.");
+                    statusText("Model hedefi değişti. Hedefi yeniden önizle ve incele.", "target");
                     return;
                 }
                 // Native independently derives all digests and the full original,
@@ -4401,7 +4443,10 @@ async function renderPromptReview() {
                 const input = JSON.stringify({ draft: d, expected_revision: p.revision, expected_outbound_sha256: p.outbound_sha256, expected_target_sha256: t.target_sha256 });
                 if (!invoke || aiReviewBytes(input, AI_REVIEW_JSON_LIMIT) > AI_REVIEW_JSON_LIMIT)
                     throw new Error("Invalid native input");
-                statusText("Sistem onayını bekliyor; onaylanırsa tek model isteği gönderilir.");
+                statusText("Sistem onayını bekliyor; onaylanırsa tek model isteği gönderilir.", "target");
+                // Only after invoking this boundary might an approved network send
+                // have occurred. Earlier target-recheck failures are strictly local.
+                sendInvoked = true;
                 const result = await invoke("prompt_improve_native", { input, model: selected });
                 if (!alive(ticket))
                     return;
@@ -4412,11 +4457,15 @@ async function renderPromptReview() {
                     throw new Error("Invalid native proposal");
                 proposal.value = c.proposal;
                 drawComparison(c);
-                statusText(c.decision === "blocked" ? "Model önerisi bloke; kullanma." : "Model önerisi hazır. İnsan incelemesi gerekli.");
+                statusText(c.decision === "blocked" ? "Model önerisi bloke; kullanma." : "Model önerisi hazır. İnsan incelemesi gerekli.", "target");
             }
-            catch {
-                if (alive(ticket))
-                    statusText("Model isteği reddedildi, tamamlanamadı veya yanıt doğrulanamadı. Onay verildiyse veri ulaşmış olabilir. Otomatik yeniden deneme yok. Aşama ve hata sınıfı için Output ekranında AI kanalına bak.");
+            catch (error) {
+                if (alive(ticket)) {
+                    if (sendInvoked)
+                        statusText("Model isteği reddedildi, tamamlanamadı veya yanıt doğrulanamadı. Onay verildiyse veri ulaşmış olabilir. Otomatik yeniden deneme yok. Aşama ve hata sınıfı için Output ekranında AI kanalına bak.", "target");
+                    else
+                        targetFailure(error);
+                }
             }
             finally {
                 if (status.isConnected && mount.contains(status)) {
@@ -4439,7 +4488,7 @@ async function renderPromptReview() {
             return;
         if (!aiReviewTargetMatches(p, fresh, selected) || !aiReviewSameTarget(t, fresh)) {
             resetTarget();
-            statusText("Model hedefi değişti. Hedefi yeniden önizle ve incele.");
+            statusText("Model hedefi değişti. Hedefi yeniden önizle ve incele.", "target");
             return;
         }
         const body = JSON.stringify({ draft: d, expected_revision: p.revision, expected_outbound_sha256: p.outbound_sha256, expected_target_sha256: t.target_sha256 }, null, 2);
@@ -4452,20 +4501,20 @@ async function renderPromptReview() {
                     throw new Error("Clipboard unavailable");
                 await navigator.clipboard.writeText(json.value);
                 if (alive(copiedAt))
-                    statusText("JSON kopyalandı. Yalnız kendin dosyaya kaydet ve komutu çalıştır.");
+                    statusText("JSON kopyalandı. Yalnız kendin dosyaya kaydet ve komutu çalıştır.", "target");
             }
             catch {
                 if (alive(copiedAt)) {
                     json.focus();
                     json.select();
-                    statusText("JSON seçildi. Ctrl+C ile kopyala.");
+                    statusText("JSON seçildi. Ctrl+C ile kopyala.", "target");
                 }
             }
         });
         exportOut.append(h("h3", { textContent: "Elle CLI adımı · gönderilmedi" }), h("p", { class: "muted small", textContent: "JSON'u UTF-8 improve.json olarak kaydet. Ayarlar ekranındaki aynı Hangar ayar dosyasının tam yolunu kullan. Bu dosya hassas olabilir; saklama/silme sana ait. Açık --send olmadan gönderim yok." }), json, copy, textBlock(`ted agent prompt improve --config "<aynı Hangar ayar dosyası>" --model=${t.requested_model} --send < improve.json`), h("p", { class: "small", textContent: "PowerShell'de UTF-8 dosya yönlendirmesi için cmd /d /c kullan veya cmd terminalinde çalıştır. Çıktıdaki comparison.proposal metnini elle yukarıya yapıştırıp karşılaştır. Hedef değişirse komut reddedilir; yeniden önizle." }));
-        statusText("CLI JSON hazır. Hiçbir veri modele gönderilmedi.");
-    }));
-    mount.replaceChildren(title, intro, availability, h("section", { class: "card ai-review-card" }, h("h3", { textContent: "1 · Taslak" }), h("label", {}, h("strong", { textContent: "Orijinal prompt" }), original), h("label", {}, h("span", { textContent: "Korunacak ifadeler (isteğe bağlı; en çok 32 satır, 256 UTF-8 bayt/satır)" }), anchors), h("div", { class: "bar" }, prepare, cancel, clear), status, draftOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "2 · İsteğe bağlı model hedefi" }), h("label", {}, h("span", { textContent: "Yapılandırılmış model adı (birebir)" }), model), targetBtn, targetOut, reviewLabel, h("div", { class: "bar" }, improveBtn, exportBtn), h("p", { class: "muted small", textContent: "Windows masaüstünde kısa metinler (en çok 768 karakter / 10 satır) için sistem onayı; daha uzun metinlerde açık CLI adımı. Bir istek, otomatik tekrar yok." }), exportOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "3 · Öneriyi karşılaştır (model gerekmez)" }), h("label", {}, h("span", { textContent: "Önerilen prompt (16 KiB / 512 satır)" }), proposal), compareBtn, compareOut), h("details", { class: "card" }, h("summary", { textContent: "Serbest metin sohbeti · mevcut CLI" }), h("p", { textContent: "Yalnız kayıtlı HTTPS kurumsal model; varsayılan kapalı. Serbest sohbet için metnini kendin gözden geçirip UTF-8 dosyaya kaydet; aynı ayarı ve model adını seç." }), textBlock('ted agent chat --config "<Hangar ayar dosyası>" --model <model> --send < reviewed-prompt.txt'), h("p", { class: "muted small", textContent: "Yanıt yalnız metin. Araç, terminal, Jira veya başka işlem otomatik çalışmaz." })));
+        statusText("CLI JSON hazır. Hiçbir veri modele gönderilmedi.", "target");
+    }, "target"));
+    mount.replaceChildren(title, intro, availability, h("section", { class: "card ai-review-card" }, h("h3", { textContent: "1 · Taslak" }), h("label", {}, h("strong", { textContent: "Orijinal prompt" }), original), h("label", {}, h("span", { textContent: "Korunacak ifadeler (isteğe bağlı; en çok 32 satır, 256 UTF-8 bayt/satır)" }), anchors), h("div", { class: "bar" }, prepare, cancel, clear), status, draftOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "2 · İsteğe bağlı model hedefi" }), h("label", {}, h("span", { textContent: "Yapılandırılmış model adı (birebir)" }), model), targetBtn, targetHelp, targetStatus, targetOut, reviewLabel, h("div", { class: "bar" }, improveBtn, exportBtn), h("p", { class: "muted small", textContent: "Windows masaüstünde kısa metinler (en çok 768 karakter / 10 satır) için sistem onayı; daha uzun metinlerde açık CLI adımı. Bir istek, otomatik tekrar yok." }), exportOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "3 · Öneriyi karşılaştır (model gerekmez)" }), h("label", {}, h("span", { textContent: "Önerilen prompt (16 KiB / 512 satır)" }), proposal), compareBtn, compareOut), h("details", { class: "card" }, h("summary", { textContent: "Serbest metin sohbeti · mevcut CLI" }), h("p", { textContent: "Yalnız kayıtlı HTTPS kurumsal model; varsayılan kapalı. Serbest sohbet için metnini kendin gözden geçirip UTF-8 dosyaya kaydet; aynı ayarı ve model adını seç." }), textBlock('ted agent chat --config "<Hangar ayar dosyası>" --model <model> --send < reviewed-prompt.txt'), h("p", { class: "muted small", textContent: "Yanıt yalnız metin. Araç, terminal, Jira veya başka işlem otomatik çalışmaz." })));
     controls();
 }
 function pistContextCard(key, state, clean) {
