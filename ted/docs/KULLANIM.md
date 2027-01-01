@@ -350,8 +350,14 @@ Salt okunur kanıt için `[[epic_integration.allow]]` girdisi tanımlayın
 ```sh
 ted epic-integration check --repo <checkout> --environment test --project PROJ \
   --repo-slug app --pr 42 --feature-ref refs/heads/feature/x --feature-sha <tam sha> \
-  --epic-ref refs/heads/epic/example --config ted.toml
+  --epic-ref refs/heads/epic/example --jira-subtask PROJ-12 --jira-story PROJ-10 \
+  --config ted.toml
 ```
+
+Jira alt görev bağlantısının doğrulanabilmesi için alt görev anahtarı ve onun
+üst iş anahtarı birlikte verilmeli; ilgili izin girdisinde `bitbucket_url` da
+tanımlı olmalıdır. Bunlardan biri eksikse `task_link` durumu `unknown` kalır;
+branch veya PR kanıtı tek başına Jira bağlantısını doğrulamaz.
 
 Durumlar ve sınırlar için `docs/EPIC-INTEGRATION.md`. Rapor `merge_permitted:false`
 döner; birleştirme izni değildir.
