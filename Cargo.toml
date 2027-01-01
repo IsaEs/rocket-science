@@ -1,5 +1,5 @@
 [workspace]
-members = ["radar", "ted", "pist"]
+members = ["radar-core", "radar", "ted", "pist"]
 # CI builds historical TED checkouts inside these directories. They must keep
 # their own lockfile and workspace discovery, even before the root workspace existed.
 exclude = [
