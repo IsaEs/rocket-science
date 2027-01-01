@@ -38,9 +38,11 @@ envanteri ve ayrı inceleme yolunu gösterir; gönderim düğmelerini veya kayı
 değiştirmez. Kaydedilmemiş düzenlemeleri kapsamaz.
 
 `summary` alanı beş yerel durumun satır sayısı ve engelli/belirsiz satırların
-ayrı Jira ID / Tempo marker incelemesi veya kullanılabilir makbuz yok
-kategorilerindeki sayısını döndürür. Son üç sayının toplamı engelli + belirsiz
-sayısıdır. Bunlar mevcut kaydedilmiş kayıtların sınıflarıdır; sıfır engel bile
+ayrı Jira ID / Tempo marker incelemesi, kullanılabilir makbuz yok veya önceden
+kaydedilmiş yerel gözlem kategorilerindeki sayısını döndürür. Son dört sayının toplamı engelli + belirsiz
+sayısıdır. Yerel gözlem için `held_local_observation_review` ve satırdaki
+`local_observation_id` yalnız kaydedilmiş ID’yi gösterir; güncel uzak kanıt
+veya yeniden gönderme izni değildir. Bunlar mevcut kaydedilmiş kayıtların sınıflarıdır; sıfır engel bile
 uzak kayıt kanıtı ya da izin değildir. 32 KiB sınırını aşan kanıt payload'ı
 kullanılabilir olarak gösterilmez; gerçek önizleme ile aynı bayt sınırı
 kullanılır. Uygun görünen satır da ayrı, güncel kanıt ve tam bağlama ihtiyaç

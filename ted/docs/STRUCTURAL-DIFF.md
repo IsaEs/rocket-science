@@ -106,15 +106,16 @@ sır dönmez), `hints` ve `test_candidates`.
   `symbols_changed`, `unclassified_syntax_changes`,
   `no_conventional_test_changed_in_diff`. Etki, çağıran veya davranış iddiası
   değildir.
-- `test_candidates` yalnız **dosya adı kuralı**dır (Java: `FooTest/FooTests/FooIT`
+- `test_candidates` yalnız **dosya adı kuralı**dır (Java: `FooTest/FooTests/FooIT/FooITCase`
   aynı klasör veya `src/main/java`→`src/test/java` yansıması; TS: `foo.test|spec.ts(x)`
   yanında veya `__tests__/`). Kanıt: `changed_in_diff` (aynı farkta var; `from_sha`/`to_sha`
   ve silindiyse `git_status: deleted`) veya `exists_at_to_revision` (özetin `to_sha`
   revizyonunda — canlı özetinde HEAD, commit özetinde seçilen commit — normal dosya;
   `revision` alanı tam SHA'dır, güncel HEAD'de olduğu iddiası değildir). Arama
-  hata verir veya süre biterse aday yok sayılmaz: dosyada `test_lookup: incomplete`
-  ve `lookup_failed`/`time_limit` nedeni görünür. Test kapsamı veya testin gerçekten
-  bu sembolü çalıştırdığı iddiası yoktur; aday yoksa "test yok" demek de değildir.
+  hata verir, süre veya arama sayısı sınırına ulaşırsa aday yok sayılmaz: dosyada
+  `test_lookup: incomplete`, özette `lookup_failed`/`time_limit`/`lookup_limit`
+  nedeni görünür. Test kapsamı veya testin gerçekten bu sembolü çalıştırdığı
+  iddiası yoktur; aday yoksa "test yok" demek de değildir.
 - Sınırlar: 60 çözümlenen dosya, 200 listelenen dosya, dosya başına 50 ve toplam
   400 sembol, 120 aday arama. Süre: parse ve aday aramaları tek monotonik 15 sn
   analiz bütçesini paylaşır (bitince kalan dosyalar `not_analyzed`/`time_limit`);

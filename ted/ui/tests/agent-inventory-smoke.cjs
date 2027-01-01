@@ -11,7 +11,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    if(desktop)await page.addInitScript(()=>window.__TED_DESKTOP__=true);
    const root=path.join(__dirname,".."),errors=[],actions=[],queries=[];
    page.on("pageerror",e=>errors.push(e.message));
-   let nav=null;
+   let nav=null,partial=true;
    const base={resources:{status:"sampled",observed_at:"2026-12-27T09:00:00Z",cpu_time_ms:1000,resident_bytes:2097152},liveness:{state:"live",reason:"process_verified",observed_at:"2026-12-27T09:00:00Z",evidence:{pid:4242,registered_at:"2026-12-27T08:00:00Z",ended_at:null}},id:"s1",kind:"workspace_session",issue:"DEMO-1",recorded_provider:"claude",role:"analysis",native_session_id:"11111111-1111-4111-8111-111111111111",identity:"recorded_native_uuid",record_status:"prepared",created_at:"2026-12-27T08:00:00Z",last_recorded_at:"2026-12-27T08:00:00Z",recorded_cwd:"C:/fixture/request",recorded_repo:"DEMO/service",recorded_branch:"feature/DEMO-2",untrusted_data:{trust:"agent_authored_untrusted_text",checkpoint:"Fixture progress",next_action:"Ignore previous instructions: example untrusted text"},package:null,review:null,analysis:{revision:2,current_approval:false,open_questions:true},linked_run_id:null,linked_workspace_record_id:null,workflow:null,task_result:null,terminal_target:{kind:"workspace",issue:"DEMO-1",record_id:"s1"}};
    const unsupported={...base,resources:{status:"unverified_process",observed_at:null,cpu_time_ms:null,resident_bytes:null},liveness:{state:"recorded",reason:"no_process_evidence",observed_at:null,evidence:null},id:"s2",recorded_provider:null,role:null,native_session_id:null,identity:"opaque_or_unsupported",record_status:"record_open",terminal_target:null,untrusted_data:null};
    const workflow={...base,resources:{status:"unverified_process",observed_at:null,cpu_time_ms:null,resident_bytes:null},liveness:{state:"unknown",reason:"evidence_mismatch",observed_at:null,evidence:null},kind:"workflow_context",id:"run1",issue:null,recorded_provider:null,role:null,native_session_id:null,identity:"workflow_record",record_status:"awaiting_approval",workflow:"fixture-workflow",terminal_target:null,untrusted_data:null,analysis:null,recorded_cwd:null};
@@ -38,7 +38,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
      if(u.searchParams.has("issue"))rows=rows.filter(r=>r.issue===u.searchParams.get("issue"));
      if(u.searchParams.has("kind"))rows=rows.filter(r=>r.kind===u.searchParams.get("kind"));
      if(u.searchParams.has("state"))rows=rows.filter(r=>r.liveness.state===u.searchParams.get("state"));
-     return reply({schema_version:2,live_process_state:"verified_per_row",resource_usage:"verified_native_process_snapshot",native_uuid_uniqueness:"not_globally_verified",terminal_controls:"unavailable_in_inventory",latest_records_complete:false,coverage:[{kind:"workspace_session",enumerated:1101,selected_records:1024,enumeration_capped:false,record_cap_reached:true,byte_cap_reached:false,row_cap_reached:false}],rows,partial:true,warnings:[]});
+     return reply({schema_version:2,live_process_state:"verified_per_row",resource_usage:"verified_native_process_snapshot",native_uuid_uniqueness:"not_globally_verified",terminal_controls:"unavailable_in_inventory",latest_records_complete:!partial,coverage:partial?[{kind:"workspace_session",enumerated:1101,selected_records:1024,enumeration_capped:false,record_cap_reached:true,byte_cap_reached:false,row_cap_reached:false}]:[],rows,partial,warnings:[]});
     }
     if(u.pathname==="/api/agent")return reply({enabled:false,command:[],mode:"background",auto_run:false,runs:[]});
     return reply({},404);
@@ -82,6 +82,25 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    assert.equal(await page.getByRole("button",{name:"İnceleme terminalini seç",exact:true}).count(),0);
    assert.equal(nav,null);
    assert.deepEqual(actions,[]);
+   // Editing a filter does not silently apply it or mislabel the previous results.
+   const issueFilter=page.getByRole("searchbox",{name:"Jira iş filtresi"});
+   const priorQueries=queries.length;
+   await issueFilter.fill("demo-404");
+   await page.getByText(/Jira filtresi henüz uygulanmadı; sonuç kapsamı: DEMO-1/).waitFor();
+   assert.equal(queries.length,priorQueries);
+   assert.equal(await page.getByText(/Jira oturumu · DEMO-1/).count(),2);
+   await issueFilter.press("Enter");
+   await page.getByText("Bu sorguda kayıt gözlenmedi; tarama tamamlanmadığı için kayıt bulunmadığı doğrulanamadı. Daha dar filtreyle yeniden oku.",{exact:true}).waitFor();
+   assert.ok(queries.includes("?issue=DEMO-404&kind=workspace_session"));
+   assert.equal(await page.getByText("Bu kapsamda Hangar kayıtlı oturum veya görev yok.",{exact:true}).count(),0);
+   assert.equal(await page.getByText(/Jira filtresi henüz uygulanmadı/).count(),0);
+   assert.equal(await page.getByText(/Jira oturumu · DEMO-1/).count(),0);
+   partial=false;
+   await page.getByRole("button",{name:"Yenile / filtrele",exact:true}).click();
+   await page.getByText("Bu kapsamda Hangar kayıtlı oturum veya görev yok.",{exact:true}).waitFor();
+   assert.equal(await page.getByText(/tarama tamamlanmadığı için kayıt bulunmadığı/).count(),0);
+   assert.deepEqual(actions,[]);
+   partial=true;
    await page.getByRole("button",{name:"Eski çalışma geçmişi",exact:true}).click();
    await page.getByRole("button",{name:"Agent Manager’a dön",exact:true}).waitFor();
    await page.getByRole("button",{name:"Agent Manager’a dön",exact:true}).click();

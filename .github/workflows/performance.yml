@@ -5,13 +5,14 @@ on:
   # New workflow files cannot be manually dispatched until they exist on the
   # default branch. Run when the benchmark itself is added/changed in a PR.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
       - ".github/workflows/performance.yml"
       - ".github/scripts/performance-baseline.py"
       - ".github/scripts/performance_cache.py"
       - ".github/scripts/test_performance_cache.py"
       - "ted/ui/tests/performance-baseline.cjs"
-      - "ted/ui/tests/package.json"
+      - "ted/ui/tests/package-lock.json"
       - "ted/tests/project_search_perf.rs"
       - "ted/src/project_workspace/search.rs"
       - "ted/src/project_workspace/symbols.rs"
@@ -25,6 +26,7 @@ permissions:
 
 jobs:
   windows-baseline:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: windows-latest
     # On cold Windows runners setup/build + the text/symbol reports took ~31 min.
     # Preserve the full corpus and bounded Git path stage with time for artifacts.

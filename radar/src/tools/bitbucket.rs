@@ -1299,10 +1299,19 @@ impl<'a> BitbucketClient<'a> {
     /// Every build status of a commit, paged to the end. One complete list
     /// (`start` 0, `size`, `isLastPage` true) or an error; never a truncated list.
     pub async fn build_status_all(&self, commit_hash: &str) -> Result<Value> {
+        let commit_hash = commit_hash.trim();
+        // A bounded full read must target one commit, not an arbitrary path. Keep
+        // the legacy single-page reader unchanged; SHA-1 and SHA-256 abbreviations
+        // are accepted here just as normal Git commit hashes are.
+        anyhow::ensure!(
+            !commit_hash.is_empty()
+                && commit_hash.len() <= 64
+                && commit_hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Bitbucket Build Status: commit hash must be non-empty hexadecimal (max 64 characters)"
+        );
         let endpoint = format!(
             "{}/rest/build-status/1.0/commits/{}",
-            self.root_url,
-            commit_hash.trim()
+            self.root_url, commit_hash
         );
         let values = self
             .all_pages(&endpoint, &[], "Bitbucket Build Status")
@@ -1476,11 +1485,12 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
             McpToolSpec {
                 effect: crate::tools::McpEffect::RemoteRead,
                 name: "bitbucket_builds",
-                description: "Verilen commit hash için Bitbucket Data Center CI/CD build statülerini getirir.",
+                description: "Verilen commit hash için Bitbucket Data Center CI/CD build statülerini getirir. all=true tüm sayfaları sınırlı olarak okur; eksik liste yerine hata döndürür, onay vermez.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
-                        "commit": { "type": "string", "description": "Git commit hash değeri" }
+                        "commit": { "type": "string", "description": "Git commit hash değeri" },
+                        "all": { "type": "boolean", "default": false, "description": "Tam liste; en fazla 50 sayfa, sayfa başına 100 kayıt" }
                     },
                     "required": ["commit"]
                 }),
@@ -1521,14 +1531,30 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
             },
             McpToolSpec {
                 effect: crate::tools::McpEffect::RemoteRead,
+                name: "bitbucket_merge_status",
+                description: "Bitbucket PR merge ön kontrolünün ham canMerge/conflicted/vetoes durumunu okur. Merge/onay yapmaz; sonuç işlem yetkisi veya kesin güncel commit kanıtı değildir.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project": { "type": "string", "minLength": 1 },
+                        "repo": { "type": "string", "minLength": 1 },
+                        "pr": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["project", "repo", "pr"],
+                    "additionalProperties": false
+                }),
+            },
+            McpToolSpec {
+                effect: crate::tools::McpEffect::RemoteRead,
                 name: "bitbucket_pr_comments",
-                description: "Pull request yorumlarını ve review aktivitelerini listeler.",
+                description: "Pull request yorumlarını ve review aktivitelerini listeler. complete=true, yalnız güncel ve tamamlanmış sayfalama kanıtı döner; eksik veri hatadır. Onay/merge yetkisi vermez.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "project": { "type": "string" },
                         "repo": { "type": "string" },
-                        "pr": { "type": "integer" }
+                        "pr": { "type": "integer" },
+                        "complete": { "type": "boolean", "default": false, "description": "CLI --complete ile aynı: cache okumasını atla, en çok 20 sayfa/2000 aktivite; eksik sayfalama veya tekrar eden ID hatadır." }
                     },
                     "required": ["project", "repo", "pr"]
                 }),
@@ -1692,7 +1718,18 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                     )),
                 }
             }
-            "bitbucket_builds" => self.build_status(req_str(args, "commit")?).await,
+            "bitbucket_builds" => {
+                let commit = req_str(args, "commit")?;
+                let all = match args.get("all") {
+                    None => false,
+                    Some(value) => value.as_bool().context("Parametre 'all' boolean olmalı")?,
+                };
+                if all {
+                    self.build_status_all(commit).await
+                } else {
+                    self.build_status(commit).await
+                }
+            }
             "bitbucket_create_pr" => {
                 let mut reviewers = opt_string_array(args, "reviewers")?;
                 if reviewers.is_empty() {
@@ -1721,6 +1758,23 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 })
                 .await
             }
+            "bitbucket_merge_status" => {
+                let object = args
+                    .as_object()
+                    .context("Merge durum parametreleri JSON nesnesi olmalı")?;
+                anyhow::ensure!(
+                    object
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "project" | "repo" | "pr")),
+                    "Merge durum sorgusu yalnız project, repo ve pr kabul eder"
+                );
+                let project = req_str(args, "project")?;
+                let repo = req_str(args, "repo")?;
+                let pr_id = args.get("pr").and_then(Value::as_u64).ok_or_else(|| {
+                    anyhow!("Eksik veya geçersiz parametre: 'pr' (integer bekleniyor)")
+                })?;
+                self.merge_status(project, repo, pr_id).await
+            }
             "bitbucket_view_pr" | "bitbucket_pr_comments" => {
                 let project = req_str(args, "project")?;
                 let repo = req_str(args, "repo")?;
@@ -1730,7 +1784,17 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 if tool_name == "bitbucket_view_pr" {
                     self.view_pr(project, repo, pr_id).await
                 } else {
-                    self.pr_comments(project, repo, pr_id).await
+                    let complete = match args.get("complete") {
+                        None => false,
+                        Some(value) => value
+                            .as_bool()
+                            .context("Parametre 'complete' boolean olmalı")?,
+                    };
+                    if complete {
+                        self.complete_pr_comments(project, repo, pr_id).await
+                    } else {
+                        self.pr_comments(project, repo, pr_id).await
+                    }
                 }
             }
             "bitbucket_comment_pr" => {

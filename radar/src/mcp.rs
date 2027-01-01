@@ -489,10 +489,12 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    const EXPECTED_MCP_TOOL_COUNT: usize = 65;
+
     #[test]
     fn all_mcp_tools_have_unique_names_and_object_schemas() {
         let tools = all_mcp_tools();
-        assert_eq!(tools.len(), 64);
+        assert_eq!(tools.len(), EXPECTED_MCP_TOOL_COUNT);
         let mut names = HashSet::new();
         for tool in tools {
             assert!(
@@ -508,6 +510,7 @@ mod tests {
             "confluence_create_page",
             "confluence_update_page",
             "bitbucket_create_pr",
+            "bitbucket_merge_status",
             "bitbucket_comment_pr",
             "bitbucket_review_status",
             "bitbucket_approve_pr",
@@ -580,7 +583,16 @@ mod tests {
         let list = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &ctx)
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 64);
+        let listed_tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(listed_tools.len(), EXPECTED_MCP_TOOL_COUNT);
+        let listed_names: HashSet<_> = listed_tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        let registered_tools = all_mcp_tools();
+        let registered_names: HashSet<_> = registered_tools.iter().map(|tool| tool.name).collect();
+        assert_eq!(listed_names, registered_names);
+        assert!(listed_names.contains("bitbucket_merge_status"));
 
         let bad_json = handle_jsonrpc_line("{not-json", &ctx).await.unwrap();
         assert_eq!(bad_json["error"]["code"], -32700);

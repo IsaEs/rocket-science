@@ -82,8 +82,10 @@ commands do not change review state.
 | --- | --- | --- | --- |
 | Create PR | `bb create-pr` | `bitbucket_create_pr` | `POST /pull-requests` |
 | Get PR and changes | `bb view-pr` | `bitbucket_view_pr` | `GET /pull-requests/{id}` + changes |
+| Inspect merge status only | `bb merge-status` | `bitbucket_merge_status` | `GET /pull-requests/{id}/merge` |
 | Select diff path/context/format | `bb diff --path … --context-lines … --format …` | `bitbucket_diff` options | `GET /diff[/{path}]` |
 | List comments and review activity | `bb pr-comments` | `bitbucket_pr_comments` | paged PR activities |
+| Require complete fresh activities | `bb pr-comments --complete` | `bitbucket_pr_comments` with `complete: true` | bounded GET pages; fails instead of truncating |
 | Add comment/reply | `bb comment-pr` | `bitbucket_comment_pr` | `POST /comments` |
 | Delete comment | `bb delete-pr-comment` | `bitbucket_delete_pr_comment` | versioned `DELETE /comments/{id}` |
 | Set reviewer status | `bb review-status` | `bitbucket_review_status` | `PUT /participants/{userSlug}` |
@@ -92,6 +94,25 @@ The follow-up adds paginated `bb commits` / `bitbucket_commits` and
 `bb branches` / `bitbucket_branches`. Commit references use Bitbucket's `until`
 parameter; branch filtering uses `filterText`. Both retain the raw server page
 and add per-item `jira_keys`, so the response shape is not the Bridge's.
+
+Merge status returns the existing raw Bitbucket response through both paths;
+missing evidence stays missing. It does not perform a merge, approve a PR,
+or establish permission to act on a particular commit.
+
+PR activity inspection defaults to the existing legacy list. Opting into CLI
+`--complete` or MCP `complete: true` uses the same fresh read, bounded to 20
+pages / 2,000 unique activity IDs. Missing pagination evidence, repeated IDs,
+or stale pages fail instead of returning a partial list. A successful read
+includes `exact_complete: true`; this is pagination evidence only, not approval
+or permission to modify a PR.
+
+Build-status inspection defaults to the existing single response. CLI `bb builds
+--all` and MCP `bitbucket_builds` with `all: true` use the same bounded reader
+(up to 50 pages / 100 rows per page), requiring a non-empty hexadecimal commit
+hash of at most 64 characters. Missing or inconsistent pagination fields,
+non-advancing cursors, stale/error pages and exhausted budgets fail the entire
+read, not a partial success. `isLastPage: true` denotes pagination only, not
+build approval, PR approval or merge permission.
 
 PR creation supports `--draft` / `draft: true` on Bitbucket Data Center 8.18+
 and checks the server version before creating a draft PR.

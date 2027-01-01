@@ -186,6 +186,7 @@ radar bb branches --project CORE --repo payment-service --filter release --order
 radar bb diff --project CORE --repo payment-service --pr 7 --path src/main.rs --context-lines 15 --format compact
 radar bb view-pr --project CORE --repo payment-service --pr 7
 radar bb pr-comments --project CORE --repo payment-service --pr 7
+radar bb pr-comments --project CORE --repo payment-service --pr 7 --complete
 radar bb create-pr --project CORE --repo payment-service --from-ref feature/PROJ-123 --to-ref main --title "PROJ-123: update" --dry-run
 radar bb create-pr --project CORE --repo payment-service --from-ref feature/PROJ-123 --to-ref main --title "PROJ-123: update" --draft
 radar bb comment-pr --project CORE --repo payment-service --pr 7 --text "Burayı gözden geçirin" --path src/main.rs --line 42 --line-type ADDED --dry-run
@@ -194,6 +195,7 @@ radar bb review-status --project CORE --repo payment-service --pr 7 --user-slug 
 radar bb approve --project CORE --repo payment-service --pr 7 --dry-run
 radar bb decline --project CORE --repo payment-service --pr 7 --comment "Kapsam dışı" --dry-run
 radar bb builds abc123def
+radar bb builds abc123def --all
 
 # OpenShift / Kubernetes REST API
 radar oc pods -n prod-core
@@ -536,7 +538,7 @@ mutlak dizinde `settings.json` aranır, yoksa Radar her zamanki kullanıcı
 ayarına düşer. Bu seçenek sunucu başlangıcında çalışma dizinini sabitler;
 verilmezse eski davranış korunur.
 
-`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 64 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, `db_execute`) dışarı açar.
+`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 65 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, `db_execute`) dışarı açar.
 
 Commit ve branch listeleme sayfalıdır; `--start` ve `--limit` ile sonraki
 sayfalar alınır. Yanıtta Bitbucket `values` ve sayfalama alanları korunur;

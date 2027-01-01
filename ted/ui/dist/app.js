@@ -1670,13 +1670,18 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
         running: "Çalışıyor / cevap bekliyor", success: "Tamamlandı", error: "Hata", cancelled: "Durduruldu", waiting: "Beklemede"
     };
     let snapshot = { active: [], history: [] };
+    // Cached diagnostic history remains useful during a daemon outage, but is
+    // not evidence of the current state. Reopening also requires a fresh read.
+    let freshness = "loading";
+    let snapshotAt = null;
     let fingerprint = "";
     let timer;
     let pending;
     let generation = 0;
     const elapsedLabels = new Map();
     const clock = (value) => new Date(value).toLocaleTimeString("tr-TR");
-    const duration = (entry) => Math.max(0, (Date.parse(entry.finished_at ?? new Date().toISOString()) - Date.parse(entry.started_at)) / 1000).toFixed(1) + "s";
+    const snapshotClock = (value) => new Date(value).toLocaleString("tr-TR");
+    const duration = (entry) => Math.max(0, (Date.parse(entry.finished_at ?? (freshness !== "fresh" && snapshotAt ? snapshotAt : new Date().toISOString())) - Date.parse(entry.started_at)) / 1000).toFixed(1) + "s";
     const matches = (entry) => (periodicBox.checked || !entry.periodic)
         && (picker.value === "all" || entry.channel === picker.value ||
             (picker.value === "radar" && ["jira", "jenkins", "bitbucket"].includes(entry.channel)))
@@ -1710,9 +1715,10 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
     function showDetail(entry) {
         detail.textContent = [
             `${entry.channel.toUpperCase()} · ${entry.action}${entry.build != null ? " #" + entry.build : ""}`,
+            freshness === "fresh" ? "" : `Son alınan kayıt · canlı durum doğrulanmadı (${snapshotAt ? snapshotClock(snapshotAt) : "—"})`,
             `Durum: ${statusLabels[entry.status] ?? entry.status}`,
             `Başladı: ${clock(entry.started_at)}`,
-            entry.finished_at ? `Bitti: ${clock(entry.finished_at)} (${duration(entry)})` : `Süre: ${duration(entry)} (sürüyor)`,
+            entry.finished_at ? `Bitti: ${clock(entry.finished_at)} (${duration(entry)})` : `Süre: ${duration(entry)} (${freshness === "fresh" ? "sürüyor" : "son kayıt"})`,
             entry.issue ? `İş: ${entry.issue}` : "", entry.environment ? `Ortam: ${entry.environment}` : "",
             ...(entry.net ? [
                 `\nDış çağrı: ${entry.net.source} · ${entry.net.operation}`,
@@ -1729,12 +1735,22 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
     function draw() {
         const active = snapshot.active.filter(matches);
         const history = snapshot.history.filter(matches);
-        const last = [...history].reverse().find(e => e.status === "success");
-        latest.replaceChildren(h("span", { textContent: active.length ? active.length + " işlem sürüyor: " + active.map(e => e.action).join(" · ") : "Şu anda çalışan işlem yok." }), h("span", { class: "muted", textContent: last ? "Son başarılı: " + last.action + " · " + clock(last.finished_at ?? last.started_at) : "Bu kanalda henüz başarılı işlem yok." }));
+        // Never interpret a filter or an unverified snapshot as "nothing running".
+        if (freshness !== "fresh") {
+            latest.replaceChildren(h("span", { class: freshness === "stale" ? "warn" : "muted", textContent: freshness === "loading" ? "Output güncelleniyor…" : snapshotAt ? "Output güncel değil. Hangar bağlantısı yeniden deneniyor." : "Output bilgisi alınamadı. Hangar bağlantısı yeniden deneniyor." }), ...(snapshotAt ? [h("span", { class: "muted", textContent: "Son alınan kayıt: " + snapshotClock(snapshotAt) + " · canlı durum doğrulanmadı." })] : []));
+        }
+        else {
+            const last = [...history].reverse().find(e => e.status === "success");
+            latest.replaceChildren(h("span", { textContent: active.length ? active.length + " işlem sürüyor: " + active.map(e => e.action).join(" · ") :
+                    snapshot.active.length ? "Seçili filtrede çalışan işlem yok." : "Şu anda çalışan işlem yok." }), h("span", { class: "muted", textContent: last ? "Son başarılı: " + last.action + " · " + clock(last.finished_at ?? last.started_at) : "Seçili filtrede başarılı işlem yok." }));
+        }
         const entries = [...history, ...active];
         const oldScroll = rows.scrollTop;
         elapsedLabels.clear();
-        rows.replaceChildren(...(entries.length ? entries.map(entryRow) : [h("p", { class: "muted", textContent: "Henüz kayıt yok. Hangar işlemleri burada görünecek." })]));
+        const emptyText = !snapshotAt ? "Output kayıtları henüz doğrulanmadı." :
+            snapshot.active.length || snapshot.history.length ? "Seçili filtreye uyan kayıt yok." :
+                freshness === "fresh" ? "Henüz kayıt yok. Hangar işlemleri burada görünecek." : "Son alınan kayıtta işlem yok; güncel durum bilinmiyor.";
+        rows.replaceChildren(...(entries.length ? entries.map(entryRow) : [h("p", { class: "muted", textContent: emptyText })]));
         rows.scrollTop = follow.checked ? rows.scrollHeight : oldScroll;
         // The selected row follows the newest snapshot; clear it when it left the list or filter.
         const current = entries.find(e => e.id === selectedId);
@@ -1758,9 +1774,18 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
                 return;
             // Browser footer reuses the visible Output snapshot, so it stays fresh
             // without an extra /activity request or polling a hidden full history.
-            onActivity(data.active.map(e => e.action).slice(0, 8));
+            const validRows = (entries) => Array.isArray(entries) && entries.every(e => e !== null && typeof e === "object" && Number.isFinite(e.id) && typeof e.channel === "string" && typeof e.action === "string" &&
+                typeof e.status === "string" && typeof e.started_at === "string" && Number.isFinite(Date.parse(e.started_at)) &&
+                (e.finished_at === null || (typeof e.finished_at === "string" && Number.isFinite(Date.parse(e.finished_at)))));
             const next = JSON.stringify(data);
-            if (next !== fingerprint) {
+            const changed = next !== fingerprint || freshness !== "fresh";
+            // Identical, previously validated snapshots need no repeat row parsing.
+            if (changed && (!validRows(data?.active) || !validRows(data?.history)))
+                throw new Error("Invalid Output snapshot");
+            onActivity(data.active.map(e => e.action).slice(0, 8));
+            snapshotAt = new Date().toISOString();
+            freshness = "fresh";
+            if (changed) {
                 snapshot = data;
                 fingerprint = next;
                 draw();
@@ -1777,9 +1802,9 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
             }
         }
         catch {
-            if (seq === generation && !panel.hidden) {
-                fingerprint = "";
-                latest.textContent = "Output bilgisi alınamadı. Hangar bağlantısı yeniden deneniyor.";
+            if (seq === generation && !panel.hidden && freshness !== "stale") {
+                freshness = "stale";
+                draw();
             }
         }
         finally {
@@ -1805,6 +1830,7 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
             pending = undefined;
             return;
         }
+        freshness = "loading";
         draw();
         void fetchOutput();
         timer = window.setInterval(() => void fetchOutput(), 1000);
@@ -3554,6 +3580,7 @@ const worklogInventoryActions = {
     verify_exact_jira_id_separately: { statuses: ["uncertain"], label: "Jira'daki kesin pozitif ID ile ayrı doğrulama" },
     verify_exact_tempo_marker_separately: { statuses: ["uncertain", "blocked"], label: "Özgün Tempo marker ile ayrı doğrulama" },
     blocked_no_usable_receipt: { statuses: ["uncertain", "blocked"], label: "Kullanılabilir makbuz yok; ayrı inceleme" },
+    recorded_local_observation_review_only: { statuses: ["uncertain"], label: "Önceki yerel kanıt kaydı; güncel uzak kanıt değil" },
     recorded_sent_read_only: { statuses: ["sent"], label: "Yerel gönderim kaydı; uzak kanıt değil" },
     legacy_sent_unverified: { statuses: ["sent"], label: "Eski gönderim kaydı; doğrulanmadı" },
     recorded_not_dispatched_review_only: { statuses: ["failed"], label: "Yerel gönderilmedi kaydı; sadece inceleme" },
@@ -3576,7 +3603,7 @@ function worklogInventoryPanel(draft) {
                 return;
             const counts = {
                 draft: 0, sent: 0, failed: 0, blocked: 0, uncertain: 0,
-                held_jira_id_review: 0, held_tempo_marker_review: 0, held_no_usable_receipt: 0,
+                held_jira_id_review: 0, held_tempo_marker_review: 0, held_no_usable_receipt: 0, held_local_observation_review: 0,
             };
             const expected = new Map(draft.entries.map(e => [e.key, e]));
             const seen = new Set();
@@ -3594,6 +3621,14 @@ function worklogInventoryPanel(draft) {
                 if (!entry || seen.has(row.issue) || row.minutes !== entry.minutes || row.status !== entry.status ||
                     !action || !action.statuses.includes(row.status))
                     throw new Error("Inventory row mismatch");
+                const recorded = row.next_action === "recorded_local_observation_review_only";
+                const localId = entry.receipt?.local_observation?.receipt_id;
+                if (recorded ? typeof row.local_observation_id !== "string" ||
+                    !/^[1-9][0-9]{0,19}$/.test(row.local_observation_id) ||
+                    BigInt(row.local_observation_id) > 18446744073709551615n ||
+                    row.local_observation_id !== localId :
+                    row.local_observation_id !== undefined || localId !== undefined)
+                    throw new Error("Inventory local observation mismatch");
                 seen.add(row.issue);
                 counts[row.status]++;
                 if (row.next_action === "verify_exact_jira_id_separately")
@@ -3602,14 +3637,16 @@ function worklogInventoryPanel(draft) {
                     counts.held_tempo_marker_review++;
                 if (row.next_action === "blocked_no_usable_receipt")
                     counts.held_no_usable_receipt++;
-                list.append(h("li", { textContent: `${entry.key} · ${entry.minutes} dk · ${action.label}` }));
+                if (recorded)
+                    counts.held_local_observation_review++;
+                list.append(h("li", { textContent: `${entry.key} · ${entry.minutes} dk · ${action.label}${recorded ? ` (ID ${row.local_observation_id})` : ""}` }));
             }
             const held = counts.blocked + counts.uncertain;
             if (view.full_day_blocked !== (held > 0) ||
                 Object.keys(counts).some(key => view.summary[key] !== counts[key]) ||
-                counts.held_jira_id_review + counts.held_tempo_marker_review + counts.held_no_usable_receipt !== held)
+                counts.held_jira_id_review + counts.held_tempo_marker_review + counts.held_no_usable_receipt + counts.held_local_observation_review !== held)
                 throw new Error("Inventory summary mismatch");
-            result.replaceChildren(h("p", { textContent: `Taslak: ${counts.draft} · Gönderildi kaydı: ${counts.sent} · Hata: ${counts.failed} · Ön kontrol engeli: ${counts.blocked} · Belirsiz: ${counts.uncertain}` }), h("p", { class: held ? "warn" : "muted", textContent: held ? `Günün kayıt engeli: ${held} satır. Jira ID incelemesi: ${counts.held_jira_id_review} · Tempo marker incelemesi: ${counts.held_tempo_marker_review} · Kullanılabilir makbuz yok: ${counts.held_no_usable_receipt}. Engel değişmedi.` : "Kaydedilmiş revizyonda engelli veya belirsiz satır yok; bu bir gönderim izni değildir." }), list);
+            result.replaceChildren(h("p", { textContent: `Taslak: ${counts.draft} · Gönderildi kaydı: ${counts.sent} · Hata: ${counts.failed} · Ön kontrol engeli: ${counts.blocked} · Belirsiz: ${counts.uncertain}` }), h("p", { class: held ? "warn" : "muted", textContent: held ? `Günün kayıt engeli: ${held} satır. Jira ID incelemesi: ${counts.held_jira_id_review} · Tempo marker incelemesi: ${counts.held_tempo_marker_review} · Kullanılabilir makbuz yok: ${counts.held_no_usable_receipt} · Yerel kanıt kaydı: ${counts.held_local_observation_review}. Engel değişmedi.` : "Kaydedilmiş revizyonda engelli veya belirsiz satır yok; bu bir gönderim izni değildir." }), list);
         }
         catch {
             if (box.isConnected)
@@ -4153,6 +4190,25 @@ function aiReviewSameTarget(a, b) {
         && a.token_env === b.token_env && a.draft_revision === b.draft_revision
         && a.outbound_sha256 === b.outbound_sha256;
 }
+// The local Rust selector returns these fixed preflight messages. Match only
+// exact known errors and never display raw IPC/config/provider error strings.
+function aiReviewTargetHint(error) {
+    const message = typeof error === "string" ? error : error instanceof Error ? error.message : "";
+    switch (message) {
+        case "Prompt model configuration could not be loaded":
+            return "Kayıtlı Hangar ayarı okunamadı veya doğrulanamadı. Ayarlar ekranında kaydet ve doğrula.";
+        case "Text chat is disabled; enable [agent.ai] text_chat_enabled explicitly":
+            return "Metin sohbeti kapalı. Kayıtlı [agent.ai] ayarında text_chat_enabled seçeneğini kontrol et.";
+        case "Text chat model is not configured":
+            return "Model bulunamadı. Model adını [[agent.ai.models]] kaydıyla birebir eşleştir veya geçerli varsayılan modeli tanımla.";
+        case "Text chat model configuration is invalid or ambiguous":
+            return "Model kaydı geçersiz veya birden fazla eşleşiyor. Tekil model adı ve token_env ortam değişkeni adını kontrol et (token değeri değil).";
+        case "Text chat requires a configured HTTPS base URL without credentials, query or fragment":
+            return "[agent.ai] base_url geçerli HTTPS temel adresi olmalı; kimlik bilgisi, sorgu veya parça içermemeli.";
+        default:
+            return "Kayıtlı AI ayarını ve taslağı kontrol et; ayrıntılı aşama bilgisi için Output ekranında AI kanalına bak.";
+    }
+}
 async function renderPromptReview() {
     const mount = view;
     const invoke = aiReviewInvoke();
@@ -4167,12 +4223,15 @@ async function renderPromptReview() {
     const model = h("input", { type: "text", spellcheck: false, autocomplete: "off", ariaLabel: "Model adı", placeholder: "Boş: yapılandırılmış varsayılan model" });
     const proposal = h("textarea", { rows: 8, spellcheck: false, autocomplete: "off", ariaLabel: "Önerilen prompt", placeholder: "Herhangi bir kaynaktan aldığın öneriyi elle yapıştır." });
     const status = h("p", { role: "status", class: "muted small" });
+    const targetStatus = h("p", { role: "status", class: "muted small", hidden: true });
+    const targetHelp = h("p", { id: "prompt-target-help", class: "muted small" });
     const draftOut = h("div", { class: "ai-review-result" });
     const targetOut = h("div", { class: "ai-review-result" });
     const compareOut = h("div", { class: "ai-review-result" });
     const exportOut = h("div", { class: "ai-review-result" });
     const prepare = h("button", { type: "button", textContent: "Yerel önizle" });
     const targetBtn = h("button", { type: "button", textContent: "Model hedefini önizle" });
+    targetBtn.setAttribute("aria-describedby", "prompt-target-help");
     const compareBtn = h("button", { type: "button", textContent: "Yerel karşılaştır" });
     const exportBtn = h("button", { type: "button", textContent: "CLI istek JSON'unu hazırla" });
     const improveBtn = h("button", { type: "button", class: "primary", textContent: "Modelden iyileştirme iste" });
@@ -4190,7 +4249,15 @@ async function renderPromptReview() {
         return { original: original.value, protected: anchors.value.split(/\r?\n/).filter(line => line.length > 0) };
     }
     function choice() { return model.value === "" ? null : model.value; }
-    function statusText(message) { status.textContent = message; }
+    function statusText(message, area = "draft") {
+        status.textContent = area === "draft" ? message : "";
+        targetStatus.textContent = area === "target" ? message : "";
+        targetStatus.hidden = area !== "target";
+    }
+    function targetFailure(error) {
+        resetTarget();
+        statusText("Model hedefi doğrulanamadı; modele ağ isteği gönderilmedi. " + aiReviewTargetHint(error), "target");
+    }
     function alive(ticket) { return ticket === epoch && status.isConnected && mount.contains(status); }
     function textLimit(text) {
         return aiReviewBytes(text, AI_REVIEW_TEXT_LIMIT) <= AI_REVIEW_TEXT_LIMIT
@@ -4209,6 +4276,13 @@ async function renderPromptReview() {
         const busy = pending || sending;
         prepare.disabled = !invoke || busy || !valid;
         targetBtn.disabled = !invoke || busy || !prepared || prepared.possible_credential || aiReviewBytes(model.value, 512) > 512;
+        const help = !invoke ? "Hedef önizleme yalnız masaüstünde kullanılabilir."
+            : !prepared ? "Önce Taslak bölümünde Yerel önizle işlemini tamamla."
+                : prepared.possible_credential ? "Taslakta olası kimlik bilgisi var; metinden çıkar ve yeniden önizle."
+                    : aiReviewBytes(model.value, 512) > 512 ? "Model adını 512 UTF-8 bayt veya altına indir."
+                        : "";
+        targetHelp.textContent = help;
+        targetHelp.hidden = !help;
         compareBtn.disabled = !invoke || busy || !prepared || !textLimit(proposal.value) || !proposal.value.trim();
         reviewed.disabled = busy || !prepared || !target || prepared.possible_credential;
         exportBtn.disabled = reviewed.disabled || !reviewed.checked;
@@ -4229,7 +4303,7 @@ async function renderPromptReview() {
         compareOut.replaceChildren();
         resetTarget();
     }
-    function invalidate(message) { ++epoch; pending = false; statusText(message); controls(); }
+    function invalidate(message, area = "draft") { ++epoch; pending = false; statusText(message, area); controls(); }
     function textBlock(text) { return h("pre", { class: "ai-review-text", textContent: text }); }
     function detailText(label, value) {
         return h("p", { class: "small" }, h("strong", { textContent: label + " · " }), h("span", { textContent: value }));
@@ -4262,19 +4336,23 @@ async function renderPromptReview() {
             throw new Error("Girdi sınırı aşıldı");
         return await invoke("prompt_review_native", { action, input, model: selected });
     }
-    async function run(work) {
+    async function run(work, area = "draft") {
         if (sending)
             return;
         const ticket = ++epoch;
         pending = true;
-        statusText("Yerel inceleme sürüyor…");
+        statusText("Yerel inceleme sürüyor…", area);
         controls();
         try {
             await work(ticket);
         }
-        catch {
-            if (alive(ticket))
-                statusText("Yerel inceleme yapılamadı. Metin sınırlarını, birebir korunan ifadeleri ve kayıtlı AI ayarını kontrol et.");
+        catch (error) {
+            if (alive(ticket)) {
+                if (area === "target")
+                    targetFailure(error);
+                else
+                    statusText("Yerel inceleme yapılamadı. Metin sınırlarını, birebir korunan ifadeleri ve kayıtlı AI ayarını kontrol et.");
+            }
         }
         finally {
             if (alive(ticket)) {
@@ -4285,7 +4363,7 @@ async function renderPromptReview() {
     }
     original.addEventListener("input", () => { resetDraft(); invalidate(textLimit(original.value) ? "Taslak değişti. Yeniden önizle." : "Orijinal prompt sınırı aşıldı (16 KiB / 512 satır). Metin kesilmedi."); });
     anchors.addEventListener("input", () => { resetDraft(); invalidate(anchorsLimit() ? "Korunan ifadeler değişti. Yeniden önizle." : "Korunan ifadeler sınırı aşıldı (32 satır, her biri 256 UTF-8 bayt). Metin kesilmedi."); });
-    model.addEventListener("input", () => { resetTarget(); invalidate(aiReviewBytes(model.value, 512) <= 512 ? "Model değişti. Hedefi yeniden önizle." : "Model adı 512 UTF-8 bayt sınırını aştı. Metin kesilmedi."); });
+    model.addEventListener("input", () => { resetTarget(); invalidate(aiReviewBytes(model.value, 512) <= 512 ? "Model değişti. Hedefi yeniden önizle." : "Model adı 512 UTF-8 bayt sınırını aştı. Metin kesilmedi.", "target"); });
     proposal.addEventListener("input", () => { compareOut.replaceChildren(); invalidate(textLimit(proposal.value) ? "Öneri değişti. Yeniden karşılaştır." : "Öneri sınırı aşıldı (16 KiB / 512 satır). Metin kesilmedi."); });
     reviewed.addEventListener("change", () => { exportOut.replaceChildren(); controls(); });
     cancel.addEventListener("click", () => { resetDraft(); invalidate("Önizleme iptal edildi. Geç sonuçlar gösterilmeyecek."); });
@@ -4323,8 +4401,8 @@ async function renderPromptReview() {
             throw new Error("Invalid target preview");
         target = t;
         drawTarget(t);
-        statusText("Model hedefi hazır. Her iki önizlemeyi incele.");
-    }));
+        statusText("Model hedefi hazır. Her iki önizlemeyi incele.", "target");
+    }, "target"));
     compareBtn.addEventListener("click", () => void run(async (ticket) => {
         const p = prepared, d = draft, value = proposal.value;
         compareOut.replaceChildren();
@@ -4349,16 +4427,17 @@ async function renderPromptReview() {
         pending = true;
         resetExport();
         compareOut.replaceChildren();
-        statusText("Gönderim için hedef yeniden doğrulanıyor…");
+        statusText("Gönderim için hedef yeniden doğrulanıyor…", "target");
         controls();
         void (async () => {
+            let sendInvoked = false;
             try {
                 const fresh = await local("target", d, selected);
                 if (!alive(ticket))
                     return;
                 if (!aiReviewTargetMatches(p, fresh, selected) || !aiReviewSameTarget(t, fresh)) {
                     resetTarget();
-                    statusText("Model hedefi değişti. Hedefi yeniden önizle ve incele.");
+                    statusText("Model hedefi değişti. Hedefi yeniden önizle ve incele.", "target");
                     return;
                 }
                 // Native independently derives all digests and the full original,
@@ -4366,7 +4445,10 @@ async function renderPromptReview() {
                 const input = JSON.stringify({ draft: d, expected_revision: p.revision, expected_outbound_sha256: p.outbound_sha256, expected_target_sha256: t.target_sha256 });
                 if (!invoke || aiReviewBytes(input, AI_REVIEW_JSON_LIMIT) > AI_REVIEW_JSON_LIMIT)
                     throw new Error("Invalid native input");
-                statusText("Sistem onayını bekliyor; onaylanırsa tek model isteği gönderilir.");
+                statusText("Sistem onayını bekliyor; onaylanırsa tek model isteği gönderilir.", "target");
+                // Only after invoking this boundary might an approved network send
+                // have occurred. Earlier target-recheck failures are strictly local.
+                sendInvoked = true;
                 const result = await invoke("prompt_improve_native", { input, model: selected });
                 if (!alive(ticket))
                     return;
@@ -4377,11 +4459,15 @@ async function renderPromptReview() {
                     throw new Error("Invalid native proposal");
                 proposal.value = c.proposal;
                 drawComparison(c);
-                statusText(c.decision === "blocked" ? "Model önerisi bloke; kullanma." : "Model önerisi hazır. İnsan incelemesi gerekli.");
+                statusText(c.decision === "blocked" ? "Model önerisi bloke; kullanma." : "Model önerisi hazır. İnsan incelemesi gerekli.", "target");
             }
-            catch {
-                if (alive(ticket))
-                    statusText("Model isteği reddedildi, tamamlanamadı veya yanıt doğrulanamadı. Onay verildiyse veri ulaşmış olabilir. Otomatik yeniden deneme yok. Aşama ve hata sınıfı için Output ekranında AI kanalına bak.");
+            catch (error) {
+                if (alive(ticket)) {
+                    if (sendInvoked)
+                        statusText("Model isteği reddedildi, tamamlanamadı veya yanıt doğrulanamadı. Onay verildiyse veri ulaşmış olabilir. Otomatik yeniden deneme yok. Aşama ve hata sınıfı için Output ekranında AI kanalına bak.", "target");
+                    else
+                        targetFailure(error);
+                }
             }
             finally {
                 if (status.isConnected && mount.contains(status)) {
@@ -4404,7 +4490,7 @@ async function renderPromptReview() {
             return;
         if (!aiReviewTargetMatches(p, fresh, selected) || !aiReviewSameTarget(t, fresh)) {
             resetTarget();
-            statusText("Model hedefi değişti. Hedefi yeniden önizle ve incele.");
+            statusText("Model hedefi değişti. Hedefi yeniden önizle ve incele.", "target");
             return;
         }
         const body = JSON.stringify({ draft: d, expected_revision: p.revision, expected_outbound_sha256: p.outbound_sha256, expected_target_sha256: t.target_sha256 }, null, 2);
@@ -4417,20 +4503,20 @@ async function renderPromptReview() {
                     throw new Error("Clipboard unavailable");
                 await navigator.clipboard.writeText(json.value);
                 if (alive(copiedAt))
-                    statusText("JSON kopyalandı. Yalnız kendin dosyaya kaydet ve komutu çalıştır.");
+                    statusText("JSON kopyalandı. Yalnız kendin dosyaya kaydet ve komutu çalıştır.", "target");
             }
             catch {
                 if (alive(copiedAt)) {
                     json.focus();
                     json.select();
-                    statusText("JSON seçildi. Ctrl+C ile kopyala.");
+                    statusText("JSON seçildi. Ctrl+C ile kopyala.", "target");
                 }
             }
         });
         exportOut.append(h("h3", { textContent: "Elle CLI adımı · gönderilmedi" }), h("p", { class: "muted small", textContent: "JSON'u UTF-8 improve.json olarak kaydet. Ayarlar ekranındaki aynı Hangar ayar dosyasının tam yolunu kullan. Bu dosya hassas olabilir; saklama/silme sana ait. Açık --send olmadan gönderim yok." }), json, copy, textBlock(`ted agent prompt improve --config "<aynı Hangar ayar dosyası>" --model=${t.requested_model} --send < improve.json`), h("p", { class: "small", textContent: "PowerShell'de UTF-8 dosya yönlendirmesi için cmd /d /c kullan veya cmd terminalinde çalıştır. Çıktıdaki comparison.proposal metnini elle yukarıya yapıştırıp karşılaştır. Hedef değişirse komut reddedilir; yeniden önizle." }));
-        statusText("CLI JSON hazır. Hiçbir veri modele gönderilmedi.");
-    }));
-    mount.replaceChildren(title, intro, availability, h("section", { class: "card ai-review-card" }, h("h3", { textContent: "1 · Taslak" }), h("label", {}, h("strong", { textContent: "Orijinal prompt" }), original), h("label", {}, h("span", { textContent: "Korunacak ifadeler (isteğe bağlı; en çok 32 satır, 256 UTF-8 bayt/satır)" }), anchors), h("div", { class: "bar" }, prepare, cancel, clear), status, draftOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "2 · İsteğe bağlı model hedefi" }), h("label", {}, h("span", { textContent: "Yapılandırılmış model adı (birebir)" }), model), targetBtn, targetOut, reviewLabel, h("div", { class: "bar" }, improveBtn, exportBtn), h("p", { class: "muted small", textContent: "Windows masaüstünde kısa metinler (en çok 768 karakter / 10 satır) için sistem onayı; daha uzun metinlerde açık CLI adımı. Bir istek, otomatik tekrar yok." }), exportOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "3 · Öneriyi karşılaştır (model gerekmez)" }), h("label", {}, h("span", { textContent: "Önerilen prompt (16 KiB / 512 satır)" }), proposal), compareBtn, compareOut), h("details", { class: "card" }, h("summary", { textContent: "Serbest metin sohbeti · mevcut CLI" }), h("p", { textContent: "Yalnız kayıtlı HTTPS kurumsal model; varsayılan kapalı. Serbest sohbet için metnini kendin gözden geçirip UTF-8 dosyaya kaydet; aynı ayarı ve model adını seç." }), textBlock('ted agent chat --config "<Hangar ayar dosyası>" --model <model> --send < reviewed-prompt.txt'), h("p", { class: "muted small", textContent: "Yanıt yalnız metin. Araç, terminal, Jira veya başka işlem otomatik çalışmaz." })));
+        statusText("CLI JSON hazır. Hiçbir veri modele gönderilmedi.", "target");
+    }, "target"));
+    mount.replaceChildren(title, intro, availability, h("section", { class: "card ai-review-card" }, h("h3", { textContent: "1 · Taslak" }), h("label", {}, h("strong", { textContent: "Orijinal prompt" }), original), h("label", {}, h("span", { textContent: "Korunacak ifadeler (isteğe bağlı; en çok 32 satır, 256 UTF-8 bayt/satır)" }), anchors), h("div", { class: "bar" }, prepare, cancel, clear), status, draftOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "2 · İsteğe bağlı model hedefi" }), h("label", {}, h("span", { textContent: "Yapılandırılmış model adı (birebir)" }), model), targetBtn, targetHelp, targetStatus, targetOut, reviewLabel, h("div", { class: "bar" }, improveBtn, exportBtn), h("p", { class: "muted small", textContent: "Windows masaüstünde kısa metinler (en çok 768 karakter / 10 satır) için sistem onayı; daha uzun metinlerde açık CLI adımı. Bir istek, otomatik tekrar yok." }), exportOut), h("section", { class: "card ai-review-card" }, h("h3", { textContent: "3 · Öneriyi karşılaştır (model gerekmez)" }), h("label", {}, h("span", { textContent: "Önerilen prompt (16 KiB / 512 satır)" }), proposal), compareBtn, compareOut), h("details", { class: "card" }, h("summary", { textContent: "Serbest metin sohbeti · mevcut CLI" }), h("p", { textContent: "Yalnız kayıtlı HTTPS kurumsal model; varsayılan kapalı. Serbest sohbet için metnini kendin gözden geçirip UTF-8 dosyaya kaydet; aynı ayarı ve model adını seç." }), textBlock('ted agent chat --config "<Hangar ayar dosyası>" --model <model> --send < reviewed-prompt.txt'), h("p", { class: "muted small", textContent: "Yanıt yalnız metin. Araç, terminal, Jira veya başka işlem otomatik çalışmaz." })));
     controls();
 }
 function pistContextCard(key, state, clean) {
@@ -8972,16 +9058,28 @@ async function renderAgents() {
     body.append(h("div", { class: "bar" }, h("strong", { textContent: "Agent Manager" }), h("span", { class: "grow" }), old), info, h("div", { class: "bar" }, filter, kind, live, refresh), filterNote, warning, overlapSlot, list);
     target.replaceChildren(body);
     let generation = 0;
+    let queriedIssue = "";
+    const inputIssue = () => filter.value.trim().toUpperCase();
+    const updateFilterNote = () => {
+        const scope = queriedIssue
+            ? "Tam Jira filtresi yalnız kayıtlı Jira bağı olan oturum/çalıştırıcı kayıtlarını kapsar; inceleme ve workflow bağları tahmin edilmez. Sorgulanan: " + queriedIssue + "."
+            : "";
+        const pending = inputIssue() !== queriedIssue
+            ? " Jira filtresi henüz uygulanmadı; sonuç kapsamı: " + (queriedIssue || "tüm Jira işleri") + ". Enter veya Yenile / filtrele ile uygula."
+            : "";
+        filterNote.textContent = (scope + pending).trim();
+    };
     const load = async () => {
         const seq = ++generation;
         const q = new URLSearchParams();
-        if (filter.value.trim())
-            q.set("issue", filter.value.trim().toUpperCase());
+        queriedIssue = inputIssue();
+        if (queriedIssue)
+            q.set("issue", queriedIssue);
         if (kind.value)
             q.set("kind", kind.value);
         if (live.value)
             q.set("state", live.value);
-        filterNote.textContent = q.has("issue") ? "Tam Jira filtresi yalnız kayıtlı Jira bağı olan oturum/çalıştırıcı kayıtlarını kapsar; inceleme ve workflow bağları tahmin edilmez." : "";
+        updateFilterNote();
         warning.replaceChildren();
         overlapSlot.replaceChildren();
         list.replaceChildren(h("p", { class: "muted", textContent: "Kayıtlar okunuyor…" }));
@@ -8992,7 +9090,10 @@ async function renderAgents() {
             const capped = (data.coverage ?? []).filter(c => c.enumeration_capped || c.record_cap_reached || c.byte_cap_reached || c.row_cap_reached);
             warning.replaceChildren(h("p", { class: "muted small", textContent: data.rows.length + " kayıt gösteriliyor" + (data.partial ? " · Kısmi sonuç" : "") }), ...(data.latest_records_complete === false ? [h("p", { class: "warn", textContent: "En yeni kayıtların tümü doğrulanamadı; yalnız gözlemlenebilen kayıtlar sıralanır." })] : []), ...capped.map(c => h("p", { class: "warn small", textContent: inventoryKinds[c.kind] + " · " + c.enumerated + " dizin girdisi, " + c.selected_records + " kayıt seçildi · kaynak tarama sınırı" })), ...data.warnings.map(textContent => h("p", { class: "warn small", textContent })));
             overlapSlot.replaceChildren(localAgentOverlapPanel(data.rows));
-            list.replaceChildren(...(data.rows.length ? data.rows.map(inventoryCard) : [h("p", { class: "muted", textContent: "Bu kapsamda Hangar kayıtlı oturum veya görev yok." })]));
+            const complete = data.partial === false && data.latest_records_complete === true && capped.length === 0;
+            list.replaceChildren(...(data.rows.length ? data.rows.map(inventoryCard) : [h("p", { class: complete ? "muted" : "warn", textContent: complete
+                        ? "Bu kapsamda Hangar kayıtlı oturum veya görev yok."
+                        : "Bu sorguda kayıt gözlenmedi; tarama tamamlanmadığı için kayıt bulunmadığı doğrulanamadı. Daha dar filtreyle yeniden oku." })]));
         }
         catch (error) {
             if (seq === generation)
@@ -9000,6 +9101,7 @@ async function renderAgents() {
         }
     };
     refresh.addEventListener("click", () => void load());
+    filter.addEventListener("input", updateFilterNote);
     filter.addEventListener("keydown", event => { if (event.key === "Enter")
         void load(); });
     kind.addEventListener("change", () => void load());
@@ -12609,7 +12711,7 @@ async function renderConfluence() {
             search('type = page AND space = "' + key + '"'); })), data)))));
     }
     else if (cfTab === "tree") {
-        const filter = input("Belge adı veya içeriği");
+        const filter = input("Belge adı, ID veya içerik");
         filter.type = "search";
         const space = h("select", { ariaLabel: "Yerel space" });
         const rootFilter = h("select", { ariaLabel: "Yerel kök proje" });
@@ -12632,13 +12734,14 @@ async function renderConfluence() {
                 rootFilter.value = oldRoot;
         }
         const inScope = (r) => (!space.value || cfText(r.space) === space.value) && (!rootFilter.value || rootOf(r) === rootFilter.value);
+        const matchesFilter = (id, title, q) => !q || title.toLocaleLowerCase("tr").includes(q) || (/^\d+$/.test(q) && id === q);
         function draw() {
             if (showingHits)
                 return;
             const scoped = rows.filter(inScope);
             roots = cfBuildTree(scoped);
             const q = filter.value.trim().toLocaleLowerCase("tr");
-            const shown = (n) => !q || n.title.toLocaleLowerCase("tr").includes(q) || n.children.some(shown);
+            const shown = (n) => matchesFilter(n.id, n.title, q) || n.children.some(shown);
             let visible = 0, limited = false;
             const nodeEl = (n, depth) => {
                 if (visible >= maxVisible || depth > 64) {
@@ -12647,7 +12750,7 @@ async function renderConfluence() {
                 }
                 visible++;
                 const kids = n.children.filter(shown);
-                const open = !!q || cfTreeOpen.has(n.id) || (depth === 0 && !cfTreeClosedRoots.has(n.id));
+                const open = !!q || (depth === 0 ? !cfTreeClosedRoots.has(n.id) : cfTreeOpen.has(n.id));
                 const toggle = h("button", { type: "button", class: "cf-toggle", ariaLabel: kids.length ? (open ? "Daralt" : "Genişlet") : "Alt sayfa yok", textContent: kids.length ? (open ? "▾" : "▸") : "·", disabled: !kids.length });
                 toggle.addEventListener("click", () => {
                     if (depth === 0) {
@@ -12665,6 +12768,8 @@ async function renderConfluence() {
                 const label = h("button", { type: "button", class: "cf-node" + (n.id === selected ? " on" : ""), title: n.missing ? "Bu üst sayfa aynada yok." : "v" + n.version + " · " + n.space, textContent: n.title, disabled: n.missing });
                 if (!n.missing)
                     label.addEventListener("click", () => showPage(n.id));
+                if (n.id === selected)
+                    label.setAttribute("aria-current", "page");
                 const marks = [];
                 if (n.missing)
                     marks.push(pill("çekilmemiş", "failed"));
@@ -12689,7 +12794,7 @@ async function renderConfluence() {
                 }
                 return li;
             };
-            const matching = scoped.filter(r => !q || cfText(r.title).toLocaleLowerCase("tr").includes(q));
+            const matching = scoped.filter(r => matchesFilter(cfText(r.id), cfText(r.title), q));
             const fragment = document.createDocumentFragment();
             if (mode === "tree") {
                 treeBox.setAttribute("role", "tree");
@@ -12703,7 +12808,11 @@ async function renderConfluence() {
             else {
                 treeBox.setAttribute("role", "list");
                 for (const r of matching.slice(0, maxVisible)) {
-                    fragment.append(h("div", { role: "listitem", class: "cf-doc-row" }, button(cfText(r.title) || cfText(r.id), () => showPage(cfText(r.id))), h("span", { class: "muted small", textContent: cfText(r.space) + " · v" + cfText(r.version) }), dirtyBadge(r.dirty)));
+                    const id = cfText(r.id);
+                    const label = button(cfText(r.title) || id, () => showPage(id));
+                    if (id === selected)
+                        label.setAttribute("aria-current", "page");
+                    fragment.append(h("div", { role: "listitem", class: "cf-doc-row" }, label, h("span", { class: "muted small", textContent: cfText(r.space) + " · ID " + id + " · v" + cfText(r.version) }), dirtyBadge(r.dirty)));
                 }
                 limited = matching.length > maxVisible;
             }
@@ -12736,17 +12845,38 @@ async function renderConfluence() {
             }
             selected = id;
             if (!showingHits) {
-                cfRows(r.ancestors).forEach(a => { cfTreeOpen.add(cfText(a.id)); cfTreeClosedRoots.delete(cfText(a.id)); });
+                // A reader/context link may select a document hidden by the active title filter.
+                if (!matchesFilter(id, cfText(r.title), filter.value.trim().toLocaleLowerCase("tr")))
+                    filter.value = "";
+                revealAncestors(r);
                 draw();
                 if (widened)
                     count.textContent += " · bağlantı için kapsam genişletildi";
             }
             openLocalPage(id, showPage);
         }
+        function revealAncestors(r) {
+            cfRows(r.ancestors).forEach(a => {
+                const id = cfText(a.id);
+                cfTreeOpen.add(id);
+                cfTreeClosedRoots.delete(id);
+            });
+        }
         function restoreTree() {
             showingHits = false;
             results.replaceChildren(evidence(localStatus), count, treeBox);
             draw();
+        }
+        function returnToBrowse() {
+            // A content match need not occur in the title. Restore the browsable
+            // catalogue, keeping the project/space and chosen document, not the query.
+            if (showingHits) {
+                filter.value = "";
+                const r = localCatalog.get(selected);
+                if (r && inScope(r))
+                    revealAncestors(r);
+            }
+            restoreTree();
         }
         async function reload() {
             if (busy)
@@ -12798,7 +12928,7 @@ async function renderConfluence() {
                 }
                 const hits = cfRows(data.hits);
                 const scopedHits = hits.filter(r => localCatalog.has(cfText(r.id)) && inScope(localCatalog.get(cfText(r.id))));
-                results.replaceChildren(heading("Yerel eşleşmeler", scopedHits.length + " kayıt"), evidence(data), ...(scopedHits.length < hits.length ? [h("p", { class: "muted small", textContent: "Yerel katalog/proje kapsamı dışında kalan sonuçlar gizlendi." })] : []), button("Listeye dön", restoreTree), items(scopedHits, r => card(cfText(r.title), "Satır " + cfText(r.line), h("pre", { class: "cf-snippet", textContent: cfText(r.text) + (r.text_truncated === true ? " … [kesildi]" : "") }), localPageButton(cfText(r.id), showPage))));
+                results.replaceChildren(heading("Yerel eşleşmeler", scopedHits.length + " kayıt"), evidence(data), ...(scopedHits.length < hits.length ? [h("p", { class: "muted small", textContent: "Yerel katalog/proje kapsamı dışında kalan sonuçlar gizlendi." })] : []), button("Listeye dön", returnToBrowse), items(scopedHits, r => card(cfText(r.title), "Satır " + cfText(r.line), h("pre", { class: "cf-snippet", textContent: cfText(r.text) + (r.text_truncated === true ? " … [kesildi]" : "") }), localPageButton(cfText(r.id), showPage))));
             });
         };
         filter.addEventListener("input", () => { if (!busy) {
@@ -12817,7 +12947,7 @@ async function renderConfluence() {
             clearSelection();
             restoreTree();
         } });
-        controls.append(row(filter, button("İçerikte ara", searchLocal), button("Yerel listeyi yenile", () => void reload(), true)), row(space, rootFilter, button("Ağaç", () => { mode = "tree"; restoreTree(); }), button("Liste", () => { mode = "list"; restoreTree(); })));
+        controls.append(row(filter, button("İçerikte ara", searchLocal), button("Yerel listeyi yenile", () => void reload(), true)), row(space, rootFilter, button("Ağaç", () => { mode = "tree"; returnToBrowse(); }), button("Liste", () => { mode = "list"; returnToBrowse(); })));
         // The config summary may lack Radar's own selected profile/environment root.
         // Attempt exactly one *local* status read; report errors without falling back remotely.
         await reload();
@@ -12856,9 +12986,60 @@ async function renderConfluence() {
         const depth = input("Derinlik 1–3", "1", "number");
         depth.min = "1";
         depth.max = "3";
-        const graphNode = (r) => card(cfText(r.title) || cfText(r.key) || cfText(r.id), cfText(r.type) + " · " + cfText(r.id), localPageButton(cfText(r.id).replace(/^page:/, "")));
+        // Graph reads are derived from the retained legacy snapshot. Its source
+        // revisions/generation are not verified by Radar. Keep that limitation in
+        // the visible result, not only in the collapsed raw JSON.
+        const graphNotice = () => h("p", { class: "warn small", textContent: "Kayıtlı yerel graf · Kaynak sürümleri, graf üretimi ve uzak güncellik doğrulanmadı. Sonuçlar kanıt değil, araştırma adaylarıdır." });
+        const nodeLabel = (r) => cfText(r.title) || cfText(r.key) || cfText(r.host) || cfText(r.id);
+        const nodeKind = (r) => {
+            switch (cfText(r.type)) {
+                case "page": return "Sayfa";
+                case "section": return "Bölüm";
+                case "jira": return "Jira referansı";
+                case "site": return "Dış kaynak";
+                default: return "Düğüm türü belirsiz";
+            }
+        };
+        const graphNode = (r) => {
+            const id = cfText(r.id), kind = cfText(r.type);
+            const meta = [nodeKind(r), id];
+            if (kind === "page") {
+                if (cfText(r.space))
+                    meta.push(cfText(r.space));
+                if (cfText(r.version))
+                    meta.push("Kayıtlı v" + cfText(r.version));
+            }
+            if (typeof r.distance === "number" && Number.isInteger(r.distance) && r.distance >= 0)
+                meta.push(r.distance === 0 ? "Başlangıç" : r.distance + " adım");
+            const pageId = kind === "page" && /^page:\d{1,30}$/.test(id) ? id.slice(5)
+                : kind === "section" && /^\d{1,30}$/.test(cfText(r.page)) && id.startsWith("section:" + cfText(r.page) + "#") ? cfText(r.page) : "";
+            return card(nodeLabel(r), meta.join(" · "), localPageButton(pageId));
+        };
+        function graphList(title, rows, render, data, note) {
+            results.replaceChildren(heading(title, rows.length + " kayıt"), graphNotice(), ...(note ? [h("p", { class: "muted small", textContent: note })] : []), items(rows, render, "Kayıtlı grafta gösterilecek sonuç yok."), raw(data));
+        }
+        function graphEdges(nodes, edges) {
+            const names = new Map(nodes.map(r => [cfText(r.id), nodeLabel(r)]));
+            const relationship = (kind) => {
+                switch (kind) {
+                    case "parent_of": return "Üst sayfa ilişkisi";
+                    case "contains": return "Bölüm içerir";
+                    case "links_to": return "Sayfaya bağlantı verir";
+                    case "mentions_jira": return "Jira anahtarını anıyor";
+                    case "links_site": return "Dış kaynağa bağlantı verir";
+                    default: return "İlişki türü belirsiz";
+                }
+            };
+            return items(edges, r => {
+                const f = cfText(r.from), t = cfText(r.to);
+                return card((names.get(f) || f) + " → " + (names.get(t) || t), relationship(cfText(r.type)), h("small", { class: "muted", textContent: f + " → " + t }));
+            }, "Kayıtlı bağlantı yok.");
+        }
         const projects = input("Jira proje anahtarları (isteğe bağlı)");
-        controls.append(row(projects, button("Grafı oluştur", () => void run({ action: "graph_build", jira_projects: projects.value.split(",").map(x => x.trim().toUpperCase()).filter(Boolean) }, results, data => results.replaceChildren(heading("Graf oluşturuldu"), kpis([["Düğüm", data.nodes], ["Bağlantı", data.edges], ["Aynada olmayan bağlantı", data.broken_links]]), raw(data))), true), button("Yetim sayfalar", () => void run({ action: "graph_orphans" }, results, data => listResult("Yetim sayfalar", cfRows(data.pages), graphNode, data))), button("Kırık / eksik bağlantılar", () => void run({ action: "graph_broken_links" }, results, data => listResult("Aynada olmayan bağlantılar", cfRows(data.links), r => card(cfText(r.from_title), cfText(r.target_title) || cfText(r.target_id), localPageButton(cfText(r.from))), data)))), row(from, depth, button("Komşuları bul", () => void run({ action: "graph_neighbors", id: from.value.trim(), depth: Number(depth.value) }, results, data => results.replaceChildren(heading("Komşular"), kpis([["Düğüm", cfRows(data.nodes).length], ["Bağlantı", cfRows(data.edges).length]]), items(cfRows(data.nodes), graphNode), h("h4", { textContent: "Bağlantılar" }), items(cfRows(data.edges), r => card(cfText(r.type), cfText(r.from) + " → " + cfText(r.to))), raw(data)))), to, button("En kısa yol", () => void run({ action: "graph_path", from: from.value.trim(), to: to.value.trim() }, results, data => listResult(data.found ? "En kısa yol" : "Bağlantı yolu yok", cfRows(data.path), graphNode, data)))), row(button("Wiki iskeleti", () => void run({ action: "wiki_init" }, results, data => results.replaceChildren(heading("Wiki iskeleti"), h("p", { textContent: cfText(data.wiki) }), raw(data)))), ...[["wiki_lint", "Wiki denetle"], ["wiki_stale", "Bayat notlar"]].map(([action, label]) => button(label, () => void run({ action }, results, data => results.replaceChildren(heading(label), kpis([["Hata", data.errors], ["Uyarı", data.warnings], ["Bayat", data.stale]]), items(cfRows(data.issues), r => card(cfText(r.note), cfText(r.message) + (r.page_id ? " · kaynak sayfa " + cfText(r.page_id) + ": nottaki sürüm v" + cfText(r.note_version) + ", aynadaki v" + cfText(r.mirror_version) : ""), pill(cfText(r.severity), r.severity === "error" ? "failed" : "indeterminate"), localPageButton(cfText(r.page_id))), "Bu kategoride kayıt yok."), raw(data)))))));
+        controls.append(h("p", { class: "muted small", textContent: "Graf, yerel aynadaki sayfa, bölüm ve metin referanslarından oluşur. Wiki ise türetilmiş notların kaynak uyarılarını denetler; uzak Confluence/Jira durumunu doğrulamaz." }), row(projects, button("Grafı oluştur", () => void run({ action: "graph_build", jira_projects: projects.value.split(",").map(x => x.trim().toUpperCase()).filter(Boolean) }, results, data => results.replaceChildren(heading("Graf oluşturuldu"), graphNotice(), kpis([["Düğüm", data.nodes], ["Bağlantı", data.edges], ["Aynada olmayan bağlantı", data.broken_links]]), raw(data))), true), button("Yetim sayfalar", () => void run({ action: "graph_orphans" }, results, data => graphList("Kayıtlı grafta yetim sayfalar", cfRows(data.pages), graphNode, data, "Yalnız sayfadan sayfaya bağlantılar dikkate alınır; üst-alt sayfa ilişkileri sayılmaz."))), button("Kırık / eksik bağlantılar", () => void run({ action: "graph_broken_links" }, results, data => graphList("Graf oluşturulurken aynada olmayan bağlantılar", cfRows(data.links), r => card(cfText(r.from_title), cfText(r.target_title) || cfText(r.target_id), localPageButton(cfText(r.from))), data, "Uzak sayfanın bulunmadığı veya silindiği anlamına gelmez.")))), row(from, depth, button("Komşuları bul", () => void run({ action: "graph_neighbors", id: from.value.trim(), depth: Number(depth.value) }, results, data => {
+            const nodes = cfRows(data.nodes), edges = cfRows(data.edges);
+            results.replaceChildren(heading("Kayıtlı graf komşuları"), graphNotice(), h("p", { class: "muted small", textContent: "Başlangıç: " + cfText(data.start) + " · İlişkiler iki yönde taranır; oklar kayıtlı bağlantı yönünü gösterir." }), kpis([["Düğüm", nodes.length], ["Bağlantı", edges.length]]), items(nodes, graphNode), h("h4", { textContent: "Bağlantılar" }), graphEdges(nodes, edges), raw(data));
+        })), to, button("En kısa yol", () => void run({ action: "graph_path", from: from.value.trim(), to: to.value.trim() }, results, data => graphList(data.found === true ? "Kayıtlı grafta en kısa yol" : data.found === false ? "Kayıtlı grafta yol bulunamadı" : "Yol sonucu belirsiz", cfRows(data.path), graphNode, data, "İlişkiler iki yönde taranır. Yol, yönlü bir bağımlılık veya uzak sistemde yol bulunmadığının kanıtı değildir.")))), row(button("Wiki iskeleti", () => void run({ action: "wiki_init" }, results, data => results.replaceChildren(heading("Wiki iskeleti"), h("p", { textContent: cfText(data.wiki) }), raw(data)))), ...[["wiki_lint", "Wiki denetle"], ["wiki_stale", "Bayat notlar"]].map(([action, label]) => button(label, () => void run({ action }, results, data => results.replaceChildren(heading(label), h("p", { class: "muted small", textContent: "Yerel not ve kaynak sürümü denetimi · Uzak güncellik veya notların doğruluğu doğrulanmadı." }), ...(action === "wiki_stale" ? [h("p", { class: "muted small", textContent: "Sayaçlar tüm denetimi, liste yalnız bayat uyarıları gösterir." })] : []), kpis([["Hata", data.errors], ["Uyarı", data.warnings], ["Bayat", data.stale]]), items(cfRows(data.issues), r => card(cfText(r.note), cfText(r.message) + (r.page_id ? " · kaynak sayfa " + cfText(r.page_id) + ": nottaki sürüm v" + cfText(r.note_version) + ", aynadaki v" + cfText(r.mirror_version) : ""), pill(cfText(r.severity), r.severity === "error" ? "failed" : "indeterminate"), localPageButton(cfText(r.page_id))), "Bu yerel sonuçta uyarı yok; not doğruluğu doğrulanmadı."), raw(data)))))));
     }
 }
 function createPodsPanel(panel, onClose) {

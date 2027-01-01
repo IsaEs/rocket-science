@@ -10,6 +10,9 @@ on:
       - ".github/scripts/zizmor-requirements.txt"
       - ".github/scripts/windows-bundle.py"
       - ".github/scripts/test_windows_bundle.py"
+      - ".github/scripts/ci_release_evidence.py"
+      - ".github/scripts/ci_source_proof.py"
+      - ".github/scripts/test_ci_release_evidence.py"
 permissions:
   contents: read
 concurrency:
@@ -31,6 +34,8 @@ jobs:
           python -m pip install --require-hashes --only-binary=:all: -r .github/scripts/zizmor-requirements.txt
       - name: Prove scanner detects synthetic workflow mutations
         run: python -m unittest discover -s .github/scripts -p test_quality_report.py -v
+      - name: Verify full CI reuse policy
+        run: python -m unittest discover -s .github/scripts -p test_ci_release_evidence.py -v
       - name: Verify the portable Windows package contract
         run: python -m unittest discover -s .github/scripts -p test_windows_bundle.py -v
       - name: Audit workflow configuration (findings do not gate merge)
