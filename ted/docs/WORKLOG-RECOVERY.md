@@ -58,7 +58,8 @@ payload token nor the returned digest is an approval credential.
 Tests use synthetic loopback APIs and actual local CLI/MCP/HTTP and Chromium
 entry points. No company services, Jira/Tempo write or user data are used.
 
-Optional paired-process smoke (freshly built binaries; on Windows add .exe):
+Paired-process smoke, also run by `.github/workflows/paired.yml` (freshly built
+binaries; on Windows add .exe):
 
     python ted/tests/worklog_paired_smoke.py --ted ted/target/debug/ted --radar radar/target/debug/radar
 
