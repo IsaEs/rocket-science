@@ -488,6 +488,19 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
     std::fs::write(tree.join("src/Broken.java"), "class Broken { void f( {\n").unwrap();
     std::fs::write(tree.join("src/New.txt"), "not parser source\n").unwrap();
     std::fs::write(tree.join("src/ATest.java"), "class ATest { void t() {} }\n").unwrap();
+    // Exact Java path components; a different directory with a similar prefix
+    // is not a Maven mirror. A direct src/test file is a test even without suffix.
+    for (file, body) in [
+        ("src/test/Foo.java", "class Foo {}\n"),
+        ("src/main/java/a/Bar.java", "class Bar {}\n"),
+        ("src/test/java/a/BarITCase.java", "class BarITCase {}\n"),
+        ("src/main/javascript/Faux.java", "class Faux {}\n"),
+        ("src/test/javascript/FauxTest.java", "class FauxTest {}\n"),
+    ] {
+        let full = tree.join(file);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, body).unwrap();
+    }
     git(&tree, &["add", "-A"]);
     git(&tree, &["commit", "-qm", "change"]);
     std::fs::write(tree.join("file.txt"), "local\n").unwrap();
@@ -777,7 +790,7 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
     assert_eq!(review["base_sha"], base_sha);
     assert_eq!(review["head_sha"], head_sha);
     assert_eq!(review["uncommitted_excluded"], true);
-    assert_eq!(review["totals"]["tests_changed_in_diff"], 1);
+    assert_eq!(review["totals"]["tests_changed_in_diff"], 4);
     let file = |path: &str| {
         review["files"]
             .as_array()
@@ -798,6 +811,14 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
     );
     assert_eq!(a["test_candidates"][0]["path"], "src/ATest.java");
     assert_eq!(a["test_candidates"][0]["evidence"], "changed_in_diff");
+    assert_eq!(file("src/test/Foo.java")["is_test"], true);
+    assert_eq!(file("src/test/Foo.java")["test_candidates"], json!([]));
+    let bar = file("src/main/java/a/Bar.java");
+    assert!(bar["test_candidates"].as_array().unwrap().iter().any(|c| {
+        c["path"] == "src/test/java/a/BarITCase.java" && c["evidence"] == "changed_in_diff"
+    }));
+    let faux = file("src/main/javascript/Faux.java");
+    assert_eq!(faux["test_candidates"], json!([]));
     assert_eq!(file("src/Broken.java")["status"], "unknown");
     assert_eq!(file("src/New.txt")["status"], "unsupported");
     assert_eq!(file("src/Gone.java")["git_status"], "deleted");
