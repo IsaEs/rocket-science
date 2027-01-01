@@ -72,12 +72,12 @@ jobs:
       - run: cargo test -p pist --locked
       - name: Status probe timing (informational log)
         run: cargo test -p pist --locked --lib probe_timing_report -- --nocapture
-      - run: cargo build -p pist --profile release-pist --locked
+      - run: cargo build -p pist --release --locked
       - name: Stage binary
         shell: bash
         run: |
           mkdir -p dist
-          cp ../target/release-pist/pist.exe dist/pist.exe
+          cp ../target/release/pist.exe dist/pist.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ inputs.artifact_name || 'pist-windows-x86_64' }}
@@ -106,11 +106,11 @@ jobs:
       - run: cargo fmt -p pist -- --check
       - run: cargo clippy -p pist --all-targets --locked -- -D warnings
       - run: cargo test -p pist --locked
-      - run: cargo build -p pist --profile release-pist --locked
+      - run: cargo build -p pist --release --locked
       - name: Stage binary
         run: |
           mkdir -p dist
-          cp ../target/release-pist/pist dist/pist-macos-aarch64
+          cp ../target/release/pist dist/pist-macos-aarch64
           chmod +x dist/pist-macos-aarch64
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

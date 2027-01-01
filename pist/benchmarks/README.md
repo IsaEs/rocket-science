@@ -9,8 +9,8 @@ afterward. It uses no real credentials or services and adds no Pist dependency.
 From the repository root:
 
 ```sh
-cargo build --profile release-pist --locked --manifest-path pist/Cargo.toml
-python3 pist/benchmarks/large_log_tail.py --binary target/release-pist/pist \
+cargo build --release --locked --manifest-path pist/Cargo.toml
+python3 pist/benchmarks/large_log_tail.py --binary target/release/pist \
   --temp-root /path/to/external/scratch --repeats 5
 ```
 
@@ -80,7 +80,7 @@ reporting. The streaming parser keeps one current event, the group index and
 bounded summaries, retaining stack text only for the requested `show` ID.
 File EOF is captured once per file and truncation during scan fails explicitly.
 
-Build the current executable with `cargo build -p pist --profile release-pist --locked`. For a reference before the workspace migration use its original `cargo build --release --locked`; preserve the previous binary at a separate path. Run:
+Build the current executable with `cargo build -p pist --release --locked`. For a reference before the workspace migration use its original `cargo build --release --locked`; preserve the previous binary at a separate path. Run:
 
 ```sh
 python3 benchmarks/large_error_groups.py --binary /path/to/current/pist \

@@ -10,12 +10,12 @@ Release binary'lerini derleyip ölçümleri **seri** çalıştırın (aynı anda
 Sadece sentetik veriler; kurumsal bağlantı, gerçek token veya VDI gerekmiyor.
 
 ```powershell
-cargo build --profile release-radar --locked --manifest-path radar/Cargo.toml
+cargo build --release --locked --manifest-path radar/Cargo.toml
 cargo build --release --locked --manifest-path ted/Cargo.toml
 npm ci --prefix ted/ui/tests
 npm exec --prefix ted/ui/tests -- playwright install chromium
 node ted/ui/tests/performance-baseline.cjs
-python .github/scripts/performance-baseline.py --radar target/release-radar/radar.exe --ted target/release/ted.exe
+python .github/scripts/performance-baseline.py --radar target/release/radar.exe --ted target/release/ted.exe
 ```
 
 GitHub Actions içindeki **Performance baseline** workflow'u temiz Windows runner'da

@@ -2,16 +2,3 @@
 members = ["radar", "ted", "pist"]
 exclude = ["pist/gpui"]
 resolver = "3"
-
-# Preserve the original release profiles rather than optimizing all binaries alike.
-[profile.release-radar]
-inherits = "release"
-opt-level = "z"
-lto = true
-codegen-units = 1
-strip = true
-
-[profile.release-pist]
-inherits = "release"
-lto = true
-strip = true

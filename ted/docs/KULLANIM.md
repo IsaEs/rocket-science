@@ -49,7 +49,7 @@ Pist ve ajan CLI kurulumu ilk Jira işini okumak için gerekmez.
 ```sh
 git clone https://github.com/IsaEs/rocket-science.git
 cd rocket-science/radar
-cargo build --profile release-radar --locked
+cargo build --release --locked
 cd ../ted
 npm ci --prefix ui
 npm run build --prefix ui
@@ -57,7 +57,7 @@ cargo build --release --locked
 ```
 
 Kendi işletim sisteminizin derleme hedefini ve masaüstü bağımlılıklarını
-kullanın. Derleme çıktıları repo kökündeki `target/release/` (TED), `target/release-radar/` (Radar) ve `target/release-pist/` (Pist) dizinlerindedir (Windows'ta
+kullanın. Derleme çıktıları repo kökündeki ortak `target/release/` dizinindedir (Windows'ta
 `.exe`). Hedef işletim sistemi için test sağlanmış hazır Windows paketiyle
 yerel kaynak derlemesini karıştırmayın.
 

@@ -7,19 +7,19 @@ Bu çalışma Hangar'a geçiş değildir. TED, Radar ve klasik Pist üç bağım
 Repo kökünden:
 
 ```sh
-cargo build -p radar --profile release-radar --locked
+cargo build -p radar --release --locked
 cargo build -p ted --release --locked
-cargo build -p pist --profile release-pist --locked
+cargo build -p pist --release --locked
 cargo test --workspace --locked
 ```
 
 | Araç | Profil | Çıktı (Windows) |
 | --- | --- | --- |
-| Radar | release-radar | target/release-radar/radar.exe |
+| Radar | release | target/release/radar.exe |
 | TED | release | target/release/ted.exe |
-| Pist | release-pist | target/release-pist/pist.exe |
+| Pist | release | target/release/pist.exe |
 
-Radar eski boyut odaklı opt-level=z, LTO, codegen-units=1 ve strip ayarını korur; Pist eski LTO ve strip ayarını korur; TED standart release profilinde kalır. Debug çıktıları repo kökündeki target/debug içinde birleşir. Bir paketin alt klasöründen aynı komutlar çalışabilir. CARGO_TARGET_DIR özel bir yol olarak ayarlanmışsa çıktı o kökte olur. Kök lockfile tek çözüm olduğu için daha önce farklı sürümler kullanılan ortak bağımlılıklar birleşir; bağımsız eski lockfile'ların sürüm kümesi dışına yeni registry sürümü eklenmemiştir. Gerçek Windows koşuları ve performans karşılaştırması gereklidir.
+Ürün sahibi 1 Ocak'ta EXE boyutunun kritik olmadığını belirtti. Üç araç Cargo'nun standart release profilini kullanır; Radar'ın önceki boyut odaklı ayarları ve Pist'in özel LTO/strip ayarları kaldırıldı. Boyut, çalışma hızı ve derleme süresi değişimi performans raporunda ölçülecek; daha hızlı olduğu henüz kanıtlanmadı. Debug çıktıları repo kökündeki target/debug içinde birleşir. Bir paketin alt klasöründen aynı komutlar çalışabilir. CARGO_TARGET_DIR özel bir yol olarak ayarlanmışsa çıktı o kökte olur. Kök lockfile tek çözüm olduğu için daha önce farklı sürümler kullanılan ortak bağımlılıklar birleşir; bağımsız eski lockfile'ların sürüm kümesi dışına yeni registry sürümü eklenmemiştir. Gerçek Windows koşuları ve performans karşılaştırması gereklidir.
 
 ## Dağıtım
 

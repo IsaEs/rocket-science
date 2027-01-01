@@ -53,7 +53,7 @@ jobs:
       - run: npm exec --prefix ted/ui/tests -- playwright install chromium
       - name: Verify hot-cache fixture invariants
         run: python -m unittest discover -s .github/scripts -p test_performance_cache.py
-      - run: cargo build --profile release-radar --locked --manifest-path radar/Cargo.toml
+      - run: cargo build --release --locked --manifest-path radar/Cargo.toml
       - run: cargo build --release --locked --manifest-path ted/Cargo.toml
       - name: Run browser and binary baselines serially (isolated runner)
         shell: pwsh
@@ -61,7 +61,7 @@ jobs:
           New-Item -ItemType Directory -Path perf-results -Force | Out-Null
           node ted/ui/tests/performance-baseline.cjs > perf-results/ui.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python .github/scripts/performance-baseline.py --radar target/release-radar/radar.exe --ted target/release/ted.exe --isolated-windows-ipc > perf-results/binaries.json
+          python .github/scripts/performance-baseline.py --radar target/release/radar.exe --ted target/release/ted.exe --isolated-windows-ipc > perf-results/binaries.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: project search-text synthetic corpus (report-only, no gate)
         shell: pwsh

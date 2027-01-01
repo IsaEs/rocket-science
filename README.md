@@ -54,9 +54,9 @@ binary'si olarak workflow artifact'ına yüklenir.
 Yerelde:
 
 ```sh
-cargo build -p radar --profile release-radar --locked
+cargo build -p radar --release --locked
 cargo build -p ted --release --locked
-cargo build -p pist --profile release-pist --locked
+cargo build -p pist --release --locked
 ```
 
 ## Release

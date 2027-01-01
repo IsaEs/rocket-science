@@ -9,7 +9,7 @@ Gerçek kurumsal sistemlere veya token'lara ihtiyaç olmadan, release build ile
 çalıştırın:
 
 ```bash
-cargo test --profile release-radar performance_baseline_response_processing -- --ignored --nocapture
+cargo test --release performance_baseline_response_processing -- --ignored --nocapture
 ```
 
 Fixture'lar benchmark içinde deterministik üretilir: 500 Graylog mesajı, 500

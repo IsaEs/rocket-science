@@ -56,12 +56,12 @@ jobs:
       - run: cargo fmt -p radar -- --check
       - run: cargo clippy -p radar --all-targets --locked -- -D warnings
       - run: cargo test -p radar --locked
-      - run: cargo build -p radar --profile release-radar --locked
+      - run: cargo build -p radar --release --locked
       - name: Stage binary
         shell: bash
         run: |
           mkdir -p dist
-          cp ../target/release-radar/radar.exe dist/radar.exe
+          cp ../target/release/radar.exe dist/radar.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: radar-windows-x86_64
@@ -90,11 +90,11 @@ jobs:
       - run: cargo fmt -p radar -- --check
       - run: cargo clippy -p radar --all-targets --locked -- -D warnings
       - run: cargo test -p radar --locked
-      - run: cargo build -p radar --profile release-radar --locked
+      - run: cargo build -p radar --release --locked
       - name: Stage binary
         run: |
           mkdir -p dist
-          cp ../target/release-radar/radar dist/radar-macos-aarch64
+          cp ../target/release/radar dist/radar-macos-aarch64
           chmod +x dist/radar-macos-aarch64
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
