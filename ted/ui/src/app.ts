@@ -14,6 +14,7 @@
 /// <reference path="prompt-review.ts" />
 /// <reference path="pist-context.ts" />
 /// <reference path="ai-ui-actions.ts" />
+/// <reference path="voice-ui-input.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
 
