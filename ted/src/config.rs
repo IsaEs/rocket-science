@@ -55,6 +55,11 @@ pub struct UpdateConfig {
     /// says; installing is the explicit `ted update`. Only tagged release builds check.
     pub enabled: bool,
     pub interval_hours: u32,
+    /// Download and verify a newly found release in the background. Off by default.
+    pub auto_prepare: bool,
+    /// Install an already prepared release when TED is idle (no terminal, run or
+    /// action), then reopen. Off by default; every install gate still applies.
+    pub auto_install: bool,
     /// `owner/repo`; defaults to the repository that published this build.
     pub repo: Option<String>,
     /// GitHub or a mirror with the same paths; defaults to https://github.com.
@@ -68,6 +73,8 @@ impl Default for UpdateConfig {
         Self {
             enabled: true,
             interval_hours: 6,
+            auto_prepare: false,
+            auto_install: false,
             repo: None,
             base: None,
             proxy: None,

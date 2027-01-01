@@ -55,9 +55,20 @@ pub fn source(config: &TedConfig) -> Result<Source> {
     .map_err(|e| anyhow!(e))
 }
 
+static TED_TARGET: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Only the hidden in-app update helper runs from a temporary copy of TED; it
+/// names the real executable it must replace.
+pub fn set_ted_target(path: PathBuf) {
+    let _ = TED_TARGET.set(path);
+}
+
 /// TED, explicitly configured absolute Radar (even if absent), and adjacent Pist.
 pub fn targets(config: &TedConfig) -> Result<Vec<(&'static str, PathBuf)>> {
-    let ted = std::env::current_exe()?;
+    let ted = match TED_TARGET.get() {
+        Some(path) => path.clone(),
+        None => std::env::current_exe()?,
+    };
     let mut targets = vec![("ted", ted.clone())];
     let radar = config.radar.resolved_executable();
     if radar.is_absolute() {
@@ -381,7 +392,7 @@ fn observed_tag(version: &str) -> Option<String> {
     valid_tag(tag).then(|| tag.to_owned())
 }
 
-const STATUS_FILE: &str = "update-status.json";
+pub(crate) const STATUS_FILE: &str = "update-status.json";
 
 /// What Settings / `ted update --status` show: kept on disk by every check.
 #[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
@@ -415,6 +426,17 @@ pub struct Status {
     /// Advisory receipt of a download-only preparation; never install authority.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub prepared_cache: Option<selfupdate::bundle::PreparedStatus>,
+    /// Live: an in-app update request waiting for the desktop to exit.
+    #[serde(skip_deserializing)]
+    pub apply_pending: bool,
+    /// Live from the loaded configuration (`[update]`), never stored.
+    #[serde(skip_deserializing)]
+    pub auto_prepare: bool,
+    #[serde(skip_deserializing)]
+    pub auto_install: bool,
+    /// Live: outcome of the last in-app update helper run.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub apply: Option<crate::update_apply::ApplyStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
@@ -569,6 +591,10 @@ pub fn record(config: &TedConfig, state_dir: &Path, report: &Report) -> Result<(
             .collect(),
         terminal_host: None,
         prepared_cache: None,
+        apply_pending: false,
+        auto_prepare: false,
+        auto_install: false,
+        apply: None,
     };
     std::fs::create_dir_all(state_dir)?;
     let path = state_dir.join(STATUS_FILE);
@@ -615,6 +641,8 @@ pub fn status(state_dir: &Path) -> Status {
         .expected_release()
         .as_ref()
         .and_then(|expect| selfupdate::bundle::prepared_status(state_dir, expect));
+    status.apply_pending = crate::update_apply::pending(state_dir).is_some();
+    status.apply = crate::update_apply::last_result(state_dir);
     status
 }
 

@@ -8,7 +8,7 @@ const fs=require("node:fs"),path=require("node:path");
   const page=await browser.newPage({viewport:{width:1280,height:900}});
   const errors=[],calls=[];page.on("pageerror",e=>errors.push(e.message));
   const shell=path.join(__dirname,"..");
-  let installBody=null, prepareBody=null, checkCount=0;let status={installed_version:"0.9.0 (v2026.12.27)",installed_tag:"v2026.12.27",latest:null,state:"unknown",detail:null,notes_url:null,checked_at:null,tools:[],terminal_host:{state:"compatible",live_sessions:2,live_known:true,host_version:"0.9.0",host_protocol:1,survives_app_exit:false}};
+  let installBody=null, prepareBody=null, applyBody=null, checkCount=0;let status={installed_version:"0.9.0 (v2026.12.27)",installed_tag:"v2026.12.27",latest:null,state:"unknown",detail:null,notes_url:null,checked_at:null,tools:[],terminal_host:{state:"compatible",live_sessions:2,live_known:true,host_version:"0.9.0",host_protocol:1,survives_app_exit:false}};
   await page.route("**/*",async route=>{
    const url=new URL(route.request().url());if(url.hostname!=="ted.test")return route.abort();
    const assets={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
@@ -31,6 +31,10 @@ const fs=require("node:fs"),path=require("node:path");
      calls.push(route.request().method()+" /update/install");
      installBody=route.request().postDataJSON();
      status={...status,state:"partial",detail:"radar: özet tutmuyor",tools:[{tool:"ted",result:"restart_needed"},{tool:"radar",result:"failed: özet tutmuyor"},{tool:"pist",result:"current"}]};return send(status);
+    case "/api/update/apply":
+     calls.push(route.request().method()+" /update/apply");applyBody=route.request().postDataJSON();
+     status={...status,apply_pending:true};return send(status);
+    case "/api/update/open-folder":calls.push("POST /update/open-folder");return send({ok:true});
     default:return send({},404);
    }
   });
@@ -71,7 +75,11 @@ const fs=require("node:fs"),path=require("node:path");
   await page.reload();
   await page.getByRole("button",{name:"Ayarlar",exact:true}).click();
   const nativeCard=page.locator("section.card").filter({has:page.getByRole("heading",{name:"Güncellemeler"})});
-  await nativeCard.getByText("Masaüstü açıkken kurulum ertelenir.",{exact:false}).waitFor();
+  await nativeCard.getByText("Güvenli güncelleme: açık terminal",{exact:false}).waitFor();
+  await nativeCard.getByText("CLI gerekmez",{exact:false}).waitFor();
+  assert.equal(await nativeCard.getByRole("checkbox").count(),2,"both automatic steps are visible and opt-in");
+  assert.equal(await nativeCard.getByRole("checkbox").first().isChecked(),false);
+  assert.equal(await nativeCard.getByRole("checkbox").nth(1).isChecked(),false,"auto install is off by default");
   await nativeCard.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
   await nativeCard.getByText("Yeni sürüm hazır",{exact:true}).waitFor();
   assert.equal(await nativeCard.getByRole("button",{name:"İndir ve kur"}).isHidden(),true,"native desktop check cannot arm installation");
@@ -82,7 +90,18 @@ const fs=require("node:fs"),path=require("node:path");
   assert.deepEqual(prepareBody,{tag:"v2026.12.28",manifest_sha256:"a".repeat(64),source_id:"b".repeat(64),target_digest:"c".repeat(64)});
   assert.equal(await nativeCard.getByRole("button",{name:"İndir ve kur"}).isHidden(),true,"download-only preparation never unlocks a desktop install");
   assert.deepEqual(calls,["GET /update","POST /update/check","POST /update/check","POST /update/install","GET /update","POST /update/check","POST /update/prepare"]);
+  // Safe in-app update: two clicks, exact reviewed release, no CLI.
+  const apply=nativeCard.getByRole("button",{name:"Güvenli güncelle ve yeniden aç"});
+  await apply.click();
+  assert.equal(applyBody,null,"one click only arms the update");
+  await nativeCard.getByRole("button",{name:"Emin misiniz? Tekrar tıklayın"}).click();
+  await nativeCard.getByText("Güncelleme başlatıldı; TED kapanıp yeniden açılacak.",{exact:true}).waitFor();
+  assert.deepEqual(applyBody,{tag:"v2026.12.28",manifest_sha256:"a".repeat(64),source_id:"b".repeat(64),target_digest:"c".repeat(64)});
+  assert.equal(await nativeCard.getByRole("button",{name:"Güvenli güncelle ve yeniden aç"}).isHidden(),true,"no second request while one is pending");
+  await nativeCard.getByRole("button",{name:"İndirme klasörünü aç"}).click();
+  await page.waitForTimeout(100);
+  assert.equal(calls.at(-1),"POST /update/open-folder");
   assert.deepEqual(errors,[]);
-  console.log("Updates card: stored status only, explicit check, browser exact install, native check-only and manual close guidance PASS");
+  console.log("Updates card: stored status only, explicit check, browser exact install, native safe update and reopen PASS");
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});

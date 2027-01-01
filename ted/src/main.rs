@@ -357,6 +357,14 @@ enum Command {
         /// Print the stored update status and terminal host state as JSON; no network.
         #[arg(long, conflicts_with_all = ["check", "force"])]
         status: bool,
+        /// Internal: the in-app updater's hidden helper (runs from a temporary copy).
+        #[arg(long, hide = true, requires_all = ["target_exe", "cwd"],
+              conflicts_with_all = ["check", "prepare", "force", "status", "target_digest"])]
+        apply_pending: bool,
+        #[arg(long, hide = true)]
+        target_exe: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        cwd: Option<PathBuf>,
     },
     /// Prepare, review and send the day's worklog.
     #[command(
@@ -2329,12 +2337,40 @@ async fn run(command: Command) -> Result<()> {
             force,
             status,
             target_digest,
+            apply_pending,
+            target_exe,
+            cwd,
         } => {
             let config = match config {
                 Some(path) => path,
                 None => default_config_path()?,
             };
             let (settings, state_dir) = load_config(&config)?;
+            if apply_pending {
+                let (target, cwd) = (
+                    target_exe.expect("clap requires target_exe"),
+                    cwd.expect("clap requires cwd"),
+                );
+                ted::update::set_ted_target(target.clone());
+                let (s, d) = (settings, state_dir.clone());
+                let outcome = tokio::task::spawn_blocking(move || {
+                    ted::update_apply::run_pending(&s, &d, std::time::Duration::from_secs(120))
+                })
+                .await?;
+                // Reopen whatever happened: the new build on success, the
+                // unchanged or rolled-back one otherwise.
+                let reopened = ted::update_apply::reopen(
+                    &target,
+                    &std::path::absolute(&config).unwrap_or(config.clone()),
+                    &std::path::absolute(&cwd).unwrap_or(cwd.clone()),
+                );
+                let status = outcome?;
+                reopened?;
+                if status.state != "done" {
+                    anyhow::bail!(status.detail.unwrap_or_default());
+                }
+                return Ok(());
+            }
             if status {
                 emit(&serde_json::to_value(ted::update::status(&state_dir))?)?;
                 return Ok(());
