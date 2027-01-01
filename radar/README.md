@@ -120,6 +120,7 @@ radar jira create -p PROJ -s "Yeni görev" --issue-type Task --priority High
 radar jira update PROJ-123 --priority High --labels triage,ready
 radar jira assign PROJ-123 --username ada
 radar jira transitions PROJ-123
+radar jira status-history PROJ-123    # geçiş gerçekten oldu mu?
 radar jira subtasks PROJ-123
 radar jira editmeta PROJ-123
 radar jira editmeta PROJ-123 --search customfield
@@ -530,7 +531,7 @@ mutlak dizinde `settings.json` aranır, yoksa Radar her zamanki kullanıcı
 ayarına düşer. Bu seçenek sunucu başlangıcında çalışma dizinini sabitler;
 verilmezse eski davranış korunur.
 
-`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 63 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, `db_execute`) dışarı açar.
+`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 64 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, `db_execute`) dışarı açar.
 
 Commit ve branch listeleme sayfalıdır; `--start` ve `--limit` ile sonraki
 sayfalar alınır. Yanıtta Bitbucket `values` ve sayfalama alanları korunur;

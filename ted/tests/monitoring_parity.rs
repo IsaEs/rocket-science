@@ -711,6 +711,7 @@ jql="type = Deployment AND project = DEMO"
             old("test", "DEMO-5"),
             old("dev", "DEMO-9"),
         ],
+        ..Default::default()
     };
     let store = ted::deploy::Store::new(&root.join("state"));
     let state_path = root.join("state/deploy.json");

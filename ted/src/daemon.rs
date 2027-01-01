@@ -547,7 +547,9 @@ async fn run_inner(
 
 /// Lets background steps finish for `grace`. After that a step that only reads is aborted at
 /// once, and one that is writing to another system gets up to `write_limit` more: aborting
-/// kills its radar child, and then nobody knows whether the write happened.
+/// kills its radar child, and then nobody knows whether the write happened. These limits cover
+/// background steps only: open HTTP requests, and before a reload the running mutations, are
+/// awaited first and have no limit here.
 async fn drain(mut tasks: tokio::task::JoinSet<()>, grace: Duration, write_limit: Duration) {
     let finished =
         tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await;
@@ -674,6 +676,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/deploy/refresh", post(deploy_refresh))
         .route("/deploy/evidence-summary", post(deploy_evidence_summary))
         .route("/deploy/{env}/{key}/check", post(deploy_check))
+        .route("/deploy/{env}/{key}/resolve", post(deploy_resolve))
         .route("/deploy/{env}/{key}", post(deploy_now))
         .route("/jenkins", get(jenkins_state))
         .route("/jenkins/refresh", post(jenkins_refresh))
@@ -2960,12 +2963,17 @@ async fn gate_run(State(app): State<Arc<App>>) -> Response {
 /// One gate pass; notifies about approvals and new failures.
 async fn run_gate(app: &App) -> Result<()> {
     let _guard = app.gate_lock.lock().await;
+    // Stopping may have begun while this pass was waiting.
+    if app.is_stopping() {
+        anyhow::bail!("TED kapanıyor; PR kontrolü başlatılmadı");
+    }
     let result = pr_gate::run(
         &app.bridge(),
         &app.config.pr_gate,
         &app.config.prs.user_slug,
         &app.gate_store,
         false,
+        || app.is_stopping(),
     )
     .await;
     if matches!(&result, Ok((_, o)) if !o.approved.is_empty()) {
@@ -3315,8 +3323,15 @@ async fn deploy_now(
             "Görev deploy listesinde yok; listeyi yenileyin.",
         );
     };
-    if state.items[index].attempt.is_some() {
-        return error(StatusCode::CONFLICT, "Bu görev için deploy zaten sürüyor.");
+    if let Some(attempt) = &state.items[index].attempt {
+        return error(
+            StatusCode::CONFLICT,
+            if attempt.needs_review {
+                deploy::OUTCOME_UNKNOWN
+            } else {
+                "Bu görev için deploy zaten sürüyor."
+            },
+        );
     }
     let op = app
         .output
@@ -3340,6 +3355,25 @@ async fn deploy_now(
         }
         Err(err) => failure(err),
     }
+}
+
+/// The user checked an overdue deploy in Jira and closes it. Changes only ted's own record.
+async fn deploy_resolve(
+    State(app): State<Arc<App>>,
+    UrlPath((env, key)): UrlPath<(String, String)>,
+) -> Response {
+    let _guard = app.deploy_lock.lock().await;
+    let (claim, mut state) = match deploy_claim(&app).await {
+        Ok(claimed) => claimed,
+        Err(err) => return failure(err),
+    };
+    if let Err(err) = deploy::resolve(&mut state, &env, &key, deploy::now()) {
+        return error(StatusCode::CONFLICT, &err.to_string());
+    }
+    if let Err(err) = claim.save(&state) {
+        return failure(err);
+    }
+    Json(deploy_view(&app, &state).await).into_response()
 }
 
 /// Wakes locally to evaluate the configured interval and local-time window.
@@ -3433,6 +3467,18 @@ async fn deploy_cycle(app: &App, scheduled: bool) -> Result<deploy::State> {
             } => {
                 app.notify(
                     format!("Deploy başarısız: {service}"),
+                    format!("{env} · {key}\n{message}"),
+                )
+                .await;
+            }
+            deploy::Event::NeedsReview {
+                env,
+                key,
+                service,
+                message,
+            } => {
+                app.notify(
+                    format!("Deploy sonucu doğrulanamadı: {service}"),
                     format!("{env} · {key}\n{message}"),
                 )
                 .await;

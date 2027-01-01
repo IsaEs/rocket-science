@@ -52,19 +52,10 @@ impl RadarError {
         }
     }
 
-    /// For a failed write: whether it surely changed nothing. Radar never ran, or the upstream
-    /// refused the request (4xx). After a timeout, a kill or a 5xx nobody knows.
+    /// For a failed write: whether it surely changed nothing, because radar never ran. An HTTP
+    /// status found in radar's text tells a person why, but is no proof of a refusal.
     pub fn is_refused(err: &anyhow::Error) -> bool {
-        matches!(
-            err.downcast_ref(),
-            Some(
-                Self::Start { .. }
-                    | Self::Exit {
-                        http_status: Some(400..=499),
-                        ..
-                    }
-            )
-        )
+        matches!(err.downcast_ref(), Some(Self::Start { .. }))
     }
 
     /// Whether radar gave up because the upstream answered 429.
@@ -257,6 +248,10 @@ pub enum ReadRequest<'a> {
     },
     /// Transitions available on an issue now.
     JiraTransitions {
+        key: &'a str,
+    },
+    /// Status changes of an issue (radar `jira status-history`).
+    JiraStatusHistory {
         key: &'a str,
     },
     /// Graylog relative search (radar `graylog search`).
@@ -1051,6 +1046,12 @@ impl ReadRequest<'_> {
                 }
                 Ok(vec!["jira".into(), "transitions".into(), (*key).into()])
             }
+            Self::JiraStatusHistory { key } => {
+                if !valid_issue_key(key) {
+                    bail!("Invalid Jira issue key");
+                }
+                Ok(vec!["jira".into(), "status-history".into(), (*key).into()])
+            }
             Self::BitbucketDashboardPrs { role, limit } => {
                 if !matches!(*role, "author" | "reviewer" | "participant")
                     || !(1..=100).contains(limit)
@@ -1365,6 +1366,15 @@ impl ReadRequest<'_> {
             Self::JiraTransitions { .. } => {
                 if !data["transitions"].is_array() {
                     bail!("Radar returned invalid Jira transitions");
+                }
+            }
+            Self::JiraStatusHistory { key } => {
+                if data["key"].as_str() != Some(*key)
+                    || !data["last_id"].is_u64()
+                    || !data["complete"].is_boolean()
+                    || !data["changes"].is_array()
+                {
+                    bail!("Radar returned an invalid Jira status history");
                 }
             }
             Self::JenkinsJob { .. } => {

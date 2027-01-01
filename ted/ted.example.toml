@@ -288,7 +288,7 @@ interval_seconds = 300
 poll_window_start = ""           # optional HH:MM local time, e.g. "08:00"
 poll_window_end = ""             # exclusive end, e.g. "17:00"; both empty = all day
 settle_seconds = 120              # several quick pushes become one deploy
-attempt_timeout_minutes = 60      # a deploy Jira has not confirmed by then counts as failed
+attempt_timeout_minutes = 60      # no result by then: you are asked to check; nothing is deployed again before that
 repos = ["PROJ/service-a", "PROJ/service-b"]   # where the task branches live
 branch_pattern = "^epic/{key}([_-].*)?$"       # {key} = deploy task key
 service_pattern = '^(.*?)\s*-?\s*\[[^\]]*\]\s*$'  # first group of the summary = service name

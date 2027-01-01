@@ -635,6 +635,7 @@ pub async fn run(
     me: &str,
     store: &Store,
     dry_run: bool,
+    stopping: impl Fn() -> bool,
 ) -> Result<(GateState, Outcome)> {
     if !dry_run {
         cfg.require_allowed_now()?;
@@ -662,9 +663,9 @@ pub async fn run(
     let now = || Local::now().to_rfc3339();
 
     for pr in data["values"].as_array().into_iter().flatten() {
-        // Stop processing the batch after the window closes; no new approvals
+        // Stop processing the batch after the window closes or when ted stops; no new approvals
         // or per-PR lookups. Preserve completed receipts and the last snapshot.
-        if !dry_run && !cfg.allowed_now() {
+        if !dry_run && (stopping() || !cfg.allowed_now()) {
             closed_early = true;
             break;
         }
@@ -837,6 +838,10 @@ pub async fn run(
                                 "message":"Approval observed or blocked by preflight"}));
                         }
                         recheck_policy(bridge,&identity,&policy,evidence.as_ref(),(needs_comments,needs_stats),evaluation.rule).await?;
+                        if stopping() {
+                            return Ok(json!({"approved":false,"dispatched":false,
+                                "message":"TED kapanıyor; onay gönderilmedi"}));
+                        }
                         crate::pr_approval::apply_locked(bridge,&_claim,&identity,false,Some(cfg)).await
                     }.await;
                     let label = format!("{} #{}: {}", item.repo, item.id, item.title);

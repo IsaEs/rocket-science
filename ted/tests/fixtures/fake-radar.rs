@@ -197,6 +197,8 @@ fn main() {
     }
     if args.iter().any(|arg| arg == "dashboard-prs") {
         let role = args.windows(2).find(|p| p[0] == "--role").map(|p| p[1].clone()).unwrap();
+        use std::io::Write;
+        writeln!(fs::OpenOptions::new().create(true).append(true).open("dashboard-reads").unwrap(), "{role}").unwrap();
         let (id, title) = if role == "reviewer" { (42, "DEMO-1 add coupon") } else { (43, "DEMO-7 timeout") };
         let reviewers = fixture_reviewers(id);
         let source=if std::path::Path::new("pr-approve-source-moved").exists(){"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}else{"0123456789abcdef0123456789abcdef01234567"};
@@ -258,7 +260,7 @@ fn main() {
             let mut log=fs::OpenOptions::new().create(true).append(true).open("pr-approve-writes").unwrap();
             writeln!(log,"{mode} {source} {target} {actor}").unwrap();
             fs::write("review-approved","yes").unwrap();
-            if std::path::Path::new("pr-approve-slow").exists(){thread::sleep(Duration::from_millis(750));}
+            if let Ok(ms)=fs::read_to_string("pr-approve-slow"){thread::sleep(Duration::from_millis(ms.trim().parse().unwrap_or(750)));}
             if std::path::Path::new("pr-approve-lost").exists(){process::exit(1);}
         }
         let reviewed=if malformed_commit {r#","lastReviewedCommit":42"#.to_owned()}else if verified {format!(r#","lastReviewedCommit":"{source}""#)}else{String::new()};
@@ -574,7 +576,12 @@ fn deploy(args: &[String]) -> bool {
         }
     }
     let test_deploy = args.windows(2).any(|p| p == ["--jql", "type = Deployment AND project = DEMO"]);
-    if targeted || test_deploy || args.windows(2).any(|p| p == ["--jql", "type = Deployment"]) {
+    let listed = args.windows(2).any(|p| p == ["--jql", "type = Deployment"]);
+    if listed && std::path::Path::new("deploy-unlisted").exists() {
+        println!(r#"{{"issues":[],"total":{}}}"#, read("deploy-unlisted", "0"));
+        return true;
+    }
+    if targeted || test_deploy || listed || args.windows(2).any(|p| p == ["--jql", r#"key = "DEMO-5""#]) {
         let version = read("deploy-version", "app-1.0-aaaaaaa");
         let build = read("deploy-build", "SUCCESS");
         let build_url = if test_deploy { read("deploy-test-build-url", "") } else { read("deploy-build-url", "") };
@@ -630,11 +637,26 @@ fn deploy(args: &[String]) -> bool {
         );
         return true;
     }
+    if has("status-history") {
+        // Without the file: a radar that does not know the command.
+        let Ok(mode) = fs::read_to_string("deploy-history") else {
+            eprintln!("error: unrecognized subcommand 'status-history'");
+            process::exit(2);
+        };
+        let applied = read("deploy-applied", "");
+        let to: Vec<_> = applied.lines().collect();
+        let changes: Vec<_> = to.iter().enumerate().map(|(i, to)| format!(r#"{{"id":{},"to":"{to}"}}"#, 101 + i)).collect();
+        println!(
+            r#"{{"key":"DEMO-5","status":{{"id":"{}"}},"last_id":{},"complete":{},"changes":[{}]}}"#,
+            to.last().unwrap_or(&"9"), 100 + to.len(), mode != "cut", changes.join(",")
+        );
+        return true;
+    }
     if has("transitions") {
         if fs::metadata("deploy-reset-needed").is_ok() {
-            println!(r#"{{"transitions":[{{"id":"31","name":"Back"}}]}}"#);
+            println!(r#"{{"transitions":[{{"id":"31","name":"Back","to":{{"id":"1"}}}}]}}"#);
         } else {
-            println!(r#"{{"transitions":[{{"id":"21","name":"Deploy"}}]}}"#);
+            println!(r#"{{"transitions":[{{"id":"21","name":"Deploy","to":{{"id":"3"}}}}]}}"#);
         }
         return true;
     }
@@ -644,8 +666,18 @@ fn deploy(args: &[String]) -> bool {
         log.push_str(&rest.join(" "));
         log.push('\n');
         fs::write("deploy-writes", log).unwrap();
-        if args.windows(2).any(|p| p == ["--transition-id", "31"]) {
+        let reset = args.windows(2).any(|p| p == ["--transition-id", "31"]);
+        let mode = read("deploy-transition-mode", "");
+        if mode == "lost" {
+            // The request never reached Jira.
+            eprintln!("error sending request");
+            process::exit(1);
+        }
+        if reset {
             fs::remove_file("deploy-reset-needed").unwrap();
+        }
+        if mode != "refused" {
+            fs::write("deploy-applied", read("deploy-applied", "") + if reset { "1\n" } else { "3\n" }).unwrap();
         }
         match read("deploy-transition-mode", "").as_str() {
             // Jira took the transition, but the answer never arrives.

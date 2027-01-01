@@ -15,7 +15,8 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    {...base,key:"DEMO-4",branch:"release/epic/DEMO-99_dev",service:"long-fixture-service-name-".repeat(5),phase:"error",error:"Cannot verify "+"long-fixture-diagnostic-".repeat(8)},
    {...base,key:"DEMO-5",branch:"epic/DEMO-5_dev",service:"UI",phase:"up_to_date",pending:[],pending_count:0},
    {...base,key:"DEMO-6",branch:"epic/DEMO-6_dev",service:"Gateway",stale:true,phase:"unknown",verification_error:"Missing evidence"},
-   {...base,key:"DEMO-7",branch:"epic/DEMO-7_dev",service:"Kafka",phase:"failed"}
+   {...base,key:"DEMO-7",branch:"epic/DEMO-7_dev",service:"Kafka",phase:"failed"},
+   {...base,key:"DEMO-8",branch:"epic/DEMO-8_dev",service:"Batch",phase:"unknown",attempt:{target:"abcdef012345",at:1798390000,auto:true,unconfirmed:true,needs_review:true}}
   ];
   const deploy={enabled:true,auto:false,interval_seconds:3600,settle_seconds:300,environments:[{name:"dev",label:"DEV",auto:false}],state:{checked_at:1798400000,errors:[],items}};
   await page.route("**/*",r=>{
@@ -27,6 +28,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
     if(u.pathname==="/api/workspace")return reply({focus:[],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}});
     if(u.pathname==="/api/deploy")return reply(deploy);
     if(u.pathname==="/api/deploy/dev/DEMO-1/check")return reply({...deploy,state:{...deploy.state,items:items.map(i=>i.key==="DEMO-1"?{...i,version:"fixture-2"}:i)},checked:{errors:[],items:[items[0]]}});
+    if(u.pathname==="/api/deploy/dev/DEMO-8/resolve")return reply({...deploy,state:{...deploy.state,items:items.map(i=>i.key==="DEMO-8"?{...i,attempt:null}:i)}});
     if(u.pathname==="/api/issues")return reply({tasks:[]});
     if(/^\/api\/issues\/(DEMO|EPIC)-\d+$/.test(u.pathname))return reply({...issue(u.pathname.split("/").pop()),subtasks:[],comments:[],description:"Fixture detail"});
     if(/^\/api\/work\/(DEMO|EPIC)-\d+$/.test(u.pathname))return reply({work:{sessions:[],packages:[],plan_updated_at:null},plan:"",events:[]});
@@ -47,9 +49,9 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await compact.isChecked(),false);
   const before=calls.filter(c=>c[1].startsWith("/api/deploy"));
   await compact.check();
-  await page.locator(".deploy-compact-card").nth(5).waitFor();
+  await page.locator(".deploy-compact-card").nth(6).waitFor();
   assert.deepEqual(calls.filter(c=>c[1].startsWith("/api/deploy")),before,"display option is local only");
-  assert.equal(await page.locator(".deploy-compact-card").count(),6);
+  assert.equal(await page.locator(".deploy-compact-card").count(),7);
   assert.ok((await admin.evaluate(e=>e.clientHeight))<normalHeight,"collapsed card is shorter");
   assert.equal(await admin.getByText(/Deployed version/).isVisible(),false);
   assert.equal(await admin.getByRole("button",{name:"Deploy (1)",exact:true}).count(),0,"deploy controls require seeing detail");
@@ -66,8 +68,8 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   }
   await page.setViewportSize({width:1440,height:900});
   const only=page.getByRole("checkbox",{name:"Yalnız aksiyon gerekenler"});
-  await only.check();assert.equal(await page.locator(".deploy-compact-card").count(),5);
-  await only.uncheck();assert.equal(await page.locator(".deploy-compact-card").count(),6);
+  await only.check();assert.equal(await page.locator(".deploy-compact-card").count(),6);
+  await only.uncheck();assert.equal(await page.locator(".deploy-compact-card").count(),7);
   await admin.getByText("Ayrıntılar",{exact:true}).click();
   await admin.getByText(/Deployed version: fixture-1/).waitFor();
   assert.equal(await admin.getByRole("button",{name:"Deploy (1)",exact:true}).isVisible(),true);
@@ -76,13 +78,20 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await admin.getByRole("button",{name:"Görevi kontrol et",exact:true}).click();
   await admin.getByText(/Deployed version: fixture-2/).waitFor();
   assert.equal(calls.filter(c=>c[0]==="POST" && c[1].startsWith("/api/deploy")).length,1,"only explicit task check makes a deploy POST");
+  const overdue=row("DEMO-8");
+  await overdue.getByText("Ayrıntılar",{exact:true}).click();
+  assert.equal(await overdue.getByRole("button",{name:"Deploy (1)",exact:true}).count(),0,"an open deploy blocks another one");
+  page.once("dialog",d=>d.accept());
+  await overdue.getByRole("button",{name:"Deploy bitti, kapat",exact:true}).click();
+  await overdue.getByRole("button",{name:"Deploy (1)",exact:true}).waitFor();
+  assert.deepEqual(calls.filter(c=>c[0]==="POST").pop(),["POST","/api/deploy/dev/DEMO-8/resolve"]);
   await admin.getByRole("button",{name:"DEMO-1",exact:true}).click();
   await page.getByRole("link",{name:"DEMO-1",exact:true}).first().waitFor();
   assert.equal(await page.getByRole("link",{name:"DEMO-1",exact:true}).first().getAttribute("href"),"https://jira.example/browse/DEMO-1");
   await button("Servisler").click();await row("DEMO-2").getByRole("button",{name:"EPIC-3",exact:true}).click();
   await page.getByRole("link",{name:"EPIC-3",exact:true}).first().waitFor();
   assert.equal(await page.getByRole("link",{name:"EPIC-3",exact:true}).first().getAttribute("href"),"https://jira.example/browse/EPIC-3");
-  await page.reload();await button("Servisler").click();await page.locator(".deploy-compact-card").nth(5).waitFor();
+  await page.reload();await button("Servisler").click();await page.locator(".deploy-compact-card").nth(6).waitFor();
   assert.equal(await compact.isChecked(),true,"compact persists after reload");
   await compact.uncheck();await admin.getByText(/Deployed version/).waitFor();
   assert.equal(await page.locator(".deploy-compact-card").count(),0);

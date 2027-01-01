@@ -19,6 +19,7 @@ const READ: &[&str] = &[
     "jira view",
     "jira subtasks",
     "jira transitions",
+    "jira status-history",
     "jira editmeta",
     "jira priorities",
     "jira user",
