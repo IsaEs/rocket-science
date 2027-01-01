@@ -843,11 +843,27 @@ pub async fn improve(
     input: ImproveInput,
     explicitly_send: bool,
 ) -> Result<Improvement> {
+    improve_observed(loaded, choice, input, explicitly_send, None).await
+}
+
+/// Like `improve`, additionally reporting stages to the local Output log.
+pub async fn improve_observed(
+    loaded: &LoadedTarget,
+    choice: Option<&str>,
+    input: ImproveInput,
+    explicitly_send: bool,
+    op: Option<&crate::output::Operation>,
+) -> Result<Improvement> {
     improve_with(
         input,
         explicitly_send,
         |prepared| Ok(target_for_prepared(loaded, choice, prepared)?.target_sha256),
-        |outbound| async move { internal_ai::chat(&loaded.ai, choice, &outbound).await },
+        |outbound| async move {
+            match op {
+                Some(op) => internal_ai::chat_observed(&loaded.ai, choice, &outbound, op).await,
+                None => internal_ai::chat(&loaded.ai, choice, &outbound).await,
+            }
+        },
     )
     .await
 }
@@ -863,15 +879,19 @@ where
     Fut: Future<Output = Result<internal_ai::TextReply>>,
 {
     if !explicitly_send {
-        bail!("Prompt improvement requires explicit --send");
+        return Err(internal_ai::classify_preflight(anyhow!(
+            "Prompt improvement requires explicit --send"
+        )));
     }
-    let prepared = validate_improve_input(&input, current_target)?;
+    let prepared =
+        validate_improve_input(&input, current_target).map_err(internal_ai::classify_preflight)?;
     let reply = provider(prepared.outbound_text).await?;
     let comparison = compare(CompareInput {
         draft: input.draft,
         expected_revision: prepared.revision,
         proposal: reply.text,
-    })?;
+    })
+    .map_err(internal_ai::classify_validation)?;
     Ok(Improvement {
         requested_model: reply.requested_model,
         comparison,

@@ -1648,8 +1648,11 @@ async function renderTrace(target) {
 }
 function createOutputPanel(panel, onClose, onActivity = () => { }) {
     const channels = [["all", "Tümü"], ["deploy", "Deploy"], ["radar", "Radar"], ["jira", "Jira"],
-        ["jenkins", "Jenkins"], ["bitbucket", "Bitbucket"], ["workflow", "Workflow"], ["ted", "Hangar"]];
+        ["jenkins", "Jenkins"], ["bitbucket", "Bitbucket"], ["workflow", "Workflow"], ["ai", "AI"], ["ted", "Hangar"]];
     const picker = h("select", { ariaLabel: "Output kanalı" }, ...channels.map(([value, textContent]) => h("option", { value, textContent })));
+    const outcome = h("select", { ariaLabel: "Sonuç filtresi" }, ...[["all", "Tüm sonuçlar"], ["error", "Yalnız hatalar"], ["success", "Yalnız başarılı"], ["network", "Yalnız dış çağrılar"]]
+        .map(([value, textContent]) => h("option", { value, textContent })));
+    const periodicBox = h("input", { type: "checkbox", checked: false, ariaLabel: "Periyodik kayıtları göster" });
     const latest = h("div", { class: "output-summary", role: "status" });
     const rows = h("div", { class: "output-rows", tabIndex: 0, ariaLabel: "İşlem geçmişi" });
     const detail = h("pre", { class: "output-detail", tabIndex: 0, ariaLabel: "İşlem ayrıntısı", textContent: "Ayrıntı için soldan bir kayıt seçin." });
@@ -1657,6 +1660,10 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
     const follow = h("input", { type: "checkbox", checked: true, ariaLabel: "Otomatik kaydır" });
     const close = h("button", { type: "button", textContent: "Kapat", ariaLabel: "Output kapat" });
     const refresh = h("button", { type: "button", textContent: "Yenile" });
+    const stageLabels = {
+        local_preflight: "Yerel ön kontrol", awaiting_permission: "Yerel onay bekleniyor", comm_started: "İletişim başladı",
+        http_result: "HTTP sonucu alındı", response_validation: "Yanıt doğrulaması"
+    };
     const statusLabels = {
         running: "Çalışıyor / cevap bekliyor", success: "Tamamlandı", error: "Hata", cancelled: "Durduruldu", waiting: "Beklemede"
     };
@@ -1668,14 +1675,28 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
     const elapsedLabels = new Map();
     const clock = (value) => new Date(value).toLocaleTimeString("tr-TR");
     const duration = (entry) => Math.max(0, (Date.parse(entry.finished_at ?? new Date().toISOString()) - Date.parse(entry.started_at)) / 1000).toFixed(1) + "s";
-    const matches = (entry) => picker.value === "all" || entry.channel === picker.value ||
-        (picker.value === "radar" && ["jira", "jenkins", "bitbucket"].includes(entry.channel));
+    const matches = (entry) => (periodicBox.checked || !entry.periodic)
+        && (picker.value === "all" || entry.channel === picker.value ||
+            (picker.value === "radar" && ["jira", "jenkins", "bitbucket"].includes(entry.channel)))
+        && (outcome.value === "all" || (outcome.value === "network" ? !!entry.net : entry.status === outcome.value));
+    // Only an actually received status is shown; otherwise the stage says how far it got.
+    const netSummary = (entry) => {
+        const n = entry.net;
+        if (!n)
+            return "";
+        const parts = [n.sent ? "gönderildi" : "yerel, gönderilmedi"];
+        if (n.http_status != null)
+            parts.push("HTTP " + n.http_status);
+        if (n.error_label)
+            parts.push(n.error_label);
+        return parts.join(" · ");
+    };
     function entryRow(entry) {
         const elapsed = h("span", { textContent: duration(entry) });
         if (!entry.finished_at)
             elapsedLabels.set(entry.id, elapsed);
         const label = [entry.action + (entry.build != null ? " #" + entry.build : ""), entry.issue, entry.environment].filter(Boolean).join(" · ");
-        const line = h("div", { class: "output-line output-row output-" + entry.status + (entry.id === selectedId ? " selected" : ""), role: "button", tabIndex: 0 }, h("time", { textContent: clock(entry.started_at) }), h("span", { textContent: entry.channel.toUpperCase() }), h("strong", { textContent: statusLabels[entry.status] ?? entry.status }), h("span", {}, label + " · ", elapsed, entry.detail ? " · " + entry.detail : ""));
+        const line = h("div", { class: "output-line output-row output-" + entry.status + (entry.id === selectedId ? " selected" : ""), role: "button", tabIndex: 0 }, h("time", { textContent: clock(entry.started_at) }), h("span", { textContent: entry.channel.toUpperCase() }), h("strong", { textContent: statusLabels[entry.status] ?? entry.status }), h("span", {}, label + " · ", elapsed, entry.net ? " · " + netSummary(entry) : entry.detail ? " · " + entry.detail : ""));
         const choose = () => { selectedId = entry.id; showDetail(entry); rows.querySelectorAll(".output-row.selected").forEach(e => e.classList.remove("selected")); line.classList.add("selected"); };
         line.addEventListener("click", choose);
         line.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") {
@@ -1691,6 +1712,15 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
             `Başladı: ${clock(entry.started_at)}`,
             entry.finished_at ? `Bitti: ${clock(entry.finished_at)} (${duration(entry)})` : `Süre: ${duration(entry)} (sürüyor)`,
             entry.issue ? `İş: ${entry.issue}` : "", entry.environment ? `Ortam: ${entry.environment}` : "",
+            ...(entry.net ? [
+                `\nDış çağrı: ${entry.net.source} · ${entry.net.operation}`,
+                `İstek kimliği (yerel): ${entry.net.request_id}`,
+                `Aşama: ${stageLabels[entry.net.stage] ?? entry.net.stage}`,
+                `Gerçek gönderim: ${entry.net.sent ? "evet, iletişim başladı" : "hayır, yalnız yerel"}`,
+                `HTTP durumu: ${entry.net.http_status != null ? entry.net.http_status : "alınmadı / bilinmiyor"}`,
+                `Hata sınıfı: ${entry.net.error_label ?? "yok"}`,
+                "URL, başlık, kimlik bilgisi, istek ve yanıt içeriği kaydedilmez. Otomatik yeniden deneme yok."
+            ] : []),
             entry.detail ? `\n${entry.detail}` : ""
         ].filter(Boolean).join("\n");
     }
@@ -1756,8 +1786,10 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
                 pending = undefined;
         }
     }
-    panel.replaceChildren(h("div", { class: "output-toolbar" }, h("strong", { textContent: "OUTPUT" }), picker, h("label", {}, follow, "Otomatik kaydır"), h("span", { class: "grow" }), refresh, close), latest, adjustableSplit("output", "output-split", rows, h("div", { class: "output-detail-pane" }, detail), 0.62));
+    panel.replaceChildren(h("div", { class: "output-toolbar" }, h("strong", { textContent: "OUTPUT" }), picker, outcome, h("label", {}, periodicBox, "Periyodik"), h("label", {}, follow, "Otomatik kaydır"), h("span", { class: "grow" }), refresh, close), latest, adjustableSplit("output", "output-split", rows, h("div", { class: "output-detail-pane" }, detail), 0.62));
     picker.addEventListener("change", draw);
+    outcome.addEventListener("change", draw);
+    periodicBox.addEventListener("change", draw);
     refresh.addEventListener("click", () => void fetchOutput());
     close.addEventListener("click", onClose);
     return open => {
@@ -4347,7 +4379,7 @@ async function renderPromptReview() {
             }
             catch {
                 if (alive(ticket))
-                    statusText("Model isteği reddedildi, tamamlanamadı veya yanıt doğrulanamadı. Onay verildiyse veri ulaşmış olabilir. Otomatik yeniden deneme yok.");
+                    statusText("Model isteği reddedildi, tamamlanamadı veya yanıt doğrulanamadı. Onay verildiyse veri ulaşmış olabilir. Otomatik yeniden deneme yok. Aşama ve hata sınıfı için Output ekranında AI kanalına bak.");
             }
             finally {
                 if (status.isConnected && mount.contains(status)) {

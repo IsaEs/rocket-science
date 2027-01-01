@@ -262,7 +262,7 @@ async function renderPromptReview(): Promise<void> {
         drawComparison(c);
         statusText(c.decision==="blocked"?"Model önerisi bloke; kullanma.":"Model önerisi hazır. İnsan incelemesi gerekli.");
       }catch{
-        if(alive(ticket))statusText("Model isteği reddedildi, tamamlanamadı veya yanıt doğrulanamadı. Onay verildiyse veri ulaşmış olabilir. Otomatik yeniden deneme yok.");
+        if(alive(ticket))statusText("Model isteği reddedildi, tamamlanamadı veya yanıt doğrulanamadı. Onay verildiyse veri ulaşmış olabilir. Otomatik yeniden deneme yok. Aşama ve hata sınıfı için Output ekranında AI kanalına bak.");
       }finally{
         if(status.isConnected && mount.contains(status)){sending=false;pending=false;controls();}
       }
