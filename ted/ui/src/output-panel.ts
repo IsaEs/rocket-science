@@ -32,13 +32,18 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void,onActivity:(active
     running:"Çalışıyor / cevap bekliyor",success:"Tamamlandı",error:"Hata",cancelled:"Durduruldu",waiting:"Beklemede"
   };
   let snapshot:OutputSnapshot = {active:[],history:[]};
+  // Cached diagnostic history remains useful during a daemon outage, but is
+  // not evidence of the current state. Reopening also requires a fresh read.
+  let freshness:"loading"|"fresh"|"stale"="loading";
+  let snapshotAt:string|null=null;
   let fingerprint = "";
   let timer:number|undefined;
   let pending:AbortController|undefined;
   let generation = 0;
   const elapsedLabels = new Map<number,HTMLElement>();
   const clock=(value:string)=>new Date(value).toLocaleTimeString("tr-TR");
-  const duration=(entry:OutputEntry)=>Math.max(0,(Date.parse(entry.finished_at??new Date().toISOString())-Date.parse(entry.started_at))/1000).toFixed(1)+"s";
+  const snapshotClock=(value:string)=>new Date(value).toLocaleString("tr-TR");
+  const duration=(entry:OutputEntry)=>Math.max(0,(Date.parse(entry.finished_at??(freshness!=="fresh"&&snapshotAt?snapshotAt:new Date().toISOString()))-Date.parse(entry.started_at))/1000).toFixed(1)+"s";
   const matches=(entry:OutputEntry)=>(periodicBox.checked||!entry.periodic)
     &&(picker.value==="all"||entry.channel===picker.value||
       (picker.value==="radar"&&["jira","jenkins","bitbucket"].includes(entry.channel)))
@@ -68,9 +73,10 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void,onActivity:(active
   function showDetail(entry:OutputEntry):void{
     detail.textContent=[
       `${entry.channel.toUpperCase()} · ${entry.action}${entry.build!=null?" #"+entry.build:""}`,
+      freshness==="fresh"?"":`Son alınan kayıt · canlı durum doğrulanmadı (${snapshotAt?snapshotClock(snapshotAt):"—"})`,
       `Durum: ${statusLabels[entry.status]??entry.status}`,
       `Başladı: ${clock(entry.started_at)}`,
-      entry.finished_at?`Bitti: ${clock(entry.finished_at)} (${duration(entry)})`:`Süre: ${duration(entry)} (sürüyor)`,
+      entry.finished_at?`Bitti: ${clock(entry.finished_at)} (${duration(entry)})`:`Süre: ${duration(entry)} (${freshness==="fresh"?"sürüyor":"son kayıt"})`,
       entry.issue?`İş: ${entry.issue}`:"",entry.environment?`Ortam: ${entry.environment}`:"",
       ...(entry.net?[
         `\nDış çağrı: ${entry.net.source} · ${entry.net.operation}`,
@@ -85,14 +91,25 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void,onActivity:(active
   function draw():void{
     const active=snapshot.active.filter(matches);
     const history=snapshot.history.filter(matches);
-    const last=[...history].reverse().find(e=>e.status==="success");
-    latest.replaceChildren(
-      h("span",{textContent:active.length?active.length+" işlem sürüyor: "+active.map(e=>e.action).join(" · "):"Şu anda çalışan işlem yok."}),
-      h("span",{class:"muted",textContent:last?"Son başarılı: "+last.action+" · "+clock(last.finished_at??last.started_at):"Bu kanalda henüz başarılı işlem yok."}));
+    // Never interpret a filter or an unverified snapshot as "nothing running".
+    if(freshness!=="fresh"){
+      latest.replaceChildren(h("span",{class:freshness==="stale"?"warn":"muted",textContent:
+        freshness==="loading"?"Output güncelleniyor…":snapshotAt?"Output güncel değil. Hangar bağlantısı yeniden deneniyor.":"Output bilgisi alınamadı. Hangar bağlantısı yeniden deneniyor."}),
+        ...(snapshotAt?[h("span",{class:"muted",textContent:"Son alınan kayıt: "+snapshotClock(snapshotAt)+" · canlı durum doğrulanmadı."})]:[]));
+    }else{
+      const last=[...history].reverse().find(e=>e.status==="success");
+      latest.replaceChildren(
+        h("span",{textContent:active.length?active.length+" işlem sürüyor: "+active.map(e=>e.action).join(" · "):
+          snapshot.active.length?"Seçili filtrede çalışan işlem yok.":"Şu anda çalışan işlem yok."}),
+        h("span",{class:"muted",textContent:last?"Son başarılı: "+last.action+" · "+clock(last.finished_at??last.started_at):"Seçili filtrede başarılı işlem yok."}));
+    }
     const entries=[...history,...active];
     const oldScroll=rows.scrollTop;
     elapsedLabels.clear();
-    rows.replaceChildren(...(entries.length?entries.map(entryRow):[h("p",{class:"muted",textContent:"Henüz kayıt yok. Hangar işlemleri burada görünecek."})]));
+    const emptyText=!snapshotAt?"Output kayıtları henüz doğrulanmadı.":
+      snapshot.active.length||snapshot.history.length?"Seçili filtreye uyan kayıt yok.":
+        freshness==="fresh"?"Henüz kayıt yok. Hangar işlemleri burada görünecek.":"Son alınan kayıtta işlem yok; güncel durum bilinmiyor.";
+    rows.replaceChildren(...(entries.length?entries.map(entryRow):[h("p",{class:"muted",textContent:emptyText})]));
     rows.scrollTop=follow.checked?rows.scrollHeight:oldScroll;
     // The selected row follows the newest snapshot; clear it when it left the list or filter.
     const current=entries.find(e=>e.id===selectedId);
@@ -110,9 +127,18 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void,onActivity:(active
       if(seq!==generation||panel.hidden)return;
       // Browser footer reuses the visible Output snapshot, so it stays fresh
       // without an extra /activity request or polling a hidden full history.
-      onActivity(data.active.map(e=>e.action).slice(0,8));
+      const validRows=(entries:unknown):entries is OutputEntry[]=>Array.isArray(entries)&&entries.every(e=>
+        e!==null&&typeof e==="object"&&Number.isFinite(e.id)&&typeof e.channel==="string"&&typeof e.action==="string"&&
+        typeof e.status==="string"&&typeof e.started_at==="string"&&Number.isFinite(Date.parse(e.started_at))&&
+        (e.finished_at===null||(typeof e.finished_at==="string"&&Number.isFinite(Date.parse(e.finished_at)))));
       const next=JSON.stringify(data);
-      if(next!==fingerprint){
+      const changed=next!==fingerprint||freshness!=="fresh";
+      // Identical, previously validated snapshots need no repeat row parsing.
+      if(changed&&(!validRows(data?.active)||!validRows(data?.history)))throw new Error("Invalid Output snapshot");
+      onActivity(data.active.map(e=>e.action).slice(0,8));
+      snapshotAt=new Date().toISOString();
+      freshness="fresh";
+      if(changed){
         snapshot=data;fingerprint=next;draw();
       }else{
         // No large DOM rebuild for unchanged history: update only live durations.
@@ -123,9 +149,9 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void,onActivity:(active
         }
       }
     }catch{
-      if(seq===generation&&!panel.hidden){
-        fingerprint="";
-        latest.textContent="Output bilgisi alınamadı. Hangar bağlantısı yeniden deneniyor.";
+      if(seq===generation&&!panel.hidden&&freshness!=="stale"){
+        freshness="stale";
+        draw();
       }
     }finally{
       clearTimeout(timeout);
@@ -142,6 +168,7 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void,onActivity:(active
     generation++;
     if(timer!==undefined){clearInterval(timer);timer=undefined;}
     if(!open){pending?.abort();pending=undefined;return;}
+    freshness="loading";
     draw();void fetchOutput();timer=window.setInterval(()=>void fetchOutput(),1000);
   };
 }
