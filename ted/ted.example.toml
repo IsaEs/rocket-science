@@ -265,6 +265,21 @@ enabled = false
 # purpose = "test"                  # required; this gate is only for test deployments
 # source_repos = []                 # forks that may be answered, "PROJ/fork"; default: same repo only
 
+# Optional: read-only evidence for a live-based feature branch that must meet a
+# non-production epic (`ted epic-integration check`, MCP ted_epic_integration_check).
+# Order: feature -> epic PR first (linked to the Jira sub-task), integration and any
+# POM/config conflict resolution only on the epic side, then deploy/test, and only then
+# a separate feature -> release PR. Nothing here merges, pushes or creates a branch.
+# Empty = every request is refused. Also adds the epic paragraph to the development
+# prompt. See docs/EPIC-INTEGRATION.md.
+# [[epic_integration.allow]]
+# environment = "test"                                   # never a production-like name
+# project = "PROJ"
+# repo = "app"
+# epic_ref = "refs/heads/epic/example"                   # full ref, exact
+# origin_url = "https://git.example.invalid/scm/PROJ/app.git"
+# bitbucket_url = "https://git.example.invalid"          # optional; needed for a verified task link
+
 # Optional: update check. Release builds check the release they came from at start and
 # every interval_hours and announce a new one. Nothing is installed or restarted
 # automatically (whatever this section held in older configs); run `ted update` to install.

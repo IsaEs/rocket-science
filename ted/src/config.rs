@@ -713,6 +713,29 @@ mod legacy_tests {
     }
 
     #[test]
+    fn example_epic_integration_entry_parses_when_enabled() {
+        let text = include_str!("../ted.example.toml").replace("\r\n", "\n");
+        let start = text
+            .find("# [[epic_integration.allow]]")
+            .expect("example documents the epic_integration entry");
+        let block: String = text[start..]
+            .lines()
+            .take_while(|l| l.starts_with('#'))
+            .map(|l| l.trim_start_matches('#').trim_start_matches(' '))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let enabled = format!("{text}\n{block}\n");
+        let cfg = TedConfig::parse(&enabled).expect("uncommented example must parse");
+        assert_eq!(cfg.epic_integration.allow.len(), 1);
+        cfg.epic_integration
+            .validate()
+            .expect("example entry is valid");
+        // Left commented (the shipped default) nothing is allowed.
+        let shipped = TedConfig::parse(&text).unwrap();
+        assert!(shipped.epic_integration.allow.is_empty());
+    }
+
+    #[test]
     fn unknown_settings_still_fail() {
         assert!(
             TedConfig::parse(
