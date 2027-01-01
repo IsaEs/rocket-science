@@ -61,7 +61,7 @@ pub fn pending(state_dir: &Path) -> Option<Pending> {
 
 /// The conditions under which an in-app update may even be requested. The
 /// installer re-checks the terminal gate itself; this is only an early, honest refusal.
-pub fn gate(state_dir: &Path, busy: &[&str]) -> Result<(), String> {
+pub fn gate(state_dir: &Path, busy: &[String]) -> Result<(), String> {
     if !busy.is_empty() {
         return Err(format!(
             "ertelendi: çalışan işlem var ({}). Bitince tekrar deneyin.",
@@ -75,7 +75,11 @@ pub fn gate(state_dir: &Path, busy: &[&str]) -> Result<(), String> {
 }
 
 /// Validates the request against the stored review and records it as pending.
-pub fn request(state_dir: &Path, expected: &ExpectedRelease, busy: &[&str]) -> Result<(), String> {
+pub fn request(
+    state_dir: &Path,
+    expected: &ExpectedRelease,
+    busy: &[String],
+) -> Result<(), String> {
     if !expected.valid() || update::status(state_dir).expected_release().as_ref() != Some(expected)
     {
         return Err(
@@ -112,7 +116,7 @@ pub fn spawn_helper(state_dir: &Path, config: &Path, cwd: &Path) -> Result<()> {
         std::env::consts::EXE_SUFFIX
     ));
     std::fs::copy(&exe, &copy).with_context(|| format!("Cannot copy {}", exe.display()))?;
-    crate::background_process::command(&copy)
+    detached(&copy)
         .args(["update", "--apply-pending", "--config"])
         .arg(config)
         .arg("--cwd")
@@ -122,6 +126,20 @@ pub fn spawn_helper(state_dir: &Path, config: &Path, cwd: &Path) -> Result<()> {
         .spawn()
         .with_context(|| format!("Cannot start {}", copy.display()))?;
     Ok(())
+}
+
+/// A child that outlives this process. All three standard handles are closed
+/// explicitly: a desktop started without a console (shortcut, autostart) has no
+/// valid handles to inherit, and Windows then refuses the spawn with
+/// "os error 50" (ERROR_NOT_SUPPORTED) even for a detached child.
+pub fn detached(program: &Path) -> std::process::Command {
+    use std::process::Stdio;
+    let mut command = crate::background_process::command(program);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
 }
 
 /// True while a desktop of this state directory holds its lock.
@@ -173,7 +191,7 @@ pub fn run_pending(config: &TedConfig, state_dir: &Path, wait: Duration) -> Resu
 
 /// Reopens the desktop from the (possibly new) executable on disk.
 pub fn reopen(target_exe: &Path, config: &Path, cwd: &Path) -> Result<()> {
-    crate::background_process::command(target_exe)
+    detached(target_exe)
         .arg("desktop")
         .arg("--config")
         .arg(config)
@@ -252,7 +270,7 @@ mod tests {
     #[test]
     fn running_work_defers_the_request_without_recording_anything() {
         let dir = checked_state();
-        let err = request(dir.path(), &release(), &["analysis"]).unwrap_err();
+        let err = request(dir.path(), &release(), &["analysis".to_string()]).unwrap_err();
         assert!(err.starts_with("ertelendi"), "{err}");
         assert!(pending(dir.path()).is_none());
         assert!(last_result(dir.path()).is_none());
@@ -304,6 +322,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::config::TedConfig::parse(include_str!("../ted.example.toml")).unwrap();
         assert!(run_pending(&config, dir.path(), Duration::from_millis(10)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_detached_child_never_inherits_our_standard_handles() {
+        // stdin is /dev/null (read hits EOF at once) and output goes nowhere,
+        // so this passes even when the test runner's own handles are a pipe or closed.
+        let mut command = detached(Path::new("/bin/sh"));
+        command.args([
+            "-c",
+            "if read -r line; then exit 1; fi; echo out; echo err >&2; exit 0",
+        ]);
+        assert!(command.status().unwrap().success());
     }
 
     #[test]

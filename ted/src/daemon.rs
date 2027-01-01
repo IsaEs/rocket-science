@@ -1088,7 +1088,20 @@ fn request_apply(app: &App, request: &crate::update::ExpectedRelease) -> Result<
             "Uygulama içi güncelleme yalnız TED masaüstünde çalışır; CLI: ted update".into(),
         );
     }
-    let busy = app.output.active_actions();
+    let mut busy: Vec<String> = app
+        .output
+        .active_actions()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    // Running agent runs (background or in a TED terminal) are not output actions.
+    if let Ok(runs) = app.launcher.list() {
+        busy.extend(
+            runs.iter()
+                .filter(|r| r.status == crate::agent_run::RunStatus::Running)
+                .map(|r| format!("agent: {}", r.name)),
+        );
+    }
     crate::update_apply::request(&app.state_dir, request, &busy)?;
     let started =
         crate::update_apply::spawn_helper(&app.state_dir, &app.config_path, &app.radar_cwd)
