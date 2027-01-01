@@ -429,6 +429,9 @@ pub struct Status {
     /// Live: an in-app update request waiting for the desktop to exit.
     #[serde(skip_deserializing)]
     pub apply_pending: bool,
+    /// Live: an interrupted update whose outcome cannot be proven (see `resolve`).
+    #[serde(skip_deserializing)]
+    pub apply_stuck: bool,
     /// Live from the loaded configuration (`[update]`), never stored.
     #[serde(skip_deserializing)]
     pub auto_prepare: bool,
@@ -592,6 +595,7 @@ pub fn record(config: &TedConfig, state_dir: &Path, report: &Report) -> Result<(
         terminal_host: None,
         prepared_cache: None,
         apply_pending: false,
+        apply_stuck: false,
         auto_prepare: false,
         auto_install: false,
         apply: None,
@@ -642,6 +646,7 @@ pub fn status(state_dir: &Path) -> Status {
         .as_ref()
         .and_then(|expect| selfupdate::bundle::prepared_status(state_dir, expect));
     status.apply_pending = crate::update_apply::pending(state_dir).is_some();
+    status.apply_stuck = crate::update_apply::stuck(state_dir);
     status.apply = crate::update_apply::last_result(state_dir);
     status
 }

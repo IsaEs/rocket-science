@@ -34,6 +34,8 @@ const fs=require("node:fs"),path=require("node:path");
     case "/api/update/apply":
      calls.push(route.request().method()+" /update/apply");applyBody=route.request().postDataJSON();
      status={...status,apply_pending:true};return send(status);
+    case "/api/update/resolve":
+     calls.push("POST /update/resolve");status={...status,apply_stuck:false,apply_pending:false,apply:{state:"done",tag:"v2026.12.28",detail:"Elle doğrulandı",updated_at:"2027-01-01T00:00:00Z"}};return send(status);
     case "/api/update/open-folder":calls.push("POST /update/open-folder");return send({ok:true});
     default:return send({},404);
    }
@@ -98,6 +100,14 @@ const fs=require("node:fs"),path=require("node:path");
   await nativeCard.getByText("Güncelleme başlatıldı; TED kapanıp yeniden açılacak.",{exact:true}).waitFor();
   assert.deepEqual(applyBody,{tag:"v2026.12.28",manifest_sha256:"a".repeat(64),source_id:"b".repeat(64),target_digest:"c".repeat(64)});
   assert.equal(await nativeCard.getByRole("button",{name:"Güvenli güncelle ve yeniden aç"}).isHidden(),true,"no second request while one is pending");
+  // An interrupted update can only be closed by an explicit, read-only verification.
+  status={...status,apply_pending:true,apply_stuck:true};
+  await nativeCard.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
+  await nativeCard.getByText("sonucu doğrulanamıyor",{exact:false}).waitFor();
+  const fix=nativeCard.getByRole("button",{name:"Kurulu sürümü doğrula ve kaydı kapat"});
+  await fix.click();
+  await nativeCard.getByText("Son güncelleme tamamlandı: v2026.12.28.",{exact:true}).waitFor();
+  assert.equal(await fix.isHidden(),true);
   await nativeCard.getByRole("button",{name:"İndirme klasörünü aç"}).click();
   await page.waitForTimeout(100);
   assert.equal(calls.at(-1),"POST /update/open-folder");

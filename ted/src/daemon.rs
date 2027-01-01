@@ -721,6 +721,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/update/install", post(update_install))
         .route("/update/apply", post(update_apply))
         .route("/update/open-folder", post(update_open_folder))
+        .route("/update/resolve", post(update_resolve))
         .route("/doctor/connections", post(doctor_connections))
         .route("/doctor/jira", post(doctor_jira_connection))
         .route("/config/validate", post(validate_config))
@@ -1127,6 +1128,17 @@ fn request_apply(app: &App, request: &crate::update::ExpectedRelease) -> Result<
         return Err(format!("Güncelleme başlatılamadı: {e:#}"));
     }
     Ok(())
+}
+
+/// User-approved way out of an interrupted update (read-only verification).
+async fn update_resolve(State(app): State<Arc<App>>) -> Response {
+    let state_dir = app.state_dir.clone();
+    match tokio::task::spawn_blocking(move || crate::update_apply::resolve_stuck(&state_dir)).await
+    {
+        Ok(Ok(_)) => Json(update_view(&app)).into_response(),
+        Ok(Err(message)) => error(StatusCode::CONFLICT, &message),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
 }
 
 async fn update_open_folder(State(app): State<Arc<App>>) -> Response {

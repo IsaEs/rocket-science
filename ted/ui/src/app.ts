@@ -6409,7 +6409,7 @@ type UpdateStatus = {
   detail: string | null; notes_url: string | null; checked_at: string | null;
   tools: UpdateToolStatus[]; terminal_host: UpdateHostStatus | null;
   prepared_cache?: {tag:string;tools:string[];bytes:number}|null;
-  apply_pending?: boolean; auto_prepare?: boolean; auto_install?: boolean;
+  apply_pending?: boolean; apply_stuck?: boolean; auto_prepare?: boolean; auto_install?: boolean;
   apply?: {state:"waiting"|"applying"|"done"|"failed"|"rolled_back"|"rollback_failed"|"partial";tag:string;detail:string|null;updated_at:string}|null;
 };
 const UPDATE_STATE: Record<UpdateStatus["state"], [string, string]> = {
@@ -6433,6 +6433,7 @@ function updatesPanel(): HTMLElement {
   const install = h("button", { type: "button", class: "primary", textContent: "İndir ve kur", hidden: true });
   const prepare = h("button", { type: "button", textContent: "Paketi önceden indir", hidden: true });
   const apply = h("button", { type: "button", class: "primary", textContent: "Güvenli güncelle ve yeniden aç", hidden: true });
+  const resolve = h("button", { type: "button", textContent: "Kurulu sürümü doğrula ve kaydı kapat", hidden: true });
   const folder = h("button", { type: "button", class: "ghost", textContent: "İndirme klasörünü aç" });
   const flags = h("div", { class: "small" });
   let armed: number | undefined;
@@ -6491,7 +6492,9 @@ function updatesPanel(): HTMLElement {
       toggle("auto_prepare", "Yeni sürümü arka planda indir ve doğrula", status.auto_prepare),
       toggle("auto_install", "Hazırlanan sürümü TED boştayken kur ve yeniden aç (açık terminal, çalışan işlem veya belirsiz durumda ertelenir)", status.auto_install),
     );
-    const applyText = status.apply_pending ? "Güncelleme başlatıldı; TED kapanıp yeniden açılacak."
+    resolve.hidden = status.apply_stuck !== true;
+    const applyText = status.apply_stuck ? "Önceki güncelleme yarım kalmış olabilir ve sonucu doğrulanamıyor; yeni güncelleme bekletiliyor, yedek korunuyor. Doğrulama yalnız diskteki dosyaları kayıtla karşılaştırır, dosya değiştirmez."
+      : status.apply_pending ? "Güncelleme başlatıldı; TED kapanıp yeniden açılacak."
       : status.apply?.state === "done" ? `Son güncelleme tamamlandı: ${status.apply.tag}.`
       : status.apply?.state === "rolled_back" ? `Yeni sürüm çalışmadı, önceki sürüme geri dönüldü: ${status.apply.detail ?? ""}`
       : status.apply?.state === "rollback_failed" ? `Geri alma başarısız, TED yeniden açılmadı: ${status.apply.detail ?? ""}`
@@ -6598,10 +6601,11 @@ function updatesPanel(): HTMLElement {
     body.replaceChildren(h("p", { class: "muted", textContent: "Güncelleme isteniyor; TED kapanıp yeniden açılacak…" }));
     void load("/update/apply", "POST", confirmed);
   });
+  resolve.addEventListener("click", () => { disarm(); void load("/update/resolve", "POST"); });
   folder.addEventListener("click", () => { void api("/update/open-folder", { method: "POST" }).catch((error) => showError(body, error)); });
   const section = h("section", { class: "card" },
     h("h2", { textContent: "Güncellemeler" }),
-    h("div", { class: "bar" }, check, prepare, install, apply, folder),
+    h("div", { class: "bar" }, check, prepare, install, apply, resolve, folder),
     body,
   );
   void load("/update", "GET");

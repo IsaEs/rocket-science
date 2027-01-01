@@ -78,35 +78,108 @@ pub fn gate(state_dir: &Path, busy: &[String]) -> Result<(), String> {
     crate::terminal_host::gate_decision(&crate::terminal_host::status(state_dir))
 }
 
-/// A request left in `update-pending.json` is only dropped once its owner is
-/// provably gone (the helper's lease is free and it had time to start) AND the
-/// recorded state shows no install was in flight. An unknown state keeps the
-/// request, and with it the backup, exactly as they are.
-fn pending_blocks(state_dir: &Path) -> Option<String> {
-    let p = pending(state_dir)?;
+#[derive(Debug, PartialEq, Eq)]
+enum PendingState {
+    None,
+    /// A helper runs, or just started.
+    Live,
+    /// No owner, but an install may have been in flight: result unknown.
+    Unknown,
+    /// No owner and nothing was installed: safe to forget.
+    Dead,
+}
+
+fn pending_state(state_dir: &Path) -> PendingState {
+    let Some(p) = pending(state_dir) else {
+        return PendingState::None;
+    };
     let age = chrono::DateTime::parse_from_rfc3339(&p.requested_at)
         .map(|t| chrono::Utc::now().signed_duration_since(t))
         .ok();
     let starting = age.is_none_or(|a| a < chrono::Duration::minutes(2));
     let owner_alive = match crate::file_lock::FileLock::try_acquire_update_helper(state_dir) {
         Ok(Some(_free)) => false,
-        Ok(None) => true,
-        Err(_) => true, // cannot tell: assume alive
+        Ok(None) | Err(_) => true, // cannot tell: assume alive
     };
     if starting || owner_alive {
-        return Some("ertelendi: başka bir güncelleme bekliyor".into());
+        return PendingState::Live;
     }
     match last_result(state_dir).map(|r| r.state) {
-        Some(state) if matches!(state.as_str(), "applying" | "done") => Some(format!(
-            "ertelendi: önceki güncelleme tamamlanmadı ve sonucu doğrulanamıyor; yedek korundu ({}). Durumu inceleyin, sonra {} dosyasını silin.",
-            state_dir.join(BACKUP_DIR).display(),
-            PENDING
+        Some(state) if matches!(state.as_str(), "applying" | "done") => PendingState::Unknown,
+        _ => PendingState::Dead,
+    }
+}
+
+/// A request left in `update-pending.json` is only dropped once its owner is
+/// provably gone (the helper's lease is free and it had time to start) AND the
+/// recorded state shows no install was in flight. An unknown state keeps the
+/// request, and with it the backup, exactly as they are.
+fn pending_blocks(state_dir: &Path) -> Option<String> {
+    match pending_state(state_dir) {
+        PendingState::None => None,
+        PendingState::Live => Some("ertelendi: başka bir güncelleme bekliyor".into()),
+        PendingState::Unknown => Some(format!(
+            "ertelendi: önceki güncelleme tamamlanmadı ve sonucu doğrulanamıyor; yedek korundu ({}). Ayarlar > Güncellemeler'den kurulu sürümü doğrulayıp kaydı kapatabilirsiniz.",
+            state_dir.join(BACKUP_DIR).display()
         )),
-        _ => {
+        PendingState::Dead => {
             let _ = std::fs::remove_file(state_dir.join(PENDING));
             None
         }
     }
+}
+
+/// True when an earlier update may have been interrupted mid-way (owner gone, result unknown).
+pub fn stuck(state_dir: &Path) -> bool {
+    pending_state(state_dir) == PendingState::Unknown
+}
+
+/// The user-approved way out of `stuck`: read-only comparison of every target
+/// with the recorded identities. Only a fully consistent disk closes the
+/// record; it never writes a binary, never touches the backup, and a mixed
+/// state stays blocked with the backup location.
+pub fn resolve_stuck(state_dir: &Path) -> std::result::Result<String, String> {
+    if !stuck(state_dir) {
+        return Err("Doğrulanacak yarım kalmış güncelleme yok".into());
+    }
+    let dir = state_dir.join(BACKUP_DIR);
+    let backup: Backup = std::fs::read(dir.join("backup.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| {
+            format!(
+                "yedek kaydı okunamadı ({}); kayıt kapatılmadı",
+                dir.display()
+            )
+        })?;
+    let tag = pending(state_dir)
+        .map(|p| p.release.tag)
+        .unwrap_or_default();
+    let (mut installed, mut original) = (true, true);
+    for e in &backup.entries {
+        let current = sha_file(&e.path).map_err(|err| format!("{}: {err}", e.tool))?;
+        installed &= e.installed_sha256.as_deref() == Some(current.as_str());
+        original &= current == e.sha256;
+    }
+    let (state, detail) = if installed {
+        (
+            "done",
+            "Elle doğrulandı: diskteki dosyalar kurulan sürümle aynı.",
+        )
+    } else if original {
+        (
+            "failed",
+            "Kurulum tamamlanmamış; diskteki dosyalar önceki sürümle aynı, değişiklik yapılmadı.",
+        )
+    } else {
+        return Err(format!(
+            "Diskteki dosyalar ne kurulan ne önceki sürümle eşleşiyor; kayıt kapatılmadı. Yedek: {}",
+            dir.display()
+        ));
+    };
+    let _ = std::fs::remove_file(state_dir.join(PENDING));
+    write_result(state_dir, state, &tag, Some(detail.into()));
+    Ok(detail.into())
 }
 
 /// Validates the request against the stored review and records it as pending.
@@ -814,6 +887,73 @@ mod tests {
             backup_before,
             "the recovery data is never touched by the check"
         );
+    }
+
+    #[test]
+    fn the_user_can_close_a_stuck_record_only_on_a_fully_consistent_disk() {
+        let dir = checked_state();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        backup_entries(dir.path(), &tools, Some("v1")).unwrap();
+        write_pending(dir.path(), LONG_AGO);
+        write_result(dir.path(), "applying", "v2", None);
+        assert!(stuck(dir.path()));
+        // Disk equals the previous release: nothing was installed.
+        let backup = std::fs::read(dir.path().join(BACKUP_DIR).join("backup.json")).unwrap();
+        assert!(
+            resolve_stuck(dir.path())
+                .unwrap()
+                .contains("önceki sürümle aynı")
+        );
+        assert!(pending(dir.path()).is_none());
+        assert_eq!(last_result(dir.path()).unwrap().state, "failed");
+        // Mixed disk: one tool installed, one not. Stays blocked, nothing written.
+        std::fs::write(&tools[0].1, b"ted-v2").unwrap();
+        let mut b: Backup = serde_json::from_slice(&backup).unwrap();
+        b.entries[0].installed_sha256 = Some(sha_file(&tools[0].1).unwrap());
+        b.entries[1].installed_sha256 = Some("f".repeat(64));
+        crate::work::write_atomic(
+            &dir.path().join(BACKUP_DIR).join("backup.json"),
+            &serde_json::to_vec(&b).unwrap(),
+        )
+        .unwrap();
+        write_pending(dir.path(), LONG_AGO);
+        write_result(dir.path(), "done", "v2", None);
+        let err = resolve_stuck(dir.path()).unwrap_err();
+        assert!(
+            err.contains("kayıt kapatılmadı") && err.contains(BACKUP_DIR),
+            "{err}"
+        );
+        assert!(pending(dir.path()).is_some());
+        // Everything equals what the install left: accepted as done.
+        b.entries[1].installed_sha256 = Some(sha_file(&tools[1].1).unwrap());
+        b.entries[1].sha256 = "e".repeat(64);
+        crate::work::write_atomic(
+            &dir.path().join(BACKUP_DIR).join("backup.json"),
+            &serde_json::to_vec(&b).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            resolve_stuck(dir.path())
+                .unwrap()
+                .contains("kurulan sürümle aynı")
+        );
+        assert_eq!(last_result(dir.path()).unwrap().state, "done");
+        assert!(!stuck(dir.path()), "nothing left to resolve");
+        assert!(resolve_stuck(dir.path()).is_err());
+    }
+
+    #[test]
+    fn a_live_helper_is_never_resolved_from_under_it() {
+        let dir = checked_state();
+        write_pending(dir.path(), LONG_AGO);
+        write_result(dir.path(), "applying", "v2", None);
+        let _owner = crate::file_lock::FileLock::try_acquire_update_helper(dir.path())
+            .unwrap()
+            .unwrap();
+        assert!(!stuck(dir.path()));
+        assert!(resolve_stuck(dir.path()).is_err());
+        assert!(pending(dir.path()).is_some());
     }
 
     #[test]
