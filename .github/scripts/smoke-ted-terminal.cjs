@@ -418,7 +418,7 @@ async function connect(target) {
     await main.eval("[...document.querySelectorAll('.cfg-add-panel button')].find(b=>b.textContent==='Taslağa ekle').click();true");
     await wait(()=>main.eval("document.querySelector('[aria-label=\"confluence.mirror_dir\"]')?.value==="+JSON.stringify(mirrorDir)),"mirror appears in form draft");
     await main.eval("[...document.querySelectorAll('button')].find(b=>b.textContent==='Kaydet ve yeniden başlat').click();true");
-    await wait(()=>main.eval("document.body.innerText.includes('TED yeniden yüklendi.')"),"dashboard verified config reload");
+    await wait(()=>main.eval("document.body.innerText.includes('Hangar yeniden yüklendi.')"),"dashboard verified config reload");
     const afterConfig=await (await fetch(origin+"/api/config",{headers:{"X-Ted-Token":token,"Origin":origin}})).json();
     assert.notEqual(afterConfig.runtime_id,beforeConfig.runtime_id,"a new HTTP runtime");
     const mirror=await (await fetch(origin+"/api/confluence/config",{headers:{"X-Ted-Token":token,"Origin":origin}})).json();
@@ -509,7 +509,7 @@ async function connect(target) {
       // Native placement and the packaged WebView's 750ms snapshot are
       // independent. Do not click a disabled/stale control immediately
       // after a transition; verify that the UI agrees with native state.
-      const label=detached?"Terminali TED'e sabitle":"Terminali ayrı pencerede aç";
+      const label=detached?"Terminali Hangar'a sabitle":"Terminali ayrı pencerede aç";
       await wait(()=>terminal.eval("!document.getElementById('detach').disabled && document.getElementById('detach').getAttribute('aria-label')==="+JSON.stringify(label)), "detach control reflects native placement");
       await wait(async()=>detached ? Math.abs(await main.eval("innerHeight")-fullHeight)<=4 : Math.abs(await terminal.eval("innerHeight")-250)<=4,"restored expected panel geometry");
       await footer(detached);
