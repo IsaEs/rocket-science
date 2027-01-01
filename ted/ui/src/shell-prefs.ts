@@ -112,7 +112,7 @@ function shellAppearancePanel(): HTMLElement {
   const select = document.createElement("select");
   select.id = "shell-variant";
   label.htmlFor = select.id;
-  select.append(new Option("Klasik", "classic"), new Option("TED v0.2 (varsayılan)", "experimental"), new Option("Çalışma alanı (v0.3)", "workspace"));
+  select.append(new Option("Klasik", "classic"), new Option("Hangar v0.2 (varsayılan)", "experimental"), new Option("Çalışma alanı (v0.3)", "workspace"));
   // The running variant is authoritative even if browser storage is unavailable.
   select.value = shellIsWorkspace() ? "workspace" : shellIsExperimental() ? "experimental" : "classic";
   const note = document.createElement("p");

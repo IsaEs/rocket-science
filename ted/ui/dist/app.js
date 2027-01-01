@@ -1088,7 +1088,7 @@ function shellAppearancePanel() {
     const select = document.createElement("select");
     select.id = "shell-variant";
     label.htmlFor = select.id;
-    select.append(new Option("Klasik", "classic"), new Option("TED v0.2 (varsayılan)", "experimental"), new Option("Çalışma alanı (v0.3)", "workspace"));
+    select.append(new Option("Klasik", "classic"), new Option("Hangar v0.2 (varsayılan)", "experimental"), new Option("Çalışma alanı (v0.3)", "workspace"));
     // The running variant is authoritative even if browser storage is unavailable.
     select.value = shellIsWorkspace() ? "workspace" : shellIsExperimental() ? "experimental" : "classic";
     const note = document.createElement("p");
@@ -10949,7 +10949,7 @@ function doctorPanel() {
             checkRemote.disabled = checkJira.disabled = false;
         }
     });
-    const section = h("section", { class: "card" }, h("h2", { textContent: "Kurulum teşhisi" }), h("p", { class: "muted small", textContent: "İlk Jira işini açmak için yalnız TED, Radar ve Jira ayarı gerekir. Yerel kontrol bağlantı veya token geçerliliğini kanıtlamaz." }), h("div", { class: "bar" }, checkLocal, checkJira), jiraCheck, h("details", {}, h("summary", { textContent: "Diğer kurulum kontrolleri" }), h("p", { class: "muted small", textContent: "Birlikte canlı kontrol, Jira ve yapılandırılmış ilk Jenkins işini okur." }), checkRemote, remote), local);
+    const section = h("section", { class: "card" }, h("h2", { textContent: "Kurulum teşhisi" }), h("p", { class: "muted small", textContent: "İlk Jira işini açmak için yalnız Hangar, Radar ve Jira ayarı gerekir. Yerel kontrol bağlantı veya token geçerliliğini kanıtlamaz." }), h("div", { class: "bar" }, checkLocal, checkJira), jiraCheck, h("details", {}, h("summary", { textContent: "Diğer kurulum kontrolleri" }), h("p", { class: "muted small", textContent: "Birlikte canlı kontrol, Jira ve yapılandırılmış ilk Jenkins işini okur." }), checkRemote, remote), local);
     void refresh();
     return section;
 }
@@ -11008,7 +11008,7 @@ function claudeMcpPanel() {
             check.disabled = false;
         }
     });
-    box.append(h("h2", { textContent: "Claude CLI · MCP kurulumu" }), h("p", { textContent: "TED, Radar ve Pist’in yerel STDIO araçlarını Claude CLI’ye ekle. Yalnız kullanıcı kapsamına, eksik sabit kayıtlar eklenir; diğer sunucular ve kurum/proje ayarları korunur." }), h("p", { class: "muted small", textContent: "Çalışan TED’in kaydedilmiş ayar yolu ve çalışma dizini kullanılır. Token/parola kopyalanmaz; sunucular başlatılmaz. Kullanıcı kapsamındaki araçlar yeni Claude oturumlarında görünür." }), h("div", { class: "bar" }, check, apply), rows, status);
+    box.append(h("h2", { textContent: "Claude CLI · MCP kurulumu" }), h("p", { textContent: "Hangar, Radar ve Pist’in yerel STDIO araçlarını Claude CLI’ye ekle. Yalnız kullanıcı kapsamına, eksik sabit kayıtlar eklenir; diğer sunucular ve kurum/proje ayarları korunur." }), h("p", { class: "muted small", textContent: "Çalışan Hangar’ın kaydedilmiş ayar yolu ve çalışma dizini kullanılır. Token/parola kopyalanmaz; sunucular başlatılmaz. Kullanıcı kapsamındaki araçlar yeni Claude oturumlarında görünür." }), h("div", { class: "bar" }, check, apply), rows, status);
     return box;
 }
 async function renderConfig() {

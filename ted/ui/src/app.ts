@@ -6638,7 +6638,7 @@ function doctorPanel(): HTMLElement {
   });
   const section = h("section", { class: "card" },
     h("h2", { textContent: "Kurulum teşhisi" }),
-    h("p", { class: "muted small", textContent: "İlk Jira işini açmak için yalnız TED, Radar ve Jira ayarı gerekir. Yerel kontrol bağlantı veya token geçerliliğini kanıtlamaz." }),
+    h("p", { class: "muted small", textContent: "İlk Jira işini açmak için yalnız Hangar, Radar ve Jira ayarı gerekir. Yerel kontrol bağlantı veya token geçerliliğini kanıtlamaz." }),
     h("div", { class: "bar" }, checkLocal, checkJira),
     jiraCheck,
     h("details", {}, h("summary", { textContent: "Diğer kurulum kontrolleri" }),
@@ -6691,8 +6691,8 @@ function claudeMcpPanel():HTMLElement {
   }catch(e){current=null;apply.disabled=true;showError(status,e);}finally{check.disabled=false;}
  });
  box.append(h("h2",{textContent:"Claude CLI · MCP kurulumu"}),
-  h("p",{textContent:"TED, Radar ve Pist’in yerel STDIO araçlarını Claude CLI’ye ekle. Yalnız kullanıcı kapsamına, eksik sabit kayıtlar eklenir; diğer sunucular ve kurum/proje ayarları korunur."}),
-  h("p",{class:"muted small",textContent:"Çalışan TED’in kaydedilmiş ayar yolu ve çalışma dizini kullanılır. Token/parola kopyalanmaz; sunucular başlatılmaz. Kullanıcı kapsamındaki araçlar yeni Claude oturumlarında görünür."}),
+  h("p",{textContent:"Hangar, Radar ve Pist’in yerel STDIO araçlarını Claude CLI’ye ekle. Yalnız kullanıcı kapsamına, eksik sabit kayıtlar eklenir; diğer sunucular ve kurum/proje ayarları korunur."}),
+  h("p",{class:"muted small",textContent:"Çalışan Hangar’ın kaydedilmiş ayar yolu ve çalışma dizini kullanılır. Token/parola kopyalanmaz; sunucular başlatılmaz. Kullanıcı kapsamındaki araçlar yeni Claude oturumlarında görünür."}),
   h("div",{class:"bar"},check,apply),rows,status);
  return box;
 }
