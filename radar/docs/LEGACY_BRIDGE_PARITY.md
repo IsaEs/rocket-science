@@ -85,6 +85,7 @@ commands do not change review state.
 | Inspect merge status only | `bb merge-status` | `bitbucket_merge_status` | `GET /pull-requests/{id}/merge` |
 | Select diff path/context/format | `bb diff --path … --context-lines … --format …` | `bitbucket_diff` options | `GET /diff[/{path}]` |
 | List comments and review activity | `bb pr-comments` | `bitbucket_pr_comments` | paged PR activities |
+| Require complete fresh activities | `bb pr-comments --complete` | `bitbucket_pr_comments` with `complete: true` | bounded GET pages; fails instead of truncating |
 | Add comment/reply | `bb comment-pr` | `bitbucket_comment_pr` | `POST /comments` |
 | Delete comment | `bb delete-pr-comment` | `bitbucket_delete_pr_comment` | versioned `DELETE /comments/{id}` |
 | Set reviewer status | `bb review-status` | `bitbucket_review_status` | `PUT /participants/{userSlug}` |
@@ -97,6 +98,13 @@ and add per-item `jira_keys`, so the response shape is not the Bridge's.
 Merge status returns the existing raw Bitbucket response through both paths;
 missing evidence stays missing. It does not perform a merge, approve a PR,
 or establish permission to act on a particular commit.
+
+PR activity inspection defaults to the existing legacy list. Opting into CLI
+`--complete` or MCP `complete: true` uses the same fresh read, bounded to 20
+pages / 2,000 unique activity IDs. Missing pagination evidence, repeated IDs,
+or stale pages fail instead of returning a partial list. A successful read
+includes `exact_complete: true`; this is pagination evidence only, not approval
+or permission to modify a PR.
 
 PR creation supports `--draft` / `draft: true` on Bitbucket Data Center 8.18+
 and checks the server version before creating a draft PR.

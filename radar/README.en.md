@@ -157,6 +157,7 @@ radar bb branches --project CORE --repo payment-service --filter release --order
 radar bb diff --project CORE --repo payment-service --pr 7 --path src/main.rs --context-lines 15 --format compact
 radar bb view-pr --project CORE --repo payment-service --pr 7
 radar bb pr-comments --project CORE --repo payment-service --pr 7
+radar bb pr-comments --project CORE --repo payment-service --pr 7 --complete
 radar bb create-pr --project CORE --repo payment-service --from-ref feature/PROJ-123 --to-ref main --title "PROJ-123: update" --dry-run
 radar bb create-pr --project CORE --repo payment-service --from-ref feature/PROJ-123 --to-ref main --title "PROJ-123: update" --draft
 radar bb comment-pr --project CORE --repo payment-service --pr 7 --text "Please review this" --path src/main.rs --line 42 --line-type ADDED --dry-run

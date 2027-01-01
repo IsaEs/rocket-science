@@ -1537,13 +1537,14 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
             McpToolSpec {
                 effect: crate::tools::McpEffect::RemoteRead,
                 name: "bitbucket_pr_comments",
-                description: "Pull request yorumlarını ve review aktivitelerini listeler.",
+                description: "Pull request yorumlarını ve review aktivitelerini listeler. complete=true, yalnız güncel ve tamamlanmış sayfalama kanıtı döner; eksik veri hatadır. Onay/merge yetkisi vermez.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "project": { "type": "string" },
                         "repo": { "type": "string" },
-                        "pr": { "type": "integer" }
+                        "pr": { "type": "integer" },
+                        "complete": { "type": "boolean", "default": false, "description": "CLI --complete ile aynı: cache okumasını atla, en çok 20 sayfa/2000 aktivite; eksik sayfalama veya tekrar eden ID hatadır." }
                     },
                     "required": ["project", "repo", "pr"]
                 }),
@@ -1762,7 +1763,17 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 if tool_name == "bitbucket_view_pr" {
                     self.view_pr(project, repo, pr_id).await
                 } else {
-                    self.pr_comments(project, repo, pr_id).await
+                    let complete = match args.get("complete") {
+                        None => false,
+                        Some(value) => value
+                            .as_bool()
+                            .context("Parametre 'complete' boolean olmalı")?,
+                    };
+                    if complete {
+                        self.complete_pr_comments(project, repo, pr_id).await
+                    } else {
+                        self.pr_comments(project, repo, pr_id).await
+                    }
                 }
             }
             "bitbucket_comment_pr" => {
