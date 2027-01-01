@@ -307,6 +307,7 @@ mod tests {
             saw_running: false,
             auto: false,
             unconfirmed: false,
+            ..Attempt::default()
         }
     }
     #[test]
@@ -331,6 +332,7 @@ mod tests {
             ok: false,
             auto: false,
             message: String::new(),
+            retry: false,
         });
         let (scope, intent) = card_projection(&c, &i, NOW + 5);
         assert_ne!(scope.unwrap(), first_scope);

@@ -522,6 +522,8 @@ enum JiraAction {
     Subtasks { key: String },
     /// Issue için geçerli statü geçişlerini listeler
     Transitions { key: String },
+    /// Issue'nun statü değişikliği geçmişini gösterir
+    StatusHistory { key: String },
     /// Issue düzenlenebilir alanlarını gösterir
     Editmeta {
         key: String,
@@ -2814,6 +2816,10 @@ async fn execute_cli(
                 }
                 JiraAction::Subtasks { key } => {
                     let data = jira.subtasks(&key).await?;
+                    print_json(&data)?;
+                }
+                JiraAction::StatusHistory { key } => {
+                    let data = jira.status_history(&key).await?;
                     print_json(&data)?;
                 }
                 JiraAction::Transitions { key } => {

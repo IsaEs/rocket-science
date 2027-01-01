@@ -117,6 +117,7 @@ Jira ve Bitbucket:
   radar jira search --jql "assignee = currentUser()" --limit 20
   radar jira view PROJ-123 --extra-fields customfield_10003
   radar jira transitions PROJ-123
+  radar jira status-history PROJ-123
   radar bb dashboard-prs --role REVIEWER --state OPEN
   radar bb view-pr --project PROJ --repo app --pr 42
   radar bb diff --project PROJ --repo app --pr 42

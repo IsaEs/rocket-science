@@ -307,6 +307,10 @@ pub enum ReadRequest<'a> {
     JiraTransitions {
         key: &'a str,
     },
+    /// Status changes of an issue (radar `jira status-history`).
+    JiraStatusHistory {
+        key: &'a str,
+    },
     /// Graylog relative search (radar `graylog search`).
     GraylogSearch {
         /// radar Graylog environment; empty uses radar's default.
@@ -1101,6 +1105,12 @@ impl ReadRequest<'_> {
                 }
                 Ok(vec!["jira".into(), "transitions".into(), (*key).into()])
             }
+            Self::JiraStatusHistory { key } => {
+                if !valid_issue_key(key) {
+                    bail!("Invalid Jira issue key");
+                }
+                Ok(vec!["jira".into(), "status-history".into(), (*key).into()])
+            }
             Self::BitbucketDashboardPrs { role, limit } => {
                 if !matches!(*role, "author" | "reviewer" | "participant")
                     || !(1..=100).contains(limit)
@@ -1415,6 +1425,15 @@ impl ReadRequest<'_> {
             Self::JiraTransitions { .. } => {
                 if !data["transitions"].is_array() {
                     bail!("Radar returned invalid Jira transitions");
+                }
+            }
+            Self::JiraStatusHistory { key } => {
+                if data["key"].as_str() != Some(*key)
+                    || !data["last_id"].is_u64()
+                    || !data["complete"].is_boolean()
+                    || !data["changes"].is_array()
+                {
+                    bail!("Radar returned an invalid Jira status history");
                 }
             }
             Self::JenkinsJob { .. } => {

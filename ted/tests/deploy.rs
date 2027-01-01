@@ -277,6 +277,7 @@ async fn jenkins_tag_resolves_real_commit_and_fails_closed() {
         ok: false,
         auto: false,
         message: "old transition failure".into(),
+        retry: false,
     });
     let (state, _) = deploy::refresh(&bridge, &cfg, &previous, 102).await;
     assert_eq!(
@@ -838,6 +839,169 @@ async fn only_a_refused_transition_counts_as_not_started() {
         assert_eq!(item.last.is_none(), open, "{mode}: {item:?}");
         assert!(!item.auto_deploy_due(i64::MAX, 0), "{mode}");
     }
+}
+
+/// A pending deploy and what is needed to refresh, deploy and restart.
+struct Scene {
+    dir: TempDir,
+    radar: RadarConfig,
+    cfg: DeployConfig,
+}
+
+impl Scene {
+    async fn new() -> Self {
+        let scene = Self {
+            dir: tempfile::tempdir().unwrap(),
+            radar: RadarConfig {
+                executable: fake_radar(),
+                timeout_seconds: 5,
+                max_output_bytes: 64 * 1024,
+                no_daemon: true,
+            },
+            cfg: deploy_config(),
+        };
+        scene.file("deploy-history", "");
+        scene.refresh(0).await;
+        scene.file("deploy-head", "bbbbbbb111111111111111111111111111111111");
+        scene.refresh(100).await;
+        scene
+    }
+    fn file(&self, name: &str, text: &str) {
+        std::fs::write(self.dir.path().join(name), text).unwrap();
+    }
+    fn remove(&self, name: &str) {
+        std::fs::remove_file(self.dir.path().join(name)).unwrap();
+    }
+    fn store(&self) -> deploy::Store {
+        deploy::Store::new(self.dir.path())
+    }
+    /// Loads and saves like a new process each time, so every step also covers a restart.
+    async fn refresh(&self, now: i64) -> (deploy::State, Vec<Event>) {
+        let bridge = RadarBridge::new(&self.radar, self.dir.path());
+        let claim = self.store().claim().await.unwrap();
+        let (state, events) =
+            deploy::refresh(&bridge, &self.cfg, &claim.load().unwrap(), now).await;
+        claim.save(&state).unwrap();
+        (claim.load().unwrap(), events)
+    }
+    async fn trigger(&self, auto: bool, now: i64) -> anyhow::Result<String> {
+        let bridge = RadarBridge::new(&self.radar, self.dir.path());
+        let claim = self.store().claim().await.unwrap();
+        let mut state = claim.load().unwrap();
+        deploy::trigger(&bridge, &self.cfg, &claim, &mut state, 0, auto, now).await
+    }
+}
+
+#[tokio::test]
+async fn jira_history_proves_that_a_lost_transition_never_happened() {
+    for reset in [false, true] {
+        let s = Scene::new().await;
+        s.file("deploy-transition-mode", "lost");
+        if reset {
+            s.file("deploy-reset-needed", "");
+        }
+        assert!(s.trigger(true, 200).await.is_err());
+        // Jira may still be processing it.
+        let (state, _) = s.refresh(300).await;
+        let sent = state.items[0].attempt.as_ref().unwrap().sent.clone();
+        assert_eq!(sent.unwrap().reset, reset);
+        assert!(!state.items[0].auto_deploy_due(i64::MAX, 0));
+        // Proven: closed without calling the user, and the same head gets one more try.
+        let (state, events) = s.refresh(1000).await;
+        assert!(events.is_empty());
+        assert!(state.items[0].attempt.is_none());
+        assert!(state.items[0].auto_deploy_due(1000, 60), "{state:?}");
+        assert!(s.trigger(true, 1000).await.is_err());
+        let (state, events) = s.refresh(2000).await;
+        assert!(matches!(events[..], [Event::Failed { .. }]));
+        assert!(!state.items[0].auto_deploy_due(i64::MAX, 0));
+        assert_eq!(writes(&s.dir), 2);
+    }
+}
+
+#[tokio::test]
+async fn jira_history_confirms_a_transition_whose_answer_was_lost() {
+    let mut s = Scene::new().await;
+    s.radar.timeout_seconds = 2;
+    s.file("deploy-transition-mode", "hang");
+    assert!(s.trigger(true, 200).await.is_err());
+    s.radar.timeout_seconds = 5;
+    let (state, events) = s.refresh(1000).await;
+    let attempt = state.items[0].attempt.as_ref().unwrap();
+    assert!(!attempt.unconfirmed && events.is_empty());
+    s.file("deploy-version", "app-1.1-bbbbbbb1");
+    let (state, events) = s.refresh(1100).await;
+    assert!(matches!(events[..], [Event::Deployed { .. }]));
+    assert!(state.items[0].last.as_ref().unwrap().ok);
+}
+
+#[tokio::test]
+async fn without_evidence_nothing_is_deployed_until_the_user_closes_the_attempt() {
+    // A cut history and a radar without the command both prove nothing.
+    for old_radar in [false, true] {
+        let s = Scene::new().await;
+        if old_radar {
+            s.remove("deploy-history");
+        }
+        s.file("deploy-transition-mode", "lost");
+        assert!(s.trigger(true, 200).await.is_err());
+        s.remove("deploy-transition-mode");
+        if !old_radar {
+            s.file("deploy-history", "cut");
+        }
+        let (mut state, _) = s.refresh(1000).await;
+        assert!(deploy::resolve(&mut state, "dev", "DEMO-5", 1000).is_err());
+        let late = 200 + 61 * 60;
+        let (_, events) = s.refresh(late).await;
+        assert!(matches!(events[..], [Event::NeedsReview { .. }]));
+        s.file("deploy-head", "ccccccc111111111111111111111111111111111");
+        let (state, events) = s.refresh(late + 100).await;
+        assert!(events.is_empty(), "the user is told once");
+        assert!(!state.items[0].auto_deploy_due(i64::MAX, 0));
+        for auto in [false, true] {
+            let err = s.trigger(auto, late + 200).await.unwrap_err();
+            assert!(err.to_string().contains("sonucu bilinmiyor"), "{err}");
+        }
+        assert_eq!(writes(&s.dir), 1);
+
+        let claim = s.store().claim().await.unwrap();
+        let mut state = claim.load().unwrap();
+        deploy::resolve(&mut state, "dev", "DEMO-5", late + 300).unwrap();
+        claim.save(&state).unwrap();
+        drop(claim);
+        let (state, _) = s.refresh(late + 400).await;
+        assert!(state.items[0].auto_deploy_due(late + 400, 60));
+        s.trigger(true, late + 400).await.unwrap();
+        assert_eq!(writes(&s.dir), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_task_missing_from_the_list_keeps_its_deploy_and_its_result() {
+    let s = Scene::new().await;
+    s.trigger(true, 200).await.unwrap();
+    // Gone from the query, and the query is known to be incomplete.
+    s.file("deploy-unlisted", "120");
+    let (state, _) = s.refresh(300).await;
+    assert!(state.errors.iter().any(|e| e.contains("120")), "{state:?}");
+    assert!(state.items[0].attempt.is_some() && state.items[0].error.is_some());
+    assert!(!state.items[0].auto_deploy_due(i64::MAX, 0));
+    assert!(s.trigger(false, 300).await.is_err());
+    // Its result is still found.
+    s.file("deploy-build", "FAILURE");
+    let (state, events) = s.refresh(400).await;
+    assert!(matches!(events[..], [Event::Failed { .. }]));
+    assert!(state.items.is_empty() && state.unlisted.len() == 1);
+    let (state, events) = s.refresh(500).await;
+    assert!(events.is_empty() && state.unlisted.len() == 1);
+    // Listed again: the failed head is remembered and not deployed a second time.
+    s.remove("deploy-unlisted");
+    s.file("deploy-build", "SUCCESS");
+    let (state, _) = s.refresh(600).await;
+    assert!(state.unlisted.is_empty());
+    assert!(!state.items[0].last.as_ref().unwrap().ok);
+    assert!(!state.items[0].auto_deploy_due(i64::MAX, 0));
+    assert_eq!(writes(&s.dir), 1);
 }
 
 /// The transition outlasts the grace period; stopping the daemon must still wait for it.
