@@ -1261,6 +1261,7 @@ mod tests {
         assert_eq!(std::fs::read(&tools[0].1).unwrap(), b"someone-elses-ted");
     }
 
+    #[cfg(unix)]
     fn exp() -> Expect {
         Expect {
             attempt: "attempt-1".into(),
@@ -1268,6 +1269,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn timing(settle: u64, give_up: u64, grace: u64) -> Timing {
         Timing {
             settle: Duration::from_millis(settle),
@@ -1277,6 +1279,7 @@ mod tests {
     }
 
     /// What a really started new desktop writes once its window is up.
+    #[cfg(unix)]
     fn write_ready(state: &Path, pid: u32, attempt: &str, tag: &str) {
         std::fs::write(
             state.join(READY),
