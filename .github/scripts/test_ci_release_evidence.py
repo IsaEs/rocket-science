@@ -149,6 +149,27 @@ class Evidence(unittest.TestCase):
         self.assertIn("needs.paired.result == 'skipped' && needs.validate.outputs.reuse_paired == 'true'",release)
         self.assertIn('Check startup and embedded release tag',release)
         self.assertIn('sha256sum --strict --check SHA256SUMS',release)
+    def test_release_draft_status_guard(self):
+        release=(Path(__file__).resolve().parents[1]/'workflows'/'release.yml').read_text()
+        draft=release.split('\n  draft:\n',1)[1]
+        self.assertIn('    needs: smoke\n',draft)
+        expressions=[line.strip()[len('if: ${{ '):-len(' }}')] for line in draft.splitlines()
+                     if line.startswith('    if: ${{ ') and line.endswith(' }}')]
+        # Assert the actual job-level guard, including a status function. Without
+        # it Actions adds success() and a transitive skipped job can suppress draft.
+        self.assertEqual(expressions,["!cancelled() && needs.smoke.result == 'success'"])
+        cases=(
+            ('full checks',False,'success',True),
+            ('verified paired reuse (transitive skip)',False,'success',True),
+            ('failed smoke',False,'failure',False),
+            ('skipped smoke',False,'skipped',False),
+            ('cancelled smoke',False,'cancelled',False),
+            ('workflow cancellation despite successful smoke',True,'success',False),
+        )
+        for label,cancelled,smoke,allowed in cases:
+            with self.subTest(label=label):
+                values={"!cancelled()":not cancelled,"needs.smoke.result == 'success'":smoke=='success'}
+                self.assertEqual(all(values[clause] for clause in expressions[0].split(' && ')),allowed)
     def test_draft_job_cannot_authorize(self):
         j=jobs('ted');j[0]['name']='ted fast (draft)'
         self.assertIsNone(self.choose('ted',job_list=j))
