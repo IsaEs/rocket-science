@@ -5366,12 +5366,33 @@ const navGroups: Record<string,[string,string][]> = {
 let activeScreen = "today";
 let projectIssueKey="";
 const projectExplorer=new ProjectExplorer(key=>{projectIssueKey=key;issueTabs.open(key);renderIssueTabs();});
+// A settings form may hold drafts not yet reflected in the TOML textarea.
+// Track edits conservatively for the lifetime of the mounted form; reloading
+// the saved config establishes a new baseline, including dynamic controls.
+let configEditRevision=0;
+let configExitReady:(()=>boolean)|undefined;
+let manualUpdateExit:{view:HTMLElement;until:number}|undefined;
+for(const type of ["input","change"]) document.addEventListener(type,()=>{
+  if(activeScreen==="config")configEditRevision++;
+},true);
+function configAllowsManualUpdate():boolean {
+  return activeScreen==="config" && configExitReady?.()===true;
+}
+function updateEditorClean():boolean {
+  if(projectExplorer.unsavedFiles().length || root.querySelector(".analysis-workspace[data-dirty=true]") || document.querySelector("dialog[open], [contenteditable=true]"))return false;
+  // Only the file viewer is unconditionally read-only. Other screens may
+  // contain unsaved input, even when they do not expose a dirty bit.
+  if(activeScreen==="files")return !!view.querySelector(".filedesk");
+  // Settings exits require the explicit second click, same mounted view,
+  // and the still-current clean baseline. A background update cannot close it.
+  return configAllowsManualUpdate() && manualUpdateExit?.view===view && performance.now()<manualUpdateExit.until;
+}
 // Only the actual native dashboard receives this exact-attempt challenge.
 (window as Window & {__tedGuardUpdateExit?:(attempt:string)=>Promise<void>}).__tedGuardUpdateExit=async(attempt)=>{
   const invoke=(window as any).__TAURI__?.core?.invoke;
   if(!invoke)return;
-  // Active editing surfaces are never auto-closed even if no dirty bit has fired.
-  const clean=!["project","issues"].includes(activeScreen) && !projectExplorer.unsavedFiles().length && !root.querySelector(".analysis-workspace[data-dirty=true]");
+  const clean=updateEditorClean();
+  manualUpdateExit=undefined;
   if(!clean){await invoke("update_editor_exit_native",{attempt,clean:false});return;}
   const inert=document.body.inert;
   document.body.inert=true;
@@ -5412,6 +5433,8 @@ function show(name: string, leaveConfirmed = false, agentInitial?: AgentInitialV
   if (!leaveConfirmed && !canLeaveIssue()) { requestedIssue=""; return; }
   if(activeScreen==="project")projectExplorer.dispose();
   if(name==="confluence" && activeScreen!=="confluence") cfTab="tree";
+  manualUpdateExit=undefined;
+  configExitReady=undefined;
   activeScreen=name;
   if(name==="project"&&projectIssueKey)issueTabs.open(projectIssueKey);
   const group = Object.keys(navGroups).find(k=>k===name||navGroups[k].some(([id])=>id===name))??"issues";
@@ -6589,6 +6612,7 @@ function updatesPanel(): HTMLElement {
         ? { method, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) }
         : undefined));
     } catch (error) {
+      if(path==="/update/apply")manualUpdateExit=undefined;
       disarm();
       shownRelease = null;
       install.hidden = true;
@@ -6642,6 +6666,11 @@ function updatesPanel(): HTMLElement {
       body.replaceChildren(h("p", { class: "warn", textContent: "Kaydedilmemiş dosyalar var: " + unsaved.join(", ") + ". Kaydedin veya kapatın, sonra tekrar deneyin." }));
       return;
     }
+    if(!configAllowsManualUpdate()){
+      body.replaceChildren(h("p",{class:"warn",textContent:"Ayarlar taslağı veya açık düzenleme var. Kaydedin ve Ayarları diskten yeniden yükleyin, sonra güncellemeyi tekrar deneyin."}));
+      return;
+    }
+    manualUpdateExit={view,until:performance.now()+20_000};
     body.replaceChildren(h("p", { class: "muted", textContent: "Güncelleme isteniyor; Hangar kapanıp yeniden açılacak…" }));
     void load("/update/apply", "POST", confirmed);
   });
@@ -6799,6 +6828,9 @@ function claudeMcpPanel():HTMLElement {
 async function renderConfig(): Promise<void> {
   if(activeScreen!=='config')return;
   const target=view;
+  configExitReady=undefined;
+  manualUpdateExit=undefined;
+  const configBaseline=configEditRevision;
   const appearance = shellAppearancePanel();
   target.replaceChildren(appearance,h("p", { class: "muted", textContent: "Yükleniyor…" }));
   let file: ConfigFile;
@@ -6942,6 +6974,7 @@ async function renderConfig(): Promise<void> {
   let saving = false;
   const applyChanges = (changes: {path:string[];value:unknown}[]): Promise<boolean> => {
     if(saving)return Promise.resolve(false);
+    configEditRevision++;
     let ok=false;
     editQueue=editQueue.then(async()=>{
       try {
@@ -7348,6 +7381,7 @@ async function renderConfig(): Promise<void> {
   );
   const lastMode = localStorage.getItem("ted.config.mode");
   setMode(lastMode === "file" || lastMode === "guide" ? lastMode : "form");
+  configExitReady=()=>view===target && target.isConnected && configEditRevision===configBaseline && editor.value===saved && !deployDraft && !saving && !editFailed && addPanel.hidden;
 }
 
 

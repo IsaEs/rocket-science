@@ -108,6 +108,20 @@ const fs=require("node:fs"),path=require("node:path");
   await nativeCard.getByText("Güncelleme başlatıldı; Hangar kapanıp yeniden açılacak.",{exact:true}).waitFor();
   assert.deepEqual(applyBody,{tag:"v2026.12.28",manifest_sha256:"a".repeat(64),source_id:"b".repeat(64),target_digest:"c".repeat(64)});
   assert.equal(await nativeCard.getByRole("button",{name:"Güvenli güncelle ve yeniden aç"}).isHidden(),true,"no second request while one is pending");
+  // The actual dashboard challenge, with a synthetic native callback that
+  // vetoes the close so the test can inspect the input fence release.
+  await page.evaluate(()=>{
+    window.__guardCalls=[];
+    window.__TAURI__={core:{invoke:async(command,args)=>{
+      if(command==="update_editor_exit_native")window.__guardCalls.push(args);
+      return false;
+    }}};
+  });
+  await page.evaluate(()=>window.__tedGuardUpdateExit("manual-clean"));
+  assert.deepEqual(await page.evaluate(()=>window.__guardCalls),[{attempt:"manual-clean",clean:true}],"clean Settings may exit only after explicit confirmation");
+  assert.equal(await page.evaluate(()=>document.body.inert),false,"native refusal releases the input fence");
+  await page.evaluate(()=>window.__tedGuardUpdateExit("automatic-settings"));
+  assert.deepEqual(await page.evaluate(()=>window.__guardCalls.at(-1)),{attempt:"automatic-settings",clean:false},"clean Settings without a manual intent cannot auto-close");
   // An interrupted update can only be closed by an explicit, read-only verification.
   status={...status,apply_pending:true,apply_stuck:true};
   await nativeCard.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
@@ -119,6 +133,26 @@ const fs=require("node:fs"),path=require("node:path");
   await nativeCard.getByRole("button",{name:"İndirme klasörünü aç"}).click();
   await page.waitForTimeout(100);
   assert.equal(calls.at(-1),"POST /update/open-folder");
+  const priorApplyCount=calls.filter(c=>c==="POST /update/apply").length;
+  await page.evaluate(()=>{
+    const editor=document.querySelector("textarea");
+    editor.value="version = 2";
+    editor.dispatchEvent(new Event("input",{bubbles:true}));
+  });
+  await apply.click();
+  await nativeCard.getByRole("button",{name:"Emin misiniz? Tekrar tıklayın"}).click();
+  await nativeCard.getByText("Ayarlar taslağı veya açık düzenleme var.",{exact:false}).waitFor();
+  assert.equal(calls.filter(c=>c==="POST /update/apply").length,priorApplyCount,"dirty TOML never requests a restart");
+  await page.evaluate(()=>window.__tedGuardUpdateExit("dirty-settings"));
+  assert.deepEqual(await page.evaluate(()=>window.__guardCalls.at(-1)),{attempt:"dirty-settings",clean:false});
+  assert.equal(await page.evaluate(()=>document.querySelector("textarea").value),"version = 2","veto preserves unsaved settings");
+  await page.evaluate(()=>{show("prs");});
+  await page.evaluate(()=>window.__tedGuardUpdateExit("review-screen"));
+  assert.deepEqual(await page.evaluate(()=>window.__guardCalls.at(-1)),{attempt:"review-screen",clean:false});
+  await page.evaluate(()=>{show("files");});
+  await page.evaluate(()=>window.__tedGuardUpdateExit("read-only-files"));
+  assert.deepEqual(await page.evaluate(()=>window.__guardCalls.at(-1)),{attempt:"read-only-files",clean:true});
+  assert.equal(await page.evaluate(()=>document.body.inert),false);
   assert.deepEqual(errors,[]);
   console.log("Updates card: stored status only, explicit check, browser exact install, native safe update and reopen PASS");
  }finally{await browser.close();}

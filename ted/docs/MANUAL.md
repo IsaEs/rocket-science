@@ -209,8 +209,9 @@ ve MCP `ted_pods_logs` aracının `container` alanı ile de kullanabilirsiniz.
 - [update] enabled, interval_hours, auto_prepare, auto_install, repo/base/proxy.
   Güvenilir release kaynağı kullanın. auto_prepare yeni sürümü arka planda indirip
   doğrular, auto_install hazırlanmış sürümü yalnız Hangar boştayken (açık terminal,
-  çalışan işlem ve belirsiz host durumu yokken) kurup yeniden açar. Proje/İşler ekranı
-  açık veya kaydedilmemiş editör metni varsa ertelenir; yalnız gerçek yerel masaüstünün
+  çalışan işlem ve belirsiz host durumu yokken) kurup yeniden açar. Otomatik kapatma yalnız salt okunur Dosyalar ekranında mümkün; Ayarlar
+  ekranında ise temiz ayar taslağı ve açıkça onaylanmış elle güncelleme gerekir.
+  Diğer ekranlar ve kaydedilmemiş editör metni varsa ertelenir; yalnız gerçek yerel masaüstünün
   anlık doğrulaması geçerlidir, tarayıcıdan gelen raporlar yeterli değildir. İkisi de
   varsayılan olarak kapalıdır. Ayarlar > Güncellemeler'den elle de güncellenir.
 

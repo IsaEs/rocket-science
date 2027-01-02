@@ -288,7 +288,7 @@ enabled = true
 interval_hours = 6
 # Both off by default. auto_prepare downloads and verifies a new release in the background;
 # auto_install installs a prepared release only while TED is idle (no terminal, run or
-# action, no active project/issues editing surface, and a fresh native editor proof)
+# action, read-only Files screen, and a fresh native editor proof)
 # and reopens it. Settings > Güncellemeler also offers a manual, safe update.
 # auto_prepare = false
 # auto_install = false
