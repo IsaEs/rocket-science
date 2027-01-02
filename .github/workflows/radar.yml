@@ -77,6 +77,12 @@ jobs:
         run: cargo clippy -p radar --all-targets --locked -- -D warnings
       - if: ${{ !(inputs.release_tag != '' && inputs.reuse_full_tests) }}
         run: cargo test -p radar --locked
+      - name: Radar configured read lint
+        if: ${{ !(inputs.release_tag != '' && inputs.reuse_full_tests) }}
+        run: cargo clippy -p radar --all-targets --locked --features configured-read -- -D warnings
+      - name: Radar configured read library tests
+        if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !(inputs.release_tag != '' && inputs.reuse_full_tests) }}
+        run: cargo test -p radar --locked --features configured-read --lib
       - name: Radar core formatting
         run: cargo fmt -p radar-core -- --check
       - name: Radar core lint

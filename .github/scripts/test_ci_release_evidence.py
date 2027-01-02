@@ -68,6 +68,41 @@ class Evidence(unittest.TestCase):
             action['conclusion']='skipped'
             self.assertIsNone(pick())
             action['conclusion']='success'
+    def test_radar_configured_read_changes_require_fresh_proof(self):
+        for path in ('radar/src/lib.rs', 'radar/src/configured_read.rs', 'radar/Cargo.toml',
+                     '.github/workflows/radar.yml', '.github/scripts/ci_release_evidence.py'):
+            for component in ('radar', 'paired'):
+                self.assertFalse(same_inputs(component, [path]))
+                self.assertIsNone(self.choose(component, paths=[path]))
+
+    def test_radar_feature_on_checks_required_in_main_and_ready_pr_proof(self):
+        feature_steps = {'Radar configured read lint', 'Radar configured read library tests'}
+        r = run(event='pull_request', head_branch='feature', run_attempt=1)
+        tree = 'c' * 40
+        proof = dict(version=1, component='radar', repository=REPO, head=OLD,
+                     checkout='d' * 40, tree=tree, run=123, attempt=1)
+        j = jobs('radar')
+        j.append(dict(name='Full PR source proof (radar)', status='completed',
+                      conclusion='success', steps=[dict(name='Record actual tested merge tree',
+                                                        conclusion='success')]))
+
+        def pick():
+            return select_pr('radar', REPO, NEW, tree, [r], lambda _: j,
+                             lambda *_: proof, lambda *_: [], NOW)
+
+        self.assertEqual(self.choose('radar', job_list=j), '123')
+        self.assertEqual(pick(), '123')
+        for name in feature_steps:
+            step = next(s for s in j[0]['steps'] if s['name'] == name)
+            step['conclusion'] = 'skipped'
+            self.assertIsNone(self.choose('radar', job_list=j))
+            self.assertIsNone(pick())
+            j[0]['steps'].remove(step)
+            self.assertIsNone(self.choose('radar', job_list=j))
+            self.assertIsNone(pick())
+            step['conclusion'] = 'success'
+            j[0]['steps'].append(step)
+
     def test_no_untrusted_or_incomplete(self):
         for change in ({'event':'pull_request'},{'head_branch':'feature'},{'head_repository':{'full_name':'other/project'}},{'status':'in_progress'},{'conclusion':'failure'},{'created_at':(NOW-dt.timedelta(hours=25)).isoformat()},{'head_sha':'bad'}):
             self.assertIsNone(self.choose(runs=[run(**change)]))
@@ -133,7 +168,14 @@ class Evidence(unittest.TestCase):
             self.assertEqual(source.count('      - "radar-core/**"'),2)
         radar=(workflow/'radar.yml').read_text()
         self.assertIn('needs: [windows]',radar)
+        self.assertEqual(radar.count('      - "radar/**"'), 2)
+        feature_test = radar.split('      - name: Radar configured read library tests\n', 1)[1].split('      - name:', 1)[0]
+        self.assertIn("if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !(inputs.release_tag != '' && inputs.reuse_full_tests) }}", feature_test)
+        self.assertIn('run: cargo test -p radar --locked\n', radar)
+
         for step, command in (
+            ('Radar configured read lint', 'cargo clippy -p radar --all-targets --locked --features configured-read -- -D warnings'),
+            ('Radar configured read library tests', 'cargo test -p radar --locked --features configured-read --lib'),
             ('Radar core formatting', 'cargo fmt -p radar-core -- --check'),
             ('Radar core lint', 'cargo clippy -p radar-core --all-targets --locked -- -D warnings'),
             ('Radar core tests', 'cargo test -p radar-core --locked'),

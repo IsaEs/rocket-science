@@ -59,3 +59,17 @@ modules private and shares their source with the legacy binary. Some
 CLI-only dependencies in the same package may be built even though the
 facade does not import CLI/MCP/write-tool modules. Link size/build cost must
 be measured before a separate dependency split or a Windows TED opt-in.
+
+## Windows CI gate
+
+The Windows Radar workflow keeps the default binary/integration test suite
+and default lint. It additionally compiles/lints all targets with the
+non-default feature (including draft PRs) and runs the feature-enabled
+library tests on full ready-PR/main/manual gates, or on a tagged rebuild
+when verified full-test evidence cannot be reused. Feature-enabled binary
+and integration tests are not repeated. The disabled Mac job remains
+unchanged. Release proof requires successful named steps for both added
+checks; older or skipped feature checks cannot stand in for this gate.
+Radar source and workflow/policy changes invalidate matching evidence.
+These synthetic checks do not measure actual service latency or establish
+real VDI acceptance, and do not enable the feature in shipped binaries.
