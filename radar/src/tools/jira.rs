@@ -25,7 +25,9 @@ pub struct CreateIssueRequest<'a> {
     pub dry_run: bool,
 }
 
+mod read;
 use radar_core::jira::{IssueReadRequest, SearchPager, SearchReadFailure, SearchReadRequest};
+use read::JiraReadClient;
 
 /// Merges `extra` into `fields`; a field given twice is an error.
 pub fn merge_extra_fields(fields: &mut Value, extra: Option<&Map<String, Value>>) -> Result<()> {
@@ -94,6 +96,10 @@ impl<'a> JiraClient<'a> {
         })
     }
 
+    fn read_only(&self) -> JiraReadClient<'_> {
+        JiraReadClient::new(self.http, &self.api_base, &self.token)
+    }
+
     /// JQL search over several pages. `limit` results from `start` (or up to
     /// [`radar_core::jira::SEARCH_ALL_CAP`] with `all`). The result keeps Jira's shape (`startAt`,
     /// `total`, `issues`) and says whether it is complete: `complete` is true
@@ -108,19 +114,9 @@ impl<'a> JiraClient<'a> {
         all: bool,
     ) -> Result<Value> {
         let search = SearchReadRequest::new(jql, fields);
-        let endpoint = format!("{}/search", self.api_base);
-        let outcome = SearchPager::new(start, limit, all)
-            .read_with(
-                |page_request| {
-                    let req = self
-                        .http
-                        .get(&endpoint)
-                        .bearer_auth(&*self.token)
-                        .query(&search.query_for_page(page_request));
-                    self.http.send_json(req, "Jira")
-                },
-                |error| format!("{error:#}"),
-            )
+        let outcome = self
+            .read_only()
+            .search(&search, SearchPager::new(start, limit, all))
             .await;
         let result = match outcome {
             Ok(result) | Err(SearchReadFailure::Partial { result, .. }) => result,
@@ -317,13 +313,7 @@ impl<'a> JiraClient<'a> {
         extra_fields: Option<&str>,
     ) -> Result<Value> {
         let issue = IssueReadRequest::new(key, extra_fields)?;
-        let endpoint = format!("{}/issue/{}", self.api_base, path_segment(issue.key()));
-        let req = self
-            .http
-            .get(&endpoint)
-            .bearer_auth(&*self.token)
-            .query(&[("fields", issue.fields())]);
-        self.http.send_json(req, "Jira").await
+        self.read_only().issue(&issue).await
     }
 
     pub async fn add_comment(&self, key: &str, text: &str) -> Result<Value> {

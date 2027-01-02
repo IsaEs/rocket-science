@@ -1,0 +1,174 @@
+//! Narrow Jira read adapter over the already resolved Radar transport.
+//!
+//! It does not resolve settings, credentials, profile, cache or a new client.
+//! This scope deliberately exposes no generic HTTP method, URL getter or
+//! mutation, and remains internal to the Jira module until ownership of a
+//! reusable configured context has been reviewed.
+use crate::client::RadarHttp;
+use crate::tools::path_segment;
+use anyhow::Result;
+use radar_core::jira::{
+    IssueReadRequest, SearchPager, SearchReadFailure, SearchReadRequest, SearchResult,
+};
+use serde_json::Value;
+use zeroize::Zeroizing;
+
+pub(super) struct JiraReadClient<'a> {
+    http: &'a RadarHttp,
+    api_base: &'a str,
+    token: &'a Zeroizing<String>,
+}
+
+impl<'a> JiraReadClient<'a> {
+    // Borrow the existing normalized base and resolved secret; never construct
+    // a second source of configuration, cache, or HTTP policy.
+    pub(super) fn new(
+        http: &'a RadarHttp,
+        api_base: &'a str,
+        token: &'a Zeroizing<String>,
+    ) -> Self {
+        Self {
+            http,
+            api_base,
+            token,
+        }
+    }
+
+    pub(super) async fn issue(&self, issue: &IssueReadRequest<'_>) -> Result<Value> {
+        let endpoint = format!("{}/issue/{}", self.api_base, path_segment(issue.key()));
+        let req = self
+            .http
+            .get(&endpoint)
+            .bearer_auth(self.token.as_str())
+            .query(&[("fields", issue.fields())]);
+        self.http.send_json(req, "Jira").await
+    }
+
+    pub(super) async fn search(
+        &self,
+        search: &SearchReadRequest<'_>,
+        pager: SearchPager,
+    ) -> Result<SearchResult, SearchReadFailure<anyhow::Error>> {
+        let endpoint = format!("{}/search", self.api_base);
+        pager
+            .read_with(
+                |page_request| {
+                    let req = self
+                        .http
+                        .get(&endpoint)
+                        .bearer_auth(self.token.as_str())
+                        .query(&search.query_for_page(page_request));
+                    self.http.send_json(req, "Jira")
+                },
+                |error| format!("{error:#}"),
+            )
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::HttpStatusError;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    const BASE: &str = "https://jira.invalid/rest/api/2";
+    const TOKEN: &str = "synthetic-token";
+
+    #[tokio::test]
+    async fn typed_issue_uses_one_encoded_segment_and_exact_fields() {
+        let calls = Arc::new(Mutex::new(0));
+        let seen = calls.clone();
+        let http = RadarHttp::with_mock(Arc::new(move |request| {
+            *seen.lock().unwrap() += 1;
+            assert_eq!(request.method(), reqwest::Method::GET);
+            assert_eq!(request.url().path(), "/rest/api/2/issue/opaque%2Fkey");
+            assert_eq!(
+                request.headers()["authorization"].to_str().unwrap(),
+                "Bearer synthetic-token"
+            );
+            assert_eq!(
+                request.url().query_pairs().collect::<Vec<_>>(),
+                [(
+                    "fields".into(),
+                    "summary,status,assignee,reporter,priority,description,comment,subtasks,issuelinks,created,updated,labels,parent,customfield_10000".into()
+                )]
+            );
+            (
+                200,
+                json!({"key":"opaque/key","fields":{"summary":"fixture"}}).to_string(),
+            )
+        }));
+        let token = Zeroizing::new(TOKEN.to_owned());
+        let reader = JiraReadClient::new(&http, BASE, &token);
+        let issue = IssueReadRequest::new("opaque/key", Some("customfield_10000")).unwrap();
+        assert_eq!(reader.issue(&issue).await.unwrap()["key"], "opaque/key");
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn typed_search_preserves_first_and_late_http_errors_and_stops_fetching() {
+        for first_error in [true, false] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let seen = calls.clone();
+            let http = RadarHttp::with_mock(Arc::new(move |request| {
+                assert_eq!(request.method(), reqwest::Method::GET);
+                assert_eq!(request.url().path(), "/rest/api/2/search");
+                assert_eq!(
+                    request.headers()["authorization"].to_str().unwrap(),
+                    "Bearer synthetic-token"
+                );
+                let query = request.url().query().unwrap().to_owned();
+                let mut calls = seen.lock().unwrap();
+                calls.push(query);
+                if first_error || calls.len() == 2 {
+                    (403, "synthetic refusal".into())
+                } else {
+                    (
+                        200,
+                        json!({
+                            "total": 101,
+                            "issues": vec![json!({"key":"DEMO-1","fields":{}});100]
+                        })
+                        .to_string(),
+                    )
+                }
+            }));
+            let token = Zeroizing::new(TOKEN.to_owned());
+            let reader = JiraReadClient::new(&http, BASE, &token);
+            let search =
+                SearchReadRequest::new("project = DEMO AND text ~ \"x&y\"", Some("summary,status"));
+            let failure = reader
+                .search(&search, SearchPager::new(0, 101, false))
+                .await
+                .unwrap_err();
+            match (first_error, failure) {
+                (true, SearchReadFailure::FirstPage(error)) => {
+                    assert_eq!(error.downcast_ref::<HttpStatusError>().unwrap().status, 403);
+                }
+                (false, SearchReadFailure::Partial { source, result }) => {
+                    assert_eq!(
+                        source.downcast_ref::<HttpStatusError>().unwrap().status,
+                        403
+                    );
+                    assert_eq!(result.pages, 1);
+                    assert_eq!(result.returned, 100);
+                    assert!(!result.complete);
+                    assert_eq!(result.next_start, Some(100));
+                    assert_eq!(
+                        result.error.as_deref(),
+                        Some("Jira HTTP 403: synthetic refusal")
+                    );
+                }
+                _ => panic!("wrong first/late failure disposition"),
+            }
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls[0], "jql=project+%3D+DEMO+AND+text+%7E+%22x%26y%22&startAt=0&maxResults=100&fields=summary%2Cstatus");
+            assert_eq!(calls.len(), if first_error { 1 } else { 2 });
+            if !first_error {
+                assert_eq!(calls[1], "jql=project+%3D+DEMO+AND+text+%7E+%22x%26y%22&startAt=100&maxResults=1&fields=summary%2Cstatus");
+            }
+        }
+    }
+}

@@ -10,7 +10,12 @@ and assembly of Radar's existing JSON response.
   adapter; `accept_reply` also supports synchronous fixtures. The typed
   `SearchReadFailure` distinguishes a first-page transport error from a late
   error with retained partial evidence. Radar's existing client delegates
-  pagination to this API and preserves its existing wire projection.
+  pagination to this API and preserves its existing wire projection. Its
+  internal Jira read adapter borrows the already configured RadarHttp, base
+  and resolved token; only typed issue and search reads are available there.
+  Late transport errors retain both typed source and partial evidence until
+  JiraClient applies the legacy wire projection. This adapter is not public
+  and does not load settings or configure another transport.
 - `jira::IssueReadRequest` / `jira::SearchReadRequest`: preserve existing issue
   fields (including extra field-ID validation) and ordered search query values;
   keys remain opaque path-segment values and JQL remains server-validated.
