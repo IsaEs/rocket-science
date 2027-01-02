@@ -1135,12 +1135,18 @@ fn request_apply(app: &App, request: &crate::update::ExpectedRelease) -> Result<
         .map(str::to_string)
         .collect();
     // Running agent runs (background or in a TED terminal) are not output actions.
-    if let Ok(runs) = app.launcher.list() {
-        busy.extend(
+    // An unreadable list is an unknown state, and unknown never allows a close.
+    match app.launcher.list() {
+        Ok(runs) => busy.extend(
             runs.iter()
                 .filter(|r| r.status == crate::agent_run::RunStatus::Running)
                 .map(|r| format!("agent: {}", r.name)),
-        );
+        ),
+        Err(e) => {
+            return Err(format!(
+                "ertelendi: çalışan agent durumu okunamadı, güncelleme bekletildi ({e:#})"
+            ));
+        }
     }
     let attempt = crate::update_apply::request(&app.state_dir, request, &busy)?;
     let started = crate::update_apply::spawn_helper(

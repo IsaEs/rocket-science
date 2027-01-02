@@ -441,6 +441,7 @@ fn update_editor_exit_native(
     window: tauri::Webview,
     guard: tauri::State<'_, UpdateEditorGuard>,
     terminals: tauri::State<'_, crate::desktop_terminal::TerminalHost>,
+    voice: tauri::State<'_, crate::desktop_voice::VoiceHost>,
     attempt: String,
     clean: bool,
 ) -> Result<bool, String> {
@@ -467,6 +468,17 @@ fn update_editor_exit_native(
             &guard.state_dir,
             &attempt,
             "ertelendi: düzenleyicide açık veya kaydedilmemiş çalışma var",
+        );
+        return Ok(false);
+    }
+    // Voice takes and model requests live partly outside the page (native
+    // recording, transcription, a model request waiting for permission), so the
+    // page's own answer is not enough: any of them stops the close here.
+    if voice.voice.busy() || !ted::output::OutputLog::shared().active_actions().is_empty() {
+        ted::update_apply::cancel_request(
+            &guard.state_dir,
+            &attempt,
+            "ertelendi: sesli giriş veya model isteği açık",
         );
         return Ok(false);
     }

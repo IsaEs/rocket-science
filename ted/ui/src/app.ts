@@ -5393,24 +5393,40 @@ function configAllowsManualUpdate():boolean {
 // such change keeps the screen "busy" until the person leaves it.
 const TEXT_FIELD_TYPES=new Set(["","text","search","url","email","tel","password","number","date","time","datetime-local","month","week"]);
 const editedFields=new WeakSet<Element>();
+// What a field held before the person first touched it (the saved baseline).
+// Emptying a saved text is a change too, not "nothing typed".
+const fieldBaseline=new WeakMap<Element,string>();
 let choiceEdited=false;
+const textField=(el:EventTarget|null):el is HTMLInputElement|HTMLTextAreaElement=>el instanceof HTMLTextAreaElement||(el instanceof HTMLInputElement&&TEXT_FIELD_TYPES.has(el.type));
+for(const type of ["focusin","beforeinput"]) document.addEventListener(type,event=>{
+  if(textField(event.target)&&!fieldBaseline.has(event.target))fieldBaseline.set(event.target,event.target.value);
+},true);
 for(const type of ["input","change"]) document.addEventListener(type,event=>{
   const el=event.target;
-  if(el instanceof HTMLTextAreaElement||(el instanceof HTMLInputElement&&TEXT_FIELD_TYPES.has(el.type)))editedFields.add(el);
+  if(textField(el)){if(!fieldBaseline.has(el))fieldBaseline.set(el,el.defaultValue);editedFields.add(el);}
   else if(el instanceof HTMLSelectElement||el instanceof HTMLInputElement)choiceEdited=true;
 },true);
 function unsentInput():boolean {
   if(choiceEdited)return true;
+  // Voice input keeps its own phases (permission, recording, transcribing,
+  // sending, ready draft), some of which leave the field empty or disabled.
+  for(const card of Array.from(document.querySelectorAll<HTMLElement>(".ai-ui-card")))if((card as HTMLElement&{tedUpdateBusy?:()=>boolean}).tedUpdateBusy?.()===true)return true;
   for(const el of Array.from(document.querySelectorAll<HTMLInputElement|HTMLTextAreaElement>("textarea, input"))){
     // The terminal's hidden input forwards keys to its process and is fenced natively.
     if(el.classList.contains("xterm-helper-textarea"))continue;
-    if(el.readOnly||el.disabled||!(el instanceof HTMLTextAreaElement||TEXT_FIELD_TYPES.has(el.type)))continue;
+    if(!textField(el))continue;
+    const edited=editedFields.has(el);
     // Text written by code (a voice transcript, a generated draft) fires no
     // event, but it is not the markup's own value either: it counts too.
-    if(el.value!==""&&(editedFields.has(el)||el.value!==el.defaultValue))return true;
+    // A disabled field still holds its text.
+    if(el.value!==""&&!el.readOnly&&(edited||el.value!==el.defaultValue))return true;
+    // Emptied or changed away from the saved text, but never saved.
+    if(edited&&el.value!==(fieldBaseline.get(el)??el.defaultValue))return true;
   }
   return false;
 }
+// One switch for the whole widening beyond the read-only Files screen.
+const UPDATE_WIDEN_BEYOND_FILES=true;
 // Screens whose state this check understands. A screen not listed here is
 // treated as unknown, and unknown never allows the app to close itself.
 const UPDATE_KNOWN_SCREENS=new Set(["today","issues","project","prs","worklog","approvals","confluence","files","deploy","jenkins","compare","errors","live","agents","performance","prompt-review","ai-ui-actions"]);
@@ -5427,7 +5443,7 @@ function updateEditorClean():boolean {
   if(activeScreen==="config")return configAllowsManualUpdate() && manualUpdateExit?.view===view && performance.now()<manualUpdateExit.until;
   // Every other known screen: closing is fine as long as nothing the person
   // typed or chose is still waiting to be sent or saved.
-  return UPDATE_KNOWN_SCREENS.has(activeScreen) && view.isConnected && !unsentInput();
+  return UPDATE_WIDEN_BEYOND_FILES && UPDATE_KNOWN_SCREENS.has(activeScreen) && view.isConnected && !unsentInput();
 }
 // Only the actual native dashboard receives this exact-attempt challenge.
 (window as Window & {__tedGuardUpdateExit?:(attempt:string)=>Promise<void>}).__tedGuardUpdateExit=async(attempt)=>{

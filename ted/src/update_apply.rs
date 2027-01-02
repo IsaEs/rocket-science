@@ -220,7 +220,10 @@ fn pending_blocks(state_dir: &Path) -> Option<String> {
 /// update is merely running).
 pub fn attention(state_dir: &Path) -> Option<String> {
     let request = pending(state_dir)?;
-    let result = last_result(state_dir)?;
+    // Only this request's own result counts (same attempt and release), like `observe`.
+    let result = last_result(state_dir).filter(|r| {
+        r.attempt.as_deref() == Some(request.requested_at.as_str()) && r.tag == request.release.tag
+    })?;
     let what = match result.state.as_str() {
         "partial" => "paket kurulumu yarım kaldı",
         "unverified" => "kurulum doğrulanamadı",
@@ -2723,8 +2726,11 @@ mod tests {
         let dir = checked_state();
         assert_eq!(attention(dir.path()), None, "nothing pending");
         write_pending(dir.path(), LONG_AGO);
+        let own = |state: &str| {
+            write_result_for(dir.path(), state, "v2", None, Some(LONG_AGO.into()));
+        };
         for quiet in ["waiting", "applying", "done"] {
-            write_result(dir.path(), quiet, "v2", None);
+            own(quiet);
             assert_eq!(attention(dir.path()), None, "{quiet} needs nobody");
         }
         for (state, words) in [
@@ -2732,14 +2738,22 @@ mod tests {
             ("unverified", "doğrulanamadı"),
             ("rollback_failed", "geri alma başarısız"),
         ] {
-            write_result(dir.path(), state, "v2", None);
+            own(state);
             let text = attention(dir.path()).unwrap_or_else(|| panic!("{state}"));
             assert!(
                 text.contains(words) && text.contains("v2") && text.contains("Ayarlar"),
                 "{text}"
             );
         }
+        // Another request's (or release's) result is never this request's problem.
+        write_result_for(dir.path(), "unverified", "v2", None, Some("other".into()));
+        assert_eq!(attention(dir.path()), None, "foreign attempt");
+        write_result_for(dir.path(), "unverified", "v9", None, Some(LONG_AGO.into()));
+        assert_eq!(attention(dir.path()), None, "foreign release");
+        write_result_for(dir.path(), "unverified", "v2", None, None);
+        assert_eq!(attention(dir.path()), None, "result of no request");
         // Closed (request removed): the warning goes away by itself.
+        own("unverified");
         std::fs::remove_file(dir.path().join(PENDING)).unwrap();
         assert_eq!(attention(dir.path()), None);
     }

@@ -170,6 +170,18 @@ const fs=require("node:fs"),path=require("node:path");
   assert.deepEqual(await guard("transcript"),{attempt:"transcript",clean:false},"text written by code (no input event) is unsent work too");
   await page.evaluate(()=>{document.getElementById("spoken").value="";});
   assert.deepEqual(await guard("transcript-sent"),{attempt:"transcript-sent",clean:true});
+  // A voice command in any phase, even with an empty or disabled field, is unfinished work.
+  await page.evaluate(()=>{const card=document.createElement("section");card.className="card ai-ui-card";card.id="voice";card.tedUpdateBusy=()=>true;view.append(card);});
+  assert.deepEqual(await guard("voice-phase"),{attempt:"voice-phase",clean:false},"a running voice phase blocks the close");
+  await page.evaluate(()=>{document.getElementById("voice").tedUpdateBusy=()=>false;});
+  assert.deepEqual(await guard("voice-idle"),{attempt:"voice-idle",clean:true},"an idle voice card and other cards do not");
+  await page.evaluate(()=>{document.getElementById("voice").remove();});
+  await page.evaluate(()=>{const t=document.createElement("textarea");t.id="frozen";t.disabled=true;view.append(t);t.value="model yanıtı bekleniyor";});
+  assert.deepEqual(await guard("disabled-transcript"),{attempt:"disabled-transcript",clean:false},"a disabled field still holds its text");
+  await page.evaluate(()=>{document.getElementById("frozen").remove();});
+  await page.evaluate(()=>{view.insertAdjacentHTML("beforeend","<textarea id=note>kayıtlı not</textarea>");const n=document.getElementById("note");n.focus();n.value="";n.dispatchEvent(new Event("input",{bubbles:true}));});
+  assert.deepEqual(await guard("emptied-saved-note"),{attempt:"emptied-saved-note",clean:false},"emptying a saved text is an unsaved change");
+  await page.evaluate(()=>{document.getElementById("note").remove();});
   await page.evaluate(()=>{const c=document.createElement("select");c.append(new Option("a"),new Option("b"));view.append(c);c.dispatchEvent(new Event("change",{bubbles:true}));});
   assert.deepEqual(await guard("chosen"),{attempt:"chosen",clean:false},"an edited choice may be half a form");
   await page.evaluate(()=>{show("prs");});
