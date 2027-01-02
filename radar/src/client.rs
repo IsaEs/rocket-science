@@ -122,22 +122,41 @@ pub struct RadarHttp {
     cache: Option<Arc<CacheStore>>,
     profile: String,
     fresh: bool,
-    refreshing: Arc<Mutex<HashSet<String>>>,
-    refresh_count: Arc<AtomicUsize>,
-    refresh_notify: Arc<tokio::sync::Notify>,
+    refresh: Arc<RefreshState>,
     #[cfg(test)]
     mock: Option<MockHandler>,
 }
 
+// All refresh bookkeeping belongs to one configured HTTP client. A
+// cloned/fresh/exact variant sees the same state; an independently built
+// client has a distinct owner even when it reuses the reqwest pool. This
+// groups the existing bookkeeping; it does not yet own spawned task handles
+// or change cancellation/flush behavior.
+#[derive(Default)]
+struct RefreshState {
+    keys: Mutex<HashSet<String>>,
+    pending: AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+impl RefreshState {
+    fn begin(self: &Arc<Self>) -> RefreshCounterGuard {
+        let guard = RefreshCounterGuard {
+            owner: self.clone(),
+        };
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        guard
+    }
+}
+
 struct RefreshCounterGuard {
-    count: Arc<AtomicUsize>,
-    notify: Arc<tokio::sync::Notify>,
+    owner: Arc<RefreshState>,
 }
 
 impl Drop for RefreshCounterGuard {
     fn drop(&mut self) {
-        self.count.fetch_sub(1, Ordering::AcqRel);
-        self.notify.notify_one();
+        self.owner.pending.fetch_sub(1, Ordering::AcqRel);
+        self.owner.notify.notify_one();
     }
 }
 
@@ -197,9 +216,7 @@ impl RadarHttp {
             cache,
             profile,
             fresh,
-            refreshing: Arc::new(Mutex::new(HashSet::new())),
-            refresh_count: Arc::new(AtomicUsize::new(0)),
-            refresh_notify: Arc::new(tokio::sync::Notify::new()),
+            refresh: Arc::new(RefreshState::default()),
             #[cfg(test)]
             mock: None,
         })
@@ -227,9 +244,7 @@ impl RadarHttp {
             cache: None,
             profile: String::new(),
             fresh: false,
-            refreshing: Arc::new(Mutex::new(HashSet::new())),
-            refresh_count: Arc::new(AtomicUsize::new(0)),
-            refresh_notify: Arc::new(tokio::sync::Notify::new()),
+            refresh: Arc::new(RefreshState::default()),
             mock: Some(handler),
         }
     }
@@ -507,7 +522,8 @@ impl RadarHttp {
             return Ok(());
         };
         let mut refreshing = self
-            .refreshing
+            .refresh
+            .keys
             .lock()
             .map_err(|_| anyhow!("Cache yenileme kilidi kullanılamıyor"))?;
         if !refreshing.insert(key.to_string()) {
@@ -523,11 +539,7 @@ impl RadarHttp {
             .as_ref()
             .map(|cache| cache.generation())
             .transpose()?;
-        let refresh_guard = RefreshCounterGuard {
-            count: Arc::clone(&self.refresh_count),
-            notify: Arc::clone(&self.refresh_notify),
-        };
-        self.refresh_count.fetch_add(1, Ordering::AcqRel);
+        let refresh_guard = self.refresh.begin();
         tokio::spawn(async move {
             let _refresh_guard = refresh_guard;
             match http.send_upstream(request, &service, None).await {
@@ -557,7 +569,7 @@ impl RadarHttp {
                         detail: &format!("{err:#}"),
                     }),
             }
-            match http.refreshing.lock() {
+            match http.refresh.keys.lock() {
                 Ok(mut refreshing) => {
                     refreshing.remove(&key);
                 }
@@ -571,8 +583,8 @@ impl RadarHttp {
 
     pub async fn wait_for_cache_refreshes(&self) -> Result<()> {
         loop {
-            let notified = self.refresh_notify.notified();
-            if self.refresh_count.load(Ordering::Acquire) == 0 {
+            let notified = self.refresh.notify.notified();
+            if self.refresh.pending.load(Ordering::Acquire) == 0 {
                 return Ok(());
             }
             notified.await;
@@ -1112,6 +1124,52 @@ mod cache_tests {
             timeout_seconds: 30,
             bypass_proxy: true,
         }
+    }
+
+    #[test]
+    fn refresh_state_is_shared_by_client_copies_not_by_independent_clients() {
+        let http = RadarHttp::with_mock(Arc::new(|_| panic!("no transport use")));
+        let clone = http.clone();
+        let fresh = http.fresh_copy();
+        let exact = http.exact_worklog_copy().unwrap();
+        let other = RadarHttp::with_mock(Arc::new(|_| panic!("no transport use")));
+        for copy in [&clone, &fresh, &exact] {
+            assert!(Arc::ptr_eq(&http.refresh, &copy.refresh));
+        }
+        assert!(!Arc::ptr_eq(&http.refresh, &other.refresh));
+        http.refresh
+            .keys
+            .lock()
+            .unwrap()
+            .insert("fixture-key".to_owned());
+        assert!(clone.refresh.keys.lock().unwrap().contains("fixture-key"));
+        assert!(other.refresh.keys.lock().unwrap().is_empty());
+        let first = http.refresh.begin();
+        let second = fresh.refresh.begin();
+        assert_eq!(exact.refresh.pending.load(Ordering::Acquire), 2);
+        assert_eq!(other.refresh.pending.load(Ordering::Acquire), 0);
+        drop(first);
+        assert_eq!(clone.refresh.pending.load(Ordering::Acquire), 1);
+        drop(second);
+        assert_eq!(http.refresh.pending.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn waiter_and_guard_use_same_owner_without_transport() {
+        use std::{
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
+        let http = RadarHttp::with_mock(Arc::new(|_| panic!("no transport use")));
+        let clone = http.clone();
+        let other = RadarHttp::with_mock(Arc::new(|_| panic!("no transport use")));
+        let guard = clone.refresh.begin();
+        other.wait_for_cache_refreshes().await.unwrap();
+        let mut waiter = std::pin::pin!(http.wait_for_cache_refreshes());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(waiter.as_mut().poll(&mut cx), Poll::Pending));
+        drop(guard);
+        assert!(matches!(waiter.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
     }
 
     #[test]

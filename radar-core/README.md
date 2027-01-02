@@ -25,7 +25,9 @@ and assembly of Radar's existing JSON response.
   implementation, including authentication, TLS, caching, error semantics and
   diagnostics. HTTP diagnostics are now injected per client (the executable
   selects its existing process-stderr sink). Clones and background refreshes
-  keep the same sink; the core still has no output or I/O dependency. Existing
+  keep the same sink. Refresh-key deduplication, pending count, and notification
+  also share one private per-client owner; this is bookkeeping only, not task
+  cancellation or a new refresh lifecycle. The core still has no output or I/O dependency. Existing
   formatted diagnostic details are not newly redacted. A first-page transport
   error remains an error; later errors
   accompany partial results. The core does not read environment variables,
