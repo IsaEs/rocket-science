@@ -16,7 +16,7 @@ const path = require("node:path");
     page.on("pageerror", e => errors.push(e.message));
     const calls = [];
     const requests = [];
-    let mode = "normal", findGate = null, excerptVersion = 3;
+    let mode = "normal", findGate = null, excerptVersion = 3, excerptGate = null;
     const row = (id, title, anc, extra = {}) => ({ id, title, path: id, version: 3, dirty: false, space: "DOC", parent_id: anc.length ? anc[anc.length - 1].id : null, ancestors: anc, ...extra });
     const root = { id: "1", title: "Home" };
     const pages = [
@@ -65,6 +65,8 @@ const path = require("node:path");
         if (body.action === "wiki_stale") return route.fulfill({ json: { errors: 1, warnings: 2, stale: 1, issues:[{page_id:"3",note:"concepts/test.md",message:"Kaynak eski",severity:"stale",note_version:2,mirror_version:3}] } });
         if (body.action === "diff") return route.fulfill({ json: { ...evidence, id: body.id, changed: true, added: 1, removed: 1, lines: [{ op: "=", text: "ctx" }, { op: "-", text: "old line" }, { op: "+", text: "new line" }] } });
         if (body.action === "local_page") {
+          const gate = excerptGate;
+          if (gate) { gate.entered(); await gate.release; }
           const outputLimited = body.start_line === 120;
           const length = Math.min(outputLimited ? 7 : body.line_count, 181 - body.start_line);
           const lines = Array.from({length}, (_, i) => ({ line: body.start_line + i, excerpt: "local bounded", excerpt_truncated: false }));
@@ -223,6 +225,31 @@ const path = require("node:path");
     assert.match(await page.getByLabel("Sınırlı ajan alıntısı").inputValue(), /v4 · SHA256 b{64}/);
     assert.equal(await page.getByRole("button", { name: "Önceki okunan aralık", exact: true }).count(), 0);
     await page.getByRole("button", { name: "Önceki aralık (yaklaşık)", exact: true }).waitFor();
+
+    // run() is single-flight inside the active Confluence area. A delayed
+    // request disables page/range actions, and a new tab detaches that area.
+    // The reply must not draw an old excerpt into the replacement screen.
+    let excerptEntered, excerptRelease;
+    const delayedExcerpt = new Promise(resolve => excerptEntered = resolve);
+    excerptGate = { entered: excerptEntered, release: new Promise(resolve => excerptRelease = resolve) };
+    await page.getByLabel("Başlangıç satırı").fill("10");
+    const beforeDelayedExcerpt = requests.length;
+    await page.getByRole("button", { name: "Aralığı oku", exact: true }).click();
+    await delayedExcerpt;
+    assert.equal(await tree.getByRole("button", { name: "Guides", exact: true }).isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: "AI alıntısı (yerel)", exact: true }).isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: "Aralığı oku", exact: true }).count(), 0);
+    assert.equal(requests.length, beforeDelayedExcerpt + 1);
+    await page.getByRole("button", { name: "Uzak arama", exact: true }).click();
+    await page.getByLabel("Doküman adı / kelime").waitFor();
+    const delayedResponse = page.waitForResponse(response => response.url().endsWith("/api/confluence") && response.request().postDataJSON()?.action === "local_page");
+    excerptRelease(); excerptGate = null;
+    await delayedResponse;
+    await page.getByRole("button", { name: "Yerel belgeler", exact: true }).click();
+    await tree.getByText("Home", { exact: true }).waitFor();
+    assert.equal(await page.getByLabel("Sınırlı ajan alıntısı").count(), 0);
+    assert.equal(requests.filter(r => r.action === "local_page" && r.start_line === 10).length, 1);
+    assert.ok(!calls.includes("search") && !calls.includes("read"), "tab switch did not query remotely");
     await page.getByLabel("Belge adı, ID veya içerik").fill("");
     await page.getByLabel("Yerel space").selectOption("DOC");
     mode = "ops-only";
