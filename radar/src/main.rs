@@ -2613,6 +2613,7 @@ async fn execute_cli(
         &profile_name,
         &settings.cache,
         cli.fresh,
+        output::http_diagnostics(),
     )?;
 
     match cli.command {

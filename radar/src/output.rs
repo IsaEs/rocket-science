@@ -88,3 +88,15 @@ pub fn stdout(args: fmt::Arguments<'_>) -> io::Result<()> {
 pub fn stderr(args: fmt::Arguments<'_>) -> io::Result<()> {
     write(OutputStream::Stderr, args)
 }
+
+// Preserve the HTTP client's existing process-stderr behavior, including
+// daemon subprocess routing. This is intentionally NOT the IPC output sink.
+pub(crate) fn http_diagnostics() -> Arc<dyn crate::client::HttpDiagnosticSink> {
+    struct ProcessStderr;
+    impl crate::client::HttpDiagnosticSink for ProcessStderr {
+        fn emit(&self, event: crate::client::HttpDiagnostic<'_>) {
+            eprintln!("{event}");
+        }
+    }
+    Arc::new(ProcessStderr)
+}
