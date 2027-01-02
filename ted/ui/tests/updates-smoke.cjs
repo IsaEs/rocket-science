@@ -42,7 +42,7 @@ const fs=require("node:fs"),path=require("node:path");
      calls.push("POST /update/resolve");status={...status,apply_stuck:false,apply_pending:false,apply:{state:"done",tag:"v2026.12.28",detail:"Elle doğrulandı",updated_at:"2027-01-01T00:00:00Z"}};return send(status);
     case "/api/update/open-folder":calls.push("POST /update/open-folder");if(globalThis.__folderFails){return send({error:"Klasör açılamadı (os error 50). Elle açmak için yolu kopyalayın: C:\\Hangar\\state"},502);}return send({ok:true,path:"C:\\Hangar\\state"});
     case "/api/update/reprepare":
-     calls.push("POST /update/reprepare");status={...status,prepared_stale:null,prepared_cache:{tag:"v2026.12.28",tools:["ted","radar"],bytes:1048576}};return send(status);
+     calls.push("POST /update/reprepare");globalThis.reprepareBody=route.request().postDataJSON();status={...status,prepared_stale:null,prepared_cache:{tag:"v2026.12.28",tools:["ted","radar"],bytes:1048576}};return send(status);
     case "/api/held-write":await new Promise(r=>{releaseWrite=r;});return send({ok:true});
     default:return send({},404);
    }
@@ -164,8 +164,9 @@ const fs=require("node:fs"),path=require("node:path");
   await nativeCard.getByRole("button",{name:"İndirme klasörünü aç"}).click();
   await nativeCard.getByText("Elle açmak için yolu kopyalayın: C:\\Hangar\\state",{exact:false}).waitFor();
   globalThis.__folderFails=false;
+  const reprepareBody=new Proxy({},{get:(_,k)=>globalThis.reprepareBody?.[k]});
   // A well-formed older package in the cache is offered for an explicit, verified replacement.
-  status={...status,prepared_stale:{tag:"v2026.12.20",same_tag:false},prepared_leftover:"C:\\Hangar\\state\\update-prepared-v1.superseded"};
+  status={...status,prepared_stale:{tag:"v2026.12.20",same_tag:false,receipt:"r".repeat(64)},prepared_leftover:"C:\\Hangar\\state\\update-prepared-v1.superseded"};
   await nativeCard.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
   const reprepare=nativeCard.getByRole("button",{name:"Eski paketi doğrula, değiştir ve yeniden indir"});
   await reprepare.waitFor();
@@ -174,6 +175,8 @@ const fs=require("node:fs"),path=require("node:path");
   await reprepare.click();
   await page.waitForTimeout(100);
   assert.equal(calls.at(-1),"POST /update/reprepare");
+  assert.equal(reprepareBody.stale_receipt,"r".repeat(64),"binds the exact cache that was shown");
+  assert.equal(reprepareBody.release.tag,"v2026.12.28");
   assert.equal(await reprepare.isHidden(),true,"replaced: the offer is gone");
   status={...status,prepared_leftover:null};
   const priorApplyCount=calls.filter(c=>c==="POST /update/apply").length;

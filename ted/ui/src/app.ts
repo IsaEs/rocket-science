@@ -6532,7 +6532,7 @@ type UpdateStatus = {
   detail: string | null; notes_url: string | null; checked_at: string | null;
   tools: UpdateToolStatus[]; terminal_host: UpdateHostStatus | null;
   prepared_cache?: {tag:string;tools:string[];bytes:number}|null;
-  prepared_stale?: {tag:string;same_tag:boolean}|null;
+  prepared_stale?: {tag:string;same_tag:boolean;receipt:string}|null;
   prepared_leftover?: string|null;
   apply_pending?: boolean; apply_stuck?: boolean; auto_prepare?: boolean; auto_install?: boolean;
   apply?: {state:"waiting"|"applying"|"done"|"failed"|"rolled_back"|"rollback_failed"|"partial"|"unverified";tag:string;detail:string|null;updated_at:string}|null;
@@ -6571,6 +6571,7 @@ function updatesPanel(): HTMLElement {
   let armed: number | undefined;
   // The release the person was shown; installing names exactly this tag.
   let shownRelease: {tag:string;manifest_sha256:string;source_id:string;target_digest:string} | null = null;
+  let shownStale: string | null = null;
   const disarm = () => {
     window.clearTimeout(armed);
     armed = undefined;
@@ -6608,6 +6609,8 @@ function updatesPanel(): HTMLElement {
     apply.hidden = shownRelease === null || !isDesktop || status.apply_pending === true;
     prepare.hidden = shownRelease === null;
     const stale = status.prepared_stale;
+    // The replacement names the exact cached file that is shown here.
+    shownStale = stale?.receipt ?? null;
     reprepare.hidden = shownRelease === null || !stale;
     const leftover = status.prepared_leftover;
     staleNote.hidden = !stale && !leftover;
@@ -6615,7 +6618,7 @@ function updatesPanel(): HTMLElement {
       stale ? (stale.same_tag
         ? `Önbellekte ${stale.tag} için onaylanan sürümle eşleşmeyen bir paket var; üzerine yazılmadı. Normal kurulum paketi kendisi indirir. Düğme, eski paketi doğrular, kenara alır, yenisini indirir ve yalnız kimliği kanıtlanan eski dosyayı siler.`
         : `Önbellekte başka bir sürümün (${stale.tag}) paketi var; üzerine yazılmadı. Normal kurulum paketi kendisi indirir. Düğme, eski paketi doğrular, kenara alır, yenisini indirir ve yalnız kimliği kanıtlanan eski dosyayı siler.`) : "",
-      leftover ? `Değiştirilen eski paket silinmeden bırakıldı (kimliği o anda kanıtlanamadı). Elle inceleyin: ${leftover}` : "",
+      leftover ? `Önceki paket dosyası silinmeden duruyor (silme bu platformda doğrulanmadı veya dosya doğrulanan haliyle eşleşmedi). Elle inceleyin: ${leftover}` : "",
     ].filter(Boolean).join(" ");
     const toggle = (key: "auto_prepare" | "auto_install", text: string, on: boolean | undefined) => {
       const box = h("input", { type: "checkbox", checked: on === true }) as HTMLInputElement;
@@ -6729,8 +6732,8 @@ function updatesPanel(): HTMLElement {
   });
   reprepare.addEventListener("click", () => {
     disarm();
-    if (!shownRelease) return;
-    const selected = shownRelease;
+    if (!shownRelease || !shownStale) return;
+    const selected = { release: shownRelease, stale_receipt: shownStale };
     body.replaceChildren(h("p", { class: "muted", textContent: "Eski paket doğrulanıyor, sonra yenisi indiriliyor; kurulum yapılmıyor…" }));
     void load("/update/reprepare", "POST", selected);
   });

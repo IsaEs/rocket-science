@@ -1086,12 +1086,23 @@ async fn update_prepare(
     }
 }
 
+/// The review and the exact cached package the person was shown.
+#[derive(serde::Deserialize)]
+struct ReprepareRequest {
+    release: crate::update::ExpectedRelease,
+    stale_receipt: String,
+}
+
 /// Explicit person-triggered replacement of a well-formed older cached package.
 /// Same review checks as `update_prepare`; never reached by the automatic path.
 async fn update_reprepare(
     State(app): State<Arc<App>>,
-    Json(request): Json<crate::update::ExpectedRelease>,
+    Json(body): Json<ReprepareRequest>,
 ) -> Response {
+    let ReprepareRequest {
+        release: request,
+        stale_receipt,
+    } = body;
     if !request.valid()
         || crate::update::status(&app.state_dir)
             .expected_release()
@@ -1105,7 +1116,7 @@ async fn update_reprepare(
     }
     let (config, state_dir) = (app.config.clone(), app.state_dir.clone());
     match tokio::task::spawn_blocking(move || {
-        crate::update::reprepare(&config, &state_dir, &request)
+        crate::update::reprepare(&config, &state_dir, &request, &stale_receipt)
     })
     .await
     {

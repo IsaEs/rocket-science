@@ -11588,6 +11588,7 @@ function updatesPanel() {
     let armed;
     // The release the person was shown; installing names exactly this tag.
     let shownRelease = null;
+    let shownStale = null;
     const disarm = () => {
         window.clearTimeout(armed);
         armed = undefined;
@@ -11625,6 +11626,8 @@ function updatesPanel() {
         apply.hidden = shownRelease === null || !isDesktop || status.apply_pending === true;
         prepare.hidden = shownRelease === null;
         const stale = status.prepared_stale;
+        // The replacement names the exact cached file that is shown here.
+        shownStale = stale?.receipt ?? null;
         reprepare.hidden = shownRelease === null || !stale;
         const leftover = status.prepared_leftover;
         staleNote.hidden = !stale && !leftover;
@@ -11632,7 +11635,7 @@ function updatesPanel() {
             stale ? (stale.same_tag
                 ? `Önbellekte ${stale.tag} için onaylanan sürümle eşleşmeyen bir paket var; üzerine yazılmadı. Normal kurulum paketi kendisi indirir. Düğme, eski paketi doğrular, kenara alır, yenisini indirir ve yalnız kimliği kanıtlanan eski dosyayı siler.`
                 : `Önbellekte başka bir sürümün (${stale.tag}) paketi var; üzerine yazılmadı. Normal kurulum paketi kendisi indirir. Düğme, eski paketi doğrular, kenara alır, yenisini indirir ve yalnız kimliği kanıtlanan eski dosyayı siler.`) : "",
-            leftover ? `Değiştirilen eski paket silinmeden bırakıldı (kimliği o anda kanıtlanamadı). Elle inceleyin: ${leftover}` : "",
+            leftover ? `Önceki paket dosyası silinmeden duruyor (silme bu platformda doğrulanmadı veya dosya doğrulanan haliyle eşleşmedi). Elle inceleyin: ${leftover}` : "",
         ].filter(Boolean).join(" ");
         const toggle = (key, text, on) => {
             const box = h("input", { type: "checkbox", checked: on === true });
@@ -11739,9 +11742,9 @@ function updatesPanel() {
     });
     reprepare.addEventListener("click", () => {
         disarm();
-        if (!shownRelease)
+        if (!shownRelease || !shownStale)
             return;
-        const selected = shownRelease;
+        const selected = { release: shownRelease, stale_receipt: shownStale };
         body.replaceChildren(h("p", { class: "muted", textContent: "Eski paket doğrulanıyor, sonra yenisi indiriliyor; kurulum yapılmıyor…" }));
         void load("/update/reprepare", "POST", selected);
     });

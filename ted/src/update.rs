@@ -212,7 +212,7 @@ pub fn prepare(
     state_dir: &Path,
     expect: &ExpectedRelease,
 ) -> Result<selfupdate::bundle::PreparedStatus> {
-    prepare_with(config, state_dir, expect, false)
+    prepare_with(config, state_dir, expect, None)
 }
 
 /// The same, after the person explicitly chose to replace a well-formed older
@@ -222,15 +222,16 @@ pub fn reprepare(
     config: &TedConfig,
     state_dir: &Path,
     expect: &ExpectedRelease,
+    stale_receipt: &str,
 ) -> Result<selfupdate::bundle::PreparedStatus> {
-    prepare_with(config, state_dir, expect, true)
+    prepare_with(config, state_dir, expect, Some(stale_receipt))
 }
 
 fn prepare_with(
     config: &TedConfig,
     state_dir: &Path,
     expect: &ExpectedRelease,
-    replace_stale: bool,
+    replace_stale: Option<&str>,
 ) -> Result<selfupdate::bundle::PreparedStatus> {
     let source = source(config)?;
     let recheck = || -> std::result::Result<(), String> {

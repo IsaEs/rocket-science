@@ -43,6 +43,65 @@ pub struct StaleCache {
     pub tag: String,
     /// Same tag, different manifest/source/targets.
     pub same_tag: bool,
+    /// Binds the replacement to exactly this cached file (header, size, time,
+    /// file identity) as it was shown; a different file needs a new choice.
+    pub receipt: String,
+}
+
+/// What a person is shown and approves: the well-formed header plus the
+/// file's size, time and identity. Not a proof of who wrote it.
+fn receipt_of(header: &Header, meta: &Metadata) -> Result<String> {
+    let mut bytes = serde_json::to_vec(header).map_err(err)?;
+    bytes.extend_from_slice(
+        format!(
+            "|{}|{:?}|{:?}",
+            meta.len(),
+            id(meta),
+            meta.modified().map_err(err)?
+        )
+        .as_bytes(),
+    );
+    Ok(sha256_hex(&bytes))
+}
+
+/// SHA-256 of the whole file through an open handle.
+fn whole_sha(file: &mut cap_std::fs::File) -> Result<String> {
+    file.seek(SeekFrom::Start(0)).map_err(err)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer).map_err(err)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// SHA-256 of the leaf `name` whose identity, size and time are still `expected`
+/// before and after reading it.
+fn sha_of_leaf(root: &Root, name: &str, expected: &Metadata) -> Result<String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).follow(FollowSymlinks::No);
+    let mut file = root.dir.open_with(name, &opts).map_err(err)?;
+    let meta = file.metadata().map_err(err)?;
+    if !same(expected, &meta)? {
+        return Err("Paket dosyasının kimliği değişti".into());
+    }
+    let sha = whole_sha(&mut file)?;
+    let after = file.metadata().map_err(err)?;
+    let named = root.dir.symlink_metadata(name).map_err(err)?;
+    if !same(expected, &after)? || !same(expected, &named)? {
+        return Err("Paket dosyası okunurken değişti".into());
+    }
+    Ok(sha)
+}
+
+/// A well-formed package may only be replaced where the source of the move is
+/// bound to its identity (Windows); elsewhere the move is name-based.
+fn replace_supported() -> bool {
+    cfg!(windows) || cfg!(test)
 }
 
 impl Header {
@@ -236,9 +295,13 @@ pub(crate) fn leftover(state: &Path) -> Option<String> {
 pub(crate) fn stale(state: &Path, expect: &ExpectedRelease) -> Option<StaleCache> {
     let root = Root::open(state).ok()?;
     let reader = Reader::open(&root, CACHE).ok()?;
-    (reader.header.release != *expect).then(|| StaleCache {
+    if reader.header.release == *expect {
+        return None;
+    }
+    Some(StaleCache {
         tag: reader.header.release.tag.clone(),
         same_tag: reader.header.release.tag == expect.tag,
+        receipt: receipt_of(&reader.header, &reader.meta).ok()?,
     })
 }
 
@@ -266,7 +329,7 @@ pub(crate) fn prepare(
     entries: &[(&'static str, PathBuf)],
     state: &Path,
     recheck: &dyn Fn() -> Result<()>,
-    replace_stale: bool,
+    replace_stale: Option<&str>,
 ) -> Result<PreparedStatus> {
     intent_clear(state)?;
     if !expect.valid() || expect.source_id != source_id(source) {
@@ -283,9 +346,14 @@ pub(crate) fn prepare(
     // The cache may never alias a configured executable or its lock slot.
     if targets.iter().any(|t| {
         t.parent_id == root.identity
-            && [CACHE, PENDING, "update-prepared-v1.bin.update-lock"]
-                .iter()
-                .any(|name| t.name.to_string_lossy().eq_ignore_ascii_case(name))
+            && [
+                CACHE,
+                PENDING,
+                SUPERSEDED,
+                "update-prepared-v1.bin.update-lock",
+            ]
+            .iter()
+            .any(|name| t.name.to_string_lossy().eq_ignore_ascii_case(name))
     }) {
         return Err("Paket indirme yolu kurulu hedef ile çakışıyor".into());
     }
@@ -308,12 +376,19 @@ pub(crate) fn prepare(
                 return Ok(reader.header.status());
             }
             let found = reader.header.release.clone();
-            if !replace_stale {
+            let Some(shown) = replace_stale else {
                 return Err(mismatch_message(&found, expect));
+            };
+            // Explicit, user-triggered replacement of exactly the package that
+            // was shown: its header, size, time and identity must still be the
+            // reviewed ones, every asset must hash to its header, and the whole
+            // file is fingerprinted so that only these bytes are ever cleaned.
+            if !replace_supported() {
+                return Err("Eski paketin değiştirilmesi yalnız Windows'ta desteklenir (kaynağa kimlikle bağlı taşıma yok); üzerine yazılmadı".into());
             }
-            // Explicit, user-triggered replacement: only a package whose every
-            // asset hashes to its header, moved aside under this lock by the
-            // identity-bound no-replace move, never a file we did not verify.
+            if receipt_of(&reader.header, &reader.meta)? != shown {
+                return Err("Önbellekteki paket gösterilenden farklı; dokunulmadı. Durumu yenileyip yeniden seçin".into());
+            }
             reader.verify_all().map_err(|e| {
                 format!("Eski paket doğrulanamadığı için değiştirilmedi ve dokunulmadı: {e}")
             })?;
@@ -329,6 +404,7 @@ pub(crate) fn prepare(
             reader.verify()?;
             let old_meta = reader.meta.clone();
             let old_id = id(&old_meta);
+            let old_whole = whole_sha(&mut reader.file)?;
             drop(reader);
             root.verify()?;
             lock.verify(&root.dir)?;
@@ -339,10 +415,10 @@ pub(crate) fn prepare(
                 &root.dir,
                 OsStr::new(SUPERSEDED),
             )?;
-            let moved = root.dir.symlink_metadata(SUPERSEDED).map_err(err)?;
-            if !same(&old_meta, &moved)? {
-                // Something else sat in the slot at the instant of the move.
-                // It is neither restored nor removed.
+            // What now sits in the superseded slot must be, byte for byte, the
+            // package that was verified; anything else is left untouched.
+            let moved = sha_of_leaf(&root, SUPERSEDED, &old_meta);
+            if moved.as_deref().ok() != Some(old_whole.as_str()) {
                 return Err(format!(
                     "Taşınan dosya doğrulanan eski paket değil; dokunulmadı, elle inceleyin: {}",
                     root.canonical.join(SUPERSEDED).display()
@@ -352,13 +428,15 @@ pub(crate) fn prepare(
                 source, manifest, expect, entries, state, recheck, &targets, &root, &lock,
             ) {
                 Ok(status) => {
-                    // Only the exact, verified old file is cleaned, by handle.
-                    // If that cannot be proven the file stays, and `leftover`
-                    // reports its path.
-                    let _ = remove_superseded(&root, &old_meta);
+                    // Only these exact, verified bytes are cleaned, through a
+                    // handle that denies writers and deleters. If that cannot be
+                    // proven the file stays, and `leftover` reports its path.
+                    let _ = remove_superseded(&root, &lock, &old_meta, &old_whole);
                     Ok(status)
                 }
-                Err(failure) => Err(restore_superseded(&root, old_id, failure)),
+                Err(failure) => Err(restore_superseded(
+                    &root, &lock, old_id, &old_meta, &old_whole, failure,
+                )),
             };
         }
         Err(e) if e.kind() == ErrorKind::NotFound => (),
@@ -389,9 +467,35 @@ fn mismatch_message(found: &ExpectedRelease, expect: &ExpectedRelease) -> String
 }
 
 /// A failed replacement puts the verified older package back, never over
-/// anything: the slot must still be empty and the file must be the same one.
-fn restore_superseded(root: &Root, old_id: Id, failure: String) -> String {
+/// anything: the slot must still be empty, and the superseded file must still
+/// be the verified package byte for byte (with the root and lock unchanged).
+/// Anything else stays where it is and its path is reported.
+fn restore_superseded(
+    root: &Root,
+    lock: &HeldLock,
+    old_id: Id,
+    old_meta: &Metadata,
+    old_whole: &str,
+    failure: String,
+) -> String {
     let kept = root.canonical.join(SUPERSEDED);
+    let proven = root
+        .verify()
+        .and_then(|()| lock.verify(&root.dir))
+        .and_then(|()| sha_of_leaf(root, SUPERSEDED, old_meta))
+        .and_then(|sha| {
+            if sha == old_whole {
+                Ok(())
+            } else {
+                Err("içerik değişti".into())
+            }
+        });
+    if let Err(e) = proven {
+        return format!(
+            "{failure}; eski paket doğrulanamadığı için geri konmadı ({e}), olduğu gibi duruyor: {}",
+            kept.display()
+        );
+    }
     let back = native_move_no_replace(
         &root.dir,
         OsStr::new(SUPERSEDED),
@@ -399,41 +503,62 @@ fn restore_superseded(root: &Root, old_id: Id, failure: String) -> String {
         &root.dir,
         OsStr::new(CACHE),
     );
-    match back {
-        Ok(()) => format!("{failure}; önceki paket yerinde korundu"),
-        Err(e) => format!(
-            "{failure}; önceki paket geri konamadı ({e}), olduğu gibi duruyor: {}",
+    if let Err(e) = back {
+        return format!(
+            "{failure}; eski paket geri konamadı ({e}), olduğu gibi duruyor: {}",
             kept.display()
+        );
+    }
+    match sha_of_leaf(root, CACHE, old_meta) {
+        Ok(sha) if sha == old_whole => format!("{failure}; eski paket doğrulanarak yerine konuldu"),
+        _ => format!(
+            "{failure}; eski paket yerine konuldu ancak doğrulanamadı, elle inceleyin: {}",
+            root.canonical.join(CACHE).display()
         ),
     }
 }
 
-/// Deletes the superseded file through a handle opened with DELETE access after
-/// its identity, size and time are the verified package's. No pathname unlink.
+/// Deletes the superseded file through a handle opened with DELETE access that
+/// denies writers and deleters (share: read only). Under that handle its size,
+/// time and whole-file SHA-256 must still be the verified package's, and the
+/// root and cache lock unchanged, before the disposition is set. No pathname
+/// unlink, and nothing that cannot be proven is deleted.
 #[cfg(windows)]
-fn remove_superseded(root: &Root, expected: &Metadata) -> Result<()> {
+fn remove_superseded(root: &Root, lock: &HeldLock, expected: &Metadata, whole: &str) -> Result<()> {
     use cap_std::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, SYNCHRONIZE,
-        SetFileInformationByHandle,
+        FILE_SHARE_READ, FileDispositionInfo, SYNCHRONIZE, SetFileInformationByHandle,
     };
+    root.verify()?;
+    lock.verify(&root.dir)?;
     let mut options = OpenOptions::new();
     options
         .read(true)
         .follow(FollowSymlinks::No)
         .access_mode(DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
-    let file = root.dir.open_with(SUPERSEDED, &options).map_err(err)?;
+        .share_mode(FILE_SHARE_READ);
+    let mut file = root.dir.open_with(SUPERSEDED, &options).map_err(err)?;
     let meta = file.metadata().map_err(err)?;
     if !same(expected, &meta)? {
         return Err("Değiştirilen paket dosyasının kimliği değişti; silinmedi".into());
     }
+    // Writers are denied while this handle is open, so these are the bytes
+    // that are deleted.
+    if whole_sha(&mut file)? != whole {
+        return Err("Değiştirilen paket dosyasının içeriği değişti; silinmedi".into());
+    }
+    let after = file.metadata().map_err(err)?;
+    if !same(expected, &after)? {
+        return Err("Değiştirilen paket dosyası okunurken değişti; silinmedi".into());
+    }
+    root.verify()?;
+    lock.verify(&root.dir)?;
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-    // SAFETY: the verified file handle is live and was opened without delete
-    // sharing, so the disposition applies to exactly the file checked above.
+    // SAFETY: the verified file handle is live and was opened without write or
+    // delete sharing, so the disposition applies to exactly the bytes checked.
     let ok = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
@@ -450,7 +575,7 @@ fn remove_superseded(root: &Root, expected: &Metadata) -> Result<()> {
 
 /// No handle-bound delete is verified here: the file is kept and reported.
 #[cfg(not(windows))]
-fn remove_superseded(_: &Root, _: &Metadata) -> Result<()> {
+fn remove_superseded(_: &Root, _: &HeldLock, _: &Metadata, _: &str) -> Result<()> {
     Err("Bu platformda kimliğe bağlı silme doğrulanmadı".into())
 }
 
@@ -564,7 +689,7 @@ mod tests {
         state: &Path,
         recheck: &dyn Fn() -> Result<()>,
     ) -> Result<PreparedStatus> {
-        super::prepare(source, manifest, expect, entries, state, recheck, false)
+        super::prepare(source, manifest, expect, entries, state, recheck, None)
     }
 
     #[test]
@@ -785,6 +910,12 @@ mod tests {
             expect: &ExpectedRelease,
             replace: bool,
         ) -> Result<PreparedStatus> {
+            // The person's choice names the package that was shown.
+            let receipt: Option<String> = replace.then(|| {
+                stale(&self.state, expect)
+                    .map(|s| s.receipt)
+                    .unwrap_or_else(|| "no-package-shown".into())
+            });
             super::prepare(
                 &self.source,
                 manifest,
@@ -792,7 +923,7 @@ mod tests {
                 &self.entries,
                 &self.state,
                 &|| Ok(()),
-                replace,
+                receipt.as_deref(),
             )
         }
     }
@@ -811,13 +942,9 @@ mod tests {
                 && refused.contains("üzerine yazılmadı"),
             "{refused}"
         );
-        assert_eq!(
-            stale(&lab.state, &e3),
-            Some(StaleCache {
-                tag: "v2".into(),
-                same_tag: false
-            })
-        );
+        let shown = stale(&lab.state, &e3).unwrap();
+        assert_eq!((shown.tag.as_str(), shown.same_tag), ("v2", false));
+        assert_eq!(shown.receipt.len(), 64);
         assert!(
             stale(&lab.state, &e2).is_none(),
             "the matching package is not stale"
@@ -870,10 +997,13 @@ mod tests {
                     Ok(())
                 }
             },
-            true,
+            Some(&stale(&lab.state, &e3).unwrap().receipt),
         )
         .unwrap_err();
-        assert!(err.contains("önceki paket yerinde korundu"), "{err}");
+        assert!(
+            err.contains("eski paket doğrulanarak yerine konuldu"),
+            "{err}"
+        );
         assert_eq!(fs::read(lab.state.join(CACHE)).unwrap(), prior);
         assert!(!lab.state.join(SUPERSEDED).exists());
         assert_eq!(status(&lab.state, &e2).unwrap().tag, "v2");
@@ -937,12 +1067,125 @@ mod tests {
             "{refused}"
         );
         assert!(refused.contains("doğrulanmadı") && refused.contains("üzerine yazılmadı"));
-        assert_eq!(
-            stale(&lab.state, &e2b),
-            Some(StaleCache {
-                tag: "v2".into(),
-                same_tag: true
-            })
+        let shown = stale(&lab.state, &e2b).unwrap();
+        assert_eq!((shown.tag.as_str(), shown.same_tag), ("v2", true));
+    }
+    #[test]
+    fn a_reprepare_is_bound_to_the_exact_cache_that_was_shown() {
+        let lab = Lab::new();
+        let (m2, e2, _) = lab.release("v2", b"package-two");
+        let (m3, e3, _) = lab.release("v3", b"package-three");
+        lab.prepare(&m2, &e2, false).unwrap();
+        let shown = stale(&lab.state, &e3).unwrap();
+        let cache = lab.state.join(CACHE);
+        let before = fs::read(&cache).unwrap();
+        // The same bytes rewritten later are not the file that was shown.
+        let file = fs::OpenOptions::new().write(true).open(&cache).unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(file);
+        let err = super::prepare(
+            &lab.source,
+            &m3,
+            &e3,
+            &lab.entries,
+            &lab.state,
+            &|| Ok(()),
+            Some(&shown.receipt),
+        )
+        .unwrap_err();
+        assert!(err.contains("gösterilenden farklı"), "{err}");
+        assert_eq!(fs::read(&cache).unwrap(), before);
+        assert!(!lab.state.join(SUPERSEDED).exists() && !lab.state.join(PENDING).exists());
+        // A receipt the UI never showed is no choice either.
+        assert!(
+            super::prepare(
+                &lab.source,
+                &m3,
+                &e3,
+                &lab.entries,
+                &lab.state,
+                &|| Ok(()),
+                Some(&"0".repeat(64)),
+            )
+            .is_err()
         );
+        assert_eq!(fs::read(&cache).unwrap(), before);
+    }
+
+    #[test]
+    fn a_superseded_file_that_changed_is_neither_deleted_nor_restored() {
+        let lab = Lab::new();
+        let (m2, e2, _) = lab.release("v2", b"package-two");
+        let (m3, e3, _) = lab.release("v3", b"package-three");
+        lab.prepare(&m2, &e2, false).unwrap();
+        let receipt = stale(&lab.state, &e3).unwrap().receipt;
+        let superseded = lab.state.join(SUPERSEDED);
+        // The file is altered after it was verified and moved aside, while the
+        // new package is being prepared; the preparation then succeeds.
+        let calls = std::cell::Cell::new(0);
+        let changed = b"someone wrote here".to_vec();
+        let done = super::prepare(
+            &lab.source,
+            &m3,
+            &e3,
+            &lab.entries,
+            &lab.state,
+            &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    fs::write(&superseded, &changed).unwrap();
+                }
+                Ok(())
+            },
+            Some(&receipt),
+        );
+        assert_eq!(done.unwrap().tag, "v3");
+        // Not the verified bytes any more: kept, untouched, path reported.
+        assert_eq!(fs::read(&superseded).unwrap(), changed);
+        assert!(leftover(&lab.state).is_some());
+        // And a failed preparation does not put such a file back over the cache.
+        fs::remove_file(&superseded).unwrap();
+        fs::remove_file(lab.state.join(CACHE)).unwrap();
+        let (m4, e4, _) = lab.release("v4", b"package-four");
+        lab.prepare(&m3, &e3, false).unwrap();
+        let receipt = stale(&lab.state, &e4).unwrap().receipt;
+        let calls = std::cell::Cell::new(0);
+        let err = super::prepare(
+            &lab.source,
+            &m4,
+            &e4,
+            &lab.entries,
+            &lab.state,
+            &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    fs::write(&superseded, &changed).unwrap();
+                    return Err("review changed".into());
+                }
+                Ok(())
+            },
+            Some(&receipt),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("geri konmadı") && err.contains("olduğu gibi duruyor"),
+            "{err}"
+        );
+        assert!(!err.contains("doğrulanarak yerine konuldu"));
+        assert!(!lab.state.join(CACHE).exists());
+        assert_eq!(fs::read(&superseded).unwrap(), changed);
+    }
+
+    #[test]
+    fn the_superseded_slot_may_not_alias_an_installed_target() {
+        let mut lab = Lab::new();
+        let alias = lab.state.join(SUPERSEDED);
+        fs::write(&alias, b"old-not an executable").unwrap();
+        lab.entries = vec![("ted", alias.clone())];
+        let (manifest, expect, _) = lab.release("v2", b"package-two");
+        let err = lab.prepare(&manifest, &expect, false).unwrap_err();
+        assert!(err.contains("çakışıyor"), "{err}");
+        assert_eq!(fs::read(&alias).unwrap(), b"old-not an executable");
     }
 }
