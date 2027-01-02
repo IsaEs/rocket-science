@@ -674,21 +674,46 @@ fn bound_backup(state_dir: &Path, request: &Pending) -> Option<Backup> {
     .then_some(backup)
 }
 
-/// Compares the disk with the backup taken at the start of this attempt.
-fn disk_is_original(state_dir: &Path, request: &Pending) -> Option<bool> {
+/// Compares the disk with the backup taken at the start of this attempt. With
+/// the attempt's own target locks the hashes are measured under them (and the
+/// pinned set is verified); without them they are ambient reads.
+fn disk_is_original_under(
+    state_dir: &Path,
+    request: &Pending,
+    locks: Option<&selfupdate::bundle::TargetLocks>,
+) -> Option<bool> {
     let backup = bound_backup(state_dir, request)?;
     let mut original = true;
     for e in &backup.entries {
-        original &= sha_file(&e.path).ok()? == e.sha256;
+        let sha = match locks {
+            Some(locks) => locks.sha256_of(&e.path).ok()?,
+            None => sha_file(&e.path).ok()?,
+        };
+        original &= sha == e.sha256;
     }
     Some(original)
 }
 
+#[cfg(test)]
+fn disk_is_original(state_dir: &Path, request: &Pending) -> Option<bool> {
+    disk_is_original_under(state_dir, request, None)
+}
+
+#[cfg(test)]
 fn after_failure(state_dir: &Path, text: String, request: &Pending) -> Attempt {
+    after_failure_under(state_dir, text, request, None)
+}
+
+fn after_failure_under(
+    state_dir: &Path,
+    text: String,
+    request: &Pending,
+    locks: Option<&selfupdate::bundle::TargetLocks>,
+) -> Attempt {
     if text.contains("bundle_partial") {
         return Attempt::Partial(text);
     }
-    match disk_is_original(state_dir, request) {
+    match disk_is_original_under(state_dir, request, locks) {
         Some(true) => Attempt::NoChange(text),
         _ => Attempt::Unverified(format!(
             "{text} (diskteki dosyalar önceki sürümle eşleştirilemedi; yedek korundu)"
@@ -797,30 +822,65 @@ fn run_attempt(config: &TedConfig, state_dir: &Path, wait: Duration, request: &P
     if update::status(state_dir).state == "partial" {
         return Attempt::Partial("bundle_partial: önceki paket kurtarma kaydı çözülmemiş".into());
     }
+    let targets = match update::targets(config) {
+        Ok(t) => t,
+        Err(e) => return Attempt::NoChange(format!("{e:#}")),
+    };
+    // Ownership, always in this order and for the whole attempt: the product
+    // guard (desktop + terminal admission), then every target lock in canonical
+    // order. Backup, swap and receipt all happen under the same hands; nothing
+    // is taken again and the locks are released together at the end.
+    let guard = match crate::terminal_host::UpdateGuard::acquire(state_dir) {
+        Ok(guard) => guard,
+        Err(text) => return Attempt::NoChange(text),
+    };
+    let paths: Vec<PathBuf> = targets.iter().map(|(_, p)| p.clone()).collect();
+    let locks = match selfupdate::bundle::lock_for_restore(&paths) {
+        Ok(locks) => locks,
+        Err(e) => {
+            return Attempt::NoChange(format!(
+                "ertelendi: hedef kilitleri alınamadı, güncelleme yapılmadı: {e}"
+            ));
+        }
+    };
     // The desktop is gone, so nothing can veto any more. Ownership is proven
     // and "applying" recorded in one step under the admission lock.
     if let Err(text) = begin_applying(state_dir, request) {
         return Attempt::NoChange(text);
     }
-    let targets = match update::targets(config) {
-        Ok(t) => t,
-        Err(e) => return Attempt::NoChange(format!("{e:#}")),
-    };
     // Exact copies of what is about to be replaced, so a build that cannot stay
     // up can be undone after the bundle transaction has committed.
-    if let Err(e) = backup_entries_for(
+    let originals = match backup_entries_under(
         state_dir,
         &targets,
         selfupdate::current_tag(),
         Some((&request.requested_at, &request.release.tag)),
+        &locks,
     ) {
-        return Attempt::NoChange(format!(
-            "Önceki sürümün yedeği alınamadı; güncelleme yapılmadı: {e:#}"
-        ));
-    }
-    let report = match update::run_tag(config, state_dir, false, false, Some(&request.release)) {
+        Ok(originals) => originals,
+        Err(e) => {
+            return Attempt::NoChange(format!(
+                "Önceki sürümün yedeği alınamadı; güncelleme yapılmadı: {e:#}"
+            ));
+        }
+    };
+    let mut owned = Some(update::UpdateOwnership {
+        locks: Some(locks),
+        originals,
+        guard,
+    });
+    let report = update::run_tag_owned(
+        config,
+        state_dir,
+        false,
+        false,
+        Some(&request.release),
+        &mut owned,
+    );
+    let held = owned.as_ref().and_then(|o| o.locks.as_ref());
+    let report = match report {
         Ok(report) => report,
-        Err(e) => return after_failure(state_dir, format!("{e:#}"), request),
+        Err(e) => return after_failure_under(state_dir, format!("{e:#}"), request, held),
     };
     let failed = report
         .tools
@@ -828,27 +888,37 @@ fn run_attempt(config: &TedConfig, state_dir: &Path, wait: Duration, request: &P
         .find(|t| t.result.starts_with("failed"))
         .map(|t| format!("{}: {}", t.tool, t.result));
     match failed {
-        Some(text) => after_failure(state_dir, text, request),
-        // What is on disk now is exactly what a later restore may replace.
-        None => match record_installed(
-            state_dir,
-            request,
-            &report
-                .tools
-                .iter()
-                .filter_map(|t| Some((t.tool.to_string(), t.installed_sha256.clone()?)))
-                .collect::<Vec<_>>(),
-            &report
-                .tools
-                .iter()
-                .filter_map(|t| Some((t.tool.to_string(), t.original_sha256.clone()?)))
-                .collect::<Vec<_>>(),
-        ) {
-            Ok(()) => Attempt::Done,
-            Err(e) => Attempt::Unverified(format!(
-                "Kurulum tamamlandı ama kurulan dosyaların kimliği kaydedilemedi ({e:#}); doğrulanmadı, yedek korundu"
-            )),
-        },
+        Some(text) => after_failure_under(state_dir, text, request, held),
+        // What is on disk now is exactly what a later restore may replace: it
+        // is measured again, still under the locks, before it is recorded.
+        None => {
+            let Some(held) = held else {
+                return Attempt::Unverified(
+                    "Kurulum tamamlandı ama hedef kilitleri geri alınamadı; doğrulanmadı, yedek korundu"
+                        .into(),
+                );
+            };
+            match record_installed_verified(
+                state_dir,
+                request,
+                &report
+                    .tools
+                    .iter()
+                    .filter_map(|t| Some((t.tool.to_string(), t.installed_sha256.clone()?)))
+                    .collect::<Vec<_>>(),
+                &report
+                    .tools
+                    .iter()
+                    .filter_map(|t| Some((t.tool.to_string(), t.original_sha256.clone()?)))
+                    .collect::<Vec<_>>(),
+                held,
+            ) {
+                Ok(()) => Attempt::Done,
+                Err(e) => Attempt::Unverified(format!(
+                    "Kurulum tamamlandı ama kurulan dosyaların kimliği doğrulanıp kaydedilemedi ({e:#}); doğrulanmadı, yedek korundu"
+                )),
+            }
+        }
     }
 }
 
@@ -1052,31 +1122,51 @@ pub fn backup_entries(
 }
 
 /// A backup bound to one request so a later person-approved
-/// resolution can prove that the backup belongs to it. The copies are taken
-/// while the bundle's own target locks are held.
+/// resolution can prove that the backup belongs to it. Tests take their own
+/// locks; the update takes them once for the whole attempt.
+#[cfg(test)]
 pub fn backup_entries_for(
     state_dir: &Path,
     entries: &[(&'static str, PathBuf)],
     from_tag: Option<&str>,
     binding: Option<(&str, &str)>,
 ) -> Result<()> {
+    let paths: Vec<PathBuf> = entries.iter().map(|(_, p)| p.clone()).collect();
+    let locks = selfupdate::bundle::lock_for_restore(&paths)
+        .map_err(|e| anyhow!("hedef kilitleri alınamadı: {e}"))?;
+    backup_entries_under(state_dir, entries, from_tag, binding, &locks).map(|_| ())
+}
+
+/// The backup, taken while the caller holds exactly this target set's locks.
+/// Every original is measured under them before it is copied and again after
+/// the whole set was copied; the returned list (tool, SHA-256) is what the
+/// bundle must find again before it changes anything.
+pub(crate) fn backup_entries_under(
+    state_dir: &Path,
+    entries: &[(&'static str, PathBuf)],
+    from_tag: Option<&str>,
+    binding: Option<(&str, &str)>,
+    locks: &selfupdate::bundle::TargetLocks,
+) -> Result<Vec<(String, String)>> {
     // Every target must exist: a missing one cannot be backed up, so it could
     // never be proven unchanged or restored later.
     if let Some((tool, path)) = entries.iter().find(|(_, p)| !p.is_file()) {
         bail!("{tool}: hedef bulunamadı ({})", path.display());
     }
     let paths: Vec<PathBuf> = entries.iter().map(|(_, p)| p.clone()).collect();
-    let _locks = selfupdate::bundle::lock_for_restore(&paths)
-        .map_err(|e| anyhow!("hedef kilitleri alınamadı: {e}"))?;
+    locks
+        .covers_exactly(&paths)
+        .map_err(|e| anyhow!("hedef kilitleri hedef listesiyle eşleşmiyor: {e}"))?;
+    locks.verify().map_err(|e| anyhow!("{e}"))?;
     let dir = state_dir.join(BACKUP_DIR);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
     let mut saved = Vec::new();
     for (tool, path) in entries {
         let file = format!("{tool}.bak");
+        let sha256 = locks.sha256_of(path).map_err(|e| anyhow!("{tool}: {e}"))?;
         std::fs::copy(path, dir.join(&file))
             .with_context(|| format!("{} kopyalanamadı", path.display()))?;
-        let sha256 = sha_file(path)?;
         if sha_file(&dir.join(&file))? != sha256 {
             bail!("{tool}: yedek özeti özgün dosyayla eşleşmiyor");
         }
@@ -1088,6 +1178,21 @@ pub fn backup_entries_for(
             installed_sha256: None,
         });
     }
+    // Still the same bytes and the same pinned set after every copy was made.
+    locks.verify().map_err(|e| anyhow!("{e}"))?;
+    for e in &saved {
+        if locks
+            .sha256_of(&e.path)
+            .map_err(|err| anyhow!("{}: {err}", e.tool))?
+            != e.sha256
+        {
+            bail!("{}: hedef yedek alınırken değişti", e.tool);
+        }
+    }
+    let originals = saved
+        .iter()
+        .map(|e| (e.tool.clone(), e.sha256.clone()))
+        .collect();
     let backup = Backup {
         from_tag: from_tag.map(str::to_string),
         attempt: binding.map(|(a, _)| a.to_string()),
@@ -1099,7 +1204,7 @@ pub fn backup_entries_for(
         &dir.join("backup.json"),
         &serde_json::to_vec_pretty(&backup)?,
     )?;
-    Ok(())
+    Ok(originals)
 }
 
 /// After a committed install: remember what every target must be, taken from
@@ -1140,6 +1245,41 @@ pub fn record_installed(
     Ok(())
 }
 
+/// `record_installed`, with the receipt read from the disk itself: while the
+/// attempt's own target locks are still held, every target must be exactly the
+/// file the bundle reported installing. A mismatch is never recorded, so it
+/// cannot become the proof for a later restore (the caller classifies it as
+/// unverified and keeps the backup).
+pub(crate) fn record_installed_verified(
+    state_dir: &Path,
+    request: &Pending,
+    installed: &[(String, String)],
+    originals: &[(String, String)],
+    locks: &selfupdate::bundle::TargetLocks,
+) -> Result<()> {
+    let backup = bound_backup(state_dir, request)
+        .ok_or_else(|| anyhow!("yedek kaydı bu isteğe ait değil veya eksik"))?;
+    let paths: Vec<PathBuf> = backup.entries.iter().map(|e| e.path.clone()).collect();
+    locks
+        .covers_exactly(&paths)
+        .map_err(|e| anyhow!("hedef kilitleri yedekteki hedeflerle eşleşmiyor: {e}"))?;
+    locks.verify().map_err(|e| anyhow!("{e}"))?;
+    for e in &backup.entries {
+        let reported = installed
+            .iter()
+            .find(|(tool, _)| tool == &e.tool)
+            .map(|(_, sha)| sha.as_str())
+            .ok_or_else(|| anyhow!("{}: rapor özeti eksik", e.tool))?;
+        let on_disk = locks
+            .sha256_of(&e.path)
+            .map_err(|err| anyhow!("{}: {err}", e.tool))?;
+        if on_disk != reported {
+            bail!("{}: diskteki dosya raporlanan kurulan dosya değil", e.tool);
+        }
+    }
+    record_installed(state_dir, request, installed, originals)
+}
+
 /// `ted.exe` becomes `ted.exe.failed`: the suffix is appended to the whole file
 /// name, so `a.exe` and `a.dll` (or a name with no extension at all) never share
 /// one leftover name and nothing is replaced by a different tool's leftover.
@@ -1176,16 +1316,44 @@ pub fn restore_backup(state_dir: &Path) -> std::result::Result<Vec<String>, Stri
     let paths: Vec<PathBuf> = backup.entries.iter().map(|e| e.path.clone()).collect();
     let _locks = selfupdate::bundle::lock_for_restore(&paths)
         .map_err(|e| format!("geri alma ertelendi, hedef kilitleri alınamadı: {e}"))?;
+    // All-target preflight: nothing is renamed until every target has proven
+    // that its backup is intact and that it holds exactly the installed build,
+    // the original, or nothing. One mismatch and no target is touched.
+    let mut refused = Vec::new();
+    if let Err(e) = _locks.verify() {
+        refused.push(format!("hedef kilitleri doğrulanamadı: {e}"));
+    }
+    for e in &backup.entries {
+        let check = || -> Result<()> {
+            if sha_file(&dir.join(&e.file))? != e.sha256 {
+                bail!("yedek dosyası bozulmuş");
+            }
+            if e.path.is_file() {
+                let current = _locks.sha256_of(&e.path).map_err(|x| anyhow!("{x}"))?;
+                if current != e.sha256 && Some(&current) != e.installed_sha256.as_ref() {
+                    bail!("diskteki dosya kurulan sürüm değil; dokunulmadı");
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = check() {
+            refused.push(format!("{}: {error:#}", e.tool));
+        }
+    }
+    if !refused.is_empty() {
+        return Err(format!(
+            "geri alma yapılmadı, hiçbir dosyaya dokunulmadı: {}; yedek klasörü: {}",
+            refused.join("; "),
+            dir.display()
+        ));
+    }
     let mut restored = Vec::new();
     let mut problems = Vec::new();
     for e in backup.entries.iter().rev() {
         let source = dir.join(&e.file);
         let step = || -> Result<bool> {
-            if sha_file(&source)? != e.sha256 {
-                bail!("yedek dosyası bozulmuş");
-            }
             let current = if e.path.is_file() {
-                Some(sha_file(&e.path)?)
+                Some(_locks.sha256_of(&e.path).map_err(|x| anyhow!("{x}"))?)
             } else {
                 None
             };
@@ -2874,5 +3042,109 @@ mod tests {
         );
         write_pending(dir.path(), LONG_AGO);
         assert!(result_snapshot(dir.path()).1);
+    }
+    #[test]
+    fn the_backup_is_taken_under_the_callers_locks_and_names_the_exact_originals() {
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        let paths: Vec<PathBuf> = tools.iter().map(|(_, p)| p.clone()).collect();
+        // A lock set that is not exactly the target set never backs anything up.
+        let partial = selfupdate::bundle::lock_for_restore(&paths[..1]).unwrap();
+        assert!(backup_entries_under(state.path(), &tools, Some("v1"), None, &partial).is_err());
+        drop(partial);
+        let locks = selfupdate::bundle::lock_for_restore(&paths).unwrap();
+        let originals = backup_entries_under(
+            state.path(),
+            &tools,
+            Some("v1"),
+            Some(("test-attempt", "v2")),
+            &locks,
+        )
+        .unwrap();
+        assert_eq!(originals, originals_of(state.path()));
+        assert_eq!(originals.len(), 2);
+        // The locks are still held afterwards: an independent restore cannot start.
+        assert!(selfupdate::bundle::lock_for_restore(&paths[..1]).is_err());
+        assert_eq!(locks.sha256_of(&tools[0].1).unwrap(), originals[0].1);
+    }
+
+    #[test]
+    fn the_receipt_is_read_from_the_disk_under_the_locks_and_a_mismatch_is_never_recorded() {
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        let paths: Vec<PathBuf> = tools.iter().map(|(_, p)| p.clone()).collect();
+        let locks = selfupdate::bundle::lock_for_restore(&paths).unwrap();
+        let originals = backup_entries_under(
+            state.path(),
+            &tools,
+            Some("v1"),
+            Some(("test-attempt", "v2")),
+            &locks,
+        )
+        .unwrap();
+        std::fs::write(&tools[0].1, b"ted-v2").unwrap();
+        std::fs::write(&tools[1].1, b"radar-v2").unwrap();
+        let reported: Vec<(String, String)> = tools
+            .iter()
+            .map(|(t, p)| ((*t).to_string(), sha_file(p).unwrap()))
+            .collect();
+        // The bundle says one thing, the disk holds another: nothing is recorded.
+        let mut lying = reported.clone();
+        lying[1].1 = "0".repeat(64);
+        let err =
+            record_installed_verified(state.path(), &test_request(), &lying, &originals, &locks)
+                .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("raporlanan kurulan dosya değil"),
+            "{err:#}"
+        );
+        let backup: Backup = serde_json::from_slice(
+            &std::fs::read(state.path().join(BACKUP_DIR).join("backup.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(backup.entries.iter().all(|e| e.installed_sha256.is_none()));
+        // A target that changed after the swap is not the receipt either.
+        std::fs::write(&tools[0].1, b"changed-after-the-swap").unwrap();
+        assert!(
+            record_installed_verified(state.path(), &test_request(), &reported, &originals, &locks)
+                .is_err()
+        );
+        std::fs::write(&tools[0].1, b"ted-v2").unwrap();
+        record_installed_verified(state.path(), &test_request(), &reported, &originals, &locks)
+            .unwrap();
+        let backup: Backup = serde_json::from_slice(
+            &std::fs::read(state.path().join(BACKUP_DIR).join("backup.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(backup.entries.iter().all(|e| e.installed_sha256.is_some()));
+    }
+
+    #[test]
+    fn a_restore_changes_no_target_unless_every_target_passes_the_preflight() {
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        backup_entries(state.path(), &tools, Some("v1")).unwrap();
+        std::fs::write(&tools[0].1, b"ted-v2").unwrap();
+        std::fs::write(&tools[1].1, b"radar-v2").unwrap();
+        record_from_disk(state.path(), &tools).unwrap();
+        // One target is neither the install nor the backup: the other one must
+        // not be restored either (it used to be, leaving a mixed set).
+        std::fs::write(&tools[1].1, b"someone-elses-radar").unwrap();
+        let err = restore_backup(state.path()).unwrap_err();
+        assert!(
+            err.contains("hiçbir dosyaya dokunulmadı") && err.contains("kurulan sürüm değil"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&tools[0].1).unwrap(), b"ted-v2");
+        assert_eq!(std::fs::read(&tools[1].1).unwrap(), b"someone-elses-radar");
+        // A corrupt backup file for one tool stops the whole restore too.
+        std::fs::write(&tools[1].1, b"radar-v2").unwrap();
+        std::fs::write(state.path().join(BACKUP_DIR).join("radar.bak"), b"tampered").unwrap();
+        let err = restore_backup(state.path()).unwrap_err();
+        assert!(err.contains("bozulmuş"), "{err}");
+        assert_eq!(std::fs::read(&tools[0].1).unwrap(), b"ted-v2");
     }
 }

@@ -768,3 +768,228 @@ fn locked_target_digest_and_latest_review_are_rechecked_before_staging() {
         assert!(installed_checksum_matches(p, sha));
     }
 }
+
+// --- ownership handed in by an in-app update (backup, swap and receipt share one lock lifetime)
+
+fn all_paths(f: &Fixture) -> Vec<PathBuf> {
+    f.targets.iter().map(|(_, p)| p.clone()).collect()
+}
+
+/// Locks for the whole target set plus what the caller measured under them.
+fn owned_for(f: &Fixture) -> (Option<bundle::TargetLocks>, Vec<(String, String)>) {
+    let locks = bundle::lock_for_restore(&all_paths(f)).unwrap();
+    let originals = f
+        .targets
+        .iter()
+        .map(|(tool, path)| (tool.to_string(), locks.sha256_of(path).unwrap()))
+        .collect();
+    (Some(locks), originals)
+}
+
+fn standalone_refused(f: &Fixture) {
+    for (tool, path) in &f.targets {
+        assert!(
+            UpdateLock::acquire(path).is_err(),
+            "{tool}: a foreign updater took a target that the update still owns"
+        );
+    }
+}
+
+fn standalone_free(f: &Fixture) {
+    for (tool, path) in &f.targets {
+        assert!(
+            UpdateLock::acquire(path).is_ok(),
+            "{tool}: the update did not release its lock"
+        );
+    }
+}
+
+fn owned_install(
+    f: &Fixture,
+    manifest: &Manifest,
+    gate: &dyn Fn() -> Result<()>,
+    locks: &mut Option<bundle::TargetLocks>,
+    originals: &[(String, String)],
+    hook: &mut dyn FnMut(bundle::Phase, &'static str, &Path) -> Result<()>,
+) -> std::result::Result<Vec<bundle::Installed>, bundle::Failure> {
+    bundle::install_with_hook_owned(
+        &f.source,
+        N1,
+        manifest,
+        &f.targets,
+        &f.state,
+        gate,
+        &mut bundle::Owned { locks, originals },
+        hook,
+    )
+}
+
+#[test]
+fn owned_locks_are_held_through_the_swap_and_the_receipt_and_come_back() {
+    let f = Fixture::build();
+    let manifest = fetch_manifest(&f.source, N1).unwrap();
+    let guard = crate::terminal_host::UpdateGuard::acquire(&f.state).unwrap();
+    let (mut locks, originals) = owned_for(&f);
+    standalone_refused(&f);
+    let targets = f.targets.clone();
+    let mut during = |phase, _tool, _: &Path| {
+        if phase == bundle::Phase::AfterBackup {
+            for (tool, path) in &targets {
+                assert!(
+                    UpdateLock::acquire(path).is_err(),
+                    "{tool}: a foreign updater got in during the swap"
+                );
+            }
+        }
+        Ok(())
+    };
+    let installed = owned_install(
+        &f,
+        &manifest,
+        &|| guard.check(),
+        &mut locks,
+        &originals,
+        &mut during,
+    )
+    .unwrap();
+    assert!(installed.iter().all(|r| r.outcome == Outcome::Installed));
+    // Handed back, still the same pinned set, still exclusive: the receipt can
+    // be read from the disk under them.
+    let held = locks
+        .as_ref()
+        .expect("the locks come back after an install");
+    held.verify().unwrap();
+    standalone_refused(&f);
+    for (((_, path), sha), r) in f.targets.iter().zip(&f.next).zip(&installed) {
+        assert_eq!(&held.sha256_of(path).unwrap(), sha);
+        assert_eq!(
+            &r.original_sha256,
+            &f.prior[f.next.iter().position(|n| n == sha).unwrap()]
+        );
+    }
+    drop(locks);
+    standalone_free(&f);
+}
+
+#[test]
+fn an_owned_set_that_is_not_exactly_the_target_set_is_refused_and_stays_with_the_caller() {
+    let f = Fixture::build();
+    let manifest = fetch_manifest(&f.source, N1).unwrap();
+    let guard = crate::terminal_host::UpdateGuard::acquire(&f.state).unwrap();
+    let mut noop = |_, _, _: &Path| Ok(());
+    let refused =
+        |locks: &mut Option<bundle::TargetLocks>,
+         originals: &[(String, String)],
+         noop: &mut dyn FnMut(bundle::Phase, &'static str, &Path) -> Result<()>| {
+            let err = owned_install(&f, &manifest, &|| guard.check(), locks, originals, noop)
+                .unwrap_err();
+            assert_eq!(err.kind, bundle::FailureKind::Refused, "{}", err.detail);
+            f.assert_prior();
+            f.assert_no_owned_staging();
+            assert!(
+                locks.is_some(),
+                "a refusal leaves the locks with the caller"
+            );
+            standalone_refused(&f);
+        };
+    // Missing one target.
+    let (_, full) = owned_for(&f);
+    let mut missing = Some(bundle::lock_for_restore(&all_paths(&f)[..2]).unwrap());
+    refused(&mut missing, &full, &mut noop);
+    drop(missing);
+    standalone_free(&f);
+    // One target too many.
+    let extra = f.state.join("extra-tool");
+    fs::write(&extra, b"not a target").unwrap();
+    let mut paths = all_paths(&f);
+    paths.push(extra);
+    let mut surplus = Some(bundle::lock_for_restore(&paths).unwrap());
+    refused(&mut surplus, &full, &mut noop);
+    drop(surplus);
+    standalone_free(&f);
+    // Bytes that are not the bytes the caller backed up.
+    let (mut locks, mut originals) = owned_for(&f);
+    originals[1].1 = "0".repeat(64);
+    refused(&mut locks, &originals, &mut noop);
+    // A tool listed twice (and one missing) is no one-to-one list either.
+    originals = full.clone();
+    originals[2].0 = "ted".into();
+    refused(&mut locks, &originals, &mut noop);
+    // A list that is too short.
+    refused(&mut locks, &full[..2], &mut noop);
+    drop(locks);
+    standalone_free(&f);
+}
+
+#[test]
+fn owned_locks_return_after_a_rollback_an_all_current_noop_and_an_early_refusal() {
+    let f = Fixture::build();
+    let manifest = fetch_manifest(&f.source, N1).unwrap();
+    let guard = crate::terminal_host::UpdateGuard::acquire(&f.state).unwrap();
+    // Refused by the gate before anything is adopted.
+    let (mut locks, originals) = owned_for(&f);
+    let mut noop = |_, _, _: &Path| Ok(());
+    let err = owned_install(
+        &f,
+        &manifest,
+        &|| Err("fixture desktop open".into()),
+        &mut locks,
+        &originals,
+        &mut noop,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, bundle::FailureKind::Refused);
+    assert!(locks.is_some());
+    standalone_refused(&f);
+    f.assert_prior();
+    // Rolled back after the first replacement: every target is the original
+    // again and the locks are still the caller's.
+    let mut fail = |phase, tool, _: &Path| {
+        if phase == bundle::Phase::AfterBackup && tool == "radar" {
+            Err("synthetic stage publication failure".into())
+        } else {
+            Ok(())
+        }
+    };
+    let err = owned_install(
+        &f,
+        &manifest,
+        &|| guard.check(),
+        &mut locks,
+        &originals,
+        &mut fail,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, bundle::FailureKind::RolledBack);
+    f.assert_prior();
+    let held = locks
+        .as_ref()
+        .expect("the locks come back after a rollback");
+    held.verify().unwrap();
+    for ((_, path), sha) in f.targets.iter().zip(&f.prior) {
+        assert_eq!(&held.sha256_of(path).unwrap(), sha);
+    }
+    standalone_refused(&f);
+    drop(locks);
+    standalone_free(&f);
+    // Everything already current: nothing is swapped and the locks still come back.
+    approved_install(&f.source, N1, &manifest, &f.targets, &f.state, &|| {
+        guard.check()
+    })
+    .unwrap();
+    let (mut locks, originals) = owned_for(&f);
+    let same = owned_install(
+        &f,
+        &manifest,
+        &|| guard.check(),
+        &mut locks,
+        &originals,
+        &mut noop,
+    )
+    .unwrap();
+    assert!(same.iter().all(|r| r.outcome == Outcome::AlreadyCurrent));
+    assert!(locks.is_some());
+    standalone_refused(&f);
+    drop(locks);
+    standalone_free(&f);
+}
