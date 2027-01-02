@@ -10405,6 +10405,9 @@ function unsentInput() {
         // Text written by code (a voice transcript, a generated draft) fires no
         // event, but it is not the markup's own value either: it counts too.
         // A disabled field still holds its text.
+        // A half-typed number reads as an empty value but is still typed text.
+        if (el.validity?.badInput)
+            return true;
         if (el.value !== "" && !el.readOnly && (edited || el.value !== el.defaultValue))
             return true;
         // Emptied or changed away from the saved text, but never saved.
