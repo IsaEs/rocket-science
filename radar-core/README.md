@@ -23,7 +23,11 @@ and assembly of Radar's existing JSON response.
   encode issue keys as one segment and query values with its existing client.
 - Radar CLI/MCP/daemon continue to use the existing `JiraClient` and HTTP
   implementation, including authentication, TLS, caching, error semantics and
-  diagnostics. A first-page transport error remains an error; later errors
+  diagnostics. HTTP diagnostics are now injected per client (the executable
+  selects its existing process-stderr sink). Clones and background refreshes
+  keep the same sink; the core still has no output or I/O dependency. Existing
+  formatted diagnostic details are not newly redacted. A first-page transport
+  error remains an error; later errors
   accompany partial results. The core does not read environment variables,
   files, credentials, or the network.
 - This is not yet a direct TED client; no direct transport switch and no change

@@ -44,10 +44,80 @@ impl HttpStatusError {
 #[cfg(test)]
 pub type MockHandler = Arc<dyn Fn(&reqwest::Request) -> (u16, String) + Send + Sync>;
 
+/// Per-client transport diagnostics. The caller owns the destination.
+/// No raw request/response/settings objects are exposed. Failure detail is
+/// exactly the existing formatted error (which may contain legacy shortened
+/// response text); future destinations must not assume it is sanitized.
+pub(crate) enum HttpDiagnostic<'a> {
+    StaleCache {
+        service: &'a str,
+    },
+    CacheRefreshWriteFailed {
+        detail: &'a str,
+    },
+    CacheRefreshUpstreamFailed {
+        detail: &'a str,
+    },
+    CacheRefreshLockFailed,
+    RateLimitedRetry {
+        service: &'a str,
+        wait_seconds: u64,
+        attempt: u32,
+        max_attempts: u32,
+    },
+}
+
+impl std::fmt::Display for HttpDiagnostic<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StaleCache { service } => write!(
+                f, "Radar: {service} yanıtı stale cache'den veriliyor; arka planda yenileniyor"
+            ),
+            Self::CacheRefreshWriteFailed { detail } => write!(
+                f, "Radar cache yenilemesi başarısız: {detail}"
+            ),
+            Self::CacheRefreshUpstreamFailed { detail } => write!(
+                f, "Radar cache arka plan yenilemesi başarısız: {detail}"
+            ),
+            Self::CacheRefreshLockFailed => f.write_str("Radar cache yenileme kilidi kullanılamıyor"),
+            Self::RateLimitedRetry { service, wait_seconds, attempt, max_attempts } => write!(
+                f, "Radar: {service} istek sınırına takıldı (429); {wait_seconds} sn sonra yeniden denenecek ({attempt}/{max_attempts})"
+            ),
+        }
+    }
+}
+
+pub(crate) trait HttpDiagnosticSink: Send + Sync {
+    /// Do not retain borrowed event data. Delivery is synchronous, as was
+    /// stderr output before injection. No I/O result changes request outcomes.
+    fn emit(&self, event: HttpDiagnostic<'_>);
+}
+
+#[cfg(test)]
+fn discard_diagnostics() -> Arc<dyn HttpDiagnosticSink> {
+    struct Discard;
+    impl HttpDiagnosticSink for Discard {
+        fn emit(&self, _: HttpDiagnostic<'_>) {}
+    }
+    Arc::new(Discard)
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct RecordingDiagnostics(Mutex<Vec<String>>);
+
+#[cfg(test)]
+impl HttpDiagnosticSink for RecordingDiagnostics {
+    fn emit(&self, event: HttpDiagnostic<'_>) {
+        self.0.lock().unwrap().push(event.to_string());
+    }
+}
+
 #[derive(Clone)]
 pub struct RadarHttp {
     client: Client,
     network: NetworkConfig,
+    diagnostics: Arc<dyn HttpDiagnosticSink>,
     request_limit: Arc<Semaphore>,
     cache: Option<Arc<CacheStore>>,
     profile: String,
@@ -74,7 +144,7 @@ impl Drop for RefreshCounterGuard {
 impl RadarHttp {
     #[cfg(test)]
     pub fn new(net: &NetworkConfig) -> Result<Self> {
-        Self::build(net, None, String::new(), false)
+        Self::build(net, None, String::new(), false, discard_diagnostics())
     }
 
     pub fn new_with_cache(
@@ -82,6 +152,7 @@ impl RadarHttp {
         profile: &str,
         cache_config: &CacheConfig,
         fresh: bool,
+        diagnostics: Arc<dyn HttpDiagnosticSink>,
     ) -> Result<Self> {
         let cache = if cache_config.enabled {
             Some(Arc::new(CacheStore::open_default(
@@ -90,7 +161,7 @@ impl RadarHttp {
         } else {
             None
         };
-        Self::build(net, cache, profile.to_string(), fresh)
+        Self::build(net, cache, profile.to_string(), fresh, diagnostics)
     }
 
     fn build(
@@ -98,8 +169,16 @@ impl RadarHttp {
         cache: Option<Arc<CacheStore>>,
         profile: String,
         fresh: bool,
+        diagnostics: Arc<dyn HttpDiagnosticSink>,
     ) -> Result<Self> {
-        Self::build_with_client(build_reqwest_client(net)?, net, cache, profile, fresh)
+        Self::build_with_client(
+            build_reqwest_client(net)?,
+            net,
+            cache,
+            profile,
+            fresh,
+            diagnostics,
+        )
     }
 
     fn build_with_client(
@@ -108,10 +187,12 @@ impl RadarHttp {
         cache: Option<Arc<CacheStore>>,
         profile: String,
         fresh: bool,
+        diagnostics: Arc<dyn HttpDiagnosticSink>,
     ) -> Result<Self> {
         Ok(Self {
             client,
             network: network.clone(),
+            diagnostics,
             request_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             cache,
             profile,
@@ -126,6 +207,14 @@ impl RadarHttp {
 
     #[cfg(test)]
     pub fn with_mock(handler: MockHandler) -> Self {
+        Self::with_mock_and_diagnostics(handler, discard_diagnostics())
+    }
+
+    #[cfg(test)]
+    fn with_mock_and_diagnostics(
+        handler: MockHandler,
+        diagnostics: Arc<dyn HttpDiagnosticSink>,
+    ) -> Self {
         Self {
             client: Client::new(),
             network: NetworkConfig {
@@ -133,6 +222,7 @@ impl RadarHttp {
                 timeout_seconds: 30,
                 bypass_proxy: true,
             },
+            diagnostics,
             request_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             cache: None,
             profile: String::new(),
@@ -367,9 +457,8 @@ impl RadarHttp {
                     }
                     CacheHit::Stale(body) => {
                         self.schedule_refresh(request.try_clone(), key, service, policy)?;
-                        eprintln!(
-                            "Radar: {service} yanıtı stale cache'den veriliyor; arka planda yenileniyor"
-                        );
+                        self.diagnostics
+                            .emit(HttpDiagnostic::StaleCache { service });
                         return Ok((
                             String::from_utf8(body).context("Cache yanıtı UTF-8 değil")?,
                             true,
@@ -455,17 +544,26 @@ impl RadarHttp {
                             },
                             generation,
                         ) {
-                            eprintln!("Radar cache yenilemesi başarısız: {err:#}");
+                            http.diagnostics
+                                .emit(HttpDiagnostic::CacheRefreshWriteFailed {
+                                    detail: &format!("{err:#}"),
+                                });
                         }
                     }
                 }
-                Err(err) => eprintln!("Radar cache arka plan yenilemesi başarısız: {err:#}"),
+                Err(err) => http
+                    .diagnostics
+                    .emit(HttpDiagnostic::CacheRefreshUpstreamFailed {
+                        detail: &format!("{err:#}"),
+                    }),
             }
             match http.refreshing.lock() {
                 Ok(mut refreshing) => {
                     refreshing.remove(&key);
                 }
-                Err(_) => eprintln!("Radar cache yenileme kilidi kullanılamıyor"),
+                Err(_) => http
+                    .diagnostics
+                    .emit(HttpDiagnostic::CacheRefreshLockFailed),
             }
         });
         Ok(())
@@ -579,10 +677,12 @@ impl RadarHttp {
                 (body, None) => return Ok(body),
                 (_, Some(wait)) => {
                     attempt += 1;
-                    eprintln!(
-                        "Radar: {service} istek sınırına takıldı (429); {} sn sonra yeniden denenecek ({attempt}/{MAX_RATE_LIMIT_RETRIES})",
-                        wait.as_secs().max(1)
-                    );
+                    self.diagnostics.emit(HttpDiagnostic::RateLimitedRetry {
+                        service,
+                        wait_seconds: wait.as_secs().max(1),
+                        attempt,
+                        max_attempts: MAX_RATE_LIMIT_RETRIES,
+                    });
                     tokio::time::sleep(wait).await;
                 }
             }
@@ -944,8 +1044,9 @@ pub fn build_http_client_with_cache(
     profile: &str,
     cache: &CacheConfig,
     fresh: bool,
+    diagnostics: Arc<dyn HttpDiagnosticSink>,
 ) -> Result<RadarHttp> {
-    RadarHttp::new_with_cache(net, profile, cache, fresh)
+    RadarHttp::new_with_cache(net, profile, cache, fresh, diagnostics)
 }
 
 pub fn build_http_client_with_pool(
@@ -954,6 +1055,7 @@ pub fn build_http_client_with_pool(
     cache_config: &CacheConfig,
     fresh: bool,
     pool: &HttpClientPool,
+    diagnostics: Arc<dyn HttpDiagnosticSink>,
 ) -> Result<RadarHttp> {
     let cache = if cache_config.enabled {
         Some(Arc::new(CacheStore::open_default(
@@ -962,7 +1064,14 @@ pub fn build_http_client_with_pool(
     } else {
         None
     };
-    RadarHttp::build_with_client(pool.client(net)?, net, cache, profile.to_string(), fresh)
+    RadarHttp::build_with_client(
+        pool.client(net)?,
+        net,
+        cache,
+        profile.to_string(),
+        fresh,
+        diagnostics,
+    )
 }
 
 static SHARED_HTTP_CLIENT_POOL: OnceLock<HttpClientPool> = OnceLock::new();
@@ -972,9 +1081,10 @@ pub fn build_http_client_with_shared_pool(
     profile: &str,
     cache_config: &CacheConfig,
     fresh: bool,
+    diagnostics: Arc<dyn HttpDiagnosticSink>,
 ) -> Result<RadarHttp> {
     let pool = SHARED_HTTP_CLIENT_POOL.get_or_init(HttpClientPool::default);
-    build_http_client_with_pool(net, profile, cache_config, fresh, pool)
+    build_http_client_with_pool(net, profile, cache_config, fresh, pool, diagnostics)
 }
 
 /// Appends `suffix` (e.g. `"/api"`) only if `base` does not already end with it.
@@ -1054,11 +1164,30 @@ mod cache_tests {
         let server = tokio::spawn(serve_json_requests(listener, 3));
         let path = temporary_cache_path("profile");
         let cache = Arc::new(CacheStore::open(&path, false).unwrap());
-        let prod =
-            RadarHttp::build(&network(), Some(Arc::clone(&cache)), "prod".into(), false).unwrap();
-        let uat =
-            RadarHttp::build(&network(), Some(Arc::clone(&cache)), "uat".into(), false).unwrap();
-        let fresh = RadarHttp::build(&network(), Some(cache), "prod".into(), true).unwrap();
+        let prod = RadarHttp::build(
+            &network(),
+            Some(Arc::clone(&cache)),
+            "prod".into(),
+            false,
+            discard_diagnostics(),
+        )
+        .unwrap();
+        let uat = RadarHttp::build(
+            &network(),
+            Some(Arc::clone(&cache)),
+            "uat".into(),
+            false,
+            discard_diagnostics(),
+        )
+        .unwrap();
+        let fresh = RadarHttp::build(
+            &network(),
+            Some(cache),
+            "prod".into(),
+            true,
+            discard_diagnostics(),
+        )
+        .unwrap();
         let url = format!("http://{address}/rest/api/2/search?jql=project%3DCORE");
 
         assert_eq!(
@@ -1083,14 +1212,81 @@ mod cache_tests {
     }
 
     #[tokio::test]
+    async fn stale_refresh_diagnostics_stay_with_the_injected_client_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(CacheStore::open(&dir.path().join("fixture.redb"), false).unwrap());
+        let diagnostics = Arc::new(RecordingDiagnostics::default());
+        let other_diagnostics = Arc::new(RecordingDiagnostics::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let mut http = RadarHttp::with_mock_and_diagnostics(
+            Arc::new(move |_| {
+                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (200, r#"{"value":1}"#.into())
+                } else {
+                    (503, "fixture unavailable".into())
+                }
+            }),
+            diagnostics.clone(),
+        );
+        http.cache = Some(cache.clone());
+        http.profile = "fixture".into();
+        let other = RadarHttp::with_mock_and_diagnostics(
+            Arc::new(|_| (200, r#"{"value":2}"#.into())),
+            other_diagnostics.clone(),
+        );
+        let url = "https://confluence.invalid/rest/api/content/42";
+        assert_eq!(
+            http.send_json(http.get(url), "Confluence").await.unwrap()["value"],
+            1
+        );
+        cache
+            .set_entry_age(
+                &cache_key("fixture", "confluence", url),
+                crate::cache::CacheTier::Content.ttl_seconds().0 + 1,
+            )
+            .unwrap();
+        let cloned = http.clone();
+        let stale = cloned
+            .send_json(cloned.get(url), "Confluence")
+            .await
+            .unwrap();
+        assert_eq!(stale["value"], 1);
+        assert_eq!(stale["_radar_cache"]["status"], "stale");
+        http.wait_for_cache_refreshes().await.unwrap();
+        assert_eq!(
+            other.send_json(other.get(url), "Confluence").await.unwrap()["value"],
+            2
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let mut events = diagnostics.0.lock().unwrap().clone();
+        events.sort(); // background refresh may finish before the stale notice
+        let mut expected = vec![
+            "Radar: Confluence yanıtı stale cache'den veriliyor; arka planda yenileniyor"
+                .to_owned(),
+            "Radar cache arka plan yenilemesi başarısız: Confluence HTTP 503: fixture unavailable"
+                .to_owned(),
+        ];
+        expected.sort();
+        assert_eq!(events, expected);
+        assert!(other_diagnostics.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn stale_content_is_marked_and_refreshed_in_background() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(serve_json_requests(listener, 2));
         let path = temporary_cache_path("swr");
         let cache = Arc::new(CacheStore::open(&path, false).unwrap());
-        let http =
-            RadarHttp::build(&network(), Some(Arc::clone(&cache)), "prod".into(), false).unwrap();
+        let http = RadarHttp::build(
+            &network(),
+            Some(Arc::clone(&cache)),
+            "prod".into(),
+            false,
+            discard_diagnostics(),
+        )
+        .unwrap();
         let url = format!("http://{address}/rest/api/content/42");
         assert_eq!(
             http.send_json(http.get(&url), "Confluence").await.unwrap()["value"],
@@ -1385,24 +1581,78 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn http_diagnostic_display_preserves_legacy_text() {
+        use super::HttpDiagnostic::*;
+        for (event, expected) in [
+            (
+                StaleCache { service: "Jira" },
+                "Radar: Jira yanıtı stale cache'den veriliyor; arka planda yenileniyor",
+            ),
+            (
+                CacheRefreshWriteFailed { detail: "fixture" },
+                "Radar cache yenilemesi başarısız: fixture",
+            ),
+            (
+                CacheRefreshUpstreamFailed { detail: "fixture" },
+                "Radar cache arka plan yenilemesi başarısız: fixture",
+            ),
+            (
+                CacheRefreshLockFailed,
+                "Radar cache yenileme kilidi kullanılamıyor",
+            ),
+            (
+                RateLimitedRetry {
+                    service: "Jira",
+                    wait_seconds: 2,
+                    attempt: 1,
+                    max_attempts: 3,
+                },
+                "Radar: Jira istek sınırına takıldı (429); 2 sn sonra yeniden denenecek (1/3)",
+            ),
+        ] {
+            assert_eq!(event.to_string(), expected);
+        }
+    }
+
     #[tokio::test]
     async fn reads_retry_on_429_and_then_succeed() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
-        let http = super::RadarHttp::with_mock(std::sync::Arc::new(move |_| {
-            if seen.fetch_add(1, Ordering::SeqCst) < 2 {
-                (429, "<html><title>Too Many Requests</title></html>".into())
-            } else {
-                (200, "{\"ok\":true}".into())
-            }
-        }));
+        let diagnostics = std::sync::Arc::new(super::RecordingDiagnostics::default());
+        let http = super::RadarHttp::with_mock_and_diagnostics(
+            std::sync::Arc::new(move |_| {
+                if seen.fetch_add(1, Ordering::SeqCst) < 2 {
+                    (429, "<html><title>Too Many Requests</title></html>".into())
+                } else {
+                    (200, "{\"ok\":true}".into())
+                }
+            }),
+            diagnostics.clone(),
+        );
+        let http = http.fresh_copy();
         let value = http
             .send_json(http.get("http://jira.local/x"), "Jira")
             .await
             .unwrap();
         assert_eq!(value["ok"], true);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let events = diagnostics.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        for (idx, event) in events.iter().enumerate() {
+            assert_eq!(
+                event,
+                &super::HttpDiagnostic::RateLimitedRetry {
+                    service: "Jira",
+                    wait_seconds: super::backoff(idx as u32, None).as_secs().max(1),
+                    attempt: idx as u32 + 1,
+                    max_attempts: super::MAX_RATE_LIMIT_RETRIES,
+                }
+                .to_string()
+            );
+            assert!(!event.contains("Too Many Requests"));
+        }
     }
 
     #[tokio::test]
