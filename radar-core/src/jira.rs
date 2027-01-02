@@ -249,6 +249,30 @@ impl SearchPager {
         Ok(self.finish(None))
     }
 
+    /// Apply one bounded reply, also usable by a synchronous transport
+    /// fixture. Charge the bytes before accepting the page. The caller must
+    /// obtain the remaining input limit before requesting a page.
+    pub fn accept_bounded_reply<E: From<ReadBudgetError>>(
+        self,
+        budget: &mut ReadBudget,
+        reply: Result<(Value, usize), E>,
+        format_error: impl FnOnce(&E) -> String,
+    ) -> Result<Self, SearchReadFailure<E>> {
+        let reply = reply.and_then(|(value, bytes)| {
+            budget.charge_input(bytes).map_err(E::from)?;
+            Ok(value)
+        });
+        self.accept_reply(reply, format_error)
+    }
+
+    /// Assemble a successful bounded result only if the pretty JSON wire
+    /// (including newline) fits. Shared by synchronous/async adapters.
+    pub fn finish_bounded(self, budget: &ReadBudget) -> Result<SearchResult, ReadBudgetError> {
+        let result = self.finish(None);
+        budget.check_pretty_output(&result)?;
+        Ok(result)
+    }
+
     /// Bounded direct-read driver, separate from the legacy path. Each
     /// request gets only the remaining decoded-input cap. Charge the actual
     /// consumed bytes before admitting its page; an exhausted budget fails
@@ -267,21 +291,15 @@ impl SearchPager {
     {
         while let Some(page) = self.next_page() {
             let reply = match budget.next_input_limit() {
-                Ok(cap) => fetch(page, cap).await.and_then(|(value, bytes)| {
-                    budget.charge_input(bytes).map_err(E::from)?;
-                    Ok(value)
-                }),
+                Ok(cap) => fetch(page, cap).await,
                 Err(error) => Err(E::from(error)),
             };
             self = self
-                .accept_reply(reply, &format_error)
+                .accept_bounded_reply(budget, reply, &format_error)
                 .map_err(BoundedSearchFailure::Read)?;
         }
-        let result = self.finish(None);
-        budget
-            .check_pretty_output(&result)
-            .map_err(BoundedSearchFailure::Output)?;
-        Ok(result)
+        self.finish_bounded(budget)
+            .map_err(BoundedSearchFailure::Output)
     }
 
     /// Assemble the existing wire shape. A transport failure after a successful

@@ -4,6 +4,7 @@
 
 use super::{RadarBridge, ReadRequest};
 use crate::config::RadarConfig;
+use radar_core::budget::{ReadBudget, ReadBudgetError};
 use radar_core::jira::{
     IssueReadRequest, SearchPageRequest, SearchPager, SearchReadFailure, SearchReadRequest,
     SearchResult,
@@ -39,28 +40,61 @@ enum PilotError {
     InvalidRequest,
     InvalidIssueResponse,
     FirstPage(&'static str),
+    Budget(ReadBudgetError),
     // Retain diagnostic evidence, but never return an errored partial as Ok.
     Partial(SearchResult),
 }
 
+#[derive(Debug)]
+enum FixtureError {
+    Message(&'static str),
+    Budget(ReadBudgetError),
+}
+
+impl From<ReadBudgetError> for FixtureError {
+    fn from(error: ReadBudgetError) -> Self {
+        Self::Budget(error)
+    }
+}
+
+impl std::fmt::Display for FixtureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Message(message) => f.write_str(message),
+            Self::Budget(error) => error.fmt(f),
+        }
+    }
+}
+
+type BoundedResponse = Result<(Value, usize), FixtureError>;
+
+fn map_first_error(error: FixtureError) -> PilotError {
+    match error {
+        FixtureError::Message(message) => PilotError::FirstPage(message),
+        FixtureError::Budget(error) => PilotError::Budget(error),
+    }
+}
+
 trait FixtureTransport {
-    fn issue(&mut self, request: &IssueReadRequest<'_>) -> Result<Value, &'static str>;
+    fn issue(&mut self, request: &IssueReadRequest<'_>, cap: usize) -> BoundedResponse;
     fn search(
         &mut self,
         request: &SearchReadRequest<'_>,
         page: SearchPageRequest,
-    ) -> Result<Value, &'static str>;
+        cap: usize,
+    ) -> BoundedResponse;
 }
 
 fn accept_fixture_reply(
     pager: SearchPager,
-    response: Result<Value, &'static str>,
+    budget: &mut ReadBudget,
+    response: BoundedResponse,
 ) -> Result<SearchPager, PilotError> {
     let before = pager.pages_read();
     let pager = pager
-        .accept_reply(response, |error| (*error).into())
+        .accept_bounded_reply(budget, response, |error| error.to_string())
         .map_err(|failure| match failure {
-            SearchReadFailure::FirstPage(error) => PilotError::FirstPage(error),
+            SearchReadFailure::FirstPage(error) => map_first_error(error),
             SearchReadFailure::Partial { result, .. } => PilotError::Partial(result),
         })?;
     // Keep the fixture tripwire from its original direct accept_page call.
@@ -73,9 +107,21 @@ fn accept_fixture_reply(
     Ok(pager)
 }
 
+const FIXTURE_LIMIT: usize = 1024 * 1024;
+
 fn read(
     transport: &mut impl FixtureTransport,
     request: ReadRequest<'_>,
+) -> Result<PilotResult, PilotError> {
+    let mut budget =
+        ReadBudget::new(FIXTURE_LIMIT, FIXTURE_LIMIT).expect("positive fixture limits");
+    read_with_budget(transport, request, &mut budget)
+}
+
+fn read_with_budget(
+    transport: &mut impl FixtureTransport,
+    request: ReadRequest<'_>,
+    budget: &mut ReadBudget,
 ) -> Result<PilotResult, PilotError> {
     // Keep a narrower contract than ReadRequest itself. Never dispatch Raw,
     // writes, arbitrary URLs, other tools or implicit production fallback.
@@ -96,12 +142,15 @@ fn read(
             };
             let descriptor = IssueReadRequest::new(key, extra.as_deref())
                 .map_err(|_| PilotError::InvalidRequest)?;
-            let issue = transport
-                .issue(&descriptor)
-                .map_err(PilotError::FirstPage)?;
+            let cap = budget.next_input_limit().map_err(PilotError::Budget)?;
+            let (issue, bytes) = transport.issue(&descriptor, cap).map_err(map_first_error)?;
+            budget.charge_input(bytes).map_err(PilotError::Budget)?;
             request
                 .validate_response(&issue)
                 .map_err(|_| PilotError::InvalidIssueResponse)?;
+            budget
+                .check_pretty_output(&issue)
+                .map_err(PilotError::Budget)?;
             Ok(PilotResult::Issue(issue))
         }
         ReadRequest::JiraSearch { jql, fields, limit } => {
@@ -109,19 +158,28 @@ fn read(
             // TED's existing bounded JiraSearch carries neither start nor all.
             let mut pager = SearchPager::new(0, *limit, false);
             while let Some(page) = pager.next_page() {
-                let response = transport.search(&descriptor, page).and_then(|value| {
-                    // A malformed fixture is an explicit error, not an empty search.
-                    if !value["issues"].is_array()
-                        || !value["error"].is_null()
-                        || (!value["total"].is_null() && !value["total"].is_u64())
-                    {
-                        return Err("invalid fixture page");
+                let response = match budget.next_input_limit() {
+                    Ok(cap) => {
+                        transport
+                            .search(&descriptor, page, cap)
+                            .and_then(|(value, bytes)| {
+                                // A malformed fixture is an explicit error, not an empty search.
+                                if !value["issues"].is_array()
+                                    || !value["error"].is_null()
+                                    || (!value["total"].is_null() && !value["total"].is_u64())
+                                {
+                                    return Err(FixtureError::Message("invalid fixture page"));
+                                }
+                                Ok((value, bytes))
+                            })
                     }
-                    Ok(value)
-                });
-                pager = accept_fixture_reply(pager, response)?;
+                    Err(error) => Err(FixtureError::Budget(error)),
+                };
+                pager = accept_fixture_reply(pager, budget, response)?;
             }
-            Ok(PilotResult::Search(pager.finish(None)))
+            Ok(PilotResult::Search(
+                pager.finish_bounded(budget).map_err(PilotError::Budget)?,
+            ))
         }
         _ => Err(PilotError::Unsupported),
     }
@@ -147,20 +205,67 @@ const EXTRA_ISSUE_FIELDS: &str = "summary,status,assignee,reporter,priority,desc
 
 type Response = Result<Value, &'static str>;
 
-/// All data is injected. No I/O, config resolution or environment lookup.
-struct ScriptedTransport(VecDeque<(Expected, Response)>);
+/// Explicit synthetic bytes. Materialized test Values use their compact
+/// JSON byte length; a raw fixture uses its actual UTF-8 byte length and is
+/// checked before parsing. Neither represents real HTTP input.
+enum FixtureBody<'a> {
+    Materialized(Value, usize),
+    Raw(&'a str),
+}
 
-impl ScriptedTransport {
-    fn new(entries: impl IntoIterator<Item = (Expected, Response)>) -> Self {
-        Self(entries.into_iter().collect())
+impl FixtureBody<'_> {
+    fn read(self, cap: usize) -> BoundedResponse {
+        let bytes = match &self {
+            Self::Materialized(_, bytes) => *bytes,
+            Self::Raw(raw) => raw.len(),
+        };
+        if bytes > cap {
+            return Err(FixtureError::Budget(ReadBudgetError::InputExceeded {
+                remaining: cap,
+                decoded: bytes,
+            }));
+        }
+        let value = match self {
+            Self::Materialized(value, _) => value,
+            Self::Raw(raw) => serde_json::from_str(raw)
+                .map_err(|_| FixtureError::Message("invalid fixture JSON"))?,
+        };
+        Ok((value, bytes))
     }
+}
+
+/// All data is injected. No I/O, config resolution or environment lookup.
+struct ScriptedTransport<'a>(VecDeque<(Expected, Result<FixtureBody<'a>, FixtureError>)>);
+
+impl<'a> ScriptedTransport<'a> {
+    fn new(entries: impl IntoIterator<Item = (Expected, Response)>) -> Self {
+        Self(
+            entries
+                .into_iter()
+                .map(|(expected, response)| {
+                    let response = response
+                        .map(|value| {
+                            let bytes = value.to_string().len();
+                            FixtureBody::Materialized(value, bytes)
+                        })
+                        .map_err(FixtureError::Message);
+                    (expected, response)
+                })
+                .collect(),
+        )
+    }
+
+    fn raw(expected: Expected, raw: &'a str) -> Self {
+        Self(VecDeque::from([(expected, Ok(FixtureBody::Raw(raw)))]))
+    }
+
     fn done(&self) {
         assert!(self.0.is_empty(), "fixture has unconsumed responses");
     }
 }
 
-impl FixtureTransport for ScriptedTransport {
-    fn issue(&mut self, request: &IssueReadRequest<'_>) -> Response {
+impl FixtureTransport for ScriptedTransport<'_> {
+    fn issue(&mut self, request: &IssueReadRequest<'_>, cap: usize) -> BoundedResponse {
         let (expected, response) = self.0.pop_front().expect("unexpected fixture read");
         match expected {
             Expected::Issue { key, fields } => {
@@ -169,10 +274,15 @@ impl FixtureTransport for ScriptedTransport {
             }
             Expected::Search { .. } => panic!("unexpected issue descriptor"),
         }
-        response
+        response.and_then(|body| body.read(cap))
     }
 
-    fn search(&mut self, request: &SearchReadRequest<'_>, page: SearchPageRequest) -> Response {
+    fn search(
+        &mut self,
+        request: &SearchReadRequest<'_>,
+        page: SearchPageRequest,
+        cap: usize,
+    ) -> BoundedResponse {
         let (expected, response) = self.0.pop_front().expect("unexpected fixture read");
         match expected {
             Expected::Search { start, limit } => {
@@ -189,7 +299,7 @@ impl FixtureTransport for ScriptedTransport {
             }
             Expected::Issue { .. } => panic!("unexpected search descriptor"),
         }
-        response
+        response.and_then(|body| body.read(cap))
     }
 }
 
@@ -262,6 +372,64 @@ fn read_issue_and_extra_fields_use_ted_validation_and_core_descriptor() {
         Err(PilotError::InvalidIssueResponse)
     ));
     transport.done();
+}
+
+#[test]
+fn issue_fixture_charges_raw_input_and_checks_pretty_output_after_identity() {
+    let issue = fixture_issue();
+    let raw = format!("  {}\n", issue);
+    let input = raw.len();
+    let output = fixture_pretty_wire(&issue).len();
+    for (input_limit, output_limit) in [(input, output), (input - 1, output), (input, output - 1)] {
+        let mut transport = ScriptedTransport::raw(
+            Expected::Issue {
+                key: KEY,
+                fields: ISSUE_FIELDS,
+            },
+            &raw,
+        );
+        let mut budget = ReadBudget::new(input_limit, output_limit).unwrap();
+        let result = read_with_budget(&mut transport, issue_request(), &mut budget);
+        if input_limit < input {
+            assert!(
+                matches!(result, Err(PilotError::Budget(ReadBudgetError::InputExceeded { remaining, decoded })) if remaining == input_limit && decoded == input)
+            );
+        } else if output_limit < output {
+            assert!(
+                matches!(result, Err(PilotError::Budget(ReadBudgetError::OutputExceeded { limit })) if limit == output_limit)
+            );
+        } else {
+            assert_eq!(result.unwrap().into_wire(), issue);
+            assert_eq!(
+                budget.next_input_limit(),
+                Err(ReadBudgetError::InputExhausted)
+            );
+        }
+        transport.done();
+    }
+    // Identity failure remains explicit, even if output would also be too large.
+    let mut transport = ScriptedTransport::new([(
+        Expected::Issue {
+            key: KEY,
+            fields: ISSUE_FIELDS,
+        },
+        Ok(json!({"key":"OTHER-1","fields":{}})),
+    )]);
+    let mut budget = ReadBudget::new(FIXTURE_LIMIT, 1).unwrap();
+    assert!(matches!(
+        read_with_budget(&mut transport, issue_request(), &mut budget),
+        Err(PilotError::InvalidIssueResponse)
+    ));
+    transport.done();
+
+    let mut empty = ScriptedTransport::new([]);
+    let mut budget = ReadBudget::new(1, 1).unwrap();
+    budget.charge_input(1).unwrap();
+    assert!(matches!(
+        read_with_budget(&mut empty, issue_request(), &mut budget),
+        Err(PilotError::Budget(ReadBudgetError::InputExhausted))
+    ));
+    empty.done();
 }
 
 #[test]
@@ -363,12 +531,84 @@ fn search_preserves_complete_capped_and_unknown_total_evidence() {
 }
 
 #[test]
+fn search_fixture_cumulative_budget_stops_before_transport_and_preserves_partial() {
+    let first = fixture_page(Some(3), 1, 1);
+    let second = fixture_page(Some(3), 2, 2);
+    let first_bytes = first.to_string().len();
+    let second_bytes = second.to_string().len();
+    // A depleted first page must fail before asking the empty script for
+    // another response, retaining the typed partial error evidence.
+    let mut transport = ScriptedTransport::new([(
+        Expected::Search {
+            start: "0",
+            limit: "3",
+        },
+        Ok(first.clone()),
+    )]);
+    let mut budget = ReadBudget::new(first_bytes, FIXTURE_LIMIT).unwrap();
+    let Err(PilotError::Partial(result)) =
+        read_with_budget(&mut transport, search_request(3), &mut budget)
+    else {
+        panic!("depleted input must not produce a successful partial");
+    };
+    assert_eq!(result.returned, 1);
+    assert_eq!(result.next_start, Some(1));
+    assert!(!result.complete);
+    assert_eq!(
+        result.error.as_deref(),
+        Some(ReadBudgetError::InputExhausted.to_string().as_str())
+    );
+    transport.done();
+
+    let mut legacy = SearchPager::new(0, 3, false);
+    assert!(legacy.accept_page(first.clone()));
+    assert!(legacy.accept_page(second.clone()));
+    let expected = serde_json::to_value(legacy.finish(None)).unwrap();
+    let output = fixture_pretty_wire(&expected).len();
+    for cap in [output, output - 1] {
+        let mut transport = ScriptedTransport::new([
+            (
+                Expected::Search {
+                    start: "0",
+                    limit: "3",
+                },
+                Ok(first.clone()),
+            ),
+            (
+                Expected::Search {
+                    start: "1",
+                    limit: "2",
+                },
+                Ok(second.clone()),
+            ),
+        ]);
+        let mut budget = ReadBudget::new(first_bytes + second_bytes, cap).unwrap();
+        let result = read_with_budget(&mut transport, search_request(3), &mut budget);
+        if cap == output {
+            assert_eq!(result.unwrap().into_wire(), expected);
+        } else {
+            assert!(
+                matches!(result, Err(PilotError::Budget(ReadBudgetError::OutputExceeded { limit })) if limit == cap)
+            );
+        }
+        assert_eq!(
+            budget.next_input_limit(),
+            Err(ReadBudgetError::InputExhausted)
+        );
+        transport.done();
+    }
+}
+
+#[test]
 #[should_panic(expected = "fixture pager advanced unexpectedly")]
 fn fixture_reply_after_completed_pager_fails_the_advancement_tripwire() {
     let mut pager = SearchPager::new(0, 1, false);
     assert!(pager.accept_page(fixture_page(Some(1), 1, 1)));
     assert!(pager.next_page().is_none());
-    let _ = accept_fixture_reply(pager, Ok(fixture_page(Some(1), 1, 1)));
+    let mut budget = ReadBudget::new(FIXTURE_LIMIT, FIXTURE_LIMIT).unwrap();
+    let value = fixture_page(Some(1), 1, 1);
+    let bytes = value.to_string().len();
+    let _ = accept_fixture_reply(pager, &mut budget, Ok((value, bytes)));
 }
 
 #[test]
@@ -462,9 +702,13 @@ fn baseline_config() -> RadarConfig {
     RadarConfig {
         executable: fixture_binary(),
         timeout_seconds: 5,
-        max_output_bytes: 1024 * 1024,
+        max_output_bytes: FIXTURE_LIMIT,
         no_daemon: true,
     }
+}
+
+fn fixture_pretty_wire(value: &Value) -> String {
+    format!("{}\n", serde_json::to_string_pretty(value).unwrap())
 }
 
 fn scenario_page() -> Value {
@@ -479,13 +723,13 @@ fn scenario_wire() -> Value {
 }
 
 fn measure_direct(page: &str) -> Value {
-    let mut transport = ScriptedTransport::new([(
+    let mut transport = ScriptedTransport::raw(
         Expected::Search {
             start: "0",
             limit: "100",
         },
-        Ok(serde_json::from_str(page).unwrap()),
-    )]);
+        page,
+    );
     let result = read(&mut transport, search_request(100))
         .unwrap()
         .into_wire();
@@ -500,7 +744,7 @@ async fn fixture_boundary_matches_success_and_nonzero_partial_rejection() {
     let bridge = RadarBridge::new(&cfg, cwd.path());
     std::fs::write(
         cwd.path().join("fixture-result.json"),
-        scenario_wire().to_string(),
+        fixture_pretty_wire(&scenario_wire()),
     )
     .unwrap();
     let actual = bridge.read(search_request(100)).await.unwrap();
@@ -508,7 +752,7 @@ async fn fixture_boundary_matches_success_and_nonzero_partial_rejection() {
     assert_eq!(actual, scenario_wire());
     std::fs::write(
         cwd.path().join("fixture-result.json"),
-        fixture_issue().to_string(),
+        fixture_pretty_wire(&fixture_issue()),
     )
     .unwrap();
     assert_eq!(bridge.read(issue_request()).await.unwrap(), fixture_issue());
@@ -535,7 +779,7 @@ async fn fixture_boundary_matches_success_and_nonzero_partial_rejection() {
     transport.done();
     std::fs::write(
         cwd.path().join("fixture-result.json"),
-        serde_json::to_string(&partial).unwrap(),
+        fixture_pretty_wire(&serde_json::to_value(&partial).unwrap()),
     )
     .unwrap();
     std::fs::write(cwd.path().join("fixture-error"), "").unwrap();
@@ -543,6 +787,40 @@ async fn fixture_boundary_matches_success_and_nonzero_partial_rejection() {
         bridge.read(search_request(100)).await.is_err(),
         "a nonzero CLI partial is not success"
     );
+}
+
+#[tokio::test]
+async fn fixture_process_and_direct_pretty_output_agree_at_exact_byte_boundary() {
+    let cwd = tempfile::tempdir().unwrap();
+    let raw = scenario_page().to_string();
+    let golden = scenario_wire();
+    let wire = fixture_pretty_wire(&golden);
+    std::fs::write(cwd.path().join("fixture-result.json"), &wire).unwrap();
+    for output in [wire.len(), wire.len() - 1] {
+        let mut cfg = baseline_config();
+        cfg.max_output_bytes = output;
+        let bridge = RadarBridge::new(&cfg, cwd.path());
+        let actual = bridge.read(search_request(100)).await;
+        let mut transport = ScriptedTransport::raw(
+            Expected::Search {
+                start: "0",
+                limit: "100",
+            },
+            &raw,
+        );
+        let mut budget = ReadBudget::new(raw.len(), output).unwrap();
+        let direct = read_with_budget(&mut transport, search_request(100), &mut budget);
+        if output == wire.len() {
+            assert_eq!(actual.unwrap(), golden);
+            assert_eq!(direct.unwrap().into_wire(), golden);
+        } else {
+            assert!(actual.is_err());
+            assert!(
+                matches!(direct, Err(PilotError::Budget(ReadBudgetError::OutputExceeded { limit })) if limit == output)
+            );
+        }
+        transport.done();
+    }
 }
 
 fn stats(mut samples: Vec<f64>) -> Value {
@@ -562,7 +840,11 @@ async fn benchmark_fixture_boundary_abba() {
     let bridge = RadarBridge::new(&cfg, cwd.path());
     let page = scenario_page().to_string();
     let golden = scenario_wire();
-    std::fs::write(cwd.path().join("fixture-result.json"), golden.to_string()).unwrap();
+    std::fs::write(
+        cwd.path().join("fixture-result.json"),
+        fixture_pretty_wire(&golden),
+    )
+    .unwrap();
     assert_eq!(measure_direct(&page), golden);
     assert_eq!(bridge.read(search_request(100)).await.unwrap(), golden);
     let mut baseline = Vec::new();

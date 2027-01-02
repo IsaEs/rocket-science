@@ -20,10 +20,24 @@ private `radar-core` crate is a TED **dev-dependency only**.
   error returns an error carrying typed partial evidence, not an OK value.
   A first-page error returns no search result. The stricter malformed fixture
   guard is a pilot choice: it does not change or claim full parity with real
-  Radar's existing malformed remote payload semantics.
+  Radar's existing malformed remote payload semantics. The synchronous TED
+  fixture and asynchronous Radar fixture use the same core bounded
+  accept/finish operations; TED retains its explicit page-advancement
+  assertion and exact errors.
+- Issue and search fixtures enforce separate decoded-input and pretty-JSON
+  output (including newline) budgets. The default fixture input/output
+  budgets are each 1 MiB. Materialized fixture Values are charged their
+  explicit compact synthetic JSON byte length; raw fixtures check their
+  actual in-memory UTF-8 string length before parsing. These are fixture
+  bytes, not real HTTP/decompressed transport measurements. Budget
+  exhaustion stops before the next request; an errored partial is internal
+  evidence and never successful output.
 - The subprocess control uses the actual TED RadarBridge I/O/validation path
   with a compiled, fixed synthetic child, isolated temporary files and known
-  payloads. It never launches a real Radar or reaches configured services.
+  payloads. Output files are pretty JSON plus a newline, matching Radar's
+  wire format, so the exact output limit and one-byte-short case can be
+  compared in both fixture lanes. It never launches a real Radar or reaches
+  configured services.
 
 ## Reproduction
 
@@ -45,7 +59,9 @@ It prints P50/P95 wall time, without a speed assertion. It compares the typed
 in-memory parse/paging adapter against synthetic subprocess I/O of an assembled
 result (including file read, process startup, stdio and parsing); it is **not**
 a real Radar/daemon/HTTP or VDI speed comparison. CPU/RSS remain unknown until
-a comparable process-tree measurement is collected for both lanes.
+a comparable process-tree measurement is collected for both lanes. This
+pretty-wire/bounded-fixture revision is not directly comparable to earlier
+compact-wire, unbounded timing observations.
 
 Any later runtime pilot would require an explicitly selected, pinned transport
 profile and scoped TLS/auth/config/cancellation/diagnostic ownership, bounded
