@@ -130,7 +130,7 @@ const fs=require("node:fs"),path=require("node:path");
   status={...status,apply_pending:true,apply_stuck:true,apply:{state:"unverified",tag:"v2026.12.28",detail:"kimlik kaydedilemedi",updated_at:"2027-01-01T00:00:00Z"}};
   await nativeCard.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
   await nativeCard.getByText("sonucu doğrulanamıyor",{exact:false}).waitFor();
-  await nativeCard.getByText("Kurulum doğrulanamadı; yedek ve kayıt korundu, Hangar yeniden açılmadı. Kurulu sürümü doğrulayın: kimlik kaydedilemedi",{exact:false}).waitFor();
+  await nativeCard.getByText("Kurulum doğrulanamadı; yedek ve kayıt korundu. Hangar'ın yeniden açılıp açılmadığı ayrıntıda yazar. Kurulu sürümü doğrulayın: kimlik kaydedilemedi",{exact:false}).waitFor();
   // A result of an earlier attempt is labelled as past, not presented as this stuck request's reason.
   status={...status,apply_is_current:false};
   await nativeCard.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();

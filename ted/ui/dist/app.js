@@ -11644,7 +11644,7 @@ function updatesPanel() {
         // reason (and where the backup is) differs between these states.
         const lastAttempt = status.apply?.state === "rollback_failed" ? `Geri alma başarısız, Hangar yeniden açılmadı: ${status.apply.detail ?? ""}`
             : status.apply?.state === "partial" ? `Paket kurulumu yarım kaldı; kurtarma kaydı korundu ve Hangar yeniden açılmadı. Kaydı inceleyin: ${status.apply.detail ?? ""}`
-                : status.apply?.state === "unverified" ? `Kurulum doğrulanamadı; yedek ve kayıt korundu, Hangar yeniden açılmadı. Kurulu sürümü doğrulayın: ${status.apply.detail ?? ""}`
+                : status.apply?.state === "unverified" ? `Kurulum doğrulanamadı; yedek ve kayıt korundu. Hangar'ın yeniden açılıp açılmadığı ayrıntıda yazar. Kurulu sürümü doğrulayın: ${status.apply.detail ?? ""}`
                     : null;
         const applyText = status.apply_stuck ? "Önceki güncelleme yarım kalmış olabilir ve sonucu doğrulanamıyor; yeni güncelleme bekletiliyor, yedek korunuyor. Doğrulama yalnız diskteki dosyaları kayıtla karşılaştırır, dosya değiştirmez." + (lastAttempt ? " " + (status.apply_is_current === false ? "Önceki bir denemenin kaydı (bekleyen istekle eşleşmiyor): " : "") + lastAttempt : "")
             : status.apply_pending ? "Güncelleme başlatıldı; Hangar kapanıp yeniden açılacak."

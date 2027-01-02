@@ -210,6 +210,30 @@ pub fn run_tag(
     force: bool,
     expect: Option<&ExpectedRelease>,
 ) -> Result<Report> {
+    run_tag_owned(config, state_dir, check_only, force, expect, &mut None)
+}
+
+/// Everything an in-app update holds for the whole of backup, swap and receipt:
+/// the product guard first (desktop + terminal admission), then the target
+/// locks in canonical order, and the SHA-256 of each original it backed up.
+/// It is lent to `run_tag_owned` and stays with the caller on every outcome.
+pub struct UpdateOwnership {
+    pub(crate) guard: crate::terminal_host::UpdateGuard,
+    pub(crate) locks: Option<selfupdate::bundle::TargetLocks>,
+    pub(crate) originals: Vec<(String, String)>,
+}
+
+/// `run_tag`, optionally under ownership the caller already holds: the guard
+/// and the target locks are used as they are (never taken again, never
+/// released here) and the bundle's exact one-to-one checks run against them.
+pub fn run_tag_owned(
+    config: &TedConfig,
+    state_dir: &Path,
+    check_only: bool,
+    force: bool,
+    expect: Option<&ExpectedRelease>,
+    owned: &mut Option<UpdateOwnership>,
+) -> Result<Report> {
     selfupdate::bundle::intent_clear(state_dir).map_err(|e| anyhow!(e))?;
     let previous = recorded_status(state_dir);
     if previous.state == "partial"
@@ -252,7 +276,28 @@ pub fn run_tag(
     // Hold the same desktop lock for the complete bundle operation; acquiring
     // it in a gate callback that returns () would release before the swap.
     // Check-only still creates no desktop lock and never stops a process.
-    let update_guard = install.then(|| crate::terminal_host::UpdateGuard::acquire(state_dir));
+    let acquired =
+        (install && owned.is_none()).then(|| crate::terminal_host::UpdateGuard::acquire(state_dir));
+    let mut no_locks = None;
+    let (update_guard, lent): (
+        Option<std::result::Result<&crate::terminal_host::UpdateGuard, &String>>,
+        _,
+    ) = match (install, owned.as_mut()) {
+        (true, Some(o)) => (
+            Some(Ok(&o.guard)),
+            selfupdate::bundle::Owned {
+                locks: &mut o.locks,
+                originals: &o.originals,
+            },
+        ),
+        _ => (
+            acquired.as_ref().map(|g| g.as_ref()),
+            selfupdate::bundle::Owned {
+                locks: &mut no_locks,
+                originals: &[],
+            },
+        ),
+    };
     let target_entries = targets(config)?;
     if !check_only {
         let checked = recorded_status(state_dir);
@@ -278,8 +323,8 @@ pub fn run_tag(
     // Only the unchanged product guard can admit a bundle installation. The
     // bundle owns every existing target lock and verifies every candidate before
     // the first rename; check-only and deferral never enter that path.
-    let bundle = match update_guard.as_ref() {
-        Some(Ok(guard)) => Some(selfupdate::bundle::install_gated(
+    let bundle = match update_guard {
+        Some(Ok(guard)) => Some(selfupdate::bundle::install_owned(
             &source,
             &latest,
             &manifest,
@@ -297,6 +342,7 @@ pub fn run_tag(
                     Ok(())
                 },
             ),
+            lent,
         )),
         _ => None,
     };
@@ -342,8 +388,7 @@ pub fn run_tag(
                     "available".to_string()
                 } else {
                     let error = update_guard
-                        .as_ref()
-                        .and_then(|g| g.as_ref().err())
+                        .and_then(|g| g.err())
                         .expect("installation deferred by product guard");
                     format!("failed: {error}")
                 };

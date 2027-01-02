@@ -824,12 +824,47 @@ pub(crate) fn target_digest(
     digest_targets(&pin_targets(entries, manifest)?)
 }
 
-/// Target locks held by a restore (same `<target>.update-lock` files, same
-/// canonical order as an install), so an independent updater or a second bundle
-/// cannot replace a file while it is being put back.
-pub(crate) struct RestoreLocks(#[allow(dead_code)] Vec<HeldLock>);
+/// One pinned target whose `.update-lock` is held: the canonical parent, the
+/// leaf name and the parent directory's identity it was pinned with.
+struct LockedTarget {
+    canonical_parent: PathBuf,
+    name: OsString,
+    parent_id: Id,
+    lock: HeldLock,
+}
 
-pub(crate) fn lock_for_restore(paths: &[PathBuf]) -> Result<RestoreLocks> {
+impl LockedTarget {
+    fn path(&self) -> PathBuf {
+        self.canonical_parent.join(&self.name)
+    }
+
+    /// Opens the parent again and proves it is still the pinned directory and
+    /// that the held lock is still the leaf it was taken on.
+    fn open(&self) -> Result<Dir> {
+        let dir =
+            Dir::open_ambient_dir(&self.canonical_parent, ambient_authority()).map_err(err)?;
+        let meta = dir.dir_metadata().map_err(err)?;
+        if !meta.is_dir() || !plain(&meta) || id(&meta) != self.parent_id {
+            return Err("Güncelleme hedef dizini kimliği değişti".into());
+        }
+        if fs::canonicalize(&self.canonical_parent).map_err(err)? != self.canonical_parent {
+            return Err("Güncelleme hedef dizini değişti".into());
+        }
+        self.lock.verify(&dir)?;
+        Ok(dir)
+    }
+}
+
+/// Target locks held by an update or a restore (same `<target>.update-lock`
+/// files, same canonical order as an install), so an independent updater or a
+/// second bundle cannot replace a file while it is being backed up, replaced or
+/// put back. They may be handed to the bundle and returned by it (see `Owned`).
+pub(crate) struct TargetLocks {
+    /// Canonical order: lower-cased path, then path.
+    held: Vec<LockedTarget>,
+}
+
+pub(crate) fn lock_for_restore(paths: &[PathBuf]) -> Result<TargetLocks> {
     let mut opened = Vec::new();
     for path in paths {
         if !path.is_absolute() {
@@ -845,33 +880,212 @@ pub(crate) fn lock_for_restore(paths: &[PathBuf]) -> Result<RestoreLocks> {
         let parent = path.parent().ok_or("geri alma hedef dizini eksik")?;
         let canonical = fs::canonicalize(parent).map_err(err)?;
         let dir = Dir::open_ambient_dir(&canonical, ambient_authority()).map_err(err)?;
-        opened.push((canonical.join(&name), dir, name));
+        let meta = dir.dir_metadata().map_err(err)?;
+        if !meta.is_dir() || !plain(&meta) {
+            return Err("geri alma hedef dizini geçersiz".into());
+        }
+        opened.push((canonical.join(&name), dir, name, canonical, id(&meta)));
     }
     opened.sort_by_key(|(path, ..)| (path.to_string_lossy().to_lowercase(), path.clone()));
-    let mut held = Vec::new();
-    for (_, dir, name) in &opened {
-        held.push(HeldLock::acquire(dir, name)?);
+    // The same file twice would deadlock on its own lock and is never a valid set.
+    if opened.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Err("geri alma hedefleri yinelenmiş".into());
     }
-    Ok(RestoreLocks(held))
+    let mut held = Vec::new();
+    for (_, dir, name, canonical_parent, parent_id) in opened {
+        let lock = HeldLock::acquire(&dir, &name)?;
+        held.push(LockedTarget {
+            canonical_parent,
+            name,
+            parent_id,
+            lock,
+        });
+    }
+    Ok(TargetLocks { held })
 }
 
-fn build_targets(entries: &[(&'static str, PathBuf)], manifest: &Manifest) -> Result<Vec<Target>> {
+impl TargetLocks {
+    /// Every lock, directory and leaf is still exactly what was pinned.
+    pub(crate) fn verify(&self) -> Result<()> {
+        for t in &self.held {
+            t.open()?;
+        }
+        Ok(())
+    }
+
+    fn index_of(&self, path: &Path) -> Result<usize> {
+        let name = path.file_name().ok_or("Hedef adı eksik")?;
+        let parent = fs::canonicalize(path.parent().ok_or("Hedef dizini eksik")?).map_err(err)?;
+        let mut found = self
+            .held
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.canonical_parent == parent && t.name == name);
+        match (found.next(), found.next()) {
+            (Some((i, _)), None) => Ok(i),
+            _ => Err("Hedef kilit kümesinde değil".into()),
+        }
+    }
+
+    fn entry(&self, path: &Path) -> Result<&LockedTarget> {
+        Ok(&self.held[self.index_of(path)?])
+    }
+
+    /// What the pinned leaf is right now, measured while the lock is held.
+    /// Only a proven NotFound is `Missing`; a directory, link, device or any
+    /// error is unknown and the caller must not mutate it.
+    pub(crate) fn leaf_state(&self, path: &Path) -> Result<Leaf> {
+        let t = self.entry(path)?;
+        let dir = t.open()?;
+        match dir.symlink_metadata(&t.name) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Leaf::Missing),
+            Err(e) => Err(err(e)),
+            Ok(meta) if regular(&meta) => Ok(Leaf::Regular(fact(&dir, &t.name)?.sha256)),
+            Ok(_) => Err("Hedef normal bir dosya değil; dokunulmadı".into()),
+        }
+    }
+
+    /// SHA-256 of the file as it is on disk now, measured while this lock is
+    /// held. Refuses for a path that is not exactly one pinned target.
+    pub(crate) fn sha256_of(&self, path: &Path) -> Result<String> {
+        let t = self.entry(path)?;
+        let dir = t.open()?;
+        Ok(fact(&dir, &t.name)?.sha256)
+    }
+
+    /// The pinned set is exactly this list of paths: one to one, no extra, no
+    /// missing, no duplicate.
+    pub(crate) fn covers_exactly(&self, paths: &[PathBuf]) -> Result<()> {
+        if self.held.len() != paths.len() {
+            return Err("Hedef kilit kümesi hedef listesiyle eşleşmiyor".into());
+        }
+        // Every path resolves to one held lock by canonical identity, and no
+        // two paths (aliases) may resolve to the same one.
+        let mut used = BTreeSet::new();
+        for path in paths {
+            if !used.insert(self.index_of(path)?) {
+                return Err("Hedef listesinde aynı kilide çözülen yinelenen yol var".into());
+            }
+        }
+        if used.len() != self.held.len() {
+            return Err("Hedef kilit kümesinde kullanılmayan kilit var".into());
+        }
+        Ok(())
+    }
+}
+
+/// A pinned target leaf as it is on disk now.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Leaf {
+    Missing,
+    Regular(String),
+}
+
+/// What an update hands to the bundle: locks already held by the caller, and
+/// the SHA-256 the caller measured (under those locks) and backed up for each
+/// tool. The bundle adopts them instead of locking again, and hands the locks
+/// back on every outcome, so backup, swap and receipt share one lock lifetime.
+pub(crate) struct Owned<'a> {
+    pub(crate) locks: &'a mut Option<TargetLocks>,
+    pub(crate) originals: &'a [(String, String)],
+}
+
+/// Puts adopted locks back into the caller's hands however `run` is left.
+struct TargetSet<'a> {
+    targets: Vec<Target>,
+    back: Option<&'a mut Option<TargetLocks>>,
+}
+
+impl Drop for TargetSet<'_> {
+    fn drop(&mut self) {
+        let Some(back) = self.back.take() else {
+            return;
+        };
+        let mut held = Vec::new();
+        for t in &mut self.targets {
+            if let Some(lock) = t.lock.take() {
+                held.push(LockedTarget {
+                    canonical_parent: t.canonical_parent.clone(),
+                    name: t.name.clone(),
+                    parent_id: t.parent_id,
+                    lock,
+                });
+            }
+        }
+        held.sort_by_key(|t| {
+            let path = t.path();
+            (path.to_string_lossy().to_lowercase(), path)
+        });
+        *back = Some(TargetLocks { held });
+    }
+}
+
+fn build_targets<'a>(
+    entries: &[(&'static str, PathBuf)],
+    manifest: &Manifest,
+    owned: &'a mut Owned<'_>,
+) -> Result<TargetSet<'a>> {
     let mut targets = pin_targets(entries, manifest)?;
-    // Independent standalone updaters take one of these same locks. A
-    // cooperating bundle holds all in canonical deterministic order.
     let mut order: Vec<_> = (0..targets.len()).collect();
     order.sort_by_key(|i| {
         let path = targets[*i].path();
         (path.to_string_lossy().to_lowercase(), path)
     });
-    for i in order {
-        let t = &mut targets[i];
-        t.lock = Some(HeldLock::acquire(&t.parent, &t.name)?);
+    let mut adopted = false;
+    match owned.locks.as_ref() {
+        // Independent standalone updaters take one of these same locks. A
+        // cooperating bundle holds all in canonical deterministic order.
+        None => {
+            for i in order {
+                let t = &mut targets[i];
+                t.lock = Some(HeldLock::acquire(&t.parent, &t.name)?);
+            }
+        }
+        // The caller already holds every lock (and the guard above them): the
+        // set must be exactly this target set, and the bytes the caller backed
+        // up must be exactly the bytes found now. Nothing is taken from the
+        // caller until everything matched, so a refusal leaves it the owner.
+        Some(locks) => {
+            let paths: Vec<PathBuf> = targets.iter().map(Target::path).collect();
+            locks.covers_exactly(&paths)?;
+            locks.verify()?;
+            if owned.originals.len() != targets.len() {
+                return Err("Yedeklenen özgün dosya listesi hedef listesiyle eşleşmiyor".into());
+            }
+            for t in &targets {
+                let mut listed = owned.originals.iter().filter(|(tool, _)| tool == t.tool);
+                match (listed.next(), listed.next()) {
+                    (Some((_, sha)), None) if *sha == t.original.sha256 => {}
+                    _ => {
+                        return Err(format!(
+                            "{}: yedeklenen dosya paketin gördüğü özgün dosyayla eşleşmiyor",
+                            t.tool
+                        ));
+                    }
+                }
+            }
+            let mut locks = owned.locks.take().expect("checked above");
+            for i in order {
+                let t = &mut targets[i];
+                let at = locks
+                    .held
+                    .iter()
+                    .position(|h| h.canonical_parent == t.canonical_parent && h.name == t.name)
+                    .expect("covers_exactly matched every target");
+                t.lock = Some(locks.held.remove(at).lock);
+            }
+            adopted = true;
+        }
     }
-    for t in &targets {
+    // From here the locks go back to the caller on every exit, errors included.
+    let set = TargetSet {
+        targets,
+        back: adopted.then_some(&mut *owned.locks),
+    };
+    for t in &set.targets {
         t.verify_original()?;
     }
-    Ok(targets)
+    Ok(set)
 }
 
 // An unresolved marker is a denial, not a recovery recipe. Even malformed or
@@ -1007,6 +1221,7 @@ impl Intent {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn install_gated(
     source: &Source,
     tag: &str,
@@ -1016,6 +1231,35 @@ pub(crate) fn install_gated(
     gate: &dyn Fn() -> Result<()>,
     approval: (&str, &dyn Fn() -> Result<()>),
 ) -> std::result::Result<Vec<Installed>, Failure> {
+    install_owned(
+        source,
+        tag,
+        manifest,
+        entries,
+        state_dir,
+        gate,
+        approval,
+        Owned {
+            locks: &mut None,
+            originals: &[],
+        },
+    )
+}
+
+/// Like `install_gated`, for a caller that already holds the target locks
+/// (`Owned`): they are adopted after an exact one-to-one check and returned to
+/// the caller on every outcome, a refusal before any change included.
+#[allow(clippy::too_many_arguments)] // the gated install plus the caller's ownership
+pub(crate) fn install_owned(
+    source: &Source,
+    tag: &str,
+    manifest: &Manifest,
+    entries: &[(&'static str, PathBuf)],
+    state_dir: &Path,
+    gate: &dyn Fn() -> Result<()>,
+    approval: (&str, &dyn Fn() -> Result<()>),
+    mut owned: Owned<'_>,
+) -> std::result::Result<Vec<Installed>, Failure> {
     run(
         source,
         tag,
@@ -1024,6 +1268,7 @@ pub(crate) fn install_gated(
         state_dir,
         gate,
         approval,
+        &mut owned,
         &mut |_, _, _| Ok(()),
     )
 }
@@ -1047,6 +1292,37 @@ pub(super) fn install_with_hook(
         state_dir,
         gate,
         (&digest, &|| Ok(())),
+        &mut Owned {
+            locks: &mut None,
+            originals: &[],
+        },
+        hook,
+    )
+}
+
+/// Test entry point with the caller's ownership and a hook.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn install_with_hook_owned(
+    source: &Source,
+    tag: &str,
+    manifest: &Manifest,
+    entries: &[(&'static str, PathBuf)],
+    state_dir: &Path,
+    gate: &dyn Fn() -> Result<()>,
+    owned: &mut Owned<'_>,
+    hook: &mut Hook<'_>,
+) -> std::result::Result<Vec<Installed>, Failure> {
+    let digest = target_digest(entries, manifest).map_err(Failure::refused)?;
+    run(
+        source,
+        tag,
+        manifest,
+        entries,
+        state_dir,
+        gate,
+        (&digest, &|| Ok(())),
+        owned,
         hook,
     )
 }
@@ -1060,6 +1336,7 @@ fn run(
     state_dir: &Path,
     gate: &dyn Fn() -> Result<()>,
     approval: (&str, &dyn Fn() -> Result<()>),
+    owned: &mut Owned<'_>,
     hook: &mut Hook<'_>,
 ) -> std::result::Result<Vec<Installed>, Failure> {
     gate().map_err(Failure::refused)?;
@@ -1067,8 +1344,9 @@ fn run(
     manifest
         .verify_context(source, tag)
         .map_err(Failure::refused)?;
-    let mut targets = build_targets(entries, manifest).map_err(Failure::refused)?;
-    if digest_targets(&targets).map_err(Failure::refused)? != approval.0 {
+    let mut set = build_targets(entries, manifest, owned).map_err(Failure::refused)?;
+    let targets = &mut set.targets;
+    if digest_targets(targets).map_err(Failure::refused)? != approval.0 {
         return Err(Failure::refused(
             "Onaylanan paket hedef kimliği değişti".into(),
         ));
@@ -1083,7 +1361,7 @@ fn run(
     // Establish every original tool version and exact candidate before any
     // rename. Download/verify sequentially, retaining only one bounded asset
     // buffer in memory while all target locks stay held.
-    for t in &mut targets {
+    for t in targets.iter_mut() {
         gate().map_err(Failure::refused)?;
         t.verify_version(tag).map_err(Failure::refused)?;
         if !t.already_current() {
@@ -1096,7 +1374,7 @@ fn run(
             t.stage = Some(Stage::new(t, &bytes, &digest, tag).map_err(Failure::refused)?);
         }
     }
-    for t in &targets {
+    for t in targets.iter() {
         t.verify_original().map_err(Failure::refused)?;
         if let Some(stage) = &t.stage {
             stage.verify().map_err(Failure::refused)?;
@@ -1134,11 +1412,11 @@ fn run(
     // Publish durable exact intent before the first backup. Keep all recovery
     // artifacts after publication until an exact synchronous outcome is known.
     let intent =
-        Intent::create(state_dir, source, tag, manifest, &targets).map_err(|detail| Failure {
+        Intent::create(state_dir, source, tag, manifest, targets).map_err(|detail| Failure {
             kind: FailureKind::Partial,
             detail,
         })?;
-    for t in &mut targets {
+    for t in targets.iter_mut() {
         if let Some(stage) = &mut t.stage {
             stage.preserve = true;
         }
@@ -1150,13 +1428,13 @@ fn run(
     let applied = (|| -> Result<()> {
         intent_gate()?;
         hook(Phase::BeforeFirstRename, "ted", &targets[0].path())?;
-        for t in &mut targets {
+        for t in targets.iter_mut() {
             if t.stage.is_some() {
                 intent.verify()?;
                 commit_target(t, &intent_gate, hook)?;
             }
         }
-        for t in &targets {
+        for t in targets.iter() {
             t.scope()?;
             let expected = if let Some(stage) = &t.stage {
                 stage.candidate_fact()?
@@ -1186,7 +1464,7 @@ fn run(
         }
         // Even untouched/returned records must still be the original facts
         // before we claim rollback succeeded.
-        for t in &targets {
+        for t in targets.iter() {
             if t.verify_original().is_err() {
                 restore_errors.push(format!("{}: özgün paket kimliği doğrulanamadı", t.tool));
             }
