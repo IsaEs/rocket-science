@@ -5366,6 +5366,13 @@ const navGroups: Record<string,[string,string][]> = {
 let activeScreen = "today";
 let projectIssueKey="";
 const projectExplorer=new ProjectExplorer(key=>{projectIssueKey=key;issueTabs.open(key);renderIssueTabs();});
+// The daemon only closes the desktop for an update after a fresh report that
+// nothing is unsaved here (an unknown state counts as unsaved).
+function reportEditorState(): Promise<unknown> {
+  return api("/ui/editor-state", { method: "POST", body: JSON.stringify({ dirty: projectExplorer.unsavedFiles() }) }).catch(() => undefined);
+}
+void reportEditorState();
+window.setInterval(() => { void reportEditorState(); }, 5000);
 const issueTabs = new IssueTabHistory();
 const issueTabsElement = document.getElementById("issue-tabs")!;
 function canLeaveIssue(): boolean {
@@ -6430,6 +6437,8 @@ type UpdateStatus = {
   detail: string | null; notes_url: string | null; checked_at: string | null;
   tools: UpdateToolStatus[]; terminal_host: UpdateHostStatus | null;
   prepared_cache?: {tag:string;tools:string[];bytes:number}|null;
+  apply_pending?: boolean; apply_stuck?: boolean; auto_prepare?: boolean; auto_install?: boolean;
+  apply?: {state:"waiting"|"applying"|"done"|"failed"|"rolled_back"|"rollback_failed"|"partial"|"unverified";tag:string;detail:string|null;updated_at:string}|null;
 };
 const UPDATE_STATE: Record<UpdateStatus["state"], [string, string]> = {
   unknown: ["Henüz kontrol edilmedi", ""],
@@ -6440,7 +6449,7 @@ const UPDATE_STATE: Record<UpdateStatus["state"], [string, string]> = {
   partial: ["Kısmen güncellendi", "failed"],
   failed: ["Başarısız", "failed"],
 };
-const TOOL_NAMES: Record<string, string> = { ted: "TED", radar: "Radar", pist: "Pist" };
+const TOOL_NAMES: Record<string, string> = { ted: "Hangar", radar: "Radar", pist: "Pist" };
 const TOOL_RESULTS: Record<string, string> = {
   current: "Güncel", available: "Yeni sürüm var", installed: "Kuruldu",
   restart_needed: "Kuruldu, yeniden açın",
@@ -6451,6 +6460,10 @@ function updatesPanel(): HTMLElement {
   const check = h("button", { type: "button", textContent: "Güncellemeleri kontrol et" });
   const install = h("button", { type: "button", class: "primary", textContent: "İndir ve kur", hidden: true });
   const prepare = h("button", { type: "button", textContent: "Paketi önceden indir", hidden: true });
+  const apply = h("button", { type: "button", class: "primary", textContent: "Güvenli güncelle ve yeniden aç", hidden: true });
+  const resolve = h("button", { type: "button", textContent: "Kurulu sürümü doğrula ve kaydı kapat", hidden: true });
+  const folder = h("button", { type: "button", class: "ghost", textContent: "İndirme klasörünü aç" });
+  const flags = h("div", { class: "small" });
   let armed: number | undefined;
   // The release the person was shown; installing names exactly this tag.
   let shownRelease: {tag:string;manifest_sha256:string;source_id:string;target_digest:string} | null = null;
@@ -6458,6 +6471,7 @@ function updatesPanel(): HTMLElement {
     window.clearTimeout(armed);
     armed = undefined;
     install.textContent = "İndir ve kur";
+    apply.textContent = "Güvenli güncelle ve yeniden aç";
   };
   const draw = (status: UpdateStatus) => {
     disarm();
@@ -6474,7 +6488,7 @@ function updatesPanel(): HTMLElement {
           : host.live_sessions === 0 && host.spawn_admission_fenced !== true
             ? "Eski terminal hostu başlatma kilidini desteklemiyor; kendiliğinden kapanmasını bekleyin. Güncelleme ertelenir."
           : host.survives_app_exit !== true && host.live_sessions > 0
-            ? `Terminal hostu çalışıyor (${host.live_sessions} açık terminal) ama TED'den bağımsız kalacağı doğrulanmadı: terminaller TED ile birlikte kapanabilir. Açık terminal varken güncelleme ertelenir.`
+            ? `Terminal hostu çalışıyor (${host.live_sessions} açık terminal) ama Hangar'dan bağımsız kalacağı doğrulanmadı: terminaller Hangar ile birlikte kapanabilir. Açık terminal varken güncelleme ertelenir.`
             : `Terminal hostu çalışıyor: ${host.live_sessions} açık terminal. Windows üzerinde terminal koruması henüz doğrulanmadı.`;
     const notes = status.notes_url && status.notes_url.startsWith("https://")
       ? h("a", { href: status.notes_url, target: "_blank", rel: "noopener noreferrer", textContent: "Sürüm notları" })
@@ -6485,15 +6499,45 @@ function updatesPanel(): HTMLElement {
     // Conservative first migration: an open native desktop cannot prove
     // that legacy terminals survive. The backend also enforces the lock.
     install.hidden = shownRelease === null || isDesktop;
+    // The desktop cannot replace itself: a hidden helper installs after it exits,
+    // through the same reviewed-release and guard path, and reopens Hangar.
+    apply.hidden = shownRelease === null || !isDesktop || status.apply_pending === true;
     prepare.hidden = shownRelease === null;
+    const toggle = (key: "auto_prepare" | "auto_install", text: string, on: boolean | undefined) => {
+      const box = h("input", { type: "checkbox", checked: on === true }) as HTMLInputElement;
+      box.addEventListener("change", async () => {
+        box.disabled = true;
+        try {
+          const file = await api<ConfigFile>("/config");
+          const r = await api<{ text: string }>("/config/apply", { method: "POST", body: JSON.stringify({ text: file.text, changes: [{ path: ["update", key], value: box.checked }] }) });
+          await api("/config", { method: "PUT", body: JSON.stringify({ text: r.text, restart: true }) });
+        } catch (error) { box.checked = !box.checked; showError(body, error); }
+        finally { box.disabled = false; }
+      });
+      return h("label", { class: "row" }, box, h("span", { textContent: " " + text }));
+    };
+    flags.replaceChildren(
+      toggle("auto_prepare", "Yeni sürümü arka planda indir ve doğrula", status.auto_prepare),
+      toggle("auto_install", "Hazırlanan sürümü Hangar boştayken kur ve yeniden aç (açık terminal, çalışan işlem veya belirsiz durumda ertelenir)", status.auto_install),
+    );
+    resolve.hidden = status.apply_stuck !== true;
+    const applyText = status.apply_stuck ? "Önceki güncelleme yarım kalmış olabilir ve sonucu doğrulanamıyor; yeni güncelleme bekletiliyor, yedek korunuyor. Doğrulama yalnız diskteki dosyaları kayıtla karşılaştırır, dosya değiştirmez."
+      : status.apply_pending ? "Güncelleme başlatıldı; Hangar kapanıp yeniden açılacak."
+      : status.apply?.state === "done" ? `Son güncelleme tamamlandı: ${status.apply.tag}.`
+      : status.apply?.state === "rolled_back" ? `Yeni sürüm çalışmadı, önceki sürüme geri dönüldü: ${status.apply.detail ?? ""}`
+      : status.apply?.state === "rollback_failed" ? `Geri alma başarısız, Hangar yeniden açılmadı: ${status.apply.detail ?? ""}`
+      : status.apply?.state === "partial" ? `Paket kurulumu yarım kaldı; kurtarma kaydı korundu ve Hangar yeniden açılmadı. Kaydı inceleyin: ${status.apply.detail ?? ""}`
+      : status.apply?.state === "unverified" ? `Kurulum doğrulanamadı; yedek ve kayıt korundu, Hangar yeniden açılmadı. Kurulu sürümü doğrulayın: ${status.apply.detail ?? ""}`
+      : status.apply?.state === "failed" ? `Son güncelleme yapılmadı, mevcut sürüm korundu (geri alma uygulandı): ${status.apply.detail ?? "bilinmeyen neden"}`
+      : null;
     if (status.prepared_cache) prepare.textContent = "İndirilen paketi doğrula";
     else prepare.textContent = "Paketi önceden indir";
     body.replaceChildren(...compact([
       h("div", { class: "srow" },
         h("div", { class: "grow" },
-          h("strong", { textContent: "Kurulu TED" }),
+          h("strong", { textContent: "Kurulu Hangar" }),
           h("div", { class: "muted small", textContent: status.installed_version || "Bilinmiyor" }),
-          h("div", { class: "muted small", textContent: "Çalışan TED: " + (status.running_version || "Bilinmiyor") }),
+          h("div", { class: "muted small", textContent: "Çalışan Hangar: " + (status.running_version || "Bilinmiyor") }),
         ),
         pill(label, tone),
       ),
@@ -6510,6 +6554,7 @@ function updatesPanel(): HTMLElement {
         h("li", {textContent: `${TOOL_NAMES[tool] ?? tool}: ${path}`}))) : null,
       status.checked_at ? h("p", { class: "muted small", textContent: "Son kontrol: " + new Date(status.checked_at).toLocaleString("tr-TR") }) : null,
       status.detail ? h("p", { class: "small", textContent: status.detail }) : null,
+      applyText ? h("p", { class: "small", textContent: applyText }) : null,
       status.prepared_cache ? h("p", { class: "small", textContent: `Önceden indirilen paket kaydı: ${status.prepared_cache.tag} · ${status.prepared_cache.tools.join(", ")} · ${(status.prepared_cache.bytes / 1048576).toFixed(1)} MiB. Kurulumdan önce dosyalar yeniden doğrulanır.` }) : null,
       status.tools.length
         ? h("ul", { class: "small" }, ...status.tools.map((t) =>
@@ -6520,7 +6565,8 @@ function updatesPanel(): HTMLElement {
         ? h("p", { class: "small", textContent: "Yeni sürüm kuruldu. Açık terminalleri kontrol edin; terminal koruması doğrulanmadan yeniden başlatmayın." })
         : null,
       h("p", { class: "muted small", textContent: hostText }),
-      isDesktop ? h("p", { class: "small", textContent: "Masaüstü açıkken kurulum ertelenir. Açık terminalleri kapatın, tepsiden TED'den tamamen çıkın; aynı yapılandırmayla ted update --check ve ted update çalıştırın." }) : null,
+      isDesktop ? h("p", { class: "small", textContent: "Güvenli güncelleme: açık terminal, çalışan işlem veya belirsiz terminal durumu varsa ertelenir; oturumlar kapatılmaz. Uygun olduğunda Hangar kapanır, paket doğrulanarak kurulur ve Hangar yeniden açılır. Hata olursa önceki sürüm geri yüklenir ve Hangar o sürümle açılır. CLI gerekmez." }) : null,
+      flags,
       h("p", { class: "muted small", textContent: "Önceden indirme açık terminalleri etkilemez; kurulum veya yeniden başlatma yapmaz. Kurulum yalnızca yayımlanmış sürümü ve SHA256SUMS özetini doğruladıktan sonra yapılır; kendiliğinden kurulmaz ve yeniden başlatılmaz. Çevrimdışıysanız kontrol başarısız olur ve mevcut sürüm çalışmaya devam eder." }),
     ]));
   };
@@ -6528,6 +6574,7 @@ function updatesPanel(): HTMLElement {
     check.disabled = true;
     install.disabled = true;
     prepare.disabled = true;
+    apply.disabled = true;
     try {
       draw(await api<UpdateStatus>(path, method === "POST"
         ? { method, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) }
@@ -6537,11 +6584,13 @@ function updatesPanel(): HTMLElement {
       shownRelease = null;
       install.hidden = true;
       prepare.hidden = true;
+      apply.hidden = true;
       showError(body, error);
     } finally {
       check.disabled = false;
       install.disabled = false;
       prepare.disabled = false;
+      apply.disabled = false;
     }
   };
   check.addEventListener("click", () => {
@@ -6569,9 +6618,29 @@ function updatesPanel(): HTMLElement {
     body.replaceChildren(h("p", { class: "muted", textContent: "İndiriliyor, özet ve sürüm doğrulanıyor…" }));
     void load("/update/install", "POST", confirmed);
   });
+  apply.addEventListener("click", () => {
+    if (armed === undefined) {
+      apply.textContent = "Emin misiniz? Tekrar tıklayın";
+      armed = window.setTimeout(disarm, 6000);
+      return;
+    }
+    disarm();
+    if (!shownRelease) return;
+    const confirmed = shownRelease;
+    // Unsaved editor text lives only in this window and would be lost on close.
+    const unsaved = projectExplorer.unsavedFiles();
+    if (unsaved.length) {
+      body.replaceChildren(h("p", { class: "warn", textContent: "Kaydedilmemiş dosyalar var: " + unsaved.join(", ") + ". Kaydedin veya kapatın, sonra tekrar deneyin." }));
+      return;
+    }
+    body.replaceChildren(h("p", { class: "muted", textContent: "Güncelleme isteniyor; Hangar kapanıp yeniden açılacak…" }));
+    void reportEditorState().then(() => load("/update/apply", "POST", confirmed));
+  });
+  resolve.addEventListener("click", () => { disarm(); void load("/update/resolve", "POST"); });
+  folder.addEventListener("click", () => { void api("/update/open-folder", { method: "POST" }).catch((error) => showError(body, error)); });
   const section = h("section", { class: "card" },
     h("h2", { textContent: "Güncellemeler" }),
-    h("div", { class: "bar" }, check, prepare, install),
+    h("div", { class: "bar" }, check, prepare, install, apply, resolve, folder),
     body,
   );
   void load("/update", "GET");

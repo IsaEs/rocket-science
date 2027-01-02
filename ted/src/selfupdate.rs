@@ -615,7 +615,7 @@ pub(crate) fn version_output(exe: &Path) -> Option<String> {
 }
 
 fn curl(source: &Source) -> Command {
-    let mut command = hidden(Command::new("curl"));
+    let mut command = hidden(Command::new(curl_program()));
     command
         // First argument: ignore any user/system curlrc (it could add a proxy or
         // redirect policy of its own).
@@ -632,6 +632,23 @@ fn curl(source: &Source) -> Command {
         command.args(["--proxy", proxy]);
     }
     command
+}
+
+/// Windows searches the calling executable's own folder first, so the same
+/// `curl` would resolve differently for TED and for the update helper (which
+/// runs from a temporary copy). Use the Windows-supplied curl explicitly when it
+/// exists; it is also the one that uses the Windows certificate store.
+fn curl_program() -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let system = std::path::Path::new(&root)
+            .join("System32")
+            .join("curl.exe");
+        if system.is_file() {
+            return system;
+        }
+    }
+    std::path::PathBuf::from("curl")
 }
 
 fn curl_missing(error: std::io::Error) -> String {

@@ -122,6 +122,10 @@ class ProjectExplorer {
       if([...this.buffers.values()].some(b=>b.draft!==b.base)){e.preventDefault();e.returnValue="";}
     });
   }
+  /** Open files whose text differs from what was last saved; only this view knows them. */
+  unsavedFiles():string[]{
+    return [...this.buffers.values()].filter(b=>b.draft!==b.base).map(b=>b.path);
+  }
   dispose():void{
     this.generation++;this.editorEpoch++;this.historyEpoch++;this.resetSearch();
     this.editor?.destroy();this.editor=null;this.syncEditorState=null;this.target=null;

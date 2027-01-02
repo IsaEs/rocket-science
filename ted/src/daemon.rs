@@ -68,6 +68,8 @@ pub struct App {
     /// Serializes PR gate runs (timer and "run now").
     gate_lock: Mutex<()>,
     gate_error: Mutex<Option<String>>,
+    /// Unsaved editor files last reported by the UI (the only place they live).
+    editor_state: std::sync::Mutex<Option<(Vec<String>, std::time::Instant)>>,
     deploy_store: deploy::Store,
     /// Serializes deploy checks and deploys, so one task is never deployed twice.
     deploy_lock: Mutex<()>,
@@ -393,6 +395,7 @@ async fn run_inner(
         gate_store: pr_gate::Store::new(&options.state_dir),
         gate_lock: Mutex::new(()),
         gate_error: Mutex::new(None),
+        editor_state: std::sync::Mutex::new(None),
         deploy_store: deploy::Store::new(&options.state_dir),
         deploy_lock: Mutex::new(()),
         jenkins_store: jenkins::Store::new(&options.state_dir),
@@ -608,15 +611,72 @@ async fn updater(app: Arc<App>) {
                     println!("New release available: {}", report.latest);
                     crate::notify::show(
                         format!("Yeni sürüm hazır: {}", report.latest),
-                        "Kurmak için `ted update` çalıştır; açık terminaller ve işler kendiliğinden kapanmaz.".to_string(),
+                        "Ayarlar > Güncellemeler'den güvenle kur; açık terminaller ve işler kendiliğinden kapanmaz.".to_string(),
                     )
                     .await;
+                }
+                if newer {
+                    auto_update_step(&app).await;
                 }
             }
             Ok(Err(error)) => eprintln!("Update check failed: {error:#}"),
             Err(error) => eprintln!("Update check failed: {error}"),
         }
         tokio::time::sleep(every).await;
+    }
+}
+
+/// Opt-in background steps after a check. Both stop at any closed gate and
+/// retry on the next interval; neither ever closes a session.
+async fn auto_update_step(app: &Arc<App>) {
+    let cfg = &app.config.update;
+    if !(cfg.auto_prepare || cfg.auto_install) {
+        return;
+    }
+    let Some(expected) = crate::update::status(&app.state_dir).expected_release() else {
+        return;
+    };
+    // A release that already failed, or was rolled back, is never retried by itself.
+    if crate::update_apply::last_result(&app.state_dir).is_some_and(|r| {
+        r.tag == expected.tag
+            && matches!(
+                r.state.as_str(),
+                "failed" | "rolled_back" | "rollback_failed"
+            )
+    }) {
+        return;
+    }
+    let prepared = crate::update::status(&app.state_dir)
+        .prepared_cache
+        .is_some();
+    if !prepared && (cfg.auto_prepare || cfg.auto_install) {
+        let (config, state_dir, release) =
+            (app.config.clone(), app.state_dir.clone(), expected.clone());
+        match tokio::task::spawn_blocking(move || {
+            crate::update::prepare(&config, &state_dir, &release)
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                eprintln!("Update preparation failed: {e:#}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("Update preparation failed: {e}");
+                return;
+            }
+        }
+    }
+    if cfg.auto_install
+        && crate::update::status(&app.state_dir)
+            .prepared_cache
+            .is_some()
+    {
+        match request_apply(app, &expected) {
+            Ok(()) => println!("Installing {} and reopening TED.", expected.tag),
+            Err(reason) => println!("Automatic install deferred: {reason}"),
+        }
     }
 }
 
@@ -662,6 +722,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/update/check", post(update_check))
         .route("/update/prepare", post(update_prepare))
         .route("/update/install", post(update_install))
+        .route("/ui/editor-state", post(ui_editor_state))
+        .route("/update/apply", post(update_apply))
+        .route("/update/open-folder", post(update_open_folder))
+        .route("/update/resolve", post(update_resolve))
         .route("/doctor/connections", post(doctor_connections))
         .route("/doctor/jira", post(doctor_jira_connection))
         .route("/config/validate", post(validate_config))
@@ -976,9 +1040,16 @@ async fn activity_summary(State(app): State<Arc<App>>) -> Json<serde_json::Value
     Json(json!({ "active": app.output.active_actions() }))
 }
 
+fn update_view(app: &App) -> crate::update::Status {
+    let mut status = crate::update::status(&app.state_dir);
+    status.auto_prepare = app.config.update.auto_prepare;
+    status.auto_install = app.config.update.auto_install;
+    status
+}
+
 /// Stored result of the last update check and the live terminal host state (no network).
 async fn update_status(State(app): State<Arc<App>>) -> Response {
-    Json(crate::update::status(&app.state_dir)).into_response()
+    Json(update_view(&app)).into_response()
 }
 
 /// Read-only check against the published releases; installs and restarts nothing.
@@ -1007,7 +1078,7 @@ async fn update_prepare(
     match tokio::task::spawn_blocking(move || crate::update::prepare(&config, &state_dir, &request))
         .await
     {
-        Ok(Ok(_)) => Json(crate::update::status(&app.state_dir)).into_response(),
+        Ok(Ok(_)) => Json(update_view(&app)).into_response(),
         Ok(Err(e)) => failure(e),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
@@ -1029,6 +1100,120 @@ async fn update_install(
     update_action(app, false, Some(request)).await
 }
 
+/// Safe in-app update: same exact-release review as install, but the install
+/// itself runs in a hidden helper once this desktop has exited.
+async fn update_apply(
+    State(app): State<Arc<App>>,
+    Json(request): Json<crate::update::ExpectedRelease>,
+) -> Response {
+    match request_apply(&app, &request) {
+        Ok(()) => Json(update_view(&app)).into_response(),
+        Err(message) => error(StatusCode::CONFLICT, &message),
+    }
+}
+
+/// How long an editor report stays trustworthy. The UI reports every few
+/// seconds; silence means it is unknown whether something is unsaved.
+const EDITOR_REPORT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Unsaved editor text lives only in the web view and is lost when the desktop
+/// closes for an update. An update needs a fresh report that nothing is unsaved;
+/// an unknown state counts as unsaved.
+fn editor_block(
+    report: Option<&(Vec<String>, std::time::Instant)>,
+    now: std::time::Instant,
+) -> Result<(), String> {
+    match report {
+        None => {
+            Err("ertelendi: düzenleyici durumu bilinmiyor; kaydedilmemiş metin olabilir".into())
+        }
+        Some((_, at)) if now.saturating_duration_since(*at) > EDITOR_REPORT_MAX_AGE => {
+            Err("ertelendi: düzenleyici durumu güncel değil; kaydedilmemiş metin olabilir".into())
+        }
+        Some((files, _)) if !files.is_empty() => Err(format!(
+            "ertelendi: kaydedilmemiş dosyalar var ({}). Kaydedin veya kapatın, sonra tekrar deneyin.",
+            files.join(", ")
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct EditorState {
+    dirty: Vec<String>,
+}
+
+async fn ui_editor_state(State(app): State<Arc<App>>, Json(state): Json<EditorState>) -> Response {
+    let mut dirty = state.dirty;
+    dirty.truncate(50);
+    if let Ok(mut slot) = app.editor_state.lock() {
+        *slot = Some((dirty, std::time::Instant::now()));
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn request_apply(app: &App, request: &crate::update::ExpectedRelease) -> Result<(), String> {
+    if crate::selfupdate::current_tag().is_none() {
+        return Err("Yerel (etiketsiz) sürüm uygulama içinden güncellenmez".into());
+    }
+    if !crate::update_apply::desktop_running(&app.state_dir) {
+        return Err(
+            "Uygulama içi güncelleme yalnız TED masaüstünde çalışır; CLI: ted update".into(),
+        );
+    }
+    // Manual and automatic installs alike: unsaved editor text is never closed over.
+    editor_block(
+        app.editor_state
+            .lock()
+            .map_err(|_| "ertelendi: durum okunamadı")?
+            .as_ref(),
+        std::time::Instant::now(),
+    )?;
+    let mut busy: Vec<String> = app
+        .output
+        .active_actions()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    // Running agent runs (background or in a TED terminal) are not output actions.
+    if let Ok(runs) = app.launcher.list() {
+        busy.extend(
+            runs.iter()
+                .filter(|r| r.status == crate::agent_run::RunStatus::Running)
+                .map(|r| format!("agent: {}", r.name)),
+        );
+    }
+    let attempt = crate::update_apply::request(&app.state_dir, request, &busy)?;
+    let started =
+        crate::update_apply::spawn_helper(&app.state_dir, &app.config_path, &app.radar_cwd)
+            .and_then(|()| crate::update_apply::request_desktop_exit(&app.state_dir));
+    if let Err(e) = started {
+        // Withdraw only this attempt, and only while the record proves that
+        // nothing happened; another attempt's request is never touched.
+        crate::update_apply::cancel_request(&app.state_dir, &attempt, &e.to_string());
+        return Err(format!("Güncelleme başlatılamadı: {e:#}"));
+    }
+    Ok(())
+}
+
+/// User-approved way out of an interrupted update (read-only verification).
+async fn update_resolve(State(app): State<Arc<App>>) -> Response {
+    let state_dir = app.state_dir.clone();
+    match tokio::task::spawn_blocking(move || crate::update_apply::resolve_stuck(&state_dir)).await
+    {
+        Ok(Ok(_)) => Json(update_view(&app)).into_response(),
+        Ok(Err(message)) => error(StatusCode::CONFLICT, &message),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn update_open_folder(State(app): State<Arc<App>>) -> Response {
+    match crate::update_apply::open_state_folder(&app.state_dir) {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(e) => failure(e),
+    }
+}
+
 async fn update_action(
     app: Arc<App>,
     check_only: bool,
@@ -1041,7 +1226,7 @@ async fn update_action(
     })
     .await;
     match run {
-        Ok(Ok(_)) => Json(crate::update::status(&app.state_dir)).into_response(),
+        Ok(Ok(_)) => Json(update_view(&app)).into_response(),
         Ok(Err(e)) => failure(e),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
@@ -3656,7 +3841,30 @@ async fn jenkins_watcher(app: Arc<App>) {
 
 #[cfg(test)]
 mod tests {
-    use super::running_version;
+    use super::{editor_block, running_version};
+
+    #[test]
+    fn an_update_never_closes_over_unsaved_or_unknown_editor_text() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let fresh =
+            |files: &[&str]| Some((files.iter().map(|f| f.to_string()).collect::<Vec<_>>(), now));
+        // Nothing reported yet (UI not loaded, or still starting): unknown = unsaved.
+        assert!(editor_block(None, now).unwrap_err().contains("bilinmiyor"));
+        // Unsaved files are named, for manual and automatic installs alike.
+        let err = editor_block(fresh(&["src/a.rs", "b.md"]).as_ref(), now).unwrap_err();
+        assert!(err.contains("src/a.rs") && err.contains("b.md"), "{err}");
+        // A report that went silent is unknown again.
+        let stale = now - Duration::from_secs(60);
+        let old = Some((Vec::new(), stale));
+        assert!(
+            editor_block(old.as_ref(), now)
+                .unwrap_err()
+                .contains("güncel değil")
+        );
+        // Only a fresh "nothing unsaved" report lets the update through.
+        assert!(editor_block(fresh(&[]).as_ref(), now).is_ok());
+    }
 
     #[tokio::test]
     async fn drain_lets_a_running_step_finish_and_stops_only_what_hangs() {

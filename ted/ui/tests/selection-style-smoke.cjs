@@ -12,6 +12,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    const page=await ctx.newPage();page.on("pageerror",e=>errors.push(e.message));
    await page.route("**/*",route=>{
     const u=new URL(route.request().url());if(u.hostname!=="ted.test")return route.abort();
+    if(u.pathname==="/api/ui/editor-state")return route.fulfill({status:204});
     const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
     const f=files[u.pathname];if(f)return route.fulfill({contentType:f[1],body:fs.readFileSync(path.join(shell,f[0]))});
     if(u.pathname==="/api/workspace")return route.fulfill({json:{focus:[],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}}});

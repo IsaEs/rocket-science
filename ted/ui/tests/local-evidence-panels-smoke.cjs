@@ -65,6 +65,7 @@ const deploy=(req,mode)=>{
   const evidenceCalls=()=>calls.filter(c=>["agent_audit_timeline","agent_overlap","deploy_evidence_summary"].includes(c.action));
   await page.route("**/*",async route=>{
    const request=route.request(),u=new URL(request.url());if(u.hostname!=="ted.test"){outside.push(u.href);return route.abort();}
+    if(u.pathname==="/api/ui/editor-state")return route.fulfill({status:204});
    const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
    const f=files[u.pathname];if(f)return route.fulfill({contentType:f[1],body:fs.readFileSync(path.join(root,f[0]))});
    const reply=(value,status=200)=>route.fulfill({json:value,status});

@@ -358,6 +358,14 @@ enum Command {
         /// Print the stored update status and terminal host state as JSON; no network.
         #[arg(long, conflicts_with_all = ["check", "force"])]
         status: bool,
+        /// Internal: the in-app updater's hidden helper (runs from a temporary copy).
+        #[arg(long, hide = true, requires_all = ["target_exe", "cwd"],
+              conflicts_with_all = ["check", "prepare", "force", "status", "target_digest"])]
+        apply_pending: bool,
+        #[arg(long, hide = true)]
+        target_exe: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        cwd: Option<PathBuf>,
     },
     /// Prepare, review and send the day's worklog.
     #[command(
@@ -2330,12 +2338,71 @@ async fn run(command: Command) -> Result<()> {
             force,
             status,
             target_digest,
+            apply_pending,
+            target_exe,
+            cwd,
         } => {
             let config = match config {
                 Some(path) => path,
                 None => default_config_path()?,
             };
             let (settings, state_dir) = load_config(&config)?;
+            if apply_pending {
+                let (target, cwd) = (
+                    target_exe.expect("clap requires target_exe"),
+                    cwd.expect("clap requires cwd"),
+                );
+                // Proves this helper is alive to anything that finds its request.
+                let _owner = ted::file_lock::FileLock::try_acquire_update_helper(&state_dir)?
+                    .ok_or_else(|| anyhow::anyhow!("Başka bir güncelleme yardımcısı çalışıyor"))?;
+                ted::update_apply::mark_helper_started(&state_dir)?;
+                ted::update::set_ted_target(target.clone());
+                let (s, d) = (settings, state_dir.clone());
+                let outcome = tokio::task::spawn_blocking(move || {
+                    ted::update_apply::run_pending(&s, &d, std::time::Duration::from_secs(120))
+                })
+                .await?;
+                let (config_abs, cwd_abs) = (
+                    std::path::absolute(&config).unwrap_or(config.clone()),
+                    std::path::absolute(&cwd).unwrap_or(cwd.clone()),
+                );
+                // A finished install is reopened and watched: a build that does
+                // not stay up is replaced by the saved previous files (once).
+                // Anything else just reopens the unchanged or rolled-back build.
+                let status = match outcome {
+                    Ok(done) if done.state == "done" => {
+                        let (d, t, c, w) = (state_dir.clone(), target.clone(), config_abs, cwd_abs);
+                        tokio::task::spawn_blocking(move || {
+                            ted::update_apply::reopen_verified(
+                                &d,
+                                &t,
+                                &c,
+                                &w,
+                                &done,
+                                ted::update_apply::Timing {
+                                    settle: std::time::Duration::from_secs(8),
+                                    give_up: std::time::Duration::from_secs(120),
+                                    grace: std::time::Duration::from_secs(5),
+                                },
+                            )
+                        })
+                        .await?
+                    }
+                    // Unresolved bundle recovery or unproven disk state: nothing is
+                    // reopened and the request, backup and recovery record stay.
+                    Ok(unproven) if matches!(unproven.state.as_str(), "partial" | "unverified") => {
+                        unproven
+                    }
+                    other => {
+                        ted::update_apply::reopen(&target, &config_abs, &cwd_abs, None)?;
+                        other?
+                    }
+                };
+                if status.state != "done" {
+                    anyhow::bail!(status.detail.unwrap_or_default());
+                }
+                return Ok(());
+            }
             if status {
                 emit(&serde_json::to_value(ted::update::status(&state_dir))?)?;
                 return Ok(());

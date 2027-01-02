@@ -18,6 +18,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    await page.route("**/*",async route=>{
     const req=route.request(),u=new URL(req.url());
     if(u.hostname!=="ted.test")return route.abort();
+    if(u.pathname==="/api/ui/editor-state")return route.fulfill({status:204});
     const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
     const file=files[u.pathname];if(file)return route.fulfill({contentType:file[1],body:fs.readFileSync(path.join(root,file[0]))});
     const reply=(value,status=200)=>route.fulfill({json:value,status});

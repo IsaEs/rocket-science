@@ -203,6 +203,10 @@ fn download_only_preparation_preserves_desktop_guard_and_later_guarded_install()
     })
     .unwrap();
     assert!(applied.iter().all(|r| r.outcome == Outcome::Installed));
+    // The reported identity is the manifest-pinned digest, not a disk read-back.
+    for (r, digest) in applied.iter().zip(&f.next) {
+        assert_eq!(&r.sha256, digest);
+    }
     for ((_, path), digest) in f.targets.iter().zip(&f.next) {
         assert!(installed_checksum_matches(path, digest));
     }
@@ -436,6 +440,8 @@ fn available_report(f: &Fixture, manifest: &Manifest) -> crate::update::Report {
                 installed_version: None,
                 installed_tag: None,
                 running_tag: None,
+                installed_sha256: None,
+                original_sha256: None,
             })
             .collect(),
     }
@@ -648,6 +654,8 @@ fn stale_review_cannot_authorize_rechecked_different_target_even_same_release() 
                 installed_version: None,
                 installed_tag: None,
                 running_tag: None,
+                installed_sha256: None,
+                original_sha256: None,
             })
             .collect();
         report

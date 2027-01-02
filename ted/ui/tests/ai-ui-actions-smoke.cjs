@@ -29,6 +29,7 @@ const bodyFor=raw=>{
   await page.addInitScript(()=>{window.__TED_DESKTOP__=true;});
   async function route(route){
     const req=route.request(),u=new URL(req.url());requests.push(req.method()+" "+u.pathname+u.search);if(u.hostname!=="ted.test"){unexpected.push(u.href);return route.abort();}
+    if(u.pathname==="/api/ui/editor-state")return route.fulfill({status:204});
     const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"],"/voice-capture.js":["../desktop-assets/voice-capture.js","text/javascript"],"/voice-worklet.js":["../desktop-assets/voice-worklet.js","text/javascript"]};
     if(files[u.pathname]){const [f,mime]=files[u.pathname];return route.fulfill({contentType:mime,body:fs.readFileSync(path.join(shell,f))});}
     const send=(json,status=200)=>route.fulfill({json,status});

@@ -448,6 +448,7 @@ fn run_gui(
         config_path.to_path_buf(),
         Arc::clone(&hidden),
     );
+    let watch_terminals = terminal_host.clone();
     let app = tauri::Builder::default()
         .manage(terminal_host.clone())
         .manage(crate::desktop_voice::VoiceHost::new())
@@ -839,6 +840,7 @@ fn run_gui(
     let stop = Arc::clone(&watch_stop);
     let activate = state_dir.join("desktop.activate");
     let quit_file = state_dir.join("desktop.quit");
+    let watch_state = state_dir.to_path_buf();
     let watch_hidden = Arc::clone(&hidden);
     let watch_quit = Arc::clone(&explicit_quit);
     let watch_done = Arc::clone(&worker_done);
@@ -848,6 +850,14 @@ fn run_gui(
         while !stop.load(Ordering::SeqCst) {
             if fs::remove_file(&quit_file).is_ok() {
                 watch_quit.store(true, Ordering::SeqCst);
+            }
+            // An in-app update may only close this window when no terminal lives;
+            // the same check closes admission of new ones (see fence_for_exit).
+            if ted::update_apply::take_exit_request(&watch_state) == Some(true) {
+                match watch_terminals.fence_for_exit() {
+                    Ok(()) => watch_quit.store(true, Ordering::SeqCst),
+                    Err(live) => ted::update_apply::veto_exit(&watch_state, live),
+                }
             }
             if fs::remove_file(&activate).is_ok() {
                 let app = handle.clone();
@@ -889,9 +899,11 @@ fn run_gui(
             thread::sleep(Duration::from_millis(250));
         }
     });
+    let ready_state = state_dir.to_path_buf();
     let exit = app.run_return(move |_, event| {
         if matches!(event, RunEvent::Ready) {
             println!("TED desktop: native event loop ready");
+            ted::update_apply::write_desktop_ready(&ready_state);
             ui_loop_ready.store(true, Ordering::SeqCst);
         }
         if matches!(event, RunEvent::ExitRequested { .. }) && !worker_done.load(Ordering::SeqCst) {
