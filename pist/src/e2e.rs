@@ -434,7 +434,7 @@ fn managed_loss_and_explicit_legacy_actual_feature_runner() {
     git_in(&repos, &["clone", "-q", origin.to_str().unwrap(), "app"]);
     std::env::set_var("PIST_HOME", root.join("home"));
     std::env::set_var("LIVE_VERSIONS_FILE", root.join("home/live.toml"));
-    let text=format!("workspace = '{}'\n[services.app]\nport = {}\nbuild = 'git branch --show-current > build-proof'\nrun = 'git branch --show-current > run-proof; sleep 2'\n",root.join("work").display(),free_port());
+    let text=format!("workspace = '{}'\n[services.app]\nport = {}\nbuild = 'git branch --show-current > build-proof'\nrun = 'git branch --show-current > run-proof; sleep 30'\n",root.join("work").display(),free_port());
     let config = Config::parse(&text).unwrap();
     let mut state = State::default();
     state
@@ -447,20 +447,29 @@ fn managed_loss_and_explicit_legacy_actual_feature_runner() {
         origin_url: origin.to_str().unwrap(),
         branch: Some("feature/CHILD-1"),
     };
+    // The classic UI adapter must use precisely the same saved fixture
+    // configuration/profile when checking the branch selected in the window.
+    fs::create_dir_all(root.join("home")).unwrap();
+    fs::write(root.join("home/pist.toml"), &text).unwrap();
+    state.save().unwrap();
     let made = git::prepare_strict(&config, "STORY-1", "app", &spec).unwrap();
     let binding = made.dir.with_file_name(".branch-app");
     let common = repo.join(".git/pist-bindings/STORY-1--app");
     let runner = Arc::new(Runner::default());
     let run_and_assert = |config: &Config, dir: &Path, branch: &str, expect: Option<&str>| {
-        runner
-            .start_expect(
-                config.clone(),
-                &state,
-                "STORY-1",
-                "app",
-                expect.map(str::to_string),
+        if let Some(branch) = expect {
+            crate::ui_api::start_selected(
+                &runner,
+                "STORY-1".into(),
+                "app".into(),
+                Some(branch.into()),
             )
             .unwrap();
+        } else {
+            runner
+                .start(config.clone(), &state, "STORY-1", "app")
+                .unwrap();
+        }
         let deadline = Instant::now() + Duration::from_secs(10);
         while fs::read_to_string(dir.join("run-proof"))
             .unwrap_or_default()
@@ -482,6 +491,26 @@ fn managed_loss_and_explicit_legacy_actual_feature_runner() {
             fs::read_to_string(dir.join("run-proof")).unwrap().trim(),
             branch
         );
+        if expect.is_some() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let identity = loop {
+                if let Some(identity) = runner.process_identity("app") {
+                    break identity;
+                }
+                assert!(Instant::now() < deadline, "launched process not registered");
+                thread::sleep(Duration::from_millis(20));
+            };
+            let failure = crate::ui_api::start_selected(
+                &runner,
+                "STORY-1".into(),
+                "app".into(),
+                Some("feature/STALE-CHILD".into()),
+            )
+            .unwrap_err();
+            assert!(failure.contains("istenen"), "{failure}");
+            assert_eq!(runner.process_identity("app"), Some(identity));
+            assert_eq!(runner.statuses()["app"].branch.as_deref(), Some(branch));
+        }
         runner.stop("app");
         thread::sleep(Duration::from_millis(500));
         fs::remove_file(dir.join("build-proof")).unwrap();
