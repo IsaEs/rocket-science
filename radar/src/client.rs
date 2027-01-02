@@ -140,6 +140,26 @@ struct RefreshState {
 }
 
 impl RefreshState {
+    fn claim(
+        self: &Arc<Self>,
+        key: &str,
+        diagnostics: &Arc<dyn HttpDiagnosticSink>,
+    ) -> Result<Option<RefreshClaim>> {
+        let mut keys = self
+            .keys
+            .lock()
+            .map_err(|_| anyhow!("Cache yenileme kilidi kullanılamıyor"))?;
+        if !keys.insert(key.to_owned()) {
+            return Ok(None);
+        }
+        Ok(Some(RefreshClaim {
+            owner: self.clone(),
+            key: key.to_owned(),
+            diagnostics: diagnostics.clone(),
+            counted: None,
+        }))
+    }
+
     fn begin(self: &Arc<Self>) -> RefreshCounterGuard {
         let guard = RefreshCounterGuard {
             owner: self.clone(),
@@ -157,6 +177,43 @@ impl Drop for RefreshCounterGuard {
     fn drop(&mut self) {
         self.owner.pending.fetch_sub(1, Ordering::AcqRel);
         self.owner.notify.notify_one();
+    }
+}
+
+/// Own the dedup key from insertion through task completion. Generation
+/// failure and cancellation drop the claim too. The pending count starts
+/// only after generation succeeds, just as before.
+struct RefreshClaim {
+    owner: Arc<RefreshState>,
+    key: String,
+    diagnostics: Arc<dyn HttpDiagnosticSink>,
+    counted: Option<RefreshCounterGuard>,
+}
+
+impl RefreshClaim {
+    fn prepare(
+        mut self,
+        generation: impl FnOnce() -> Result<Option<u64>>,
+    ) -> Result<(Self, Option<u64>)> {
+        let generation = generation()?;
+        self.counted = Some(self.owner.begin());
+        Ok((self, generation))
+    }
+}
+
+impl Drop for RefreshClaim {
+    fn drop(&mut self) {
+        match self.owner.keys.lock() {
+            Ok(mut keys) => {
+                keys.remove(&self.key);
+            }
+            Err(_) => self
+                .diagnostics
+                .emit(HttpDiagnostic::CacheRefreshLockFailed),
+        }
+        // A waiter sees a completed count only after the dedup key was
+        // released (the existing normal completion order).
+        drop(self.counted.take());
     }
 }
 
@@ -521,33 +578,25 @@ impl RadarHttp {
         let Some(request) = request else {
             return Ok(());
         };
-        let mut refreshing = self
-            .refresh
-            .keys
-            .lock()
-            .map_err(|_| anyhow!("Cache yenileme kilidi kullanılamıyor"))?;
-        if !refreshing.insert(key.to_string()) {
+        let Some(claim) = self.refresh.claim(key, &self.diagnostics)? else {
             return Ok(());
-        }
-        drop(refreshing);
-
+        };
         let http = self.clone();
-        let key = key.to_string();
         let service = service.to_string();
-        let generation = self
-            .cache
-            .as_ref()
-            .map(|cache| cache.generation())
-            .transpose()?;
-        let refresh_guard = self.refresh.begin();
+        let (claim, generation) = claim.prepare(|| {
+            self.cache
+                .as_ref()
+                .map(|cache| cache.generation())
+                .transpose()
+        })?;
         tokio::spawn(async move {
-            let _refresh_guard = refresh_guard;
+            let claim = claim;
             match http.send_upstream(request, &service, None).await {
                 Ok(body) => {
                     if let (Some(cache), Some((tier, resource))) = (&http.cache, policy) {
                         if let Err(err) = cache.put_at_generation(
                             CacheWrite {
-                                key: &key,
+                                key: &claim.key,
                                 profile: &http.profile,
                                 service: service_id(&service),
                                 resource: &resource,
@@ -568,14 +617,6 @@ impl RadarHttp {
                     .emit(HttpDiagnostic::CacheRefreshUpstreamFailed {
                         detail: &format!("{err:#}"),
                     }),
-            }
-            match http.refresh.keys.lock() {
-                Ok(mut refreshing) => {
-                    refreshing.remove(&key);
-                }
-                Err(_) => http
-                    .diagnostics
-                    .emit(HttpDiagnostic::CacheRefreshLockFailed),
             }
         });
         Ok(())
@@ -1170,6 +1211,69 @@ mod cache_tests {
         assert!(matches!(waiter.as_mut().poll(&mut cx), Poll::Pending));
         drop(guard);
         assert!(matches!(waiter.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    }
+
+    #[test]
+    fn refresh_claim_releases_key_when_generation_read_fails() {
+        let owner = Arc::new(RefreshState::default());
+        let diagnostics = discard_diagnostics();
+        let claim = owner.claim("fixture", &diagnostics).unwrap().unwrap();
+        assert!(owner.claim("fixture", &diagnostics).unwrap().is_none());
+        let error = claim
+            .prepare(|| Err(anyhow!("synthetic generation failure")))
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "synthetic generation failure");
+        assert_eq!(owner.pending.load(Ordering::Acquire), 0);
+        assert!(owner.keys.lock().unwrap().is_empty());
+        let claim = owner.claim("fixture", &diagnostics).unwrap().unwrap();
+        let (claim, generation) = claim.prepare(|| Ok(Some(7))).unwrap();
+        assert_eq!(generation, Some(7));
+        assert_eq!(owner.pending.load(Ordering::Acquire), 1);
+        drop(claim);
+        assert!(owner.keys.lock().unwrap().is_empty());
+        assert_eq!(owner.pending.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn refresh_claim_drops_with_unpolled_or_aborted_task() {
+        let http = RadarHttp::with_mock(Arc::new(|_| panic!("no transport use")));
+        let owner = &http.refresh;
+        let prepare = || {
+            owner
+                .claim("fixture", &http.diagnostics)
+                .unwrap()
+                .unwrap()
+                .prepare(|| Ok(None))
+                .unwrap()
+                .0
+        };
+        let claim = prepare();
+        let waiting = async move {
+            let _claim = claim;
+            std::future::pending::<()>().await;
+        };
+        assert_eq!(owner.pending.load(Ordering::Acquire), 1);
+        drop(waiting); // cancellation before the task has been polled
+        assert!(owner.keys.lock().unwrap().is_empty());
+        assert_eq!(owner.pending.load(Ordering::Acquire), 0);
+
+        let claim = prepare();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _claim = claim;
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        ready.await.unwrap();
+        assert!(owner.claim("fixture", &http.diagnostics).unwrap().is_none());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(owner.keys.lock().unwrap().is_empty());
+        assert_eq!(owner.pending.load(Ordering::Acquire), 0);
+        http.wait_for_cache_refreshes().await.unwrap();
+        drop(prepare()); // the same key can be scheduled again
+        assert_eq!(owner.pending.load(Ordering::Acquire), 0);
     }
 
     #[test]
