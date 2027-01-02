@@ -23,7 +23,7 @@ def remaining():
     if left <= 0:
         raise TimeoutError('CI proof lookup budget exhausted')
     return left
-TED_RUST_STEPS = {'Rust formatting', 'Rust lint', 'Full Rust tests', 'Direct Radar feature lint', 'Direct Radar worker tests', 'Direct Radar CLI tests'}
+TED_RUST_STEPS = {'Rust formatting', 'Rust lint', 'Full Rust tests', 'Direct Radar feature lint', 'Direct Radar worker tests', 'Direct Radar CLI tests', 'Persistent read fixture library tests', 'Persistent read fixture process tests'}
 
 FULL_STEPS = {
     'radar': {'Run cargo fmt -p radar -- --check', 'Run cargo clippy -p radar --all-targets --locked -- -D warnings', 'Run cargo test -p radar --locked', 'Radar configured read lint', 'Radar configured read library tests', 'Radar core formatting', 'Radar core lint', 'Radar core tests', 'Release binary', 'Stage binary'},
