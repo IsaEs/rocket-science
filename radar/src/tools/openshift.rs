@@ -359,6 +359,8 @@ impl OAuthLogin {
         // Do not inherit allow_invalid_certs, and never follow redirects, even same-origin.
         let mut builder = Client::builder()
             .https_only(true)
+            // Corporate proxies/WAFs often answer 403 to requests without a User-Agent.
+            .user_agent(concat!("radar-cli/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(network.timeout_seconds.clamp(1, 30)));
         if network.bypass_proxy {
@@ -402,8 +404,9 @@ impl OAuthLogin {
             .map_err(|_| anyhow!("OpenShift OAuth sunucusuna güvenli bağlantı kurulamadı"))?;
         if response.status() != StatusCode::FOUND {
             bail!(
-                "OpenShift OAuth giriş reddedildi (HTTP {}); etkileşimli SSO/MFA desteklenmez",
-                response.status()
+                "OpenShift OAuth giriş reddedildi (HTTP {}){}; etkileşimli SSO/MFA desteklenmez",
+                response.status(),
+                rejection_hint(response.headers())
             );
         }
         let location = response
@@ -509,6 +512,23 @@ where
     state.token = Some(token.clone());
     save_token_state(entry, &state)?;
     Ok(token)
+}
+
+/// Non-secret response headers that tell a proxy/WAF 403 from an IdP rejection.
+fn rejection_hint(headers: &reqwest::header::HeaderMap) -> String {
+    let parts: Vec<String> = ["www-authenticate", "server", "via"]
+        .iter()
+        .filter_map(|name| {
+            let value = headers.get(*name)?.to_str().ok()?;
+            let value: String = value.chars().filter(|c| !c.is_control()).take(80).collect();
+            Some(format!("{name}: {value}"))
+        })
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", parts.join("; "))
+    }
 }
 
 fn check_response(response: Response) -> Result<Response> {
