@@ -73,10 +73,15 @@ impl Fixture {
     }
 
     fn direct(&self, profile: &str) -> Command {
+        self.direct_with_cap(profile, 4096)
+    }
+
+    fn direct_with_cap(&self, profile: &str, cap: usize) -> Command {
         let mut cmd = self.command();
         cmd.args(["--direct", "--direct-settings"])
             .arg(self.dir.path().join("settings.json"))
-            .args(["--direct-profile", profile, "--direct-input-bytes", "4096"]);
+            .args(["--direct-profile", profile, "--direct-input-bytes"])
+            .arg(cap.to_string());
         cmd
     }
 
@@ -159,7 +164,17 @@ fn serve(listener: TcpListener, status: u16, body: &'static str) -> Server {
         let mut reader = BufReader::new(&mut stream);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        assert!(line.starts_with("GET /rest/api/2/issue/DEMO-1?fields="));
+        // Same descriptor used by the actual Radar legacy and bounded issue
+        // adapters. Compare the complete method, encoded path and query,
+        // not a prefix or a subset of default Jira field IDs.
+        let fields = radar_core::jira::IssueReadRequest::new("DEMO-1", None).unwrap();
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("fields", fields.fields())
+            .finish();
+        assert_eq!(
+            line,
+            format!("GET /rest/api/2/issue/DEMO-1?{query} HTTP/1.1\r\n")
+        );
         let mut authorized = false;
         loop {
             line.clear();
@@ -210,13 +225,13 @@ fn existing_issue_cli_opens_one_owned_opt_in_read_without_fallback() {
 
     let server = serve(local, 200, BODY);
     let direct = run(fixture.direct("fixture"), path);
-    server.join();
     assert!(
         direct.status.success(),
         "{}",
         String::from_utf8_lossy(&direct.stderr)
     );
     assert_eq!(direct.stdout, legacy.stdout);
+    server.join();
     assert!(!fixture.subprocess_ran());
 
     let local = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -224,9 +239,27 @@ fn existing_issue_cli_opens_one_owned_opt_in_read_without_fallback() {
     fixture.radar_settings(&url, false, "synthetic-token");
     let server = serve(local, 403, "private-response-marker");
     let denied = run(fixture.direct("fixture"), path);
-    server.join();
     assert_refused(denied, "Jira HTTP 403");
+    server.join();
     assert!(!fixture.subprocess_ran());
+
+    for (response, cap, expected) in [
+        (BODY, 1, "Jira read input limit exceeded"),
+        (
+            r#"{"key":"OTHER-1","fields":{}}"#,
+            4096,
+            "Invalid Jira read response",
+        ),
+    ] {
+        let local = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", local.local_addr().unwrap());
+        fixture.radar_settings(&url, false, "synthetic-token");
+        let server = serve(local, 200, response);
+        let rejected = run(fixture.direct_with_cap("fixture", cap), path);
+        assert_refused(rejected, expected);
+        server.join();
+        assert!(!fixture.subprocess_ran());
+    }
 
     // Keep a loopback listener open to prove invalid pins and TLS never dial.
     let unused = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -237,6 +270,13 @@ fn existing_issue_cli_opens_one_owned_opt_in_read_without_fallback() {
     assert_refused(
         run(fixture.direct("fixture"), path),
         "requires certificate verification",
+    );
+    // Invalid non-loopback cleartext is refused before even a missing
+    // credential can be resolved. Reserved documentation IP, no token.
+    fixture.radar_settings("http://192.0.2.1", false, "");
+    assert_refused(
+        run(fixture.direct("fixture"), path),
+        "Configured Jira endpoint unavailable or invalid",
     );
     fixture.ted_settings(false);
     fixture.radar_settings(&url, false, "synthetic-token");

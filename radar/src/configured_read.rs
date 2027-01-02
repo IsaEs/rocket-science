@@ -316,7 +316,7 @@ pub fn prepare_jira_read<'a>(
         operation,
         limits,
         control,
-        None,
+        PrepareMode::StandaloneConfigured,
     )
 }
 
@@ -348,7 +348,7 @@ impl ConfiguredReadSession {
             operation,
             limits,
             control,
-            Some(&self.http_pool),
+            PrepareMode::OwnedVerified(&self.http_pool),
         )
     }
 }
@@ -363,6 +363,22 @@ fn validate_limits(limits: ReadLimits) -> Result<(), ConfiguredReadError> {
     Ok(())
 }
 
+/// Explicit endpoint policy, rather than inferring trust from the
+/// presence of an implementation detail such as a pooled client.
+enum PrepareMode<'a> {
+    StandaloneConfigured,
+    OwnedVerified(&'a HttpClientPool),
+}
+
+impl PrepareMode<'_> {
+    fn pool(&self) -> Option<&HttpClientPool> {
+        match self {
+            Self::StandaloneConfigured => None,
+            Self::OwnedVerified(pool) => Some(pool),
+        }
+    }
+}
+
 fn prepare_owned<'a>(
     cwd: &Path,
     settings_path: &Path,
@@ -370,7 +386,7 @@ fn prepare_owned<'a>(
     operation: JiraReadOperation<'a>,
     limits: ReadLimits,
     control: ReadControl,
-    pool: Option<&HttpClientPool>,
+    mode: PrepareMode<'_>,
 ) -> Result<PreparedJiraRead<'a>, ConfiguredReadError> {
     validate_request(&operation)?;
     validate_limits(limits)?;
@@ -385,7 +401,7 @@ fn prepare_owned<'a>(
     let settings = settings?;
     // The active explicit owner pilot requires certificate verification;
     // the previously available standalone facade retains existing policy.
-    if pool.is_some() && settings.network.accept_invalid_certs {
+    if matches!(mode, PrepareMode::OwnedVerified(_)) && settings.network.accept_invalid_certs {
         return Err(ConfiguredReadError::InsecureTls);
     }
     let mut endpoint = settings
@@ -409,7 +425,7 @@ fn prepare_owned<'a>(
         profile,
         &settings.cache,
         Arc::new(SanitizedDiagnostics),
-        pool,
+        mode.pool(),
         &control,
     );
     control.check()?;

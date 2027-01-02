@@ -1,8 +1,8 @@
 # Private configured Jira read facade
 
 The same Radar package provides a library target `radar_read` with the
-explicit, non-default Cargo feature `configured-read`. No executable
-command, TED runtime route, production default, or public registry is added.
+explicit, non-default Cargo feature `configured-read`. No new Radar
+executable command, production default, or public registry is added.
 The only exposed operations are typed Jira issue detail and bounded search
 (start 0, limit 1–100; no all mode). The binary still uses its existing
 CLI/MCP/daemon entry points. TED can link the facade only under its
@@ -109,7 +109,10 @@ in-process local setup/cache/parse work. TED must explicitly own and supervise
 that work (including cancellation and drain), avoid orphaned blocking tasks,
 and demonstrate equivalent timeout and user-visible error evidence before a
 real opt-in. The opt-in one-shot CLI owner does not establish such a watchdog;
-it joins physical work before returning. Daemon/Tauri/MCP routing
+it joins physical work before returning, and the drain can be unbounded
+if OS work does not return. Unlike legacy child termination, this
+pilot has no forced termination or crash workaround. Keep it feature-off
+in shipped binaries and do not roll it out as a default. Daemon/Tauri/MCP routing
 remains disabled.
 
 ## Evidence and limitations

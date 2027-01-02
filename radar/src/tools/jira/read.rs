@@ -162,6 +162,51 @@ mod tests {
     const BASE: &str = "https://jira.invalid/rest/api/2";
     const TOKEN: &str = "synthetic-token";
 
+    #[cfg(feature = "configured-read")]
+    #[tokio::test]
+    async fn legacy_and_bounded_issue_adapters_send_exact_same_wire_request() {
+        use crate::read_control::ReadControl;
+        use radar_core::budget::ReadBudget;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let http = RadarHttp::with_mock(Arc::new(move |request| {
+            assert_eq!(request.headers()["authorization"], "Bearer synthetic-token");
+            seen.lock().unwrap().push((
+                request.method().clone(),
+                request.url().path().to_owned(),
+                request.url().query().unwrap().to_owned(),
+            ));
+            (200, r#"{"key":"DEMO-1","fields":{}}"#.into())
+        }))
+        .fresh_copy();
+        let token = Zeroizing::new(TOKEN.to_owned());
+        let reader = JiraReadClient::new(&http, BASE, &token);
+        for extra in [None, Some("customfield_10000,customfield_10001")] {
+            let issue = IssueReadRequest::new("DEMO-1", extra).unwrap();
+            let legacy = reader.issue(&issue).await.unwrap();
+            let bounded = reader
+                .issue_bounded(
+                    &issue,
+                    &mut ReadBudget::new(4096, 4096).unwrap(),
+                    &ReadControl::new(
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(legacy, bounded);
+        }
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0], calls[1]);
+        assert_eq!(calls[2], calls[3]);
+        assert_eq!(calls[0].0, reqwest::Method::GET);
+        assert_eq!(calls[0].1, "/rest/api/2/issue/DEMO-1");
+        assert!(calls[2]
+            .2
+            .ends_with("%2Ccustomfield_10000%2Ccustomfield_10001"));
+    }
+
     #[tokio::test]
     async fn typed_issue_uses_one_encoded_segment_and_exact_fields() {
         let calls = Arc::new(Mutex::new(0));

@@ -43,7 +43,13 @@ no synthetic/merged profile and no credential transfer. Missing encrypted
 cache key is an explicit error; no mint, disable-encryption or fallback.
 
 The actual CLI route uses the same typed Jira issue response validator
-and pretty JSON plus newline as the default child route. Direct errors
+and pretty JSON plus newline as the default child route. The CLI fixture
+compares stdout against a synthetic subprocess stub, not a real Radar
+process/transport. Independently, the actual Radar legacy and bounded
+issue adapters are compared with a mock transport for identical method,
+path, encoded query and default/extra fields, and the CLI loopback fixture
+checks the exact query from their shared descriptor. These checks do not
+imply real institutional latency, authentication or transport parity. Direct errors
 are sanitized; trusted HTTP status remains distinct from a transport
 attempt. An observed preflight error does not mark an HTTP request sent.
 A communication-attempt marker is not proof a request reached the
@@ -74,6 +80,10 @@ threads); Drop also joins rather than silently detaching.
 The explicit CLI call starts and drains its worker on the CLI ownership
 thread outside Tokio/Tauri. It waits for physical drain before printing
 stdout or returning an error even if its waiting deadline expires.
+This physical drain may wait **without a finite upper bound** if local
+OS work never returns, unlike the existing child-process kill watchdog.
+There is no internal forced process exit or crash workaround; the pilot
+must remain feature-off in shipped binaries, with no rollout.
 Configured cache lock contention polls with a 20 ms cancellation/deadline
 check instead of an indefinite blocking lock; legacy lock policy remains
 unchanged. Process termination by the OS can still terminate the entire
@@ -120,7 +130,9 @@ fixture settings use an inline synthetic token, explicit temp settings
 path, disabled cache with encryption flag on, and proxy bypass. No
 environment secrets or real keyring are read by these fixtures. The
 consolidated test gate must execute them, plus the actual CLI fixture
-that compares process vs direct stdout, verifies absent fallback,
-trusted HTTP 403, and refused profile/no-daemon/TLS cases without a
-target connection. Radar source changes now invalidate TED full CI
+that compares stub-process vs direct stdout, verifies absent fallback,
+trusted HTTP 403, bounded input, invalid response identity, and refused
+profile/no-daemon/TLS/non-loopback HTTP cases. The actual Radar adapter
+mock comparison and CLI exact-query fixture cover request shape
+separately from the stub's formatting parity. Radar source changes now invalidate TED full CI
 proof due to the optional dependency.
