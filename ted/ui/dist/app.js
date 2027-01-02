@@ -10411,7 +10411,7 @@ function unsentInput() {
     return false;
 }
 // One switch for the whole widening beyond the read-only Files screen.
-const UPDATE_WIDEN_BEYOND_FILES = false;
+const UPDATE_WIDEN_BEYOND_FILES = true;
 // Screens whose state this check understands. A screen not listed here is
 // treated as unknown, and unknown never allows the app to close itself.
 const UPDATE_KNOWN_SCREENS = new Set(["today", "issues", "project", "prs", "worklog", "approvals", "confluence", "files", "deploy", "jenkins", "compare", "errors", "live", "agents", "performance", "prompt-review", "ai-ui-actions"]);
