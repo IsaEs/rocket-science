@@ -2117,3 +2117,12 @@ mod error_tests {
 // Fixture-only direct read evaluation. Production always uses RadarBridge.
 #[cfg(test)]
 mod fixture_pilot;
+
+// The direct lane remains unreachable from production dispatch until runtime
+// owners and the exact cancellation/deadline boundary are wired and reviewed.
+#[cfg(feature = "direct-radar-read")]
+#[allow(
+    dead_code,
+    reason = "private worker awaiting explicit lifecycle owner and route"
+)]
+mod direct_read;
