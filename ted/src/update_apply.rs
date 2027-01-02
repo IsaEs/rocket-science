@@ -1481,24 +1481,22 @@ pub fn wait_healthy(
     Ok(())
 }
 
-/// After a successful install (`done` is exactly what `run_pending` returned):
-/// open the new build and make sure it is the process this attempt started and
-/// that it stays up. Otherwise restore the previous files once and open those.
-/// Never loops: a failed restore is reported with the request kept, and TED is
-/// not reopened again. Nothing is reopened, and nothing is cleared, unless the
-/// request on disk is still exactly the attempt this result belongs to.
-/// The bound backup's installed set is exactly what is on disk, measured under
-/// the target locks (taken without the product guard, which the running new
-/// desktop may hold; no lock is requested while these are held).
-fn installed_set_intact(state_dir: &Path, done: &ApplyStatus) -> std::result::Result<(), String> {
+/// The bound backup of this attempt, exactly as the pending request names it.
+fn installed_backup(state_dir: &Path, done: &ApplyStatus) -> std::result::Result<Backup, String> {
     let request = pending(state_dir).ok_or("bekleyen istek yok")?;
     if Some(request.requested_at.as_str()) != done.attempt.as_deref() {
         return Err("bekleyen istek bu denemeye ait değil".into());
     }
-    let backup = bound_backup(state_dir, &request).ok_or("yedek bu denemeye bağlı değil")?;
+    bound_backup(state_dir, &request).ok_or_else(|| "yedek bu denemeye bağlı değil".into())
+}
+
+/// Every target is exactly the installed build the receipt recorded, measured
+/// under the held locks.
+fn check_installed(
+    locks: &selfupdate::bundle::TargetLocks,
+    backup: &Backup,
+) -> std::result::Result<(), String> {
     let paths: Vec<PathBuf> = backup.entries.iter().map(|e| e.path.clone()).collect();
-    let locks = selfupdate::bundle::lock_for_restore(&paths)
-        .map_err(|e| format!("hedef kilitleri alınamadı: {e}"))?;
     locks.covers_exactly(&paths).map_err(|e| e.to_string())?;
     locks.verify().map_err(|e| e.to_string())?;
     for e in &backup.entries {
@@ -1519,21 +1517,53 @@ fn installed_set_intact(state_dir: &Path, done: &ApplyStatus) -> std::result::Re
     Ok(())
 }
 
+/// Takes the target locks and proves the installed set; the caller keeps them
+/// until its final decision.
+fn hold_installed_set(
+    state_dir: &Path,
+    done: &ApplyStatus,
+) -> std::result::Result<selfupdate::bundle::TargetLocks, String> {
+    let backup = installed_backup(state_dir, done)?;
+    let paths: Vec<PathBuf> = backup.entries.iter().map(|e| e.path.clone()).collect();
+    let locks = selfupdate::bundle::lock_for_restore(&paths)
+        .map_err(|e| format!("hedef kilitleri alınamadı: {e}"))?;
+    check_installed(&locks, &backup)?;
+    Ok(locks)
+}
+
 /// Nothing is restored, reopened or finalized: request and backup stay for a
-/// person. No lifecycle continuity across the lock release is claimed.
-fn hold_unproven(state_dir: &Path, done: &ApplyStatus, why: &str) -> ApplyStatus {
+/// person. `started` says whether the new build was already opened (and left
+/// running); no lifecycle continuity across the lock release is claimed.
+fn hold_unproven(state_dir: &Path, done: &ApplyStatus, why: &str, started: bool) -> ApplyStatus {
+    let tail = if started {
+        "yeni sürüm açıldı ve çalışıyor olabilir, kapatılmadı; doğrulanmadı, istek ve yedek korundu, geri alma yapılmadı"
+    } else {
+        "doğrulanmadı, yedek korundu, geri alma ve yeniden açma yapılmadı"
+    };
     write_result_for(
         state_dir,
         "unverified",
         &done.tag,
         Some(format!(
-            "Kurulan dosyalar kayıtla eşleşmiyor ({why}); doğrulanmadı, yedek korundu, geri alma ve yeniden açma yapılmadı"
+            "Kurulan dosyalar kayıtla eşleşmiyor ({why}); {tail}"
         )),
         done.attempt.clone(),
     )
     .0
 }
 
+/// After a successful install (`done` is exactly what `run_pending` returned):
+/// open the new build and make sure it is the process this attempt started and
+/// that it stays up. Otherwise restore the previous files once and open those.
+/// Never loops: a failed restore is reported with the request kept, and TED is
+/// not reopened again. Nothing is reopened, and nothing is cleared, unless the
+/// request on disk is still exactly the attempt this result belongs to.
+///
+/// The target locks are re-taken before the new build starts and held through
+/// the health check up to the final decision (the pending request is cleared
+/// while they are still held). They are taken without the product guard and
+/// nothing asks for the guard while they are held; before a restore they are
+/// released, so the restore takes guard first and targets second as always.
 pub fn reopen_verified(
     state_dir: &Path,
     target_exe: &Path,
@@ -1564,9 +1594,17 @@ pub fn reopen_verified(
     // The install was fenced, but `done` is written after the locks were let
     // go. Before the new build starts, the disk must still be the exact
     // installed set the receipt recorded.
-    if let Err(problem) = installed_set_intact(state_dir, done) {
-        return hold_unproven(state_dir, done, &format!("başlatmadan önce: {problem}"));
-    }
+    let held = match hold_installed_set(state_dir, done) {
+        Ok(held) => held,
+        Err(problem) => {
+            return hold_unproven(
+                state_dir,
+                done,
+                &format!("başlatmadan önce: {problem}"),
+                false,
+            );
+        }
+    };
     let expect = Expect {
         attempt: done.attempt.clone().unwrap_or_default(),
         tag: tag.to_string(),
@@ -1583,18 +1621,40 @@ pub fn reopen_verified(
             health
         });
     let Err(reason) = health else {
-        // Last fenced look before `done` is final: a standalone update that
-        // changed a target meanwhile must not be reported as this install.
-        if let Err(problem) = installed_set_intact(state_dir, done) {
+        // Final fenced decision, still under the same locks: the set must be
+        // the recorded install and the request must go away, or `done` is not
+        // final. The running desktop is never killed here.
+        let proven =
+            installed_backup(state_dir, done).and_then(|backup| check_installed(&held, &backup));
+        if let Err(problem) = proven {
             return hold_unproven(
                 state_dir,
                 done,
                 &format!("yeni sürüm açıldıktan sonra: {problem}"),
+                true,
             );
         }
-        let _ = std::fs::remove_file(state_dir.join(PENDING));
+        match std::fs::remove_file(state_dir.join(PENDING)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return write_result_for(
+                    state_dir,
+                    "unverified",
+                    tag,
+                    Some(format!(
+                        "Yeni sürüm açıldı ve sağlıklı ama bekleyen istek silinemedi ({e}); istek ve yedek korundu, kurulum tamamlandı sayılmadı"
+                    )),
+                    done.attempt.clone(),
+                )
+                .0;
+            }
+        }
         return done.clone();
     };
+    // A failed health check leads to a restore, which takes the product guard
+    // first and the targets second: let these go before it starts.
+    drop(held);
     match restore_backup(state_dir) {
         Ok(restored) => {
             // The recorded review describes the build that was just undone.
@@ -3308,5 +3368,39 @@ mod tests {
             b"standalone-update",
             "not restored over someone else's update"
         );
+    }
+    #[test]
+    fn the_installed_set_is_held_to_the_final_decision_and_a_late_change_is_a_warning_not_a_reopen_claim()
+     {
+        let state = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let tools = two_tools(bin.path());
+        backup_entries(state.path(), &tools, Some("v1")).unwrap();
+        std::fs::write(&tools[0].1, b"ted-v2").unwrap();
+        record_from_disk(state.path(), &tools).unwrap();
+        write_pending(state.path(), "test-attempt");
+        write_result(state.path(), "applying", "v2", None);
+        let done = done_for(state.path(), "v2");
+        let paths: Vec<PathBuf> = tools.iter().map(|(_, p)| p.clone()).collect();
+        let held = hold_installed_set(state.path(), &done).unwrap();
+        // While it is held no independent updater or restore can take a target.
+        assert!(selfupdate::bundle::lock_for_restore(&paths).is_err());
+        let backup = installed_backup(state.path(), &done).unwrap();
+        check_installed(&held, &backup).unwrap();
+        // A change under the held locks is seen at the final boundary.
+        std::fs::write(&tools[0].1, b"changed-late").unwrap();
+        assert!(check_installed(&held, &backup).is_err());
+        // The warning after a healthy start does not say the desktop was not
+        // reopened and leaves request and backup in place.
+        let status = hold_unproven(state.path(), &done, "yeni sürüm açıldıktan sonra", true);
+        assert_eq!(status.state, "unverified");
+        let detail = status.detail.unwrap();
+        assert!(detail.contains("kapatılmadı") && !detail.contains("yeniden açma yapılmadı"));
+        assert!(pending(state.path()).is_some());
+        let before = hold_unproven(state.path(), &done, "başlatmadan önce", false);
+        assert!(before.detail.unwrap().contains("yeniden açma yapılmadı"));
+        // Released, the next updater (or the restore) can take them again.
+        drop(held);
+        assert!(selfupdate::bundle::lock_for_restore(&paths).is_ok());
     }
 }
