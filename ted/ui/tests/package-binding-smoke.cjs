@@ -13,6 +13,7 @@ const assert=require("node:assert/strict"), fs=require("node:fs"), path=require(
  let digest="a".repeat(64),pending=false,writes=0,reviews=0;
  await page.route("**/*",route=>{
  const u=new URL(route.request().url());if(u.hostname!=="ted.test")return route.abort();
+    if(u.pathname==="/api/ui/editor-state")return route.fulfill({status:204});
  const asset=({"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]})[u.pathname];
  if(asset)return route.fulfill({contentType:asset[1],body:fs.readFileSync(path.join(root,asset[0]))});
  const respond=(json,status=200)=>route.fulfill({json,status});

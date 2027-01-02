@@ -386,6 +386,8 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
     fields: {
       enabled: "Varsayılan true: resmi release build'i açılışta ve aralıklı kontrol eder, günceller ve daemon yeniden başlar. false otomatik kontrolü kapatır.",
       interval_hours: "Kontrol aralığı, 1–168 saat; varsayılan 6.",
+      auto_prepare: "Yeni sürümü arka planda indirip doğrular; kurmaz. Varsayılan kapalı.",
+      auto_install: "Hazırlanmış sürümü yalnız Hangar boştayken kurar ve yeniden açar; açık terminal veya çalışan işlem varsa ertelenir. Varsayılan kapalı.",
       repo: "Yayın kaynağı owner/repo; belirtilmezse çalışan binary'nin yayın kaynağı.",
       base: "GitHub veya aynı URL şemasına sahip güvenilir mirror; varsayılan https://github.com.",
       proxy: "Güncelleme curl proxy adresi; belirtilmezse HTTPS_PROXY kullanılır. Kimlik bilgisi yazmayın.",

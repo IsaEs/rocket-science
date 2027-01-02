@@ -608,15 +608,76 @@ async fn updater(app: Arc<App>) {
                     println!("New release available: {}", report.latest);
                     crate::notify::show(
                         format!("Yeni sürüm hazır: {}", report.latest),
-                        "Kurmak için `ted update` çalıştır; açık terminaller ve işler kendiliğinden kapanmaz.".to_string(),
+                        "Ayarlar > Güncellemeler'den güvenle kur; açık terminaller ve işler kendiliğinden kapanmaz.".to_string(),
                     )
                     .await;
+                }
+                if newer {
+                    auto_update_step(&app).await;
                 }
             }
             Ok(Err(error)) => eprintln!("Update check failed: {error:#}"),
             Err(error) => eprintln!("Update check failed: {error}"),
         }
         tokio::time::sleep(every).await;
+    }
+}
+
+/// Opt-in background steps after a check. Both stop at any closed gate and
+/// retry on the next interval; neither ever closes a session.
+async fn auto_update_step(app: &Arc<App>) {
+    let cfg = &app.config.update;
+    if !(cfg.auto_prepare || cfg.auto_install) {
+        return;
+    }
+    let Some(expected) = crate::update::status(&app.state_dir).expected_release() else {
+        return;
+    };
+    // A release that already failed, or was rolled back, is never retried by itself.
+    if crate::update_apply::last_result(&app.state_dir).is_some_and(|r| {
+        r.tag == expected.tag
+            && !r
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("ertelendi:"))
+            && matches!(
+                r.state.as_str(),
+                "failed" | "rolled_back" | "rollback_failed"
+            )
+    }) {
+        return;
+    }
+    let prepared = crate::update::status(&app.state_dir)
+        .prepared_cache
+        .is_some();
+    if !prepared && (cfg.auto_prepare || cfg.auto_install) {
+        let (config, state_dir, release) =
+            (app.config.clone(), app.state_dir.clone(), expected.clone());
+        match tokio::task::spawn_blocking(move || {
+            crate::update::prepare(&config, &state_dir, &release)
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                eprintln!("Update preparation failed: {e:#}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("Update preparation failed: {e}");
+                return;
+            }
+        }
+    }
+    if cfg.auto_install
+        && crate::update::status(&app.state_dir)
+            .prepared_cache
+            .is_some()
+    {
+        match request_apply(app, &expected) {
+            Ok(()) => println!("Installing {} and reopening TED.", expected.tag),
+            Err(reason) => println!("Automatic install deferred: {reason}"),
+        }
     }
 }
 
@@ -662,6 +723,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/update/check", post(update_check))
         .route("/update/prepare", post(update_prepare))
         .route("/update/install", post(update_install))
+        .route("/ui/editor-state", post(ui_editor_state))
+        .route("/update/apply", post(update_apply))
+        .route("/update/open-folder", post(update_open_folder))
+        .route("/update/resolve", post(update_resolve))
         .route("/doctor/connections", post(doctor_connections))
         .route("/doctor/jira", post(doctor_jira_connection))
         .route("/config/validate", post(validate_config))
@@ -976,9 +1041,16 @@ async fn activity_summary(State(app): State<Arc<App>>) -> Json<serde_json::Value
     Json(json!({ "active": app.output.active_actions() }))
 }
 
+fn update_view(app: &App) -> crate::update::Status {
+    let mut status = crate::update::status(&app.state_dir);
+    status.auto_prepare = app.config.update.auto_prepare;
+    status.auto_install = app.config.update.auto_install;
+    status
+}
+
 /// Stored result of the last update check and the live terminal host state (no network).
 async fn update_status(State(app): State<Arc<App>>) -> Response {
-    Json(crate::update::status(&app.state_dir)).into_response()
+    Json(update_view(&app)).into_response()
 }
 
 /// Read-only check against the published releases; installs and restarts nothing.
@@ -1007,7 +1079,7 @@ async fn update_prepare(
     match tokio::task::spawn_blocking(move || crate::update::prepare(&config, &state_dir, &request))
         .await
     {
-        Ok(Ok(_)) => Json(crate::update::status(&app.state_dir)).into_response(),
+        Ok(Ok(_)) => Json(update_view(&app)).into_response(),
         Ok(Err(e)) => failure(e),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
@@ -1029,6 +1101,82 @@ async fn update_install(
     update_action(app, false, Some(request)).await
 }
 
+/// Safe in-app update: same exact-release review as install, but the install
+/// itself runs in a hidden helper once this desktop has exited.
+async fn update_apply(
+    State(app): State<Arc<App>>,
+    Json(request): Json<crate::update::ExpectedRelease>,
+) -> Response {
+    match request_apply(&app, &request) {
+        Ok(()) => Json(update_view(&app)).into_response(),
+        Err(message) => error(StatusCode::CONFLICT, &message),
+    }
+}
+
+/// Compatibility endpoint for older dashboard assets. Browser reports never
+/// authorize or veto native exit; the actual native webview is challenged at exit.
+async fn ui_editor_state() -> Response {
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn request_apply(app: &App, request: &crate::update::ExpectedRelease) -> Result<(), String> {
+    if crate::selfupdate::current_tag().is_none() {
+        return Err("Yerel (etiketsiz) sürüm uygulama içinden güncellenmez".into());
+    }
+    if !crate::update_apply::desktop_running(&app.state_dir) {
+        return Err(
+            "Uygulama içi güncelleme yalnız TED masaüstünde çalışır; CLI: ted update".into(),
+        );
+    }
+    let mut busy: Vec<String> = app
+        .output
+        .active_actions()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    // Running agent runs (background or in a TED terminal) are not output actions.
+    if let Ok(runs) = app.launcher.list() {
+        busy.extend(
+            runs.iter()
+                .filter(|r| r.status == crate::agent_run::RunStatus::Running)
+                .map(|r| format!("agent: {}", r.name)),
+        );
+    }
+    let attempt = crate::update_apply::request(&app.state_dir, request, &busy)?;
+    let started = crate::update_apply::spawn_helper(
+        &app.state_dir,
+        &app.config_path,
+        &app.radar_cwd,
+        &attempt,
+    )
+    .and_then(|()| crate::update_apply::request_desktop_exit_for(&app.state_dir, &attempt));
+    if let Err(e) = started {
+        // Withdraw only this attempt, and only while the record proves that
+        // nothing happened; another attempt's request is never touched.
+        crate::update_apply::cancel_request(&app.state_dir, &attempt, &e.to_string());
+        return Err(format!("Güncelleme başlatılamadı: {e:#}"));
+    }
+    Ok(())
+}
+
+/// User-approved way out of an interrupted update (read-only verification).
+async fn update_resolve(State(app): State<Arc<App>>) -> Response {
+    let state_dir = app.state_dir.clone();
+    match tokio::task::spawn_blocking(move || crate::update_apply::resolve_stuck(&state_dir)).await
+    {
+        Ok(Ok(_)) => Json(update_view(&app)).into_response(),
+        Ok(Err(message)) => error(StatusCode::CONFLICT, &message),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn update_open_folder(State(app): State<Arc<App>>) -> Response {
+    match crate::update_apply::open_state_folder(&app.state_dir) {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(e) => failure(e),
+    }
+}
+
 async fn update_action(
     app: Arc<App>,
     check_only: bool,
@@ -1041,7 +1189,7 @@ async fn update_action(
     })
     .await;
     match run {
-        Ok(Ok(_)) => Json(crate::update::status(&app.state_dir)).into_response(),
+        Ok(Ok(_)) => Json(update_view(&app)).into_response(),
         Ok(Err(e)) => failure(e),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }

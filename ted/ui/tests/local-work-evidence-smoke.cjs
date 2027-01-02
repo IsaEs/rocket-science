@@ -29,6 +29,7 @@ function queue(keys){
   let workStart,workRelease;const workHeld=new Promise(resolve=>workStart=resolve),workGate=new Promise(resolve=>workRelease=resolve);
   await page.route("**/*",async route=>{
    const u=new URL(route.request().url());if(u.hostname!=="ted.test"){external.push(u.href);return route.abort();}
+    if(u.pathname==="/api/ui/editor-state")return route.fulfill({status:204});
    const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
    const f=files[u.pathname];if(f)return route.fulfill({contentType:f[1],body:fs.readFileSync(path.join(shell,f[0]))});
    paths.push(u.pathname);

@@ -1,12 +1,18 @@
 // Manually pasted model JSON is untrusted. Preview delegates strict parsing to
 // the shared Rust core; local presentation uses only this fixed typed switch.
-type AiUiAction = "open_output" | "close_output" | "open_agent_manager";
-type AiUiPlan = { revision:string; actions:AiUiAction[] };
+type AiUiAction = "open_output" | "close_output" | "open_agent_manager" | "open_today" | "open_performance" | "open_live_agents" | "search_agent_issue" | "open_output_errors";
+type AiUiStep = {action:AiUiAction;issue?:string};
+type AiUiPlan = { revision:string; actions:AiUiStep[] };
 const AI_UI_MAX_BYTES=4096;
 const AI_UI_ACTIONS: Record<AiUiAction,{title:string;description:string}> = {
   open_output:{title:"Output panelini aç",description:"Yalnız yerel işlem geçmişini göster. Terminal, Trace veya Pod logları açıksa değişiklik yapma."},
   close_output:{title:"Output panelini kapat",description:"Yalnız Output panelini kapat. Başka bir paneli veya terminali kapatma."},
   open_agent_manager:{title:"Agent Manager ekranını aç",description:"Yalnız yerel kayıtlı oturum ve süreç kanıtı görünümünü aç. Ajan başlatma, durdurma, devam ettirme veya çıktı paylaşma yok."},
+  open_today:{title:"Günüm ekranını aç",description:"Yalnız kayıtlı odak, oturum ve önbellek görünümü. Review, build veya deploy sorgusu başlatma."},
+  open_performance:{title:"Performans ekranını aç",description:"Yalnız yerel rapor ekranını aç. Ölçüm, dosya seçimi ya da benchmark başlatma."},
+  open_live_agents:{title:"Canlı ajan kayıtlarını göster",description:"Agent Manager yerel envanterinde yalnız doğrulanmış canlı süreç filtresi. Ajan işlemi yok."},
+  search_agent_issue:{title:"Jira anahtarına göre ajan kayıtlarını ara",description:"Agent Manager yalnız bu tam anahtarla bağlı yerel oturum ve çalıştırıcı kayıtlarını okur. Jira veya dış arama yok."},
+  open_output_errors:{title:"Output hata kayıtlarını göster",description:"Yalnız Output açılır ve sonuç filtresi hatalar olur. Kanal, periyodik ve diğer panel seçimlerine dokunulmaz."},
 };
 const AI_UI_EXAMPLE=JSON.stringify({schema_version:1,actions:[{action:"open_output"},{action:"open_agent_manager"}]},null,2);
 
@@ -16,6 +22,14 @@ function aiUiBounded(raw:string): boolean {
 }
 function aiUiIsAction(value:unknown): value is AiUiAction {
   return typeof value==="string" && Object.prototype.hasOwnProperty.call(AI_UI_ACTIONS,value);
+}
+function aiUiValidIssue(value:unknown):value is string {
+  return typeof value==="string"&&value.length<=100&&value.trim()===value&&/^[A-Z][A-Z0-9]*-[0-9]*[1-9][0-9]*$/.test(value);
+}
+function aiUiStepKeys(step:Record<string,unknown>,keys:string[]):boolean {
+  return step.action==="search_agent_issue"
+    ?aiUiKeys(step,[...keys,"issue"])&&aiUiValidIssue(step.issue)
+    :aiUiKeys(step,keys);
 }
 function aiUiObject(value:unknown): value is Record<string,unknown> {
   return typeof value==="object" && value!==null && !Array.isArray(value);
@@ -29,18 +43,18 @@ function aiUiDecode(value:unknown):AiUiPlan {
     || value.schema_version!==1 || typeof value.revision!=="string" || !/^[0-9a-f]{64}$/.test(value.revision)
     || value.effect!=="local_presentation" || value.preview_only!==true || value.human_review_required!==true
     || value.automatic_execution!==false || !Array.isArray(value.steps) || value.steps.length<1 || value.steps.length>3) throw new Error("Invalid preview");
-  const actions:AiUiAction[]=[];
+  const actions:AiUiStep[]=[];
   for(const step of value.steps){
-    if(!aiUiObject(step)||!aiUiKeys(step,["action","title","description"])||!aiUiIsAction(step.action)
-      ||actions.includes(step.action)||step.title!==AI_UI_ACTIONS[step.action].title
+    if(!aiUiObject(step)||!aiUiStepKeys(step,["action","title","description"])||!aiUiIsAction(step.action)
+      ||actions.some(item=>item.action===step.action)||step.title!==AI_UI_ACTIONS[step.action].title
       ||step.description!==AI_UI_ACTIONS[step.action].description)throw new Error("Invalid preview step");
-    actions.push(step.action);
+    actions.push({action:step.action,...(aiUiValidIssue(step.issue)?{issue:step.issue}:{})});
   }
   return {revision:value.revision,actions};
 }
 function aiUiSamePlan(a:AiUiPlan,b:AiUiPlan):boolean {
   return a.revision===b.revision && a.actions.length===b.actions.length
-    && a.actions.every((action,index)=>action===b.actions[index]);
+    && a.actions.every((step,index)=>step.action===b.actions[index].action&&step.issue===b.actions[index].issue);
 }
 
 async function renderAiUiActions():Promise<void> {
@@ -61,11 +75,20 @@ async function renderAiUiActions():Promise<void> {
 
   /** No generic navigation, arbitrary selector, dynamic dispatch or PTY call.
    * Every admitted action is a fixed local presentation operation. */
-  function aiUiApplyOne(action:AiUiAction):boolean {
-    switch(action){
+  function aiUiApplyOne(step:AiUiStep):boolean {
+    switch(step.action){
       case "open_output":return utilityDock.presentOutputOnly(true);
       case "close_output":return utilityDock.presentOutputOnly(false);
-      case "open_agent_manager":show("agents");return true;
+      case "open_output_errors":
+        if(!utilityDock.presentOutputOnly(true))return false;
+        outputPanel.showErrorsOnly();return true;
+      case "open_agent_manager":show("agents");return activeScreen==="agents";
+      case "open_today":show("today");return activeScreen==="today";
+      case "open_performance":show("performance");return activeScreen==="performance";
+      case "open_live_agents":show("agents",false,{state:"live"});return activeScreen==="agents";
+      case "search_agent_issue":
+        if(!aiUiValidIssue(step.issue))return false;
+        show("agents",false,{issue:step.issue});return activeScreen==="agents";
     }
   }
 
@@ -95,8 +118,9 @@ async function renderAiUiActions():Promise<void> {
     // output and re-serialize it before the Rust validator sees it.
     return aiUiDecode(await api<unknown>("/ai-ui/preview",{method:"POST",body:JSON.stringify({proposal:input})}));
   }
-  async function handle(action:AiUiAction):Promise<void>{
-    if(pending||!plan||!reviewed.checked||!isDesktop||applied.has(action)||!plan.actions.includes(action)||raw.value!==snapshot)return;
+  async function handle(step:AiUiStep):Promise<void>{
+    const action=step.action;
+    if(pending||!plan||!reviewed.checked||!isDesktop||applied.has(action)||!plan.actions.includes(step)||raw.value!==snapshot)return;
     const ticket=++epoch,saved=plan,input=snapshot;
     pending=true;status.textContent="Öneri yeniden doğrulanıyor…";controls();
     try{
@@ -108,7 +132,7 @@ async function renderAiUiActions():Promise<void> {
       // Local adapter consumes only the individually clicked action. The
       // preview is not permission to apply other steps or replay later.
       reviewed.checked=false;
-      if(!aiUiApplyOne(action)){
+      if(!aiUiApplyOne(step)){
         status.textContent="Değişiklik yapılmadı. Bu panel işlemi Terminal, Trace veya Pod loglarına dokunmaz.";return;
       }
       applied.add(action);
@@ -122,11 +146,12 @@ async function renderAiUiActions():Promise<void> {
   function draw(p:AiUiPlan):void{
     clickButtons.clear();
     const list=h("ol",{class:"ai-ui-list"});
-    for(const action of p.actions){
-      const label=AI_UI_ACTIONS[action],button=h("button",{type:"button",textContent:"Yalnız bu adımı uygula",ariaLabel:"Uygula: "+label.title});
-      button.addEventListener("click",()=>void handle(action));clickButtons.set(action,button);
+    for(const step of p.actions){
+      const action=step.action,label=AI_UI_ACTIONS[action],button=h("button",{type:"button",textContent:"Yalnız bu adımı uygula",ariaLabel:"Uygula: "+label.title+(step.issue?" · "+step.issue:"")});
+      button.addEventListener("click",()=>void handle(step));clickButtons.set(action,button);
       list.append(h("li",{class:"card"},
-        h("strong",{textContent:label.title}),h("p",{class:"muted small",textContent:label.description}),h("code",{textContent:action}),button));
+        h("strong",{textContent:label.title}),h("p",{class:"muted small",textContent:label.description}),
+        ...(step.issue?[h("p",{textContent:"Tam yerel envanter filtresi: "+step.issue})]:[]),h("code",{textContent:action}),button));
     }
     steps.replaceChildren(
       h("h3",{textContent:"Tam eylem önizlemesi · henüz uygulanmadı"}),
@@ -144,7 +169,7 @@ async function renderAiUiActions():Promise<void> {
       snapshot=input;plan=result;draw(result);
       status.textContent="Öneri hazır. Yalnız yerel sunum eylemleri; hiçbir adım uygulanmadı.";
     }catch{
-      if(alive(ticket)){reset();status.textContent="Öneri reddedildi. Yalnız tanımlı eylemler ve birebir JSON şeması geçerli; bilinmeyen/tekrar alan ve eylemlere izin yok.";}
+      if(alive(ticket)){reset();status.textContent="Öneri reddedildi. Yalnız tanımlı eylemler ve birebir JSON şeması geçerli; bilinmeyen/tekrar alan, geçersiz Jira anahtarı ve eylemlere izin yok.";}
     }finally{if(alive(ticket)){pending=false;controls();}}
   })());
   mount.replaceChildren(
@@ -163,7 +188,7 @@ async function renderAiUiActions():Promise<void> {
     }),
     h("section",{class:"card ai-ui-card"},h("h3",{textContent:"İzinli yerel eylemler"}),
       ...Object.entries(AI_UI_ACTIONS).map(([id,label])=>h("p",{class:"small"},h("code",{textContent:id})," · ",label.description)),
-      h("p",{class:"small",textContent:"JSON biçimi: schema_version 1, actions dizisi (en çok 3 benzersiz öğe); ek alan yok. Öneri en çok 4096 UTF-8 bayt."}),
+      h("p",{class:"small",textContent:"JSON biçimi: schema_version 1, actions dizisi (en çok 3 benzersiz öğe); yalnız search_agent_issue için tam issue anahtarı gereklidir, diğerlerinde ek alan yok. Öneri en çok 4096 UTF-8 bayt."}),
       raw,h("div",{class:"bar"},example,previewBtn,cancel,clear),status),
     h("section",{class:"card ai-ui-card"},h("h3",{textContent:"İnsan incelemesi"}),
       h("label",{class:"ai-ui-consent"},reviewed,"Tüm öneriyi inceledim. Yalnız tıklayacağım tek yerel görünüm eylemine izin veriyorum."),

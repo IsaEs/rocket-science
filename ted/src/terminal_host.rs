@@ -1737,7 +1737,7 @@ impl UpdateGuard {
     }
 }
 
-fn gate_decision(host: &HostStatus) -> Result<(), String> {
+pub fn gate_decision(host: &HostStatus) -> Result<(), String> {
     match host.state {
         "none" if host.live_known => Ok(()),
         "compatible" if host.live_known && host.live_sessions == 0 && host.spawn_admission_fenced => Ok(()),

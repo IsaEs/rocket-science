@@ -49,6 +49,13 @@ impl Failure {
 pub(crate) struct Installed {
     pub outcome: Outcome,
     pub version: String,
+    /// The manifest-pinned digest this target must have once the bundle is done
+    /// (the verified candidate, or the already-current original). Never read
+    /// back from the disk after the swap.
+    pub sha256: String,
+    /// What the bundle itself measured at this target under its locks before
+    /// the swap; a backup taken earlier must match it byte for byte.
+    pub original_sha256: String,
 }
 
 fn id(meta: &Metadata) -> Id {
@@ -817,6 +824,37 @@ pub(crate) fn target_digest(
     digest_targets(&pin_targets(entries, manifest)?)
 }
 
+/// Target locks held by a restore (same `<target>.update-lock` files, same
+/// canonical order as an install), so an independent updater or a second bundle
+/// cannot replace a file while it is being put back.
+pub(crate) struct RestoreLocks(#[allow(dead_code)] Vec<HeldLock>);
+
+pub(crate) fn lock_for_restore(paths: &[PathBuf]) -> Result<RestoreLocks> {
+    let mut opened = Vec::new();
+    for path in paths {
+        if !path.is_absolute() {
+            return Err("geri alma hedefi mutlak olmalı".into());
+        }
+        let name = path
+            .file_name()
+            .ok_or("geri alma hedef adı eksik")?
+            .to_os_string();
+        if !leaf_name_valid(&name) {
+            return Err("geçersiz geri alma hedef dosya adı".into());
+        }
+        let parent = path.parent().ok_or("geri alma hedef dizini eksik")?;
+        let canonical = fs::canonicalize(parent).map_err(err)?;
+        let dir = Dir::open_ambient_dir(&canonical, ambient_authority()).map_err(err)?;
+        opened.push((canonical.join(&name), dir, name));
+    }
+    opened.sort_by_key(|(path, ..)| (path.to_string_lossy().to_lowercase(), path.clone()));
+    let mut held = Vec::new();
+    for (_, dir, name) in &opened {
+        held.push(HeldLock::acquire(dir, name)?);
+    }
+    Ok(RestoreLocks(held))
+}
+
 fn build_targets(entries: &[(&'static str, PathBuf)], manifest: &Manifest) -> Result<Vec<Target>> {
     let mut targets = pin_targets(entries, manifest)?;
     // Independent standalone updaters take one of these same locks. A
@@ -1073,6 +1111,8 @@ fn run(
                     .version
                     .clone()
                     .ok_or("Hazırlanan araç sürümü kanıtı yok")?,
+                sha256: t.expected.clone(),
+                original_sha256: t.original.sha256.clone(),
             }),
             None => Ok(Installed {
                 outcome: Outcome::AlreadyCurrent,
@@ -1080,6 +1120,8 @@ fn run(
                     .original_version
                     .clone()
                     .ok_or("Kurulu araç sürümü kanıtı yok")?,
+                sha256: t.expected.clone(),
+                original_sha256: t.original.sha256.clone(),
             }),
         })
         .collect::<Result<Vec<_>>>()

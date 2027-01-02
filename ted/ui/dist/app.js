@@ -4,6 +4,11 @@ const AI_UI_ACTIONS = {
     open_output: { title: "Output panelini aç", description: "Yalnız yerel işlem geçmişini göster. Terminal, Trace veya Pod logları açıksa değişiklik yapma." },
     close_output: { title: "Output panelini kapat", description: "Yalnız Output panelini kapat. Başka bir paneli veya terminali kapatma." },
     open_agent_manager: { title: "Agent Manager ekranını aç", description: "Yalnız yerel kayıtlı oturum ve süreç kanıtı görünümünü aç. Ajan başlatma, durdurma, devam ettirme veya çıktı paylaşma yok." },
+    open_today: { title: "Günüm ekranını aç", description: "Yalnız kayıtlı odak, oturum ve önbellek görünümü. Review, build veya deploy sorgusu başlatma." },
+    open_performance: { title: "Performans ekranını aç", description: "Yalnız yerel rapor ekranını aç. Ölçüm, dosya seçimi ya da benchmark başlatma." },
+    open_live_agents: { title: "Canlı ajan kayıtlarını göster", description: "Agent Manager yerel envanterinde yalnız doğrulanmış canlı süreç filtresi. Ajan işlemi yok." },
+    search_agent_issue: { title: "Jira anahtarına göre ajan kayıtlarını ara", description: "Agent Manager yalnız bu tam anahtarla bağlı yerel oturum ve çalıştırıcı kayıtlarını okur. Jira veya dış arama yok." },
+    open_output_errors: { title: "Output hata kayıtlarını göster", description: "Yalnız Output açılır ve sonuç filtresi hatalar olur. Kanal, periyodik ve diğer panel seçimlerine dokunulmaz." },
 };
 const AI_UI_EXAMPLE = JSON.stringify({ schema_version: 1, actions: [{ action: "open_output" }, { action: "open_agent_manager" }] }, null, 2);
 function aiUiBounded(raw) {
@@ -12,6 +17,14 @@ function aiUiBounded(raw) {
 }
 function aiUiIsAction(value) {
     return typeof value === "string" && Object.prototype.hasOwnProperty.call(AI_UI_ACTIONS, value);
+}
+function aiUiValidIssue(value) {
+    return typeof value === "string" && value.length <= 100 && value.trim() === value && /^[A-Z][A-Z0-9]*-[0-9]*[1-9][0-9]*$/.test(value);
+}
+function aiUiStepKeys(step, keys) {
+    return step.action === "search_agent_issue"
+        ? aiUiKeys(step, [...keys, "issue"]) && aiUiValidIssue(step.issue)
+        : aiUiKeys(step, keys);
 }
 function aiUiObject(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -28,17 +41,17 @@ function aiUiDecode(value) {
         throw new Error("Invalid preview");
     const actions = [];
     for (const step of value.steps) {
-        if (!aiUiObject(step) || !aiUiKeys(step, ["action", "title", "description"]) || !aiUiIsAction(step.action)
-            || actions.includes(step.action) || step.title !== AI_UI_ACTIONS[step.action].title
+        if (!aiUiObject(step) || !aiUiStepKeys(step, ["action", "title", "description"]) || !aiUiIsAction(step.action)
+            || actions.some(item => item.action === step.action) || step.title !== AI_UI_ACTIONS[step.action].title
             || step.description !== AI_UI_ACTIONS[step.action].description)
             throw new Error("Invalid preview step");
-        actions.push(step.action);
+        actions.push({ action: step.action, ...(aiUiValidIssue(step.issue) ? { issue: step.issue } : {}) });
     }
     return { revision: value.revision, actions };
 }
 function aiUiSamePlan(a, b) {
     return a.revision === b.revision && a.actions.length === b.actions.length
-        && a.actions.every((action, index) => action === b.actions[index]);
+        && a.actions.every((step, index) => step.action === b.actions[index].action && step.issue === b.actions[index].issue);
 }
 async function renderAiUiActions() {
     const mount = view;
@@ -57,13 +70,32 @@ async function renderAiUiActions() {
     const clickButtons = new Map();
     /** No generic navigation, arbitrary selector, dynamic dispatch or PTY call.
      * Every admitted action is a fixed local presentation operation. */
-    function aiUiApplyOne(action) {
-        switch (action) {
+    function aiUiApplyOne(step) {
+        switch (step.action) {
             case "open_output": return utilityDock.presentOutputOnly(true);
             case "close_output": return utilityDock.presentOutputOnly(false);
+            case "open_output_errors":
+                if (!utilityDock.presentOutputOnly(true))
+                    return false;
+                outputPanel.showErrorsOnly();
+                return true;
             case "open_agent_manager":
                 show("agents");
-                return true;
+                return activeScreen === "agents";
+            case "open_today":
+                show("today");
+                return activeScreen === "today";
+            case "open_performance":
+                show("performance");
+                return activeScreen === "performance";
+            case "open_live_agents":
+                show("agents", false, { state: "live" });
+                return activeScreen === "agents";
+            case "search_agent_issue":
+                if (!aiUiValidIssue(step.issue))
+                    return false;
+                show("agents", false, { issue: step.issue });
+                return activeScreen === "agents";
         }
     }
     function alive(ticket) { return epoch === ticket && status.isConnected && mount.contains(status); }
@@ -105,8 +137,9 @@ async function renderAiUiActions() {
         // output and re-serialize it before the Rust validator sees it.
         return aiUiDecode(await api("/ai-ui/preview", { method: "POST", body: JSON.stringify({ proposal: input }) }));
     }
-    async function handle(action) {
-        if (pending || !plan || !reviewed.checked || !isDesktop || applied.has(action) || !plan.actions.includes(action) || raw.value !== snapshot)
+    async function handle(step) {
+        const action = step.action;
+        if (pending || !plan || !reviewed.checked || !isDesktop || applied.has(action) || !plan.actions.includes(step) || raw.value !== snapshot)
             return;
         const ticket = ++epoch, saved = plan, input = snapshot;
         pending = true;
@@ -124,7 +157,7 @@ async function renderAiUiActions() {
             // Local adapter consumes only the individually clicked action. The
             // preview is not permission to apply other steps or replay later.
             reviewed.checked = false;
-            if (!aiUiApplyOne(action)) {
+            if (!aiUiApplyOne(step)) {
                 status.textContent = "Değişiklik yapılmadı. Bu panel işlemi Terminal, Trace veya Pod loglarına dokunmaz.";
                 return;
             }
@@ -151,11 +184,11 @@ async function renderAiUiActions() {
     function draw(p) {
         clickButtons.clear();
         const list = h("ol", { class: "ai-ui-list" });
-        for (const action of p.actions) {
-            const label = AI_UI_ACTIONS[action], button = h("button", { type: "button", textContent: "Yalnız bu adımı uygula", ariaLabel: "Uygula: " + label.title });
-            button.addEventListener("click", () => void handle(action));
+        for (const step of p.actions) {
+            const action = step.action, label = AI_UI_ACTIONS[action], button = h("button", { type: "button", textContent: "Yalnız bu adımı uygula", ariaLabel: "Uygula: " + label.title + (step.issue ? " · " + step.issue : "") });
+            button.addEventListener("click", () => void handle(step));
             clickButtons.set(action, button);
-            list.append(h("li", { class: "card" }, h("strong", { textContent: label.title }), h("p", { class: "muted small", textContent: label.description }), h("code", { textContent: action }), button));
+            list.append(h("li", { class: "card" }, h("strong", { textContent: label.title }), h("p", { class: "muted small", textContent: label.description }), ...(step.issue ? [h("p", { textContent: "Tam yerel envanter filtresi: " + step.issue })] : []), h("code", { textContent: action }), button));
         }
         steps.replaceChildren(h("h3", { textContent: "Tam eylem önizlemesi · henüz uygulanmadı" }), h("p", { class: "small", textContent: "Revizyon SHA256: " + p.revision }), list, h("p", { class: "muted small", textContent: "Yalnız tek tek, yeniden onaylayarak uygulayabilirsin. Başka ekrana geçersen kalan öneri uygulanmaz." }));
         controls();
@@ -180,7 +213,7 @@ async function renderAiUiActions() {
         catch {
             if (alive(ticket)) {
                 reset();
-                status.textContent = "Öneri reddedildi. Yalnız tanımlı eylemler ve birebir JSON şeması geçerli; bilinmeyen/tekrar alan ve eylemlere izin yok.";
+                status.textContent = "Öneri reddedildi. Yalnız tanımlı eylemler ve birebir JSON şeması geçerli; bilinmeyen/tekrar alan, geçersiz Jira anahtarı ve eylemlere izin yok.";
             }
         }
         finally {
@@ -206,7 +239,7 @@ async function renderAiUiActions() {
         changed("Model önerisi yalnız önizleme için hazır.");
         previewBtn.click();
         return true;
-    }), h("section", { class: "card ai-ui-card" }, h("h3", { textContent: "İzinli yerel eylemler" }), ...Object.entries(AI_UI_ACTIONS).map(([id, label]) => h("p", { class: "small" }, h("code", { textContent: id }), " · ", label.description)), h("p", { class: "small", textContent: "JSON biçimi: schema_version 1, actions dizisi (en çok 3 benzersiz öğe); ek alan yok. Öneri en çok 4096 UTF-8 bayt." }), raw, h("div", { class: "bar" }, example, previewBtn, cancel, clear), status), h("section", { class: "card ai-ui-card" }, h("h3", { textContent: "İnsan incelemesi" }), h("label", { class: "ai-ui-consent" }, reviewed, "Tüm öneriyi inceledim. Yalnız tıklayacağım tek yerel görünüm eylemine izin veriyorum."), h("p", { class: "muted small", textContent: isDesktop ? "Yerel görünüm değişikliği dışında işlem yok." : "Tarayıcıda yalnız önizleme kullanılabilir. Uygulama için Hangar masaüstünü aç." }), steps));
+    }), h("section", { class: "card ai-ui-card" }, h("h3", { textContent: "İzinli yerel eylemler" }), ...Object.entries(AI_UI_ACTIONS).map(([id, label]) => h("p", { class: "small" }, h("code", { textContent: id }), " · ", label.description)), h("p", { class: "small", textContent: "JSON biçimi: schema_version 1, actions dizisi (en çok 3 benzersiz öğe); yalnız search_agent_issue için tam issue anahtarı gereklidir, diğerlerinde ek alan yok. Öneri en çok 4096 UTF-8 bayt." }), raw, h("div", { class: "bar" }, example, previewBtn, cancel, clear), status), h("section", { class: "card ai-ui-card" }, h("h3", { textContent: "İnsan incelemesi" }), h("label", { class: "ai-ui-consent" }, reviewed, "Tüm öneriyi inceledim. Yalnız tıklayacağım tek yerel görünüm eylemine izin veriyorum."), h("p", { class: "muted small", textContent: isDesktop ? "Yerel görünüm değişikliği dışında işlem yok." : "Tarayıcıda yalnız önizleme kullanılabilir. Uygulama için Hangar masaüstünü aç." }), steps));
     controls();
 }
 const CONFIG_GUIDE = [
@@ -584,6 +617,8 @@ const CONFIG_GUIDE = [
         fields: {
             enabled: "Varsayılan true: resmi release build'i açılışta ve aralıklı kontrol eder, günceller ve daemon yeniden başlar. false otomatik kontrolü kapatır.",
             interval_hours: "Kontrol aralığı, 1–168 saat; varsayılan 6.",
+            auto_prepare: "Yeni sürümü arka planda indirip doğrular; kurmaz. Varsayılan kapalı.",
+            auto_install: "Hazırlanmış sürümü yalnız Hangar boştayken kurar ve yeniden açar; açık terminal veya çalışan işlem varsa ertelenir. Varsayılan kapalı.",
             repo: "Yayın kaynağı owner/repo; belirtilmezse çalışan binary'nin yayın kaynağı.",
             base: "GitHub veya aynı URL şemasına sahip güvenilir mirror; varsayılan https://github.com.",
             proxy: "Güncelleme curl proxy adresi; belirtilmezse HTTPS_PROXY kullanılır. Kimlik bilgisi yazmayın.",
@@ -1836,7 +1871,7 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
     periodicBox.addEventListener("change", draw);
     refresh.addEventListener("click", () => void fetchOutput());
     close.addEventListener("click", onClose);
-    return open => {
+    const show = (open) => {
         generation++;
         if (timer !== undefined) {
             clearInterval(timer);
@@ -1852,6 +1887,9 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
         void fetchOutput();
         timer = window.setInterval(() => void fetchOutput(), 1000);
     };
+    // Only the fixed local result selector changes. Other user-selected filters
+    // and the normal dock guard remain untouched.
+    return { show, showErrorsOnly: () => { outcome.value = "error"; draw(); } };
 }
 const SYMBOL_KINDS = { class: "sınıf", interface: "arayüz", enum: "enum", record: "record", annotation: "annotation", type: "tip", namespace: "namespace", method: "metot", constructor: "yapıcı", function: "fonksiyon" };
 const SYMBOL_MAX = 128;
@@ -1956,6 +1994,10 @@ class ProjectExplorer {
                 e.returnValue = "";
             }
         });
+    }
+    /** Open files whose text differs from what was last saved; only this view knows them. */
+    unsavedFiles() {
+        return [...this.buffers.values()].filter(b => b.draft !== b.base).map(b => b.path);
     }
     dispose() {
         this.generation++;
@@ -4639,6 +4681,7 @@ function voiceUiDetectorReady() {
     }).catch(error => { voiceUiDetectorPromise = null; throw error; });
     return voiceUiDetectorPromise;
 }
+const VOICE_UI_SETUP_MS = 30000, VOICE_UI_NO_SPEECH_MS = 10000, VOICE_UI_MAX_CAPTURE_MS = 30000;
 function voiceUiInvoke() {
     return window.__TAURI__?.core?.invoke;
 }
@@ -4655,7 +4698,7 @@ function voiceUiTarget(value) {
         throw new Error("Invalid voice UI target");
     return value;
 }
-function voiceUiProposal(value, target) {
+function voiceUiProposal(value, target, transcript) {
     if (!aiUiObject(value) || !aiUiKeys(value, ["schema_version", "requested_model", "target_sha256", "proposal"])
         || value.schema_version !== 1 || value.requested_model !== target.requested_model || value.target_sha256 !== target.target_sha256)
         throw new Error("Invalid voice UI interpretation");
@@ -4667,8 +4710,13 @@ function voiceUiProposal(value, target) {
     // Rust validator before any individual reviewed local presentation.
     const p = JSON.parse(value.proposal);
     if (!aiUiObject(p) || !aiUiKeys(p, ["schema_version", "actions"]) || p.schema_version !== 1 || !Array.isArray(p.actions)
-        || p.actions.length !== 1 || !aiUiObject(p.actions[0]) || !aiUiKeys(p.actions[0], ["action"]) || !aiUiIsAction(p.actions[0].action))
+        || p.actions.length !== 1 || !aiUiObject(p.actions[0]) || !aiUiStepKeys(p.actions[0], ["action"]) || !aiUiIsAction(p.actions[0].action))
         throw new Error("Invalid voice UI action");
+    if (p.actions[0].action === "search_agent_issue") {
+        const explicit = [...new Set(transcript.split(/[^\p{L}\p{N}_-]+/u).filter(aiUiValidIssue))];
+        if (explicit.length !== 1 || explicit[0] !== p.actions[0].issue)
+            throw new Error("Invalid exact transcript key");
+    }
     return value.proposal;
 }
 function createVoiceUiInput(mount, onInvalidate, onProposal) {
@@ -4688,7 +4736,7 @@ function createVoiceUiInput(mount, onInvalidate, onProposal) {
         status.textContent = m; };
     const controls = () => {
         listen.disabled = !invoke || pending || take !== null;
-        stop.disabled = !take || take.ending || take.epoch === null;
+        stop.disabled = !take || take.ending || !take.captureActive;
         cancel.disabled = sending || (!take && !pending && !target && !transcript.value);
         preview.disabled = !invoke || pending || take !== null || !voiceUiValid(transcript.value);
         interpret.disabled = !invoke || pending || take !== null || !target || transcript.value !== reviewedText;
@@ -4700,14 +4748,29 @@ function createVoiceUiInput(mount, onInvalidate, onProposal) {
         details.replaceChildren();
         onInvalidate();
     }
-    async function release(cur) {
-        cur.ending = true;
+    function clearTimer(cur) {
         if (cur.timer !== null)
             window.clearTimeout(cur.timer);
-        cur.node?.disconnect();
-        if (cur.node)
-            cur.node.port.onmessage = null;
-        cur.stream?.getTracks().forEach(track => track.stop());
+        cur.timer = null;
+    }
+    function focused() { return document.visibilityState === "visible" && document.hasFocus(); }
+    async function release(cur) {
+        cur.ending = true;
+        cur.captureActive = false;
+        clearTimer(cur);
+        try {
+            if (cur.node)
+                cur.node.port.onmessage = null;
+        }
+        catch { /* closing */ }
+        try {
+            cur.node?.disconnect();
+        }
+        catch { /* closing */ }
+        try {
+            cur.stream?.getTracks().forEach(track => track.stop());
+        }
+        catch { /* closing */ }
         if (cur.ctx && cur.ctx.state !== "closed")
             try {
                 await cur.ctx.close();
@@ -4715,12 +4778,18 @@ function createVoiceUiInput(mount, onInvalidate, onProposal) {
             catch { /* closing */ }
     }
     async function cancelTake(cur) {
-        await release(cur);
-        if (cur.epoch !== null)
+        // Stop accepting PCM immediately and cancel the exact native epoch even
+        // when the AudioContext close promise settles slowly. A late begin after
+        // cancellation may still return its epoch; then this runs once more.
+        const released = release(cur);
+        if (cur.epoch !== null && !cur.nativeCancelled) {
+            cur.nativeCancelled = true;
             try {
                 await invoke?.("voice_ui_cancel", { epoch: cur.epoch });
             }
             catch { /* stale/cancelled */ }
+        }
+        await released;
     }
     function abort(message) {
         ++generation;
@@ -4738,6 +4807,16 @@ function createVoiceUiInput(mount, onInvalidate, onProposal) {
             dispose();
         }
     });
+    function lostFocus() {
+        if (take && !take.permissionPending)
+            abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");
+        // A first-use native permission dialog may temporarily blur the page.
+        // Nothing is captured until the promise settles and focus is checked again.
+    }
+    function hidden() {
+        if (take && document.visibilityState !== "visible")
+            abort("Hangar penceresi gizlendi; ses kaydı iptal edildi.");
+    }
     function dispose() {
         if (disposed)
             return;
@@ -4745,26 +4824,44 @@ function createVoiceUiInput(mount, onInvalidate, onProposal) {
         ++generation;
         observer.disconnect();
         window.removeEventListener("pagehide", dispose);
+        window.removeEventListener("blur", lostFocus);
+        document.removeEventListener("visibilitychange", hidden);
         const cur = take;
         take = null;
         if (cur)
             void cancelTake(cur);
     }
     window.addEventListener("pagehide", dispose, { once: true });
+    window.addEventListener("blur", lostFocus);
+    document.addEventListener("visibilitychange", hidden);
     observer.observe(root, { childList: true, subtree: true });
     async function finish(cur) {
-        if (take !== cur || cur.ending || cur.epoch === null || !invoke)
+        if (take !== cur || cur.ending || !cur.captureActive || cur.epoch === null || !invoke)
             return;
+        if (!focused()) {
+            abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");
+            return;
+        }
         await release(cur);
+        if (!valid(cur.id) || take !== cur)
+            return;
         controls();
         say("Yerel ses modeli metni hazırlıyor…");
         try {
             await cur.chain;
             if (!valid(cur.id) || take !== cur)
                 return;
+            if (!focused()) {
+                abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");
+                return;
+            }
             const result = await invoke("voice_ui_stop", { epoch: cur.epoch });
             if (!valid(cur.id) || take !== cur)
                 return;
+            if (!focused()) {
+                abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");
+                return;
+            }
             if (typeof result !== "string" || result.length > 8192)
                 throw new Error("Invalid transcript");
             transcript.value = result;
@@ -4786,19 +4883,22 @@ function createVoiceUiInput(mount, onInvalidate, onProposal) {
     async function start() {
         if (!invoke || take || pending || !alive())
             return;
+        if (!focused()) {
+            say("Hangar penceresini etkinleştirip yeniden dene.");
+            return;
+        }
         invalidate();
-        const cur = { id: ++generation, epoch: null, stream: null, ctx: null, node: null, chain: Promise.resolve(), ending: false, timer: null, speech: false };
+        const cur = { id: ++generation, epoch: null, stream: null, ctx: null, node: null, chain: Promise.resolve(), ending: false, timer: null, speech: false,
+            permissionPending: false, captureActive: false, captureStarted: 0, nativeCancelled: false };
         take = cur;
         controls();
         say("Yerel ses modeli kontrol ediliyor…");
+        // Setup/permission has its own bounded deadline. No speech timeout is
+        // charged until the authorized, focused audio stream actually starts.
         cur.timer = window.setTimeout(() => {
-            if (take === cur) {
-                if (cur.speech && cur.epoch !== null)
-                    void finish(cur);
-                else
-                    abort("Konuşma başlamadı veya mikrofon zaman aşımına uğradı.");
-            }
-        }, 30000);
+            if (take === cur && !cur.captureActive)
+                abort("Mikrofon kurulumu zamanında tamamlanmadı; yeniden dene.");
+        }, VOICE_UI_SETUP_MS);
         try {
             const st = await invoke("voice_ui_status", {});
             if (!valid(cur.id) || take !== cur)
@@ -4820,11 +4920,26 @@ function createVoiceUiInput(mount, onInvalidate, onProposal) {
             }
             if (!navigator.mediaDevices?.getUserMedia)
                 throw new Error("Microphone unavailable");
+            if (!focused()) {
+                abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");
+                return;
+            }
             say("Mikrofon izni bekleniyor…");
-            const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
+            cur.permissionPending = true;
+            let stream;
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
+            }
+            finally {
+                cur.permissionPending = false;
+            }
             cur.stream = stream;
             if (!valid(cur.id) || take !== cur) {
                 await cancelTake(cur);
+                return;
+            }
+            if (!focused()) {
+                abort("Mikrofon izni tamamlandı ancak Hangar penceresi aktif değil; yeniden dene.");
                 return;
             }
             cur.ctx = new AudioContext({ sampleRate: 16000 });
@@ -4837,18 +4952,34 @@ function createVoiceUiInput(mount, onInvalidate, onProposal) {
             }
             cur.node = new AudioWorkletNode(cur.ctx, "voice-capture");
             const detector = new VoiceSilenceDetector(2000);
-            cur.ctx.createMediaStreamSource(stream).connect(cur.node);
             let queued = 0;
             cur.node.port.onmessage = event => {
-                if (cur.ending || !valid(cur.id) || take !== cur)
+                if (cur.ending || !cur.captureActive || !valid(cur.id) || take !== cur)
                     return;
+                if (!focused()) {
+                    abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");
+                    return;
+                }
+                const elapsed = performance.now() - cur.captureStarted;
+                if (elapsed >= VOICE_UI_MAX_CAPTURE_MS || (!cur.speech && elapsed >= VOICE_UI_NO_SPEECH_MS)) {
+                    if (cur.speech)
+                        void finish(cur);
+                    else
+                        abort("Konuşma duyulmadı; yeniden dene.");
+                    return;
+                }
                 const f = event.data;
                 if (!(f instanceof Float32Array) || f.length !== 4000) {
                     abort("Ses verisi geçersiz.");
                     return;
                 }
                 const d = detector.push(f, 16000);
-                cur.speech = d.speech;
+                if (d.speech && !cur.speech) {
+                    cur.speech = true;
+                    clearTimer(cur);
+                    cur.timer = window.setTimeout(() => { if (take === cur && !cur.ending)
+                        void finish(cur); }, Math.max(0, VOICE_UI_MAX_CAPTURE_MS - (performance.now() - cur.captureStarted)));
+                }
                 if (d.noSpeech) {
                     abort("Konuşma duyulmadı; yeniden dene.");
                     return;
@@ -4864,6 +4995,10 @@ function createVoiceUiInput(mount, onInvalidate, onProposal) {
                 cur.chain = cur.chain.then(async () => {
                     if (!valid(cur.id) || take !== cur)
                         return;
+                    if (!focused()) {
+                        abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");
+                        return;
+                    }
                     const result = await invoke("voice_ui_push", new Uint8Array(pcm.buffer), { headers: { "x-voice-epoch": String(cur.epoch) } });
                     if (!aiUiObject(result) || typeof result.full !== "boolean")
                         throw new Error("Invalid voice level");
@@ -4880,6 +5015,19 @@ function createVoiceUiInput(mount, onInvalidate, onProposal) {
                 await cancelTake(cur);
                 return;
             }
+            if (!focused()) {
+                abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");
+                return;
+            }
+            // The active capture starts here, not during the permission prompt.
+            clearTimer(cur);
+            cur.captureStarted = performance.now();
+            cur.captureActive = true;
+            cur.timer = window.setTimeout(() => {
+                if (take === cur && !cur.ending && !cur.speech)
+                    abort("Konuşma duyulmadı; yeniden dene.");
+            }, VOICE_UI_NO_SPEECH_MS);
+            cur.ctx.createMediaStreamSource(stream).connect(cur.node);
             say("Dinleniyor…");
             controls();
         }
@@ -4939,7 +5087,7 @@ function createVoiceUiInput(mount, onInvalidate, onProposal) {
                 const result = await invoke("voice_ui_interpret_native", { transcript: text, model: null, expectedTarget: saved.target_sha256 });
                 if (!valid(id) || target !== saved || transcript.value !== text)
                     return;
-                const proposal = voiceUiProposal(result, saved);
+                const proposal = voiceUiProposal(result, saved, text);
                 target = null;
                 reviewedText = "";
                 details.replaceChildren();
@@ -9407,13 +9555,17 @@ function inventoryCard(row) {
     field("Son kaydedilen olay", row.last_recorded_at ? new Date(row.last_recorded_at).toLocaleString("tr-TR") : null);
     return h("details", { class: "session-card" }, head, ...items);
 }
-async function renderAgents() {
+async function renderAgents(initial) {
     if (activeScreen !== "agents")
         return;
     const target = view;
     const body = h("div", { class: "agents" });
     const filter = h("input", { type: "search", placeholder: "Tam Jira anahtarı (örn. DEMO-1)", ariaLabel: "Jira iş filtresi" });
     const live = h("select", { ariaLabel: "Canlı durum" }, h("option", { value: "", textContent: "Tüm durumlar" }), ...Object.entries(liveStates).map(([value, textContent]) => h("option", { value, textContent })));
+    if (initial?.issue && aiUiValidIssue(initial.issue))
+        filter.value = initial.issue;
+    if (initial?.state === "live")
+        live.value = "live";
     const kind = h("select", { ariaLabel: "Kayıt kaynağı" }, h("option", { value: "", textContent: "Tüm kayıt kaynakları" }), ...Object.entries(inventoryKinds).map(([value, textContent]) => h("option", { value, textContent })));
     const refresh = h("button", { type: "button", textContent: "Yenile / filtrele" });
     const old = h("button", { type: "button", textContent: "Eski çalışma geçmişi" });
@@ -10171,6 +10323,60 @@ const navGroups = {
 let activeScreen = "today";
 let projectIssueKey = "";
 const projectExplorer = new ProjectExplorer(key => { projectIssueKey = key; issueTabs.open(key); renderIssueTabs(); });
+// A settings form may hold drafts not yet reflected in the TOML textarea.
+// Track edits conservatively for the lifetime of the mounted form; reloading
+// the saved config establishes a new baseline, including dynamic controls.
+let configEditRevision = 0;
+let configExitReady;
+let manualUpdateExit;
+for (const type of ["input", "change"])
+    document.addEventListener(type, () => {
+        if (activeScreen === "config")
+            configEditRevision++;
+    }, true);
+function configAllowsManualUpdate() {
+    return activeScreen === "config" && configExitReady?.() === true;
+}
+function updateEditorClean() {
+    if (projectExplorer.unsavedFiles().length || root.querySelector(".analysis-workspace[data-dirty=true]") || document.querySelector("dialog[open], [contenteditable=true]"))
+        return false;
+    // Only the file viewer is unconditionally read-only. Other screens may
+    // contain unsaved input, even when they do not expose a dirty bit.
+    if (activeScreen === "files")
+        return !!view.querySelector(".filedesk");
+    // Settings exits require the explicit second click, same mounted view,
+    // and the still-current clean baseline. A background update cannot close it.
+    return configAllowsManualUpdate() && manualUpdateExit?.view === view && performance.now() < manualUpdateExit.until;
+}
+// Only the actual native dashboard receives this exact-attempt challenge.
+window.__tedGuardUpdateExit = async (attempt) => {
+    const invoke = window.__TAURI__?.core?.invoke;
+    if (!invoke)
+        return;
+    const clean = updateEditorClean();
+    manualUpdateExit = undefined;
+    if (!clean) {
+        await invoke("update_editor_exit_native", { attempt, clean: false });
+        return;
+    }
+    const inert = document.body.inert;
+    document.body.inert = true;
+    let accepted = false;
+    const block = (event) => { event.preventDefault(); event.stopImmediatePropagation(); };
+    const events = ["keydown", "beforeinput", "paste", "pointerdown", "click", "drop"];
+    for (const type of events)
+        window.addEventListener(type, block, true);
+    try {
+        accepted = await invoke("update_editor_exit_native", { attempt, clean: true }) === true;
+    }
+    finally {
+        if (!accepted) {
+            document.body.inert = inert;
+            for (const type of events)
+                window.removeEventListener(type, block, true);
+        }
+    }
+};
 const issueTabs = new IssueTabHistory();
 const issueTabsElement = document.getElementById("issue-tabs");
 function canLeaveIssue() {
@@ -10217,7 +10423,7 @@ function renderIssueTabs() {
         return tabElement;
     }));
 }
-function show(name, leaveConfirmed = false) {
+function show(name, leaveConfirmed = false, agentInitial) {
     if (name === "services")
         name = "deploy";
     if (!leaveConfirmed && !canLeaveIssue()) {
@@ -10228,6 +10434,8 @@ function show(name, leaveConfirmed = false) {
         projectExplorer.dispose();
     if (name === "confluence" && activeScreen !== "confluence")
         cfTab = "tree";
+    manualUpdateExit = undefined;
+    configExitReady = undefined;
     activeScreen = name;
     if (name === "project" && projectIssueKey)
         issueTabs.open(projectIssueKey);
@@ -10249,7 +10457,7 @@ function show(name, leaveConfirmed = false) {
     secondary.hidden = navGroups[group].length === 0;
     refreshWorkspaceNavigationLabel();
     renderIssueTabs();
-    const views = { project: async () => projectExplorer.mount(view, projectIssueKey || issueTabs.current()), today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig, performance: renderPerformance, "prompt-review": renderPromptReview, "ai-ui-actions": renderAiUiActions };
+    const views = { project: async () => projectExplorer.mount(view, projectIssueKey || issueTabs.current()), today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents: () => renderAgents(agentInitial), config: renderConfig, performance: renderPerformance, "prompt-review": renderPromptReview, "ai-ui-actions": renderAiUiActions };
     view = h("div", { class: "screen-view" });
     root.replaceChildren(view);
     root.scrollTop = 0;
@@ -10432,7 +10640,8 @@ function setupCommandPalette() {
         }
     });
 }
-const showOutput = createOutputPanel(document.getElementById("output-panel"), () => utilityDock.select(null), paintOps);
+const outputPanel = createOutputPanel(document.getElementById("output-panel"), () => utilityDock.select(null), paintOps);
+const showOutput = outputPanel.show;
 const showPods = createPodsPanel(document.getElementById("pods-panel"), () => utilityDock.select(null));
 let traceMounted = false;
 const tracePanel = document.getElementById("trace-panel");
@@ -11264,7 +11473,7 @@ const UPDATE_STATE = {
     partial: ["Kısmen güncellendi", "failed"],
     failed: ["Başarısız", "failed"],
 };
-const TOOL_NAMES = { ted: "TED", radar: "Radar", pist: "Pist" };
+const TOOL_NAMES = { ted: "Hangar", radar: "Radar", pist: "Pist" };
 const TOOL_RESULTS = {
     current: "Güncel", available: "Yeni sürüm var", installed: "Kuruldu",
     restart_needed: "Kuruldu, yeniden açın",
@@ -11274,6 +11483,10 @@ function updatesPanel() {
     const check = h("button", { type: "button", textContent: "Güncellemeleri kontrol et" });
     const install = h("button", { type: "button", class: "primary", textContent: "İndir ve kur", hidden: true });
     const prepare = h("button", { type: "button", textContent: "Paketi önceden indir", hidden: true });
+    const apply = h("button", { type: "button", class: "primary", textContent: "Güvenli güncelle ve yeniden aç", hidden: true });
+    const resolve = h("button", { type: "button", textContent: "Kurulu sürümü doğrula ve kaydı kapat", hidden: true });
+    const folder = h("button", { type: "button", class: "ghost", textContent: "İndirme klasörünü aç" });
+    const flags = h("div", { class: "small" });
     let armed;
     // The release the person was shown; installing names exactly this tag.
     let shownRelease = null;
@@ -11281,6 +11494,7 @@ function updatesPanel() {
         window.clearTimeout(armed);
         armed = undefined;
         install.textContent = "İndir ve kur";
+        apply.textContent = "Güvenli güncelle ve yeniden aç";
     };
     const draw = (status) => {
         disarm();
@@ -11297,7 +11511,7 @@ function updatesPanel() {
                         : host.live_sessions === 0 && host.spawn_admission_fenced !== true
                             ? "Eski terminal hostu başlatma kilidini desteklemiyor; kendiliğinden kapanmasını bekleyin. Güncelleme ertelenir."
                             : host.survives_app_exit !== true && host.live_sessions > 0
-                                ? `Terminal hostu çalışıyor (${host.live_sessions} açık terminal) ama TED'den bağımsız kalacağı doğrulanmadı: terminaller TED ile birlikte kapanabilir. Açık terminal varken güncelleme ertelenir.`
+                                ? `Terminal hostu çalışıyor (${host.live_sessions} açık terminal) ama Hangar'dan bağımsız kalacağı doğrulanmadı: terminaller Hangar ile birlikte kapanabilir. Açık terminal varken güncelleme ertelenir.`
                                 : `Terminal hostu çalışıyor: ${host.live_sessions} açık terminal. Windows üzerinde terminal koruması henüz doğrulanmadı.`;
         const notes = status.notes_url && status.notes_url.startsWith("https://")
             ? h("a", { href: status.notes_url, target: "_blank", rel: "noopener noreferrer", textContent: "Sürüm notları" })
@@ -11308,19 +11522,53 @@ function updatesPanel() {
         // Conservative first migration: an open native desktop cannot prove
         // that legacy terminals survive. The backend also enforces the lock.
         install.hidden = shownRelease === null || isDesktop;
+        // The desktop cannot replace itself: a hidden helper installs after it exits,
+        // through the same reviewed-release and guard path, and reopens Hangar.
+        apply.hidden = shownRelease === null || !isDesktop || status.apply_pending === true;
         prepare.hidden = shownRelease === null;
+        const toggle = (key, text, on) => {
+            const box = h("input", { type: "checkbox", checked: on === true });
+            box.addEventListener("change", async () => {
+                box.disabled = true;
+                try {
+                    const file = await api("/config");
+                    const r = await api("/config/apply", { method: "POST", body: JSON.stringify({ text: file.text, changes: [{ path: ["update", key], value: box.checked }] }) });
+                    await api("/config", { method: "PUT", body: JSON.stringify({ text: r.text, restart: true }) });
+                }
+                catch (error) {
+                    box.checked = !box.checked;
+                    showError(body, error);
+                }
+                finally {
+                    box.disabled = false;
+                }
+            });
+            return h("label", { class: "row" }, box, h("span", { textContent: " " + text }));
+        };
+        flags.replaceChildren(toggle("auto_prepare", "Yeni sürümü arka planda indir ve doğrula", status.auto_prepare), toggle("auto_install", "Hazırlanan sürümü Hangar boştayken kur ve yeniden aç (açık terminal, düzenleyici, çalışan işlem veya belirsiz durumda ertelenir)", status.auto_install));
+        resolve.hidden = status.apply_stuck !== true;
+        const applyText = status.apply_stuck ? "Önceki güncelleme yarım kalmış olabilir ve sonucu doğrulanamıyor; yeni güncelleme bekletiliyor, yedek korunuyor. Doğrulama yalnız diskteki dosyaları kayıtla karşılaştırır, dosya değiştirmez."
+            : status.apply_pending ? "Güncelleme başlatıldı; Hangar kapanıp yeniden açılacak."
+                : status.apply?.state === "done" ? `Son güncelleme tamamlandı: ${status.apply.tag}.`
+                    : status.apply?.state === "rolled_back" ? `Yeni sürüm çalışmadı, önceki sürüme geri dönüldü: ${status.apply.detail ?? ""}`
+                        : status.apply?.state === "rollback_failed" ? `Geri alma başarısız, Hangar yeniden açılmadı: ${status.apply.detail ?? ""}`
+                            : status.apply?.state === "partial" ? `Paket kurulumu yarım kaldı; kurtarma kaydı korundu ve Hangar yeniden açılmadı. Kaydı inceleyin: ${status.apply.detail ?? ""}`
+                                : status.apply?.state === "unverified" ? `Kurulum doğrulanamadı; yedek ve kayıt korundu, Hangar yeniden açılmadı. Kurulu sürümü doğrulayın: ${status.apply.detail ?? ""}`
+                                    : status.apply?.state === "failed" ? `Son güncelleme yapılmadı, mevcut sürüm korundu (geri alma uygulandı): ${status.apply.detail ?? "bilinmeyen neden"}`
+                                        : null;
         if (status.prepared_cache)
             prepare.textContent = "İndirilen paketi doğrula";
         else
             prepare.textContent = "Paketi önceden indir";
         body.replaceChildren(...compact([
-            h("div", { class: "srow" }, h("div", { class: "grow" }, h("strong", { textContent: "Kurulu TED" }), h("div", { class: "muted small", textContent: status.installed_version || "Bilinmiyor" }), h("div", { class: "muted small", textContent: "Çalışan TED: " + (status.running_version || "Bilinmiyor") })), pill(label, tone)),
+            h("div", { class: "srow" }, h("div", { class: "grow" }, h("strong", { textContent: "Kurulu Hangar" }), h("div", { class: "muted small", textContent: status.installed_version || "Bilinmiyor" }), h("div", { class: "muted small", textContent: "Çalışan Hangar: " + (status.running_version || "Bilinmiyor") })), pill(label, tone)),
             h("div", { class: "srow" }, h("div", { class: "grow" }, h("strong", { textContent: "Son yayın" }), h("div", { class: "muted small", textContent: status.latest ?? "Bilinmiyor" })), ...compact([notes])),
             status.manifest_sha256 ? h("p", { class: "muted small", textContent: "SHA256SUMS: " + status.manifest_sha256 }) : null,
             status.target_digest ? h("p", { class: "muted small", textContent: "Paket hedef özeti: " + status.target_digest }) : null,
             status.target_paths?.length ? h("ul", { class: "small" }, ...status.target_paths.map(([tool, path]) => h("li", { textContent: `${TOOL_NAMES[tool] ?? tool}: ${path}` }))) : null,
             status.checked_at ? h("p", { class: "muted small", textContent: "Son kontrol: " + new Date(status.checked_at).toLocaleString("tr-TR") }) : null,
             status.detail ? h("p", { class: "small", textContent: status.detail }) : null,
+            applyText ? h("p", { class: "small", textContent: applyText }) : null,
             status.prepared_cache ? h("p", { class: "small", textContent: `Önceden indirilen paket kaydı: ${status.prepared_cache.tag} · ${status.prepared_cache.tools.join(", ")} · ${(status.prepared_cache.bytes / 1048576).toFixed(1)} MiB. Kurulumdan önce dosyalar yeniden doğrulanır.` }) : null,
             status.tools.length
                 ? h("ul", { class: "small" }, ...status.tools.map((t) => h("li", {}, h("span", { textContent: `${TOOL_NAMES[t.tool] ?? t.tool}: ${TOOL_RESULTS[t.result] ?? t.result.replace(/^failed: /, "Başarısız: ")}` }), t.installed_version ? h("div", { class: "muted small", textContent: `Diskte: ${t.installed_version} · Çalışan sürüm: ${t.running_tag ?? "Bilinmiyor"}` }) : null)))
@@ -11329,7 +11577,8 @@ function updatesPanel() {
                 ? h("p", { class: "small", textContent: "Yeni sürüm kuruldu. Açık terminalleri kontrol edin; terminal koruması doğrulanmadan yeniden başlatmayın." })
                 : null,
             h("p", { class: "muted small", textContent: hostText }),
-            isDesktop ? h("p", { class: "small", textContent: "Masaüstü açıkken kurulum ertelenir. Açık terminalleri kapatın, tepsiden TED'den tamamen çıkın; aynı yapılandırmayla ted update --check ve ted update çalıştırın." }) : null,
+            isDesktop ? h("p", { class: "small", textContent: "Güvenli güncelleme: açık terminal, çalışan işlem veya belirsiz terminal durumu varsa ertelenir; oturumlar kapatılmaz. Uygun olduğunda Hangar kapanır, paket doğrulanarak kurulur ve Hangar yeniden açılır. Hata olursa önceki sürüm geri yüklenir ve Hangar o sürümle açılır. CLI gerekmez." }) : null,
+            flags,
             h("p", { class: "muted small", textContent: "Önceden indirme açık terminalleri etkilemez; kurulum veya yeniden başlatma yapmaz. Kurulum yalnızca yayımlanmış sürümü ve SHA256SUMS özetini doğruladıktan sonra yapılır; kendiliğinden kurulmaz ve yeniden başlatılmaz. Çevrimdışıysanız kontrol başarısız olur ve mevcut sürüm çalışmaya devam eder." }),
         ]));
     };
@@ -11337,22 +11586,27 @@ function updatesPanel() {
         check.disabled = true;
         install.disabled = true;
         prepare.disabled = true;
+        apply.disabled = true;
         try {
             draw(await api(path, method === "POST"
                 ? { method, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) }
                 : undefined));
         }
         catch (error) {
+            if (path === "/update/apply")
+                manualUpdateExit = undefined;
             disarm();
             shownRelease = null;
             install.hidden = true;
             prepare.hidden = true;
+            apply.hidden = true;
             showError(body, error);
         }
         finally {
             check.disabled = false;
             install.disabled = false;
             prepare.disabled = false;
+            apply.disabled = false;
         }
     };
     check.addEventListener("click", () => {
@@ -11382,7 +11636,33 @@ function updatesPanel() {
         body.replaceChildren(h("p", { class: "muted", textContent: "İndiriliyor, özet ve sürüm doğrulanıyor…" }));
         void load("/update/install", "POST", confirmed);
     });
-    const section = h("section", { class: "card" }, h("h2", { textContent: "Güncellemeler" }), h("div", { class: "bar" }, check, prepare, install), body);
+    apply.addEventListener("click", () => {
+        if (armed === undefined) {
+            apply.textContent = "Emin misiniz? Tekrar tıklayın";
+            armed = window.setTimeout(disarm, 6000);
+            return;
+        }
+        disarm();
+        if (!shownRelease)
+            return;
+        const confirmed = shownRelease;
+        // Unsaved editor text lives only in this window and would be lost on close.
+        const unsaved = projectExplorer.unsavedFiles();
+        if (unsaved.length) {
+            body.replaceChildren(h("p", { class: "warn", textContent: "Kaydedilmemiş dosyalar var: " + unsaved.join(", ") + ". Kaydedin veya kapatın, sonra tekrar deneyin." }));
+            return;
+        }
+        if (!configAllowsManualUpdate()) {
+            body.replaceChildren(h("p", { class: "warn", textContent: "Ayarlar taslağı veya açık düzenleme var. Kaydedin ve Ayarları diskten yeniden yükleyin, sonra güncellemeyi tekrar deneyin." }));
+            return;
+        }
+        manualUpdateExit = { view, until: performance.now() + 20000 };
+        body.replaceChildren(h("p", { class: "muted", textContent: "Güncelleme isteniyor; Hangar kapanıp yeniden açılacak…" }));
+        void load("/update/apply", "POST", confirmed);
+    });
+    resolve.addEventListener("click", () => { disarm(); void load("/update/resolve", "POST"); });
+    folder.addEventListener("click", () => { void api("/update/open-folder", { method: "POST" }).catch((error) => showError(body, error)); });
+    const section = h("section", { class: "card" }, h("h2", { textContent: "Güncellemeler" }), h("div", { class: "bar" }, check, prepare, install, apply, resolve, folder), body);
     void load("/update", "GET");
     return section;
 }
@@ -11519,6 +11799,9 @@ async function renderConfig() {
     if (activeScreen !== 'config')
         return;
     const target = view;
+    configExitReady = undefined;
+    manualUpdateExit = undefined;
+    const configBaseline = configEditRevision;
     const appearance = shellAppearancePanel();
     target.replaceChildren(appearance, h("p", { class: "muted", textContent: "Yükleniyor…" }));
     let file;
@@ -11654,6 +11937,7 @@ async function renderConfig() {
     const applyChanges = (changes) => {
         if (saving)
             return Promise.resolve(false);
+        configEditRevision++;
         let ok = false;
         editQueue = editQueue.then(async () => {
             try {
@@ -12134,6 +12418,7 @@ async function renderConfig() {
     target.replaceChildren(appearance, h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, formIntro, formBar, addPanel, formBox, guide, editor, hint, updatesPanel(), claudeMcpPanel(), doctorPanel());
     const lastMode = localStorage.getItem("ted.config.mode");
     setMode(lastMode === "file" || lastMode === "guide" ? lastMode : "form");
+    configExitReady = () => view === target && target.isConnected && configEditRevision === configBaseline && editor.value === saved && !deployDraft && !saving && !editFailed && addPanel.hidden;
 }
 let filesPath = "";
 let filesOpen = "";

@@ -213,6 +213,19 @@ async fn actual_preview_parity_no_execution_or_data_reflection() {
         previews.push(direct["revision"].clone());
     }
     assert_ne!(previews[0], previews[1]);
+    let search = r#"{"schema_version":1,"actions":[{"action":"open_live_agents"},{"action":"search_agent_issue","issue":"DEMO-42"},{"action":"open_output_errors"}]}"#;
+    let direct = cli(&root, search.as_bytes()).unwrap();
+    let args = json!({"proposal":search});
+    assert_eq!(
+        direct,
+        mcp(&root, &config, "ted_ai_ui_preview", args.clone()).unwrap()
+    );
+    let (code, body) = http(port, token, "/api/ai-ui/preview", &args.to_string()).await;
+    assert_eq!(code, 200);
+    assert_eq!(direct, serde_json::from_str::<Value>(&body).unwrap());
+    assert_eq!(direct["steps"][1]["issue"], "DEMO-42");
+    assert!(direct["steps"][0].get("issue").is_none());
+
     assert_eq!(
         http_origin(
             port,
@@ -242,6 +255,9 @@ async fn actual_preview_parity_no_execution_or_data_reflection() {
         r#"{"schema_version":1,"actions":[{"action":"open_output"},{"action":"open_output"}]}"#.to_string(),
         r#"{"schema_version":1,"actions":[{"action":"open_terminal"}]}"#.to_string(),
         r#"{"schema_version":1,"actions":[{"action":"approve_pr"}],"confirmed":true}"#.to_string(),
+        r#"{"schema_version":1,"actions":[{"action":"search_agent_issue","issue":"PRIVATE-SYNTHETIC&state=live"}]}"#.to_string(),
+        r#"{"schema_version":1,"actions":[{"action":"search_agent_issue","issue":"DEMO-42","issue":"DEMO-43"}]}"#.to_string(),
+        r#"{"schema_version":1,"actions":[{"action":"open_today","issue":null}]}"#.to_string(),
         format!("{full} "),
     ];
     for raw in invalid {

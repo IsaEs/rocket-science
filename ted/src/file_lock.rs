@@ -77,6 +77,31 @@ impl FileLock {
         Self::try_acquire_state_leaf(state, "desktop.lock")
     }
 
+    /// Held for the whole life of the in-app update helper, so that a leftover
+    /// request can be told apart from one whose owner is still running.
+    ///
+    /// The lock must die with the helper, never be carried into the TED it reopens,
+    /// so its handle is explicitly marked non-inheritable on Windows.
+    pub fn try_acquire_update_helper(state: &Path) -> Result<Option<Self>> {
+        let lock = Self::try_acquire_state_leaf(state, "update-helper.lock")?;
+        #[cfg(windows)]
+        if let Some(lock) = &lock {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+            // SAFETY: a valid handle owned by `lock`; only its inherit flag changes.
+            let ok =
+                unsafe { SetHandleInformation(lock.0.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) };
+            anyhow::ensure!(ok != 0, "Yardımcı kilidi devralınamaz yapılamadı");
+        }
+        Ok(lock)
+    }
+
+    /// Serializes admission of an in-app update request (gate check, result and
+    /// request creation, cancellation). Held briefly, never across a spawn.
+    pub fn try_acquire_update_request(state: &Path) -> Result<Option<Self>> {
+        Self::try_acquire_state_leaf(state, "update-request.lock")
+    }
+
     /// Cooperating terminal starts and the bundle updater use a second lock.
     /// It must be independent of desktop.lock: the desktop holds that lease
     /// while requesting a spawn from another (host) process.

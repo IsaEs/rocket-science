@@ -8,6 +8,16 @@ use std::path::Path;
 /// (file, line must contain, why it may stay raw)
 const ALLOWED: &[(&str, &str, &str)] = &[
     (
+        "update_apply.rs",
+        "Command::new(\"/usr/bin/open\")",
+        "macOS open, not Windows",
+    ),
+    (
+        "update_apply.rs",
+        "Command::new(\"xdg-open\")",
+        "Linux open, not Windows",
+    ),
+    (
         "selfupdate.rs",
         "hidden(Command::new",
         "wrapped by its own hidden()",

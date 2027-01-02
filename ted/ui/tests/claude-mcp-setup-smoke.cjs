@@ -16,6 +16,7 @@ const fs=require("node:fs"),path=require("node:path");
   const preview={scope:"user",claude:"C:/fixture/.local/bin/claude.exe",rows,blocker:null,can_apply:true,health_checked:false,preview_id:"fixture-digest"};
   await page.route("**/*",async route=>{
    const url=new URL(route.request().url());if(url.hostname!=="ted.test")return route.abort();
+    if(url.pathname==="/api/ui/editor-state")return route.fulfill({status:204});
    const assets={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
    const asset=assets[url.pathname];if(asset)return route.fulfill({contentType:asset[1],body:fs.readFileSync(path.join(shell,asset[0]))});
    const send=(json,status=200)=>route.fulfill({json,status});

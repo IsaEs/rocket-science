@@ -66,6 +66,7 @@ pub mod trace;
 pub mod triage;
 pub mod ui_action_plan;
 pub mod update;
+pub mod update_apply;
 pub mod voice;
 pub mod voice_ui_intent;
 pub mod work;
