@@ -484,6 +484,45 @@ impl Launcher {
         Ok(runs)
     }
 
+    /// Every record, or an error when even one cannot be read or parsed: an
+    /// unknown record may be a run that is still going, so callers that decide
+    /// whether anything is running must use this and never `list`.
+    pub fn list_strict(&self) -> Result<Vec<Run>> {
+        let entries = match std::fs::read_dir(&self.runs_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut runs = Vec::new();
+        for entry in entries {
+            let path = entry.context("Çalışma kayıtları okunamadı")?.path();
+            // Atomic-write leftovers and other files are not records.
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("Çalışma kaydı okunamadı: {}", path.display()))?;
+            runs.push(
+                serde_json::from_str::<Run>(&text)
+                    .with_context(|| format!("Çalışma kaydı çözülemedi: {}", path.display()))?,
+            );
+        }
+        Ok(runs)
+    }
+
+    /// `Ok` only when the inventory is complete and nothing is running.
+    pub fn ensure_idle(&self) -> std::result::Result<(), String> {
+        match self.list_strict() {
+            Ok(runs) => match runs.iter().find(|r| r.status == RunStatus::Running) {
+                Some(run) => Err(format!("agent: {}", run.name)),
+                None => Ok(()),
+            },
+            Err(e) => Err(format!(
+                "ertelendi: çalışan agent durumu okunamadı, güncelleme bekletildi ({e:#})"
+            )),
+        }
+    }
+
     /// Runs of one task folder, newest first.
     pub fn for_dir(&self, dir: &Path) -> Result<Vec<Run>> {
         Ok(self.list()?.into_iter().filter(|r| r.dir == dir).collect())
@@ -601,6 +640,14 @@ impl Launcher {
         }
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         let mode = mode.unwrap_or(config.mode);
+        // Held until the record is saved: an update about to close the desktop
+        // either refuses this run or sees it in its inventory.
+        let _fence = match self.runs_dir.parent() {
+            Some(state_dir) => {
+                crate::update_apply::run_fence(state_dir, true).map_err(|e| anyhow::anyhow!(e))?
+            }
+            None => bail!("Çalışma kayıt klasörü geçersiz"),
+        };
         let id = {
             let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
             let mut n = 1;
@@ -1090,5 +1137,57 @@ mod origin_tests {
             assert!(!hints.contains(secret), "{secret}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+    fn record(launcher: &Launcher, id: &str, status: RunStatus) {
+        launcher
+            .save(&Run {
+                id: id.into(),
+                name: "claude".into(),
+                mode: RunMode::Background,
+                dir: PathBuf::from("/work"),
+                command: vec![],
+                status,
+                exit_code: None,
+                started_at: now(),
+                finished_at: None,
+                duration_secs: None,
+                log: PathBuf::new(),
+                story: None,
+                work_session_id: None,
+                error: None,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn the_run_inventory_is_strict_and_only_an_idle_one_allows_a_close() {
+        let state = tempfile::tempdir().unwrap();
+        let launcher = Launcher::new(state.path());
+        assert!(launcher.ensure_idle().is_ok(), "no records at all");
+        record(&launcher, "20270102-100000-1", RunStatus::Done);
+        assert!(launcher.ensure_idle().is_ok());
+        // A leftover that is not a record is no reason to stop.
+        std::fs::write(state.path().join("agent-runs/x.tmp"), b"half").unwrap();
+        assert!(launcher.ensure_idle().is_ok());
+        record(&launcher, "20270102-100000-2", RunStatus::Running);
+        assert_eq!(launcher.ensure_idle().unwrap_err(), "agent: claude");
+        // One unreadable record is an unknown state: `list` skips it, the strict
+        // inventory (and with it every close) refuses.
+        std::fs::remove_file(state.path().join("agent-runs/20270102-100000-2.json")).unwrap();
+        std::fs::write(
+            state.path().join("agent-runs/20270102-100000-3.json"),
+            b"{not json",
+        )
+        .unwrap();
+        assert_eq!(
+            launcher.list().unwrap().len(),
+            1,
+            "the lenient list hides it"
+        );
+        let text = launcher.ensure_idle().unwrap_err();
+        assert!(
+            text.starts_with("ertelendi:") && text.contains("20270102-100000-3"),
+            "{text}"
+        );
     }
 }

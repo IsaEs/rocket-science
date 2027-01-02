@@ -214,6 +214,50 @@ fn pending_blocks(state_dir: &Path) -> Option<String> {
     }
 }
 
+/// The last result and whether it belongs to the request pending now, from one
+/// read of each file, so the two can never describe different moments.
+pub fn result_snapshot(state_dir: &Path) -> (Option<ApplyStatus>, bool) {
+    let request = pending(state_dir);
+    let result = last_result(state_dir);
+    let current = match (&request, &result) {
+        (Some(p), Some(r)) => {
+            r.attempt.as_deref() == Some(p.requested_at.as_str()) && r.tag == p.release.tag
+        }
+        _ => false,
+    };
+    (result, current)
+}
+
+/// The last result, only when it belongs to the request that is pending now.
+pub fn result_of_pending(state_dir: &Path) -> Option<ApplyStatus> {
+    match result_snapshot(state_dir) {
+        (Some(result), true) => Some(result),
+        _ => None,
+    }
+}
+
+/// What a person must look at after an update that could not finish cleanly:
+/// the request and its backup are kept, Hangar was not reopened, and nothing
+/// else will ever tell them. `None` while nothing needs them (also while an
+/// update is merely running).
+pub fn attention(state_dir: &Path) -> Option<String> {
+    let request = pending(state_dir)?;
+    // Only this request's own result counts (same attempt and release), like `observe`.
+    let result = last_result(state_dir).filter(|r| {
+        r.attempt.as_deref() == Some(request.requested_at.as_str()) && r.tag == request.release.tag
+    })?;
+    let what = match result.state.as_str() {
+        "partial" => "paket kurulumu yarım kaldı",
+        "unverified" => "kurulum doğrulanamadı",
+        "rollback_failed" => "yeni sürüm çalışmadı ve geri alma başarısız oldu",
+        _ => return None,
+    };
+    Some(format!(
+        "Güncelleme ({}) tamamlanamadı: {what}; yedek korundu, Hangar yeniden açılmadı. Ayarlar > Güncellemeler bölümüne bakın.",
+        request.release.tag
+    ))
+}
+
 /// True when an earlier update may have been interrupted mid-way (owner gone, result unknown).
 pub fn stuck(state_dir: &Path) -> bool {
     observe(state_dir).0 == PendingState::Unknown
@@ -466,6 +510,29 @@ fn request_desktop_exit(state_dir: &Path) -> Result<()> {
     request_desktop_exit_within(state_dir, Duration::from_secs(10))
 }
 
+/// Takes the helper lease, trying again briefly. One failed try must not waste
+/// the attempt: the probe of a request that is being admitted, or a scanner that
+/// briefly holds the lock file, releases it within moments. A lease that stays
+/// taken (another helper) or cannot be probed still ends in an error, and the
+/// desktop then stays open because no start marker is ever written.
+pub fn acquire_helper_lease(
+    state_dir: &Path,
+    wait: Duration,
+) -> Result<crate::file_lock::FileLock> {
+    let begun = Instant::now();
+    loop {
+        let last = match crate::file_lock::FileLock::try_acquire_update_helper(state_dir) {
+            Ok(Some(lease)) => return Ok(lease),
+            Ok(None) => anyhow!("Başka bir güncelleme yardımcısı çalışıyor"),
+            Err(e) => e.context("Güncelleme yardımcısı kilidi alınamadı"),
+        };
+        if begun.elapsed() >= wait {
+            return Err(last);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// True while a helper holds its lease (so somebody is really waiting).
 fn helper_active(state_dir: &Path) -> bool {
     // A lock that cannot be probed counts as held: never assume nobody is there.
@@ -643,6 +710,37 @@ fn admission_wait(
             Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+}
+
+/// The one narrow fence shared by starting an agent run and the desktop's final
+/// exit check. It is the request-admission lock: a run is registered (its record
+/// saved) while the lock is held, and the exit check takes the same lock around
+/// its inventory, so a run either is in the inventory or was refused.
+///
+/// While an update is about to close the desktop (its request pending, its own
+/// `waiting`/`applying` result, its helper alive, or any of that unreadable)
+/// `starting_run` refuses; an old stuck record or a finished one never blocks runs.
+pub fn run_fence(
+    state_dir: &Path,
+    starting_run: bool,
+) -> std::result::Result<crate::file_lock::FileLock, String> {
+    let lock = admission_wait(state_dir, Duration::from_secs(5))?;
+    if starting_run {
+        if pending_unreadable(state_dir) {
+            return Err("ertelendi: güncelleme isteği okunamadı; yeni çalışma başlatılmadı".into());
+        }
+        if let Some(request) = pending(state_dir) {
+            let closing = last_result(state_dir).is_none_or(|r| {
+                r.attempt.as_deref() != Some(request.requested_at.as_str())
+                    || r.tag != request.release.tag
+                    || matches!(r.state.as_str(), "waiting" | "applying")
+            });
+            if closing && helper_active(state_dir) {
+                return Err("Güncelleme Hangar'ı kapatmak üzere; yeni çalışma başlatılmadı".into());
+            }
+        }
+    }
+    Ok(lock)
 }
 
 /// Under the admission lock: the request on disk is still exactly ours and its
@@ -1042,6 +1140,16 @@ pub fn record_installed(
     Ok(())
 }
 
+/// `ted.exe` becomes `ted.exe.failed`: the suffix is appended to the whole file
+/// name, so `a.exe` and `a.dll` (or a name with no extension at all) never share
+/// one leftover name and nothing is replaced by a different tool's leftover.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".");
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
 /// Puts every backed-up file back. Each restore is verified by SHA-256; the
 /// failed build is kept next to the target as `*.failed`. It takes the same
 /// update lease as an install (desktop, terminal admission, open sessions), refuses
@@ -1088,11 +1196,11 @@ pub fn restore_backup(state_dir: &Path) -> std::result::Result<Vec<String>, Stri
                 bail!("diskteki dosya kurulan sürüm değil; dokunulmadı");
             }
             if e.path.exists() {
-                let failed = e.path.with_extension("failed");
+                let failed = sibling(&e.path, "failed");
                 let _ = std::fs::remove_file(&failed);
                 std::fs::rename(&e.path, &failed).context("başarısız sürüm kenara alınamadı")?;
             }
-            let staged = e.path.with_extension("restore");
+            let staged = sibling(&e.path, "restore");
             std::fs::copy(&source, &staged)?;
             std::fs::rename(&staged, &e.path)?;
             if sha_file(&e.path)? != e.sha256 {
@@ -1477,7 +1585,7 @@ mod tests {
         assert_eq!(std::fs::read(&tools[0].1).unwrap(), b"ted-v1");
         assert_eq!(std::fs::read(&tools[1].1).unwrap(), b"radar-v1");
         assert_eq!(
-            std::fs::read(bin.path().join("ted.failed")).unwrap(),
+            std::fs::read(bin.path().join("ted.exe.failed")).unwrap(),
             b"ted-v2-broken",
             "the failed build is kept for inspection"
         );
@@ -2626,5 +2734,145 @@ mod tests {
         let config = crate::config::TedConfig::parse(include_str!("../ted.example.toml")).unwrap();
         assert!(config.update.enabled);
         assert!(!config.update.auto_prepare && !config.update.auto_install);
+    }
+    #[test]
+    fn leftover_names_keep_the_whole_file_name() {
+        assert_eq!(
+            sibling(Path::new("/b/ted.exe"), "failed"),
+            PathBuf::from("/b/ted.exe.failed")
+        );
+        assert_eq!(
+            sibling(Path::new("/b/ted"), "restore"),
+            PathBuf::from("/b/ted.restore")
+        );
+        assert_ne!(
+            sibling(Path::new("/b/a.exe"), "failed"),
+            sibling(Path::new("/b/a.dll"), "failed"),
+            "two tools never share one leftover"
+        );
+    }
+
+    #[test]
+    fn the_helper_lease_is_retried_briefly_but_never_taken_from_a_live_helper() {
+        let state = tempfile::tempdir().unwrap();
+        let held = crate::file_lock::FileLock::try_acquire_update_helper(state.path())
+            .unwrap()
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let lease = acquire_helper_lease(state.path(), Duration::from_secs(10))
+            .expect("a lease that is freed within the wait is taken");
+        release.join().unwrap();
+        // A helper that really lives keeps it: the retry ends in an error.
+        let started = Instant::now();
+        let Err(err) = acquire_helper_lease(state.path(), Duration::from_millis(300)) else {
+            panic!("a live helper keeps its lease");
+        };
+        assert!(format!("{err:#}").contains("Başka bir güncelleme yardımcısı"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(lease);
+    }
+    #[test]
+    fn a_half_finished_update_asks_for_attention_until_it_is_closed() {
+        let dir = checked_state();
+        assert_eq!(attention(dir.path()), None, "nothing pending");
+        write_pending(dir.path(), LONG_AGO);
+        let own = |state: &str| {
+            write_result_for(dir.path(), state, "v2", None, Some(LONG_AGO.into()));
+        };
+        for quiet in ["waiting", "applying", "done"] {
+            own(quiet);
+            assert_eq!(attention(dir.path()), None, "{quiet} needs nobody");
+        }
+        for (state, words) in [
+            ("partial", "yarım kaldı"),
+            ("unverified", "doğrulanamadı"),
+            ("rollback_failed", "geri alma başarısız"),
+        ] {
+            own(state);
+            let text = attention(dir.path()).unwrap_or_else(|| panic!("{state}"));
+            assert!(
+                text.contains(words) && text.contains("v2") && text.contains("Ayarlar"),
+                "{text}"
+            );
+        }
+        // Another request's (or release's) result is never this request's problem.
+        write_result_for(dir.path(), "unverified", "v2", None, Some("other".into()));
+        assert_eq!(attention(dir.path()), None, "foreign attempt");
+        write_result_for(dir.path(), "unverified", "v9", None, Some(LONG_AGO.into()));
+        assert_eq!(attention(dir.path()), None, "foreign release");
+        write_result_for(dir.path(), "unverified", "v2", None, None);
+        assert_eq!(attention(dir.path()), None, "result of no request");
+        // Closed (request removed): the warning goes away by itself.
+        own("unverified");
+        std::fs::remove_file(dir.path().join(PENDING)).unwrap();
+        assert_eq!(attention(dir.path()), None);
+    }
+    #[test]
+    fn a_run_may_not_start_while_an_update_is_closing_the_desktop() {
+        let dir = checked_state();
+        let own = |state: &str| {
+            write_result_for(dir.path(), state, "v2", None, Some(LONG_AGO.into()));
+        };
+        assert!(run_fence(dir.path(), true).is_ok(), "no request");
+        write_pending(dir.path(), LONG_AGO);
+        own("waiting");
+        assert!(
+            run_fence(dir.path(), true).is_ok(),
+            "no helper alive: nobody is closing anything"
+        );
+        let lease = acquire_helper_lease(dir.path(), Duration::from_secs(1)).unwrap();
+        for state in ["waiting", "applying"] {
+            own(state);
+            let Err(text) = run_fence(dir.path(), true) else {
+                panic!("{state} with a live helper must refuse");
+            };
+            assert!(text.contains("kapatmak üzere"), "{text}");
+        }
+        // The exit check takes the fence without being refused, and only after any run being registered.
+        assert!(run_fence(dir.path(), false).is_ok());
+        // A result of some other request says nothing, so it is treated as closing (unknown).
+        write_result_for(dir.path(), "failed", "v2", None, Some("other".into()));
+        assert!(run_fence(dir.path(), true).is_err());
+        // An old finished or stuck record with a live helper is not "closing".
+        own("unverified");
+        assert!(run_fence(dir.path(), true).is_ok());
+        drop(lease);
+        // An unreadable request is unknown, never "no request".
+        std::fs::write(dir.path().join(PENDING), b"{broken").unwrap();
+        assert!(run_fence(dir.path(), true).is_err());
+    }
+
+    #[test]
+    fn the_stuck_reason_only_comes_from_the_pending_attempt() {
+        let dir = checked_state();
+        assert!(result_of_pending(dir.path()).is_none());
+        write_pending(dir.path(), LONG_AGO);
+        write_result_for(dir.path(), "unverified", "v2", None, Some("older".into()));
+        assert!(
+            result_of_pending(dir.path()).is_none(),
+            "an earlier attempt"
+        );
+        write_result_for(dir.path(), "unverified", "v2", None, Some(LONG_AGO.into()));
+        assert_eq!(result_of_pending(dir.path()).unwrap().state, "unverified");
+        assert!(update::status(dir.path()).apply_is_current);
+        write_result_for(dir.path(), "unverified", "v2", None, Some("older".into()));
+        assert!(!update::status(dir.path()).apply_is_current);
+    }
+
+    #[test]
+    fn the_result_and_its_currency_come_from_one_snapshot() {
+        let dir = checked_state();
+        assert_eq!(result_snapshot(dir.path()), (None, false));
+        write_result_for(dir.path(), "unverified", "v2", None, Some(LONG_AGO.into()));
+        let (result, current) = result_snapshot(dir.path());
+        assert!(
+            result.is_some() && !current,
+            "no pending request: a past result"
+        );
+        write_pending(dir.path(), LONG_AGO);
+        assert!(result_snapshot(dir.path()).1);
     }
 }

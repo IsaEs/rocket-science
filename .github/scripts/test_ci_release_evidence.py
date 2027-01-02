@@ -50,7 +50,7 @@ class Evidence(unittest.TestCase):
         self.assertEqual(self.choose('ted',job_list=j),'123')
         self.assertEqual(pick(),'123')
         rust_job = next(job for job in j if job['name']=='ted Rust full tests (windows-x86_64)')
-        for name in ('Direct Radar feature lint', 'Direct Radar worker tests', 'Direct Radar CLI tests'):
+        for name in ('Direct Radar feature lint', 'Direct Radar worker tests', 'Direct Radar CLI tests', 'Persistent read fixture library tests', 'Persistent read fixture process tests'):
             step = next(step for step in rust_job['steps'] if step['name']==name)
             step['conclusion']='skipped'
             self.assertIsNone(self.choose('ted',job_list=j))
@@ -219,6 +219,8 @@ class Evidence(unittest.TestCase):
             ('Direct Radar feature lint','cargo clippy -p ted --all-targets --locked --features direct-radar-read -- -D warnings'),
             ('Direct Radar worker tests','cargo test -p ted --locked --features direct-radar-read --lib radar_bridge::direct_read'),
             ('Direct Radar CLI tests','cargo test -p ted --locked --features direct-radar-read --test direct_radar_cli'),
+            ('Persistent read fixture library tests','cargo test -p ted --locked --features direct-radar-read --lib persistent_read_fixture'),
+            ('Persistent read fixture process tests','cargo test -p ted --locked --features direct-radar-read --test persistent_read_fixture'),
         ):
             self.assertIn('name: '+step,ted)
             self.assertIn('run: '+command,ted)

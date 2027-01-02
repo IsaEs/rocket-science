@@ -215,6 +215,15 @@ impl Voice {
         }
     }
 
+    /// True while a take exists (recording, transcribing or a ready text nobody
+    /// committed). A take nobody finished expires, as in `begin`.
+    pub fn busy(&self) -> bool {
+        self.lock()
+            .take
+            .as_ref()
+            .is_some_and(|t| t.started.elapsed() < TAKE_TTL)
+    }
+
     /// Drop the current take. Idempotent; stops a running transcription.
     pub fn cancel(&self) {
         let mut inner = self.lock();
@@ -559,6 +568,21 @@ mod tests {
             last = v.push(epoch, c).unwrap();
         }
         last
+    }
+
+    #[test]
+    fn a_take_in_any_phase_counts_as_busy_until_it_is_gone() {
+        let v = Voice::default();
+        assert!(!v.busy());
+        let epoch = v.begin("s").unwrap();
+        assert!(v.busy(), "recording");
+        feed(&v, epoch, &tone(1.0));
+        let t = v.stop(epoch).unwrap();
+        assert!(v.busy(), "transcribing");
+        assert!(v.finish(t.epoch, "merhaba".into()));
+        assert!(v.busy(), "a ready text nobody committed");
+        v.cancel();
+        assert!(!v.busy());
     }
 
     #[test]

@@ -126,6 +126,14 @@ function matchesSelection(status, source, targetProfile, version, branch) {
   if (source === "live") return (status.version || "") === (version || "");
   return status.profile === targetProfile && (!branch || !status.branch || status.branch === branch);
 }
+// Only pin the exact branch already verified for this selected feature row.
+// Missing/blocked metadata and non-feature selections retain their old path.
+function startArgs(targetProfile, name, source, tree) {
+  const args = { profile: targetProfile, service: name };
+  if (source === "feature" && tree?.found === true && !tree.blocked &&
+      typeof tree.branch === "string" && tree.branch.length > 0) args.expect = tree.branch;
+  return args;
+}
 const isHidden = (name) => data.hidden.includes(name);
 // "off": feature profilinde işareti elle kaldırılmış.
 const inProfile = (set, name) => name in set && set[name] !== "off";
@@ -154,7 +162,8 @@ function row(service) {
   };
 
   const feature = included && source === "feature";
-  const tree = feature ? trees[name] : undefined;
+  const displayedTree = trees[name];
+  const tree = feature ? displayedTree : undefined;
   const runsFeature = busy(status) && status.source === "feature";
   const branch = tree?.found ? tree.branch : undefined;
 
@@ -167,10 +176,13 @@ function row(service) {
   });
   pick.onclick = async () => {
     if (targetProfile === LIVE) return openVersions(name);
-    await save({ ...members(), [name]: source === "feature" ? "live" : "feature" }, targetProfile);
+    const nextSource = source === "feature" ? "live" : "feature";
+    // Capture the displayed selection before the asynchronous profile save.
+    const args = startArgs(targetProfile, name, nextSource, displayedTree);
+    await save({ ...members(), [name]: nextSource }, targetProfile);
     // Çalışıyorsa yeni kaynaktan aynı portta yeniden başlat. Profil değişse bile
     // tıklamanın ait olduğu işi kullan.
-    if (busy(status)) await call("start", { profile: targetProfile, service: name });
+    if (busy(status)) await call("start", args);
   };
 
   const blocked = tree?.blocked;
@@ -185,6 +197,8 @@ function row(service) {
   let detail = status ? STATE[status.state] : "kapalı";
   if (status?.detail) detail += ` · ${status.detail}`;
   if (other) detail += " · seçimden farklı (↻ seçimle başlatır)";
+  else if (status?.state === "running" && feature && runsFeature && (!branch || !status.branch))
+    detail += " · çalışan branch eşleşmesi bilinmiyor";
   if (blocked) detail += ` · ${blocked}`;
   else if (missing) detail += ` · worktree yok: ${tree.dir}`;
   const before = included ? (sourcePreviews[name] ? sourceObservation(sourcePreviews[name], "Seçim önizlemesi") : "Seçim önizlemesi bekleniyor · kaynak bilinmiyor") : "Seçilmedi";
@@ -241,12 +255,12 @@ Bu mevcut worktree kaydedilsin mi? Kod veya branch değişmez; canlı tabanı ka
       render(); // başarısızsa düğme geri gelsin
       return loadTrees();
     }
-    await call(busy(status) ? "stop" : "start", busy(status) ? { service: name } : { profile: targetProfile, service: name });
+    await call(busy(status) ? "stop" : "start", busy(status) ? { service: name } : startArgs(targetProfile, name, source, tree));
     refresh();
   };
   const restart = el("button", { disabled: !!blocked, textContent: "↻", title: other ? "Bu profilin seçimiyle yeniden başlat" : "Yeniden başlat", ariaLabel: `${name} yeniden başlat`, hidden: !busy(status) });
   restart.onclick = async () => {
-    await call("start", { profile: targetProfile, service: name });
+    await call("start", startArgs(targetProfile, name, source, tree));
     refresh();
   };
 
@@ -289,7 +303,7 @@ async function startMany(names) {
     const status = data.status[name];
     const source = selection[name] === "feature" ? "feature" : "live";
     if (matchesSelection(status, source, targetProfile, versions[name], branches[name]?.branch)) continue;
-    await call("start", { profile: targetProfile, service: name }).catch(() => {});
+    await call("start", startArgs(targetProfile, name, source, branches[name])).catch(() => {});
   }
   refresh();
 }

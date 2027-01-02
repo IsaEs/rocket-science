@@ -122,6 +122,9 @@ enum ConfluenceLocalCommand {
 }
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(feature = "direct-radar-read")]
+    #[command(hide = true)]
+    DirectReadFixtureHost,
     /// Launch TED's desktop window and keep monitoring in the system tray.
     Desktop {
         #[arg(long)]
@@ -1613,13 +1616,20 @@ struct DesktopInvocation {
 
 fn main() -> Result<()> {
     let first = std::env::args_os().nth(1);
+    let fixture_host = cfg!(feature = "direct-radar-read")
+        && first
+            .as_ref()
+            .is_some_and(|arg| arg == "direct-read-fixture-host");
     if first.as_ref().is_none_or(|arg| arg == "desktop") {
         // Detach before loading configuration or starting the daemon. The
         // CLI remains a console executable; a double-click may show a brief
         // OS-created window before Rust reaches this point.
         desktop::detach_own_console();
     }
-    ted::errlog::install_panic_hook();
+    // The synthetic host never reads or writes the user's error log.
+    if !fixture_host {
+        ted::errlog::install_panic_hook();
+    }
     let result = match first {
         // Double-click: do not even build the full Clap command tree.
         None => desktop::run(None, PathBuf::from("."), false, false, false),
@@ -1688,7 +1698,9 @@ fn main() -> Result<()> {
                 .block_on(run(command))
         }),
     };
-    if let Err(error) = &result {
+    if let Err(error) = &result
+        && !fixture_host
+    {
         ted::errlog::record_error(&error.chain().map(|e| e.to_string()).collect::<Vec<_>>());
     }
     result
@@ -1696,6 +1708,8 @@ fn main() -> Result<()> {
 
 async fn run(command: Command) -> Result<()> {
     match command {
+        #[cfg(feature = "direct-radar-read")]
+        Command::DirectReadFixtureHost => ted::persistent_read_fixture::run_host().await?,
         Command::Desktop { .. } => bail!("Desktop must run on the main thread"),
         Command::Manual { topic } => print!("{}", manual::render(topic)),
         Command::TerminalHost { action } => match action {
@@ -2395,8 +2409,10 @@ async fn run(command: Command) -> Result<()> {
                     cwd.expect("clap requires cwd"),
                 );
                 // Proves this helper is alive to anything that finds its request.
-                let _owner = ted::file_lock::FileLock::try_acquire_update_helper(&state_dir)?
-                    .ok_or_else(|| anyhow::anyhow!("Başka bir güncelleme yardımcısı çalışıyor"))?;
+                let _owner = ted::update_apply::acquire_helper_lease(
+                    &state_dir,
+                    std::time::Duration::from_secs(3),
+                )?;
                 let attempt = apply_attempt.expect("clap requires apply_attempt");
                 ted::update_apply::mark_helper_started_for(&state_dir, &attempt)?;
                 ted::update::set_ted_target(target.clone());

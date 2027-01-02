@@ -32,9 +32,14 @@ fn lines(runner: Shared, after: u64) -> Vec<Line> {
     api::lines(&runner, after)
 }
 #[tauri::command]
-async fn start(runner: Shared<'_>, profile: String, service: String) -> Result<()> {
+async fn start(
+    runner: Shared<'_>,
+    profile: String,
+    service: String,
+    expect: Option<String>,
+) -> Result<()> {
     let runner = runner.inner().clone();
-    bg(move || api::start(&runner, profile, service)).await
+    bg(move || api::start_selected(&runner, profile, service, expect)).await
 }
 #[tauri::command]
 async fn free_port_and_start(runner: Shared<'_>, profile: String, service: String) -> Result<()> {

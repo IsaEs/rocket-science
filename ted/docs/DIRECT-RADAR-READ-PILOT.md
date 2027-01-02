@@ -136,3 +136,47 @@ profile/no-daemon/TLS/non-loopback HTTP cases. The actual Radar adapter
 mock comparison and CLI exact-query fixture cover request shape
 separately from the stub's formatting parity. Radar source changes now invalidate TED full CI
 proof due to the optional dependency.
+
+## Persistent process fixture (no live route)
+
+The feature-enabled TED binary has an internal synthetic-only stdio host.
+It accepts a fixed bounded typed issue fixture, not real Jira data,
+configuration, credentials, arbitrary commands, TCP listeners or writes.
+No daemon/desktop/MCP/CLI issue-route selection has changed. The parent
+launches the explicitly supplied test binary, checks protocol and a fresh
+nonce, then checks every reply nonce, sequence and key. Four-byte length
+prefixes are bounded before allocation; malformed/oversized/wrong replies
+invalidate the stream. Stderr is discarded for the fixture, never buffered.
+
+One mutable owner admits a single request. A timeout or error poisons and
+kills/reaps the exact child with bounded reap observation, and a dropped
+waiter synchronously requests kill; the owner must explicitly close/reap.
+The Windows parent assigns a noninherited kill-on-close job to the exact
+child handle before the handshake, failing closed if assignment fails.
+Windows native nested-job behavior, parent crash cleanup and termination
+timing remain unverified until the consolidated Windows gate. Other
+platforms have no claimed parent-death guarantee. Exact build identity
+beyond protocol/nonce and the real configured-read service are intentionally
+not implemented in this fixture. The feature remains off in release builds;
+no live routing or rollout follows from synthetic fixture success.
+
+
+The fixture launches with a cleared environment, retaining only
+SystemRoot/WINDIR on Windows for native startup. Normal TED/Radar
+environment inheritance remains unchanged. Errors and timeout poison the
+stream; failed job assignment and unavailable pipes request termination
+and require observed child exit. New fixture owner tests explicitly close
+and reap the previous child before replacement. Dropping during an async
+startup/read requests termination but cannot itself await reaping; this
+is a fixture-only boundary, not a production supervisor.
+
+The Windows-only parent-crash test uses a separate synthetic test-harness
+process, never a real TED/terminal/daemon. It requires an acknowledged synthetic hold state that never reads
+stdin again, avoiding a false pass when an idle child exits on pipe EOF.
+It obtains PID and creation time from that parent's exact child handle, verifies a retained native
+handle refers to that live child, terminates only the fixture parent it
+spawned, then observes the exact child handle signaled. The hosted
+Windows full CI requires named persistent fixture library and process
+steps; old or skipped evidence cannot authorize reuse. This authored test
+does not prove native VDI nested-job support or crash behavior until
+executed on the target environment. Unix parent-death is not claimed.
