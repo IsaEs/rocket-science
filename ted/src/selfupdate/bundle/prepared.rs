@@ -276,7 +276,12 @@ pub(crate) fn prepare(
                 lock.verify(&root.dir)?;
                 return Ok(reader.header.status());
             }
-            return Err("Önceki paketin indirme önbelleği mevcut; üzerine yazılmadı. Elle inceleme gerekli; normal kurulum kullanılabilir.".into());
+            // A structurally valid package of ours for another release (its
+            // header parsed and matched its length): say which one it is.
+            return Err(format!(
+                "Önbellekte başka bir sürümün ({}) hazır paketi var; üzerine yazılmadı. Normal kurulum ({}) paketi kendisi indirir. Eski paketin doğrulanıp değiştirilmesi ayrı bir onay adımıdır.",
+                reader.header.release.tag, expect.tag
+            ));
         }
         Err(e) if e.kind() == ErrorKind::NotFound => (),
         Err(e) => return Err(err(e)),
@@ -480,6 +485,10 @@ mod tests {
         })
         .unwrap_err();
         assert!(rejected.contains("üzerine yazılmadı"));
+        assert!(
+            rejected.contains("(v2)") && rejected.contains("(v3)"),
+            "names the cached release and the requested one: {rejected}"
+        );
         assert_eq!(fs::read(state.join(CACHE)).unwrap(), prior_cache);
         assert!(status(&state, &newer).is_none());
         assert_eq!(status(&state, &expect).unwrap().tag, "v2");

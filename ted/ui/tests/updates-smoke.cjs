@@ -40,7 +40,7 @@ const fs=require("node:fs"),path=require("node:path");
      status={...status,apply_pending:true};return send(status);
     case "/api/update/resolve":
      calls.push("POST /update/resolve");status={...status,apply_stuck:false,apply_pending:false,apply:{state:"done",tag:"v2026.12.28",detail:"Elle doğrulandı",updated_at:"2027-01-01T00:00:00Z"}};return send(status);
-    case "/api/update/open-folder":calls.push("POST /update/open-folder");return send({ok:true});
+    case "/api/update/open-folder":calls.push("POST /update/open-folder");if(globalThis.__folderFails){return send({error:"Klasör açılamadı (os error 50). Elle açmak için yolu kopyalayın: C:\\Hangar\\state"},502);}return send({ok:true,path:"C:\\Hangar\\state"});
     case "/api/held-write":await new Promise(r=>{releaseWrite=r;});return send({ok:true});
     default:return send({},404);
    }
@@ -156,6 +156,12 @@ const fs=require("node:fs"),path=require("node:path");
   await nativeCard.getByRole("button",{name:"İndirme klasörünü aç"}).click();
   await page.waitForTimeout(100);
   assert.equal(calls.at(-1),"POST /update/open-folder");
+  await nativeCard.getByText("İndirme klasörü: C:\\Hangar\\state",{exact:true}).waitFor();
+  // A refused Explorer leaves the reason and the path on screen, copyable.
+  globalThis.__folderFails=true;
+  await nativeCard.getByRole("button",{name:"İndirme klasörünü aç"}).click();
+  await nativeCard.getByText("Elle açmak için yolu kopyalayın: C:\\Hangar\\state",{exact:false}).waitFor();
+  globalThis.__folderFails=false;
   const priorApplyCount=calls.filter(c=>c==="POST /update/apply").length;
   await page.evaluate(()=>{
     const editor=document.querySelector("textarea");

@@ -76,8 +76,17 @@ pub fn targets(config: &TedConfig) -> Result<Vec<(&'static str, PathBuf)>> {
         Some(path) => path.clone(),
         None => std::env::current_exe()?,
     };
+    Ok(targets_for(config, ted))
+}
+
+/// The target set for a TED executable at `ted`, wherever the running process
+/// lives: the same answer in the desktop and in the update helper's copy.
+fn targets_for(config: &TedConfig, ted: PathBuf) -> Vec<(&'static str, PathBuf)> {
     let mut targets = vec![("ted", ted.clone())];
-    let radar = config.radar.resolved_executable();
+    // Next to the TED that is replaced, not next to the running copy: the update
+    // helper runs from a temporary copy of TED, where a bare `radar` would not
+    // resolve and the helper's target set would differ from the one reviewed.
+    let radar = config.radar.resolved_executable_in(ted.parent());
     if radar.is_absolute() {
         targets.push(("radar", radar));
     }
@@ -93,7 +102,7 @@ pub fn targets(config: &TedConfig) -> Result<Vec<(&'static str, PathBuf)>> {
             targets.push(("pist", pist));
         }
     }
-    Ok(targets)
+    targets
 }
 
 /// Blocking: checks the latest release and, unless `check_only`, installs it for every
@@ -168,6 +177,33 @@ impl ExpectedRelease {
     }
 }
 
+/// `None` when the reviewed target list is exactly the current one; otherwise
+/// what differs, so a person can tell a moved tool from a missing one. Nothing
+/// has been changed when this is reported.
+fn target_difference(
+    recorded: &[(String, PathBuf)],
+    actual: &[(String, PathBuf)],
+) -> Option<String> {
+    if recorded == actual {
+        return None;
+    }
+    let show = |list: &[(String, PathBuf)]| {
+        if list.is_empty() {
+            "(yok)".to_string()
+        } else {
+            list.iter()
+                .map(|(tool, path)| format!("{tool}={}", path.display()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    Some(format!(
+        "Paket hedefleri değişti; önce tekrar kontrol edin. Hiçbir dosya değiştirilmedi. Denetlenen: {}. Şimdi: {}",
+        show(recorded),
+        show(actual)
+    ))
+}
+
 /// Explicitly download/checksum the last reviewed release, without touching
 /// installed tools, running terminals, approval status, or restarting TED.
 /// An install still requires its own current exact review and UpdateGuard.
@@ -194,8 +230,8 @@ pub fn prepare(
         .iter()
         .map(|(tool, path)| ((*tool).to_string(), path.clone()))
         .collect();
-    if recorded_status(state_dir).target_paths != actual {
-        return Err(anyhow!("Paket hedefleri değişti; önce tekrar kontrol edin"));
+    if let Some(difference) = target_difference(&recorded_status(state_dir).target_paths, &actual) {
+        return Err(anyhow!(difference));
     }
     selfupdate::bundle::prepare_downloads(&source, &manifest, expect, &entries, state_dir, &recheck)
         .map_err(|e| anyhow!(e))
@@ -305,8 +341,8 @@ pub fn run_tag_owned(
             .iter()
             .map(|(tool, path)| ((*tool).to_string(), path.clone()))
             .collect();
-        if checked.target_paths != actual {
-            return Err(anyhow!("Paket hedefleri değişti; önce tekrar kontrol edin"));
+        if let Some(difference) = target_difference(&checked.target_paths, &actual) {
+            return Err(anyhow!(difference));
         }
     }
     let observed_target_digest = selfupdate::bundle::target_digest(&target_entries, &manifest);
@@ -947,5 +983,65 @@ mod tests {
         assert!(!dir.path().join(STATUS_FILE).exists());
         let json = serde_json::to_value(super::status(dir.path())).unwrap();
         assert_eq!(json["terminal_host"]["state"], "none");
+    }
+    #[test]
+    fn the_target_set_is_the_same_wherever_the_running_copy_lives() {
+        // The desktop runs from the install folder; the update helper runs from
+        // a copy elsewhere and is only told which TED it replaces.
+        let install = tempfile::tempdir().unwrap();
+        let helper = tempfile::tempdir().unwrap();
+        let ted = install
+            .path()
+            .join(format!("ted{}", std::env::consts::EXE_SUFFIX));
+        let radar = install
+            .path()
+            .join(format!("radar{}", std::env::consts::EXE_SUFFIX));
+        let pist = install
+            .path()
+            .join(format!("pist{}", std::env::consts::EXE_SUFFIX));
+        for p in [&ted, &radar, &pist] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        let mut config = TedConfig::parse(include_str!("../ted.example.toml")).unwrap();
+        config.radar.executable = PathBuf::from("radar");
+        let from_desktop = targets_for(&config, ted.clone());
+        assert_eq!(
+            from_desktop.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            ["ted", "radar", "pist"]
+        );
+        // Nothing of the running copy's folder matters: only the replaced TED's.
+        assert!(!helper.path().join("radar").exists());
+        assert_eq!(targets_for(&config, ted), from_desktop);
+        // A bare name that is not next to the replaced TED stays out of the set
+        // (it is a PATH lookup, not a target), as before.
+        let alone = tempfile::tempdir().unwrap();
+        let lone = alone
+            .path()
+            .join(format!("ted{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&lone, b"x").unwrap();
+        assert_eq!(
+            targets_for(&config, lone)
+                .iter()
+                .map(|(t, _)| *t)
+                .collect::<Vec<_>>(),
+            ["ted"]
+        );
+    }
+
+    #[test]
+    fn a_target_difference_names_what_changed_and_says_nothing_was_touched() {
+        let a = vec![
+            ("ted".to_string(), PathBuf::from("/x/ted")),
+            ("radar".to_string(), PathBuf::from("/x/radar")),
+        ];
+        assert_eq!(target_difference(&a, &a), None);
+        let moved = vec![a[0].clone()];
+        let text = target_difference(&a, &moved).unwrap();
+        assert!(
+            text.contains("radar=/x/radar") && text.contains("Şimdi: ted=/x/ted"),
+            "{text}"
+        );
+        assert!(text.contains("Hiçbir dosya değiştirilmedi"));
+        assert!(target_difference(&[], &moved).unwrap().contains("(yok)"));
     }
 }

@@ -1691,25 +1691,17 @@ pub fn reopen_verified(
 }
 
 /// Opens the state folder that holds the prepared download in the file manager.
+/// A failure names the folder so it can be opened by hand.
 pub fn open_state_folder(state_dir: &Path) -> Result<()> {
     if !state_dir.is_dir() {
-        bail!("Klasör bulunamadı");
+        bail!("Klasör bulunamadı: {}", state_dir.display());
     }
-    #[cfg(windows)]
-    let result = crate::background_process::command("explorer")
-        .arg(state_dir)
-        .spawn();
-    #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("/usr/bin/open")
-        .arg(state_dir)
-        .spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open")
-        .arg(state_dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    result.map(|_| ()).context("Klasör açılamadı")
+    crate::background_process::open_in_file_manager(state_dir).map_err(|e| {
+        anyhow!(
+            "Klasör açılamadı ({e}). Elle açmak için yolu kopyalayın: {}",
+            state_dir.display()
+        )
+    })
 }
 
 #[cfg(test)]

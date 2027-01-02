@@ -155,19 +155,12 @@ pub fn open_folder(state_dir: &Path, rel: &str) -> Result<()> {
     if !path.is_dir() {
         bail!("{rel}: klasör bulunamadı");
     }
-    #[cfg(windows)]
-    let result = crate::background_process::command("explorer")
-        .arg(&path)
-        .spawn();
-    #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(&path).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open")
-        .arg(&path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    result.map(|_| ()).context("Klasör açılamadı")
+    crate::background_process::open_in_file_manager(&path).map_err(|e| {
+        anyhow::anyhow!(
+            "Klasör açılamadı ({e}). Elle açmak için yolu kopyalayın: {}",
+            path.display()
+        )
+    })
 }
 
 #[cfg(test)]

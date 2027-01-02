@@ -1173,7 +1173,9 @@ async fn update_resolve(State(app): State<Arc<App>>) -> Response {
 
 async fn update_open_folder(State(app): State<Arc<App>>) -> Response {
     match crate::update_apply::open_state_folder(&app.state_dir) {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Ok(()) => {
+            Json(json!({"ok":true,"path":app.state_dir.display().to_string()})).into_response()
+        }
         Err(e) => failure(e),
     }
 }

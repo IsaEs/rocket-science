@@ -6560,6 +6560,8 @@ function updatesPanel(): HTMLElement {
   const apply = h("button", { type: "button", class: "primary", textContent: "Güvenli güncelle ve yeniden aç", hidden: true });
   const resolve = h("button", { type: "button", textContent: "Kurulu sürümü doğrula ve kaydı kapat", hidden: true });
   const folder = h("button", { type: "button", class: "ghost", textContent: "İndirme klasörünü aç" });
+  // The folder's path stays on screen, selectable, whether or not Explorer opened.
+  const folderNote = h("div", { class: "small", hidden: true });
   const flags = h("div", { class: "small" });
   let armed: number | undefined;
   // The release the person was shown; installing names exactly this tag.
@@ -6744,10 +6746,19 @@ function updatesPanel(): HTMLElement {
     void load("/update/apply", "POST", confirmed);
   });
   resolve.addEventListener("click", () => { disarm(); void load("/update/resolve", "POST"); });
-  folder.addEventListener("click", () => { void api("/update/open-folder", { method: "POST" }).catch((error) => showError(body, error)); });
+  folder.addEventListener("click", () => {
+    void api<{ path?: string }>("/update/open-folder", { method: "POST" })
+      .then((r) => { folderNote.hidden = false; folderNote.className = "small"; folderNote.textContent = `İndirme klasörü: ${r.path ?? ""}`; })
+      .catch((error) => {
+        folderNote.hidden = false;
+        folderNote.className = "small error";
+        folderNote.textContent = friendlyError(error instanceof Error ? error.message : String(error));
+      });
+  });
   const section = h("section", { class: "card" },
     h("h2", { textContent: "Güncellemeler" }),
     h("div", { class: "bar" }, check, prepare, install, apply, resolve, folder),
+    folderNote,
     body,
   );
   void load("/update", "GET");
