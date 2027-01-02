@@ -922,31 +922,29 @@ fn run_gui(
             // An in-app update may only close this window when no terminal lives;
             // the same check closes admission of new ones (see fence_for_exit).
             let guard = handle.state::<UpdateEditorGuard>();
-            if let Ok(mut slot) = guard.challenge.lock() {
-                if slot
+            if let Ok(mut slot) = guard.challenge.lock()
+                && slot
                     .as_ref()
                     .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(10))
-                {
-                    if let Some((attempt, _)) = slot.take() {
-                        ted::update_apply::cancel_request(
-                            &watch_state,
-                            &attempt,
-                            "ertelendi: yerel düzenleyici doğrulaması zaman aşımına uğradı",
-                        );
-                    }
-                }
+                && let Some((attempt, _)) = slot.take()
+            {
+                ted::update_apply::cancel_request(
+                    &watch_state,
+                    &attempt,
+                    "ertelendi: yerel düzenleyici doğrulaması zaman aşımına uğradı",
+                );
             }
-            if let Some(Some(attempt)) = ted::update_apply::take_exit_attempt(&watch_state) {
-                if let Ok(mut slot) = guard.challenge.lock() {
-                    *slot = Some((attempt.clone(), std::time::Instant::now()));
-                    let app = handle.clone();
-                    let encoded = serde_json::to_string(&attempt).expect("serialize attempt");
-                    let _ = handle.run_on_main_thread(move || {
-                        if let Some(main) = app.get_webview(crate::desktop_terminal::MAIN) {
-                            let _ = main.eval(&format!("window.__tedGuardUpdateExit?.({encoded})"));
-                        }
-                    });
-                }
+            if let Some(Some(attempt)) = ted::update_apply::take_exit_attempt(&watch_state)
+                && let Ok(mut slot) = guard.challenge.lock()
+            {
+                *slot = Some((attempt.clone(), std::time::Instant::now()));
+                let app = handle.clone();
+                let encoded = serde_json::to_string(&attempt).expect("serialize attempt");
+                let _ = handle.run_on_main_thread(move || {
+                    if let Some(main) = app.get_webview(crate::desktop_terminal::MAIN) {
+                        let _ = main.eval(format!("window.__tedGuardUpdateExit?.({encoded})"));
+                    }
+                });
             }
             if fs::remove_file(&activate).is_ok() {
                 let app = handle.clone();
