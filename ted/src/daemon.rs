@@ -726,6 +726,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/ui/editor-state", post(ui_editor_state))
         .route("/update/apply", post(update_apply))
         .route("/update/open-folder", post(update_open_folder))
+        .route("/update/reprepare", post(update_reprepare))
         .route("/update/resolve", post(update_resolve))
         .route("/doctor/connections", post(doctor_connections))
         .route("/doctor/jira", post(doctor_jira_connection))
@@ -1078,6 +1079,35 @@ async fn update_prepare(
     let (config, state_dir) = (app.config.clone(), app.state_dir.clone());
     match tokio::task::spawn_blocking(move || crate::update::prepare(&config, &state_dir, &request))
         .await
+    {
+        Ok(Ok(_)) => Json(update_view(&app)).into_response(),
+        Ok(Err(e)) => failure(e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// Explicit person-triggered replacement of a well-formed older cached package.
+/// Same review checks as `update_prepare`; never reached by the automatic path.
+async fn update_reprepare(
+    State(app): State<Arc<App>>,
+    Json(request): Json<crate::update::ExpectedRelease>,
+) -> Response {
+    if !request.valid()
+        || crate::update::status(&app.state_dir)
+            .expected_release()
+            .as_ref()
+            != Some(&request)
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "Onaylanan paket son denetimle eşleşmiyor; önce güncellemeleri tekrar denetleyin",
+        );
+    }
+    let (config, state_dir) = (app.config.clone(), app.state_dir.clone());
+    match tokio::task::spawn_blocking(move || {
+        crate::update::reprepare(&config, &state_dir, &request)
+    })
+    .await
     {
         Ok(Ok(_)) => Json(update_view(&app)).into_response(),
         Ok(Err(e)) => failure(e),

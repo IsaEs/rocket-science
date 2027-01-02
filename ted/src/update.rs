@@ -212,6 +212,26 @@ pub fn prepare(
     state_dir: &Path,
     expect: &ExpectedRelease,
 ) -> Result<selfupdate::bundle::PreparedStatus> {
+    prepare_with(config, state_dir, expect, false)
+}
+
+/// The same, after the person explicitly chose to replace a well-formed older
+/// package in the cache: it is verified, moved aside, and only an exactly
+/// identified superseded file is cleaned. Never used by the automatic path.
+pub fn reprepare(
+    config: &TedConfig,
+    state_dir: &Path,
+    expect: &ExpectedRelease,
+) -> Result<selfupdate::bundle::PreparedStatus> {
+    prepare_with(config, state_dir, expect, true)
+}
+
+fn prepare_with(
+    config: &TedConfig,
+    state_dir: &Path,
+    expect: &ExpectedRelease,
+    replace_stale: bool,
+) -> Result<selfupdate::bundle::PreparedStatus> {
     let source = source(config)?;
     let recheck = || -> std::result::Result<(), String> {
         selfupdate::bundle::intent_clear(state_dir)?;
@@ -233,8 +253,16 @@ pub fn prepare(
     if let Some(difference) = target_difference(&recorded_status(state_dir).target_paths, &actual) {
         return Err(anyhow!(difference));
     }
-    selfupdate::bundle::prepare_downloads(&source, &manifest, expect, &entries, state_dir, &recheck)
-        .map_err(|e| anyhow!(e))
+    selfupdate::bundle::prepare_downloads(
+        &source,
+        &manifest,
+        expect,
+        &entries,
+        state_dir,
+        &recheck,
+        replace_stale,
+    )
+    .map_err(|e| anyhow!(e))
 }
 
 /// Check the latest release, or install only the previously checked exact
@@ -522,6 +550,13 @@ pub struct Status {
     /// Advisory receipt of a download-only preparation; never install authority.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub prepared_cache: Option<selfupdate::bundle::PreparedStatus>,
+    /// A well-formed cached package that is not the reviewed one: the person
+    /// may choose to have it verified and replaced.
+    #[serde(skip_deserializing)]
+    pub prepared_stale: Option<selfupdate::bundle::StaleCache>,
+    /// A replaced older package that was left in place: its path, to copy.
+    #[serde(skip_deserializing)]
+    pub prepared_leftover: Option<String>,
     /// Live: an in-app update request waiting for the desktop to exit.
     #[serde(skip_deserializing)]
     pub apply_pending: bool,
@@ -694,6 +729,8 @@ pub fn record(config: &TedConfig, state_dir: &Path, report: &Report) -> Result<(
             .collect(),
         terminal_host: None,
         prepared_cache: None,
+        prepared_stale: None,
+        prepared_leftover: None,
         apply_pending: false,
         apply_stuck: false,
         auto_prepare: false,
@@ -746,6 +783,11 @@ pub fn status(state_dir: &Path) -> Status {
         .expected_release()
         .as_ref()
         .and_then(|expect| selfupdate::bundle::prepared_status(state_dir, expect));
+    status.prepared_stale = match (&status.prepared_cache, status.expected_release()) {
+        (None, Some(expect)) => selfupdate::bundle::prepared_stale(state_dir, &expect),
+        _ => None,
+    };
+    status.prepared_leftover = selfupdate::bundle::prepared_leftover(state_dir);
     status.apply_pending = crate::update_apply::pending(state_dir).is_some();
     status.apply_stuck = crate::update_apply::stuck(state_dir);
     (status.apply, status.apply_is_current) = crate::update_apply::result_snapshot(state_dir);

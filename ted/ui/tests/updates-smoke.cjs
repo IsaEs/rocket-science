@@ -41,6 +41,8 @@ const fs=require("node:fs"),path=require("node:path");
     case "/api/update/resolve":
      calls.push("POST /update/resolve");status={...status,apply_stuck:false,apply_pending:false,apply:{state:"done",tag:"v2026.12.28",detail:"Elle doğrulandı",updated_at:"2027-01-01T00:00:00Z"}};return send(status);
     case "/api/update/open-folder":calls.push("POST /update/open-folder");if(globalThis.__folderFails){return send({error:"Klasör açılamadı (os error 50). Elle açmak için yolu kopyalayın: C:\\Hangar\\state"},502);}return send({ok:true,path:"C:\\Hangar\\state"});
+    case "/api/update/reprepare":
+     calls.push("POST /update/reprepare");status={...status,prepared_stale:null,prepared_cache:{tag:"v2026.12.28",tools:["ted","radar"],bytes:1048576}};return send(status);
     case "/api/held-write":await new Promise(r=>{releaseWrite=r;});return send({ok:true});
     default:return send({},404);
    }
@@ -162,6 +164,18 @@ const fs=require("node:fs"),path=require("node:path");
   await nativeCard.getByRole("button",{name:"İndirme klasörünü aç"}).click();
   await nativeCard.getByText("Elle açmak için yolu kopyalayın: C:\\Hangar\\state",{exact:false}).waitFor();
   globalThis.__folderFails=false;
+  // A well-formed older package in the cache is offered for an explicit, verified replacement.
+  status={...status,prepared_stale:{tag:"v2026.12.20",same_tag:false},prepared_leftover:"C:\\Hangar\\state\\update-prepared-v1.superseded"};
+  await nativeCard.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
+  const reprepare=nativeCard.getByRole("button",{name:"Eski paketi doğrula, değiştir ve yeniden indir"});
+  await reprepare.waitFor();
+  await nativeCard.getByText("başka bir sürümün (v2026.12.20) paketi var",{exact:false}).waitFor();
+  await nativeCard.getByText("Elle inceleyin: C:\\Hangar\\state\\update-prepared-v1.superseded",{exact:false}).waitFor();
+  await reprepare.click();
+  await page.waitForTimeout(100);
+  assert.equal(calls.at(-1),"POST /update/reprepare");
+  assert.equal(await reprepare.isHidden(),true,"replaced: the offer is gone");
+  status={...status,prepared_leftover:null};
   const priorApplyCount=calls.filter(c=>c==="POST /update/apply").length;
   await page.evaluate(()=>{
     const editor=document.querySelector("textarea");
