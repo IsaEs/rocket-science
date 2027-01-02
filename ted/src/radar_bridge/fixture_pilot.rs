@@ -61,7 +61,7 @@ impl std::fmt::Display for FixtureError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Message(message) => f.write_str(message),
-            Self::Budget(error) => error.fmt(f),
+            Self::Budget(error) => std::fmt::Display::fmt(error, f),
         }
     }
 }
@@ -789,6 +789,20 @@ async fn fixture_boundary_matches_success_and_nonzero_partial_rejection() {
     );
 }
 
+fn assert_process_output_limit(result: anyhow::Result<Value>, limit: usize) {
+    let error = result.expect_err("over-budget process output must be rejected");
+    assert_eq!(error.to_string(), "Failed to read radar output");
+    let expected = format!("Radar output exceeded {limit} bytes");
+    assert!(
+        error.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                io.kind() == std::io::ErrorKind::Other && io.to_string() == expected
+            })
+        }),
+        "expected the read_limited error, not timeout/start/parse/exit failure: {error:#}"
+    );
+}
+
 #[tokio::test]
 async fn fixture_process_and_direct_pretty_output_agree_at_exact_byte_boundary() {
     let cwd = tempfile::tempdir().unwrap();
@@ -814,7 +828,41 @@ async fn fixture_process_and_direct_pretty_output_agree_at_exact_byte_boundary()
             assert_eq!(actual.unwrap(), golden);
             assert_eq!(direct.unwrap().into_wire(), golden);
         } else {
-            assert!(actual.is_err());
+            assert_process_output_limit(actual, output);
+            assert!(
+                matches!(direct, Err(PilotError::Budget(ReadBudgetError::OutputExceeded { limit })) if limit == output)
+            );
+        }
+        transport.done();
+    }
+}
+
+#[tokio::test]
+async fn fixture_process_and_direct_issue_output_agree_at_exact_byte_boundary() {
+    let cwd = tempfile::tempdir().unwrap();
+    let golden = fixture_issue();
+    let raw = golden.to_string();
+    let wire = fixture_pretty_wire(&golden);
+    std::fs::write(cwd.path().join("fixture-result.json"), &wire).unwrap();
+    for output in [wire.len(), wire.len() - 1] {
+        let mut cfg = baseline_config();
+        cfg.max_output_bytes = output;
+        let bridge = RadarBridge::new(&cfg, cwd.path());
+        let actual = bridge.read(issue_request()).await;
+        let mut transport = ScriptedTransport::raw(
+            Expected::Issue {
+                key: KEY,
+                fields: ISSUE_FIELDS,
+            },
+            &raw,
+        );
+        let mut budget = ReadBudget::new(raw.len(), output).unwrap();
+        let direct = read_with_budget(&mut transport, issue_request(), &mut budget);
+        if output == wire.len() {
+            assert_eq!(actual.unwrap(), golden);
+            assert_eq!(direct.unwrap().into_wire(), golden);
+        } else {
+            assert_process_output_limit(actual, output);
             assert!(
                 matches!(direct, Err(PilotError::Budget(ReadBudgetError::OutputExceeded { limit })) if limit == output)
             );
