@@ -20,6 +20,9 @@ pub struct Inventory {
     pub full_day_blocked: bool,
     pub evidence: &'static str,
     pub summary: InventorySummary,
+    /// Durations from the same exact validated saved rows, never remote
+    /// logged time or a change to the full-day dispatch fence.
+    pub saved_minutes: InventoryMinutes,
     pub entries: Vec<Row>,
 }
 
@@ -60,6 +63,39 @@ impl InventorySummary {
             }
         }
         summary
+    }
+}
+
+/// Additive local reporting only; use u64 so even the maximum bounded
+/// 1,000 u32 rows cannot overflow on either Windows or macOS.
+#[derive(Debug, Default, Serialize)]
+pub struct InventoryMinutes {
+    pub total: u64,
+    pub draft: u64,
+    pub sent_recorded: u64,
+    pub failed: u64,
+    pub blocked: u64,
+    pub uncertain: u64,
+    /// Sum of blocked and uncertain row minutes, not a count or permission.
+    pub held: u64,
+}
+
+impl InventoryMinutes {
+    fn from_rows(rows: &[Row]) -> Self {
+        let mut minutes = Self::default();
+        for row in rows {
+            let duration = u64::from(row.minutes);
+            minutes.total += duration;
+            match row.status {
+                EntryStatus::Draft => minutes.draft += duration,
+                EntryStatus::Sent => minutes.sent_recorded += duration,
+                EntryStatus::Failed => minutes.failed += duration,
+                EntryStatus::Blocked => minutes.blocked += duration,
+                EntryStatus::Uncertain => minutes.uncertain += duration,
+            }
+        }
+        minutes.held = minutes.blocked + minutes.uncertain;
+        minutes
     }
 }
 
@@ -241,6 +277,50 @@ pub fn inventory(store: &Store, date: &str) -> Result<Inventory> {
         full_day_blocked: draft.manual_recheck_required(),
         evidence: "saved_local_only_not_remote_proof_or_retry_permission",
         summary: InventorySummary::from_rows(&entries),
+        saved_minutes: InventoryMinutes::from_rows(&entries),
         entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_minutes_are_exact_and_do_not_reinterpret_zero_minute_holds() {
+        fn row(status: EntryStatus, minutes: u32) -> Row {
+            Row {
+                issue: "DEMO-1".into(),
+                minutes,
+                status,
+                receipt_backend: None,
+                receipt_outcome: None,
+                receipt_id: None,
+                blocked_reason: None,
+                local_observation_id: None,
+                next_action: match status {
+                    EntryStatus::Uncertain | EntryStatus::Blocked => "blocked_no_usable_receipt",
+                    _ => "review_saved_draft",
+                },
+            }
+        }
+        let rows = [
+            row(EntryStatus::Draft, u32::MAX),
+            row(EntryStatus::Sent, u32::MAX),
+            row(EntryStatus::Failed, 17),
+            row(EntryStatus::Uncertain, 0),
+        ];
+        let minutes = InventoryMinutes::from_rows(&rows);
+        assert_eq!(minutes.total, 2 * u64::from(u32::MAX) + 17);
+        assert_eq!(minutes.sent_recorded, u64::from(u32::MAX));
+        assert_eq!(minutes.held, 0);
+        // Zero minutes never removes an uncertain row from the existing
+        // held-row interpretation, whose source is status, not duration.
+        let counts = InventorySummary::from_rows(&rows);
+        assert_eq!(counts.uncertain, 1);
+        assert_eq!(counts.held_no_usable_receipt, 1);
+        let empty = InventoryMinutes::from_rows(&[]);
+        assert_eq!(empty.total, 0);
+        assert_eq!(empty.held, 0);
+    }
 }

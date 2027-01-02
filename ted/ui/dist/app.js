@@ -3664,13 +3664,17 @@ function worklogInventoryPanel(draft) {
                 draft: 0, sent: 0, failed: 0, blocked: 0, uncertain: 0,
                 held_jira_id_review: 0, held_tempo_marker_review: 0, held_no_usable_receipt: 0, held_local_observation_review: 0,
             };
+            const minutes = {
+                total: 0, draft: 0, sent_recorded: 0, failed: 0, blocked: 0, uncertain: 0, held: 0,
+            };
             const expected = new Map(draft.entries.map(e => [e.key, e]));
             const seen = new Set();
             if (!view || view.date !== draft.date || view.revision !== draft.revision ||
                 view.evidence !== "saved_local_only_not_remote_proof_or_retry_permission" ||
                 typeof view.full_day_blocked !== "boolean" ||
                 !Array.isArray(view.entries) || view.entries.length !== expected.size || view.entries.length > 1000 ||
-                !view.summary || typeof view.summary !== "object")
+                !view.summary || typeof view.summary !== "object" ||
+                !view.saved_minutes || typeof view.saved_minutes !== "object" || Array.isArray(view.saved_minutes))
                 throw new Error("Inventory mismatch");
             const list = h("ul");
             for (const row of view.entries) {
@@ -3678,6 +3682,7 @@ function worklogInventoryPanel(draft) {
                 const action = Object.prototype.hasOwnProperty.call(worklogInventoryActions, row.next_action)
                     ? worklogInventoryActions[row.next_action] : undefined;
                 if (!entry || seen.has(row.issue) || row.minutes !== entry.minutes || row.status !== entry.status ||
+                    !Number.isInteger(row.minutes) || row.minutes < 0 || row.minutes > 0xffffffff ||
                     !action || !action.statuses.includes(row.status))
                     throw new Error("Inventory row mismatch");
                 const recorded = row.next_action === "recorded_local_observation_review_only";
@@ -3690,6 +3695,10 @@ function worklogInventoryPanel(draft) {
                     throw new Error("Inventory local observation mismatch");
                 seen.add(row.issue);
                 counts[row.status]++;
+                // At most 1000 u32 durations, hence every sum is a safe JS integer.
+                // Read-only totals are never used to decide the day fence.
+                minutes.total += row.minutes;
+                minutes[row.status === "sent" ? "sent_recorded" : row.status] += row.minutes;
                 if (row.next_action === "verify_exact_jira_id_separately")
                     counts.held_jira_id_review++;
                 if (row.next_action === "verify_exact_tempo_marker_separately")
@@ -3701,11 +3710,15 @@ function worklogInventoryPanel(draft) {
                 list.append(h("li", { textContent: `${entry.key} · ${entry.minutes} dk · ${action.label}${recorded ? ` (ID ${row.local_observation_id})` : ""}` }));
             }
             const held = counts.blocked + counts.uncertain;
+            minutes.held = minutes.blocked + minutes.uncertain;
+            if (Object.keys(view.saved_minutes).length !== Object.keys(minutes).length ||
+                Object.keys(minutes).some(key => !Number.isSafeInteger(view.saved_minutes[key]) || view.saved_minutes[key] !== minutes[key]))
+                throw new Error("Inventory saved minutes mismatch");
             if (view.full_day_blocked !== (held > 0) ||
                 Object.keys(counts).some(key => view.summary[key] !== counts[key]) ||
                 counts.held_jira_id_review + counts.held_tempo_marker_review + counts.held_no_usable_receipt + counts.held_local_observation_review !== held)
                 throw new Error("Inventory summary mismatch");
-            result.replaceChildren(h("p", { textContent: `Taslak: ${counts.draft} · Gönderildi kaydı: ${counts.sent} · Hata: ${counts.failed} · Ön kontrol engeli: ${counts.blocked} · Belirsiz: ${counts.uncertain}` }), h("p", { class: held ? "warn" : "muted", textContent: held ? `Günün kayıt engeli: ${held} satır. Jira ID incelemesi: ${counts.held_jira_id_review} · Tempo marker incelemesi: ${counts.held_tempo_marker_review} · Kullanılabilir makbuz yok: ${counts.held_no_usable_receipt} · Yerel kanıt kaydı: ${counts.held_local_observation_review}. Engel değişmedi.` : "Kaydedilmiş revizyonda engelli veya belirsiz satır yok; bu bir gönderim izni değildir." }), list);
+            result.replaceChildren(h("p", { textContent: `Taslak: ${counts.draft} · Gönderildi kaydı: ${counts.sent} · Hata: ${counts.failed} · Ön kontrol engeli: ${counts.blocked} · Belirsiz: ${counts.uncertain}` }), h("p", { class: "small", textContent: `Kaydedilmiş süre (uzak kayıt toplamı değil): ${minutes.total} dk · Taslak ${minutes.draft} dk · Gönderildi kaydı ${minutes.sent_recorded} dk · Hata ${minutes.failed} dk · Ön kontrol engeli ${minutes.blocked} dk · Belirsiz ${minutes.uncertain} dk · Engelli/belirsiz toplam ${minutes.held} dk.` }), h("p", { class: held ? "warn" : "muted", textContent: held ? `Günün kayıt engeli: ${held} satır. Jira ID incelemesi: ${counts.held_jira_id_review} · Tempo marker incelemesi: ${counts.held_tempo_marker_review} · Kullanılabilir makbuz yok: ${counts.held_no_usable_receipt} · Yerel kanıt kaydı: ${counts.held_local_observation_review}. Engel değişmedi.` : "Kaydedilmiş revizyonda engelli veya belirsiz satır yok; bu bir gönderim izni değildir." }), list);
         }
         catch {
             if (box.isConnected)
@@ -13199,8 +13212,22 @@ async function renderConfluence() {
                 const lines = cfRows(d.lines);
                 view.replaceChildren(heading(d.too_large === true || d.complete === false ? "Yerel fark (kısmi / doğrulanamadı)" : d.changed === true ? "Yerel fark" : "Fark yok", "+" + cfText(d.added) + " −" + cfText(d.removed)), evidence(d), d.too_large === true ? h("p", { class: "muted", textContent: "Sayfa fark göstermek için çok büyük; fark hesaplanmadı." }) : h("pre", { class: "cf-diff" }, ...lines.map(l => h("div", { class: "cf-d" + (l.op === "+" ? " add" : l.op === "-" ? " del" : ""), textContent: (l.op === "=" ? "  " : cfText(l.op) + " ") + cfText(l.text) }))));
             });
-            const excerpt = (start) => void run({ action: "local_page", page_id: id, start_line: start, line_count: 40 }, view, d => {
+            let lastExcerptRevision = "";
+            const excerpt = (start, count = 40, cursor) => void run({ action: "local_page", page_id: id, start_line: start, line_count: count }, view, d => {
+                if (cfText(d.page_id) !== id || Number(d.start_line) !== start) {
+                    showError(view, "Alıntı sayfası veya başlangıç satırı eşleşmedi.");
+                    return;
+                }
                 const lines = cfRows(d.lines);
+                const version = cfText(d.version), hash = cfText(d.content_sha256);
+                if (!/^\d+$/.test(version) || !/^[0-9a-f]{64}$/i.test(hash)) {
+                    showError(view, "Alıntı kaynak sürümü doğrulanamadı.");
+                    return;
+                }
+                const revision = version + ":" + hash.toLowerCase();
+                const changed = !!lastExcerptRevision && lastExcerptRevision !== revision;
+                const history = cursor?.revision === revision && cursor.count === count ? cursor.starts : [];
+                lastExcerptRevision = revision;
                 const citation = "Yerel ayna · sayfa " + cfText(d.page_id) + " · v" + cfText(d.version) + " · SHA256 " + cfText(d.content_sha256);
                 const text = citation + "\n" + lines.map(l => cfText(l.line) + ": " + cfText(l.excerpt) + (l.excerpt_truncated === true ? " … [kesildi]" : "")).join("\n");
                 const next = Number(d.next_line);
@@ -13215,7 +13242,33 @@ async function renderConfluence() {
                     area.select();
                     message.textContent = "Metin seçildi. Ctrl+C ile kopyalayın.";
                 } })(); });
-                view.replaceChildren(heading("Sınırlı yerel ajan alıntısı", "Satır " + start + " · " + cfText(d.total_lines) + " toplam"), evidence(d), dirtyBadge(d.dirty), area, row(copy, message, ...(next > start ? [button("Sonraki 40 satır", () => excerpt(next))] : [])));
+                const total = Number(d.total_lines);
+                if (!Number.isSafeInteger(total) || total < 0) {
+                    showError(view, "Alıntı satır sınırı doğrulanamadı.");
+                    return;
+                }
+                const startInput = input("Başlangıç satırı", String(start), "number");
+                startInput.min = "1";
+                startInput.max = String(Math.min(1000000, Math.max(1, total)));
+                startInput.step = "1";
+                const countInput = input("Satır sayısı (1–100)", String(count), "number");
+                countInput.min = "1";
+                countInput.max = "100";
+                countInput.step = "1";
+                const rangeMessage = h("span", { class: "warn small", role: "status" });
+                const jump = () => {
+                    const first = startInput.valueAsNumber, size = countInput.valueAsNumber;
+                    if (!Number.isInteger(first) || first < 1 || first > Number(startInput.max) || !Number.isInteger(size) || size < 1 || size > 100) {
+                        rangeMessage.textContent = "Geçerli başlangıç satırı ve 1–100 arası satır sayısı girin.";
+                        return;
+                    }
+                    excerpt(first, size);
+                };
+                const labelRange = row(h("label", {}, "Başlangıç ", startInput), h("label", {}, "Satır sayısı ", countInput), button("Aralığı oku", jump), rangeMessage);
+                const previous = history[history.length - 1] ?? Math.max(1, start - count);
+                const pageRange = row(copy, message, ...(start > 1 ? [button(history.length ? "Önceki okunan aralık" : "Önceki aralık (yaklaşık)", () => excerpt(previous, count, { revision, count, starts: history.slice(0, -1) }))] : []), ...(Number.isInteger(next) && next === start + lines.length && next > start && next <= Math.min(1000000, total) ?
+                    [button("Sonraki " + count + " satır", () => excerpt(next, count, { revision, count, starts: [...history, start].slice(-256) }))] : []));
+                view.replaceChildren(heading("Sınırlı yerel ajan alıntısı", "Satır " + start + " · " + cfText(d.total_lines) + " toplam"), evidence(d), dirtyBadge(d.dirty), ...(changed ? [h("p", { class: "warn small", textContent: "Yerel sayfa sürümü veya içeriği değişti; önceki aralık geçmişi sıfırlandı. Eski alıntılarla birleştirmeyin." })] : []), labelRange, area, pageRange);
             });
             const refreshLocal = (children) => {
                 if (!confirm(children ? "Alt sayfalar dahil (en çok 3 derinlik) ağdan çekilecek; yerel değişiklikler korunur. Devam?" : (dirty ? "Yerel değişiklik korunur; sayfa atlanabilir. Devam?" : "Bu sayfa ağdan güncellenecek. Devam?")))

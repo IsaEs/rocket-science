@@ -107,6 +107,9 @@ jobs:
 
   draft:
     needs: smoke
+    # The paired job can be intentionally skipped after verified evidence reuse.
+    # Override transitive default success() without accepting failed/skipped smoke.
+    if: ${{ !cancelled() && needs.smoke.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

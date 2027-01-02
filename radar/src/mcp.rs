@@ -82,7 +82,11 @@ impl McpContext {
             }
         }
         let http = Arc::new(build_http_client_with_cache(
-            network, profile, cache, self.fresh,
+            network,
+            profile,
+            cache,
+            self.fresh,
+            crate::output::http_diagnostics(),
         )?);
         *client = Some(CachedHttpClient {
             network: network.clone(),

@@ -44,37 +44,183 @@ impl HttpStatusError {
 #[cfg(test)]
 pub type MockHandler = Arc<dyn Fn(&reqwest::Request) -> (u16, String) + Send + Sync>;
 
+/// Per-client transport diagnostics. The caller owns the destination.
+/// No raw request/response/settings objects are exposed. Failure detail is
+/// exactly the existing formatted error (which may contain legacy shortened
+/// response text); future destinations must not assume it is sanitized.
+pub(crate) enum HttpDiagnostic<'a> {
+    StaleCache {
+        service: &'a str,
+    },
+    CacheRefreshWriteFailed {
+        detail: &'a str,
+    },
+    CacheRefreshUpstreamFailed {
+        detail: &'a str,
+    },
+    CacheRefreshLockFailed,
+    RateLimitedRetry {
+        service: &'a str,
+        wait_seconds: u64,
+        attempt: u32,
+        max_attempts: u32,
+    },
+}
+
+impl std::fmt::Display for HttpDiagnostic<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StaleCache { service } => write!(
+                f, "Radar: {service} yanıtı stale cache'den veriliyor; arka planda yenileniyor"
+            ),
+            Self::CacheRefreshWriteFailed { detail } => write!(
+                f, "Radar cache yenilemesi başarısız: {detail}"
+            ),
+            Self::CacheRefreshUpstreamFailed { detail } => write!(
+                f, "Radar cache arka plan yenilemesi başarısız: {detail}"
+            ),
+            Self::CacheRefreshLockFailed => f.write_str("Radar cache yenileme kilidi kullanılamıyor"),
+            Self::RateLimitedRetry { service, wait_seconds, attempt, max_attempts } => write!(
+                f, "Radar: {service} istek sınırına takıldı (429); {wait_seconds} sn sonra yeniden denenecek ({attempt}/{max_attempts})"
+            ),
+        }
+    }
+}
+
+pub(crate) trait HttpDiagnosticSink: Send + Sync {
+    /// Do not retain borrowed event data. Delivery is synchronous, as was
+    /// stderr output before injection. No I/O result changes request outcomes.
+    fn emit(&self, event: HttpDiagnostic<'_>);
+}
+
+#[cfg(test)]
+fn discard_diagnostics() -> Arc<dyn HttpDiagnosticSink> {
+    struct Discard;
+    impl HttpDiagnosticSink for Discard {
+        fn emit(&self, _: HttpDiagnostic<'_>) {}
+    }
+    Arc::new(Discard)
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct RecordingDiagnostics(Mutex<Vec<String>>);
+
+#[cfg(test)]
+impl HttpDiagnosticSink for RecordingDiagnostics {
+    fn emit(&self, event: HttpDiagnostic<'_>) {
+        self.0.lock().unwrap().push(event.to_string());
+    }
+}
+
 #[derive(Clone)]
 pub struct RadarHttp {
     client: Client,
     network: NetworkConfig,
+    diagnostics: Arc<dyn HttpDiagnosticSink>,
     request_limit: Arc<Semaphore>,
     cache: Option<Arc<CacheStore>>,
     profile: String,
     fresh: bool,
-    refreshing: Arc<Mutex<HashSet<String>>>,
-    refresh_count: Arc<AtomicUsize>,
-    refresh_notify: Arc<tokio::sync::Notify>,
+    refresh: Arc<RefreshState>,
     #[cfg(test)]
     mock: Option<MockHandler>,
 }
 
+// All refresh bookkeeping belongs to one configured HTTP client. A
+// cloned/fresh/exact variant sees the same state; an independently built
+// client has a distinct owner even when it reuses the reqwest pool. This
+// groups the existing bookkeeping; it does not yet own spawned task handles
+// or change cancellation/flush behavior.
+#[derive(Default)]
+struct RefreshState {
+    keys: Mutex<HashSet<String>>,
+    pending: AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+impl RefreshState {
+    fn claim(
+        self: &Arc<Self>,
+        key: &str,
+        diagnostics: &Arc<dyn HttpDiagnosticSink>,
+    ) -> Result<Option<RefreshClaim>> {
+        let mut keys = self
+            .keys
+            .lock()
+            .map_err(|_| anyhow!("Cache yenileme kilidi kullanılamıyor"))?;
+        if !keys.insert(key.to_owned()) {
+            return Ok(None);
+        }
+        Ok(Some(RefreshClaim {
+            owner: self.clone(),
+            key: key.to_owned(),
+            diagnostics: diagnostics.clone(),
+            counted: None,
+        }))
+    }
+
+    fn begin(self: &Arc<Self>) -> RefreshCounterGuard {
+        let guard = RefreshCounterGuard {
+            owner: self.clone(),
+        };
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        guard
+    }
+}
+
 struct RefreshCounterGuard {
-    count: Arc<AtomicUsize>,
-    notify: Arc<tokio::sync::Notify>,
+    owner: Arc<RefreshState>,
 }
 
 impl Drop for RefreshCounterGuard {
     fn drop(&mut self) {
-        self.count.fetch_sub(1, Ordering::AcqRel);
-        self.notify.notify_one();
+        self.owner.pending.fetch_sub(1, Ordering::AcqRel);
+        self.owner.notify.notify_one();
+    }
+}
+
+/// Own the dedup key from insertion through task completion. Generation
+/// failure and cancellation drop the claim too. The pending count starts
+/// only after generation succeeds, just as before.
+struct RefreshClaim {
+    owner: Arc<RefreshState>,
+    key: String,
+    diagnostics: Arc<dyn HttpDiagnosticSink>,
+    counted: Option<RefreshCounterGuard>,
+}
+
+impl RefreshClaim {
+    fn prepare(
+        mut self,
+        generation: impl FnOnce() -> Result<Option<u64>>,
+    ) -> Result<(Self, Option<u64>)> {
+        let generation = generation()?;
+        self.counted = Some(self.owner.begin());
+        Ok((self, generation))
+    }
+}
+
+impl Drop for RefreshClaim {
+    fn drop(&mut self) {
+        match self.owner.keys.lock() {
+            Ok(mut keys) => {
+                keys.remove(&self.key);
+            }
+            Err(_) => self
+                .diagnostics
+                .emit(HttpDiagnostic::CacheRefreshLockFailed),
+        }
+        // A waiter sees a completed count only after the dedup key was
+        // released (the existing normal completion order).
+        drop(self.counted.take());
     }
 }
 
 impl RadarHttp {
     #[cfg(test)]
     pub fn new(net: &NetworkConfig) -> Result<Self> {
-        Self::build(net, None, String::new(), false)
+        Self::build(net, None, String::new(), false, discard_diagnostics())
     }
 
     pub fn new_with_cache(
@@ -82,6 +228,7 @@ impl RadarHttp {
         profile: &str,
         cache_config: &CacheConfig,
         fresh: bool,
+        diagnostics: Arc<dyn HttpDiagnosticSink>,
     ) -> Result<Self> {
         let cache = if cache_config.enabled {
             Some(Arc::new(CacheStore::open_default(
@@ -90,7 +237,7 @@ impl RadarHttp {
         } else {
             None
         };
-        Self::build(net, cache, profile.to_string(), fresh)
+        Self::build(net, cache, profile.to_string(), fresh, diagnostics)
     }
 
     fn build(
@@ -98,8 +245,16 @@ impl RadarHttp {
         cache: Option<Arc<CacheStore>>,
         profile: String,
         fresh: bool,
+        diagnostics: Arc<dyn HttpDiagnosticSink>,
     ) -> Result<Self> {
-        Self::build_with_client(build_reqwest_client(net)?, net, cache, profile, fresh)
+        Self::build_with_client(
+            build_reqwest_client(net)?,
+            net,
+            cache,
+            profile,
+            fresh,
+            diagnostics,
+        )
     }
 
     fn build_with_client(
@@ -108,17 +263,17 @@ impl RadarHttp {
         cache: Option<Arc<CacheStore>>,
         profile: String,
         fresh: bool,
+        diagnostics: Arc<dyn HttpDiagnosticSink>,
     ) -> Result<Self> {
         Ok(Self {
             client,
             network: network.clone(),
+            diagnostics,
             request_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             cache,
             profile,
             fresh,
-            refreshing: Arc::new(Mutex::new(HashSet::new())),
-            refresh_count: Arc::new(AtomicUsize::new(0)),
-            refresh_notify: Arc::new(tokio::sync::Notify::new()),
+            refresh: Arc::new(RefreshState::default()),
             #[cfg(test)]
             mock: None,
         })
@@ -126,6 +281,14 @@ impl RadarHttp {
 
     #[cfg(test)]
     pub fn with_mock(handler: MockHandler) -> Self {
+        Self::with_mock_and_diagnostics(handler, discard_diagnostics())
+    }
+
+    #[cfg(test)]
+    fn with_mock_and_diagnostics(
+        handler: MockHandler,
+        diagnostics: Arc<dyn HttpDiagnosticSink>,
+    ) -> Self {
         Self {
             client: Client::new(),
             network: NetworkConfig {
@@ -133,13 +296,12 @@ impl RadarHttp {
                 timeout_seconds: 30,
                 bypass_proxy: true,
             },
+            diagnostics,
             request_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             cache: None,
             profile: String::new(),
             fresh: false,
-            refreshing: Arc::new(Mutex::new(HashSet::new())),
-            refresh_count: Arc::new(AtomicUsize::new(0)),
-            refresh_notify: Arc::new(tokio::sync::Notify::new()),
+            refresh: Arc::new(RefreshState::default()),
             mock: Some(handler),
         }
     }
@@ -367,9 +529,8 @@ impl RadarHttp {
                     }
                     CacheHit::Stale(body) => {
                         self.schedule_refresh(request.try_clone(), key, service, policy)?;
-                        eprintln!(
-                            "Radar: {service} yanıtı stale cache'den veriliyor; arka planda yenileniyor"
-                        );
+                        self.diagnostics
+                            .emit(HttpDiagnostic::StaleCache { service });
                         return Ok((
                             String::from_utf8(body).context("Cache yanıtı UTF-8 değil")?,
                             true,
@@ -417,36 +578,25 @@ impl RadarHttp {
         let Some(request) = request else {
             return Ok(());
         };
-        let mut refreshing = self
-            .refreshing
-            .lock()
-            .map_err(|_| anyhow!("Cache yenileme kilidi kullanılamıyor"))?;
-        if !refreshing.insert(key.to_string()) {
+        let Some(claim) = self.refresh.claim(key, &self.diagnostics)? else {
             return Ok(());
-        }
-        drop(refreshing);
-
-        let http = self.clone();
-        let key = key.to_string();
-        let service = service.to_string();
-        let generation = self
-            .cache
-            .as_ref()
-            .map(|cache| cache.generation())
-            .transpose()?;
-        let refresh_guard = RefreshCounterGuard {
-            count: Arc::clone(&self.refresh_count),
-            notify: Arc::clone(&self.refresh_notify),
         };
-        self.refresh_count.fetch_add(1, Ordering::AcqRel);
+        let http = self.clone();
+        let service = service.to_string();
+        let (claim, generation) = claim.prepare(|| {
+            self.cache
+                .as_ref()
+                .map(|cache| cache.generation())
+                .transpose()
+        })?;
         tokio::spawn(async move {
-            let _refresh_guard = refresh_guard;
+            let claim = claim;
             match http.send_upstream(request, &service, None).await {
                 Ok(body) => {
                     if let (Some(cache), Some((tier, resource))) = (&http.cache, policy) {
                         if let Err(err) = cache.put_at_generation(
                             CacheWrite {
-                                key: &key,
+                                key: &claim.key,
                                 profile: &http.profile,
                                 service: service_id(&service),
                                 resource: &resource,
@@ -455,17 +605,18 @@ impl RadarHttp {
                             },
                             generation,
                         ) {
-                            eprintln!("Radar cache yenilemesi başarısız: {err:#}");
+                            http.diagnostics
+                                .emit(HttpDiagnostic::CacheRefreshWriteFailed {
+                                    detail: &format!("{err:#}"),
+                                });
                         }
                     }
                 }
-                Err(err) => eprintln!("Radar cache arka plan yenilemesi başarısız: {err:#}"),
-            }
-            match http.refreshing.lock() {
-                Ok(mut refreshing) => {
-                    refreshing.remove(&key);
-                }
-                Err(_) => eprintln!("Radar cache yenileme kilidi kullanılamıyor"),
+                Err(err) => http
+                    .diagnostics
+                    .emit(HttpDiagnostic::CacheRefreshUpstreamFailed {
+                        detail: &format!("{err:#}"),
+                    }),
             }
         });
         Ok(())
@@ -473,8 +624,8 @@ impl RadarHttp {
 
     pub async fn wait_for_cache_refreshes(&self) -> Result<()> {
         loop {
-            let notified = self.refresh_notify.notified();
-            if self.refresh_count.load(Ordering::Acquire) == 0 {
+            let notified = self.refresh.notify.notified();
+            if self.refresh.pending.load(Ordering::Acquire) == 0 {
                 return Ok(());
             }
             notified.await;
@@ -579,10 +730,12 @@ impl RadarHttp {
                 (body, None) => return Ok(body),
                 (_, Some(wait)) => {
                     attempt += 1;
-                    eprintln!(
-                        "Radar: {service} istek sınırına takıldı (429); {} sn sonra yeniden denenecek ({attempt}/{MAX_RATE_LIMIT_RETRIES})",
-                        wait.as_secs().max(1)
-                    );
+                    self.diagnostics.emit(HttpDiagnostic::RateLimitedRetry {
+                        service,
+                        wait_seconds: wait.as_secs().max(1),
+                        attempt,
+                        max_attempts: MAX_RATE_LIMIT_RETRIES,
+                    });
                     tokio::time::sleep(wait).await;
                 }
             }
@@ -944,8 +1097,9 @@ pub fn build_http_client_with_cache(
     profile: &str,
     cache: &CacheConfig,
     fresh: bool,
+    diagnostics: Arc<dyn HttpDiagnosticSink>,
 ) -> Result<RadarHttp> {
-    RadarHttp::new_with_cache(net, profile, cache, fresh)
+    RadarHttp::new_with_cache(net, profile, cache, fresh, diagnostics)
 }
 
 pub fn build_http_client_with_pool(
@@ -954,6 +1108,7 @@ pub fn build_http_client_with_pool(
     cache_config: &CacheConfig,
     fresh: bool,
     pool: &HttpClientPool,
+    diagnostics: Arc<dyn HttpDiagnosticSink>,
 ) -> Result<RadarHttp> {
     let cache = if cache_config.enabled {
         Some(Arc::new(CacheStore::open_default(
@@ -962,7 +1117,14 @@ pub fn build_http_client_with_pool(
     } else {
         None
     };
-    RadarHttp::build_with_client(pool.client(net)?, net, cache, profile.to_string(), fresh)
+    RadarHttp::build_with_client(
+        pool.client(net)?,
+        net,
+        cache,
+        profile.to_string(),
+        fresh,
+        diagnostics,
+    )
 }
 
 static SHARED_HTTP_CLIENT_POOL: OnceLock<HttpClientPool> = OnceLock::new();
@@ -972,9 +1134,10 @@ pub fn build_http_client_with_shared_pool(
     profile: &str,
     cache_config: &CacheConfig,
     fresh: bool,
+    diagnostics: Arc<dyn HttpDiagnosticSink>,
 ) -> Result<RadarHttp> {
     let pool = SHARED_HTTP_CLIENT_POOL.get_or_init(HttpClientPool::default);
-    build_http_client_with_pool(net, profile, cache_config, fresh, pool)
+    build_http_client_with_pool(net, profile, cache_config, fresh, pool, diagnostics)
 }
 
 /// Appends `suffix` (e.g. `"/api"`) only if `base` does not already end with it.
@@ -1002,6 +1165,115 @@ mod cache_tests {
             timeout_seconds: 30,
             bypass_proxy: true,
         }
+    }
+
+    #[test]
+    fn refresh_state_is_shared_by_client_copies_not_by_independent_clients() {
+        let http = RadarHttp::with_mock(Arc::new(|_| panic!("no transport use")));
+        let clone = http.clone();
+        let fresh = http.fresh_copy();
+        let exact = http.exact_worklog_copy().unwrap();
+        let other = RadarHttp::with_mock(Arc::new(|_| panic!("no transport use")));
+        for copy in [&clone, &fresh, &exact] {
+            assert!(Arc::ptr_eq(&http.refresh, &copy.refresh));
+        }
+        assert!(!Arc::ptr_eq(&http.refresh, &other.refresh));
+        http.refresh
+            .keys
+            .lock()
+            .unwrap()
+            .insert("fixture-key".to_owned());
+        assert!(clone.refresh.keys.lock().unwrap().contains("fixture-key"));
+        assert!(other.refresh.keys.lock().unwrap().is_empty());
+        let first = http.refresh.begin();
+        let second = fresh.refresh.begin();
+        assert_eq!(exact.refresh.pending.load(Ordering::Acquire), 2);
+        assert_eq!(other.refresh.pending.load(Ordering::Acquire), 0);
+        drop(first);
+        assert_eq!(clone.refresh.pending.load(Ordering::Acquire), 1);
+        drop(second);
+        assert_eq!(http.refresh.pending.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn waiter_and_guard_use_same_owner_without_transport() {
+        use std::{
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
+        let http = RadarHttp::with_mock(Arc::new(|_| panic!("no transport use")));
+        let clone = http.clone();
+        let other = RadarHttp::with_mock(Arc::new(|_| panic!("no transport use")));
+        let guard = clone.refresh.begin();
+        other.wait_for_cache_refreshes().await.unwrap();
+        let mut waiter = std::pin::pin!(http.wait_for_cache_refreshes());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(waiter.as_mut().poll(&mut cx), Poll::Pending));
+        drop(guard);
+        assert!(matches!(waiter.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    }
+
+    #[test]
+    fn refresh_claim_releases_key_when_generation_read_fails() {
+        let owner = Arc::new(RefreshState::default());
+        let diagnostics = discard_diagnostics();
+        let claim = owner.claim("fixture", &diagnostics).unwrap().unwrap();
+        assert!(owner.claim("fixture", &diagnostics).unwrap().is_none());
+        let error = claim
+            .prepare(|| Err(anyhow!("synthetic generation failure")))
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "synthetic generation failure");
+        assert_eq!(owner.pending.load(Ordering::Acquire), 0);
+        assert!(owner.keys.lock().unwrap().is_empty());
+        let claim = owner.claim("fixture", &diagnostics).unwrap().unwrap();
+        let (claim, generation) = claim.prepare(|| Ok(Some(7))).unwrap();
+        assert_eq!(generation, Some(7));
+        assert_eq!(owner.pending.load(Ordering::Acquire), 1);
+        drop(claim);
+        assert!(owner.keys.lock().unwrap().is_empty());
+        assert_eq!(owner.pending.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn refresh_claim_drops_with_unpolled_or_aborted_task() {
+        let http = RadarHttp::with_mock(Arc::new(|_| panic!("no transport use")));
+        let owner = &http.refresh;
+        let prepare = || {
+            owner
+                .claim("fixture", &http.diagnostics)
+                .unwrap()
+                .unwrap()
+                .prepare(|| Ok(None))
+                .unwrap()
+                .0
+        };
+        let claim = prepare();
+        let waiting = async move {
+            let _claim = claim;
+            std::future::pending::<()>().await;
+        };
+        assert_eq!(owner.pending.load(Ordering::Acquire), 1);
+        drop(waiting); // cancellation before the task has been polled
+        assert!(owner.keys.lock().unwrap().is_empty());
+        assert_eq!(owner.pending.load(Ordering::Acquire), 0);
+
+        let claim = prepare();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _claim = claim;
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        ready.await.unwrap();
+        assert!(owner.claim("fixture", &http.diagnostics).unwrap().is_none());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(owner.keys.lock().unwrap().is_empty());
+        assert_eq!(owner.pending.load(Ordering::Acquire), 0);
+        http.wait_for_cache_refreshes().await.unwrap();
+        drop(prepare()); // the same key can be scheduled again
+        assert_eq!(owner.pending.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -1054,11 +1326,30 @@ mod cache_tests {
         let server = tokio::spawn(serve_json_requests(listener, 3));
         let path = temporary_cache_path("profile");
         let cache = Arc::new(CacheStore::open(&path, false).unwrap());
-        let prod =
-            RadarHttp::build(&network(), Some(Arc::clone(&cache)), "prod".into(), false).unwrap();
-        let uat =
-            RadarHttp::build(&network(), Some(Arc::clone(&cache)), "uat".into(), false).unwrap();
-        let fresh = RadarHttp::build(&network(), Some(cache), "prod".into(), true).unwrap();
+        let prod = RadarHttp::build(
+            &network(),
+            Some(Arc::clone(&cache)),
+            "prod".into(),
+            false,
+            discard_diagnostics(),
+        )
+        .unwrap();
+        let uat = RadarHttp::build(
+            &network(),
+            Some(Arc::clone(&cache)),
+            "uat".into(),
+            false,
+            discard_diagnostics(),
+        )
+        .unwrap();
+        let fresh = RadarHttp::build(
+            &network(),
+            Some(cache),
+            "prod".into(),
+            true,
+            discard_diagnostics(),
+        )
+        .unwrap();
         let url = format!("http://{address}/rest/api/2/search?jql=project%3DCORE");
 
         assert_eq!(
@@ -1083,14 +1374,81 @@ mod cache_tests {
     }
 
     #[tokio::test]
+    async fn stale_refresh_diagnostics_stay_with_the_injected_client_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(CacheStore::open(&dir.path().join("fixture.redb"), false).unwrap());
+        let diagnostics = Arc::new(RecordingDiagnostics::default());
+        let other_diagnostics = Arc::new(RecordingDiagnostics::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let mut http = RadarHttp::with_mock_and_diagnostics(
+            Arc::new(move |_| {
+                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (200, r#"{"value":1}"#.into())
+                } else {
+                    (503, "fixture unavailable".into())
+                }
+            }),
+            diagnostics.clone(),
+        );
+        http.cache = Some(cache.clone());
+        http.profile = "fixture".into();
+        let other = RadarHttp::with_mock_and_diagnostics(
+            Arc::new(|_| (200, r#"{"value":2}"#.into())),
+            other_diagnostics.clone(),
+        );
+        let url = "https://confluence.invalid/rest/api/content/42";
+        assert_eq!(
+            http.send_json(http.get(url), "Confluence").await.unwrap()["value"],
+            1
+        );
+        cache
+            .set_entry_age(
+                &cache_key("fixture", "confluence", url),
+                crate::cache::CacheTier::Content.ttl_seconds().0 + 1,
+            )
+            .unwrap();
+        let cloned = http.clone();
+        let stale = cloned
+            .send_json(cloned.get(url), "Confluence")
+            .await
+            .unwrap();
+        assert_eq!(stale["value"], 1);
+        assert_eq!(stale["_radar_cache"]["status"], "stale");
+        http.wait_for_cache_refreshes().await.unwrap();
+        assert_eq!(
+            other.send_json(other.get(url), "Confluence").await.unwrap()["value"],
+            2
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let mut events = diagnostics.0.lock().unwrap().clone();
+        events.sort(); // background refresh may finish before the stale notice
+        let mut expected = vec![
+            "Radar: Confluence yanıtı stale cache'den veriliyor; arka planda yenileniyor"
+                .to_owned(),
+            "Radar cache arka plan yenilemesi başarısız: Confluence HTTP 503: fixture unavailable"
+                .to_owned(),
+        ];
+        expected.sort();
+        assert_eq!(events, expected);
+        assert!(other_diagnostics.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn stale_content_is_marked_and_refreshed_in_background() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(serve_json_requests(listener, 2));
         let path = temporary_cache_path("swr");
         let cache = Arc::new(CacheStore::open(&path, false).unwrap());
-        let http =
-            RadarHttp::build(&network(), Some(Arc::clone(&cache)), "prod".into(), false).unwrap();
+        let http = RadarHttp::build(
+            &network(),
+            Some(Arc::clone(&cache)),
+            "prod".into(),
+            false,
+            discard_diagnostics(),
+        )
+        .unwrap();
         let url = format!("http://{address}/rest/api/content/42");
         assert_eq!(
             http.send_json(http.get(&url), "Confluence").await.unwrap()["value"],
@@ -1385,24 +1743,78 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn http_diagnostic_display_preserves_legacy_text() {
+        use super::HttpDiagnostic::*;
+        for (event, expected) in [
+            (
+                StaleCache { service: "Jira" },
+                "Radar: Jira yanıtı stale cache'den veriliyor; arka planda yenileniyor",
+            ),
+            (
+                CacheRefreshWriteFailed { detail: "fixture" },
+                "Radar cache yenilemesi başarısız: fixture",
+            ),
+            (
+                CacheRefreshUpstreamFailed { detail: "fixture" },
+                "Radar cache arka plan yenilemesi başarısız: fixture",
+            ),
+            (
+                CacheRefreshLockFailed,
+                "Radar cache yenileme kilidi kullanılamıyor",
+            ),
+            (
+                RateLimitedRetry {
+                    service: "Jira",
+                    wait_seconds: 2,
+                    attempt: 1,
+                    max_attempts: 3,
+                },
+                "Radar: Jira istek sınırına takıldı (429); 2 sn sonra yeniden denenecek (1/3)",
+            ),
+        ] {
+            assert_eq!(event.to_string(), expected);
+        }
+    }
+
     #[tokio::test]
     async fn reads_retry_on_429_and_then_succeed() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
-        let http = super::RadarHttp::with_mock(std::sync::Arc::new(move |_| {
-            if seen.fetch_add(1, Ordering::SeqCst) < 2 {
-                (429, "<html><title>Too Many Requests</title></html>".into())
-            } else {
-                (200, "{\"ok\":true}".into())
-            }
-        }));
+        let diagnostics = std::sync::Arc::new(super::RecordingDiagnostics::default());
+        let http = super::RadarHttp::with_mock_and_diagnostics(
+            std::sync::Arc::new(move |_| {
+                if seen.fetch_add(1, Ordering::SeqCst) < 2 {
+                    (429, "<html><title>Too Many Requests</title></html>".into())
+                } else {
+                    (200, "{\"ok\":true}".into())
+                }
+            }),
+            diagnostics.clone(),
+        );
+        let http = http.fresh_copy();
         let value = http
             .send_json(http.get("http://jira.local/x"), "Jira")
             .await
             .unwrap();
         assert_eq!(value["ok"], true);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let events = diagnostics.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        for (idx, event) in events.iter().enumerate() {
+            assert_eq!(
+                event,
+                &super::HttpDiagnostic::RateLimitedRetry {
+                    service: "Jira",
+                    wait_seconds: super::backoff(idx as u32, None).as_secs().max(1),
+                    attempt: idx as u32 + 1,
+                    max_attempts: super::MAX_RATE_LIMIT_RETRIES,
+                }
+                .to_string()
+            );
+            assert!(!event.contains("Too Many Requests"));
+        }
     }
 
     #[tokio::test]

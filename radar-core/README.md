@@ -6,6 +6,16 @@ and assembly of Radar's existing JSON response.
 
 - `jira::SearchPager`: constructs page requests from explicit start, limit and
   `all`; consumes already fetched JSON pages and returns a typed `SearchResult`.
+  `read_with` drives the same state with an injected asynchronous typed-page
+  adapter; `accept_reply` also supports synchronous fixtures. The typed
+  `SearchReadFailure` distinguishes a first-page transport error from a late
+  error with retained partial evidence. Radar's existing client delegates
+  pagination to this API and preserves its existing wire projection. Its
+  internal Jira read adapter borrows the already configured RadarHttp, base
+  and resolved token; only typed issue and search reads are available there.
+  Late transport errors retain both typed source and partial evidence until
+  JiraClient applies the legacy wire projection. This adapter is not public
+  and does not load settings or configure another transport.
 - `jira::IssueReadRequest` / `jira::SearchReadRequest`: preserve existing issue
   fields (including extra field-ID validation) and ordered search query values;
   keys remain opaque path-segment values and JQL remains server-validated.
@@ -13,7 +23,15 @@ and assembly of Radar's existing JSON response.
   encode issue keys as one segment and query values with its existing client.
 - Radar CLI/MCP/daemon continue to use the existing `JiraClient` and HTTP
   implementation, including authentication, TLS, caching, error semantics and
-  diagnostics. A first-page transport error remains an error; later errors
+  diagnostics. HTTP diagnostics are now injected per client (the executable
+  selects its existing process-stderr sink). Clones and background refreshes
+  keep the same sink. Refresh-key deduplication, pending count, and notification
+  also share one private per-client owner; this is bookkeeping only, not task
+  cancellation or a new refresh lifecycle. Dedup claims release on failed
+  generation reads, normal task completion or task drop; this does not add a
+  cancellation route or join detached tasks. The core still has no output or I/O dependency. Existing
+  formatted diagnostic details are not newly redacted. A first-page transport
+  error remains an error; later errors
   accompany partial results. The core does not read environment variables,
   files, credentials, or the network.
 - This is not yet a direct TED client; no direct transport switch and no change
