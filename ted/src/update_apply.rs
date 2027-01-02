@@ -214,12 +214,26 @@ fn pending_blocks(state_dir: &Path) -> Option<String> {
     }
 }
 
+/// The last result and whether it belongs to the request pending now, from one
+/// read of each file, so the two can never describe different moments.
+pub fn result_snapshot(state_dir: &Path) -> (Option<ApplyStatus>, bool) {
+    let request = pending(state_dir);
+    let result = last_result(state_dir);
+    let current = match (&request, &result) {
+        (Some(p), Some(r)) => {
+            r.attempt.as_deref() == Some(p.requested_at.as_str()) && r.tag == p.release.tag
+        }
+        _ => false,
+    };
+    (result, current)
+}
+
 /// The last result, only when it belongs to the request that is pending now.
 pub fn result_of_pending(state_dir: &Path) -> Option<ApplyStatus> {
-    let request = pending(state_dir)?;
-    last_result(state_dir).filter(|r| {
-        r.attempt.as_deref() == Some(request.requested_at.as_str()) && r.tag == request.release.tag
-    })
+    match result_snapshot(state_dir) {
+        (Some(result), true) => Some(result),
+        _ => None,
+    }
 }
 
 /// What a person must look at after an update that could not finish cleanly:
@@ -2846,5 +2860,19 @@ mod tests {
         assert!(update::status(dir.path()).apply_is_current);
         write_result_for(dir.path(), "unverified", "v2", None, Some("older".into()));
         assert!(!update::status(dir.path()).apply_is_current);
+    }
+
+    #[test]
+    fn the_result_and_its_currency_come_from_one_snapshot() {
+        let dir = checked_state();
+        assert_eq!(result_snapshot(dir.path()), (None, false));
+        write_result_for(dir.path(), "unverified", "v2", None, Some(LONG_AGO.into()));
+        let (result, current) = result_snapshot(dir.path());
+        assert!(
+            result.is_some() && !current,
+            "no pending request: a past result"
+        );
+        write_pending(dir.path(), LONG_AGO);
+        assert!(result_snapshot(dir.path()).1);
     }
 }

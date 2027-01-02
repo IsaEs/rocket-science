@@ -200,6 +200,14 @@ const fs=require("node:fs"),path=require("node:path");
   await page.evaluate(()=>{window.__write=api("/held-write",{method:"POST",body:"{}"}).catch(()=>{});});
   await page.waitForTimeout(100);
   assert.deepEqual(await guard("write-in-flight"),{attempt:"write-in-flight",clean:false},"a pending write blocks the close");
+  // Navigating to Files or Settings does not make a write in flight safe.
+  await page.evaluate(()=>{show("files");});
+  assert.deepEqual(await guard("write-then-files"),{attempt:"write-then-files",clean:false},"a pending write blocks the close on Files too");
+  await page.evaluate(()=>{manualUpdateExit={view,until:performance.now()+20_000};show("config");});
+  await page.waitForTimeout(100);
+  await page.evaluate(()=>{manualUpdateExit={view,until:performance.now()+20_000};});
+  assert.deepEqual(await guard("write-then-settings"),{attempt:"write-then-settings",clean:false},"and on Settings with an explicit intent");
+  await page.evaluate(()=>{show("prs");});
   releaseWrite();
   await page.evaluate(()=>window.__write);
   assert.deepEqual(await guard("write-done"),{attempt:"write-done",clean:widen},"a finished write no longer does");

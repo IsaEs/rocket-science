@@ -5431,6 +5431,10 @@ const UPDATE_WIDEN_BEYOND_FILES=true;
 // treated as unknown, and unknown never allows the app to close itself.
 const UPDATE_KNOWN_SCREENS=new Set(["today","issues","project","prs","worklog","approvals","confluence","files","deploy","jenkins","compare","errors","live","agents","performance","prompt-review","ai-ui-actions"]);
 function updateEditorClean():boolean {
+  // A write on its way to the daemon (an autosave, an approval...) is lost by a
+  // close on any screen, Files and Settings included. Only the update request
+  // itself is not counted (see api()).
+  if(writesInFlight>0)return false;
   // Compare drafts live in memory whichever screen is showing, and their cells
   // are contenteditable="plaintext-only", so both are checked explicitly.
   for(const draft of mergeDrafts.values())if(sideDirty(draft,"left")||sideDirty(draft,"right"))return false;

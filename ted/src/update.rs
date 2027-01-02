@@ -667,8 +667,7 @@ pub fn status(state_dir: &Path) -> Status {
         .and_then(|expect| selfupdate::bundle::prepared_status(state_dir, expect));
     status.apply_pending = crate::update_apply::pending(state_dir).is_some();
     status.apply_stuck = crate::update_apply::stuck(state_dir);
-    status.apply = crate::update_apply::last_result(state_dir);
-    status.apply_is_current = crate::update_apply::result_of_pending(state_dir).is_some();
+    (status.apply, status.apply_is_current) = crate::update_apply::result_snapshot(state_dir);
     status
 }
 
