@@ -68,8 +68,6 @@ pub struct App {
     /// Serializes PR gate runs (timer and "run now").
     gate_lock: Mutex<()>,
     gate_error: Mutex<Option<String>>,
-    /// Unsaved editor files last reported by the UI (the only place they live).
-    editor_state: std::sync::Mutex<Option<(Vec<String>, std::time::Instant)>>,
     deploy_store: deploy::Store,
     /// Serializes deploy checks and deploys, so one task is never deployed twice.
     deploy_lock: Mutex<()>,
@@ -395,7 +393,6 @@ async fn run_inner(
         gate_store: pr_gate::Store::new(&options.state_dir),
         gate_lock: Mutex::new(()),
         gate_error: Mutex::new(None),
-        editor_state: std::sync::Mutex::new(None),
         deploy_store: deploy::Store::new(&options.state_dir),
         deploy_lock: Mutex::new(()),
         jenkins_store: jenkins::Store::new(&options.state_dir),
@@ -639,6 +636,10 @@ async fn auto_update_step(app: &Arc<App>) {
     // A release that already failed, or was rolled back, is never retried by itself.
     if crate::update_apply::last_result(&app.state_dir).is_some_and(|r| {
         r.tag == expected.tag
+            && !r
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("ertelendi:"))
             && matches!(
                 r.state.as_str(),
                 "failed" | "rolled_back" | "rollback_failed"
@@ -1112,43 +1113,9 @@ async fn update_apply(
     }
 }
 
-/// How long an editor report stays trustworthy. The UI reports every few
-/// seconds; silence means it is unknown whether something is unsaved.
-const EDITOR_REPORT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(20);
-
-/// Unsaved editor text lives only in the web view and is lost when the desktop
-/// closes for an update. An update needs a fresh report that nothing is unsaved;
-/// an unknown state counts as unsaved.
-fn editor_block(
-    report: Option<&(Vec<String>, std::time::Instant)>,
-    now: std::time::Instant,
-) -> Result<(), String> {
-    match report {
-        None => {
-            Err("ertelendi: düzenleyici durumu bilinmiyor; kaydedilmemiş metin olabilir".into())
-        }
-        Some((_, at)) if now.saturating_duration_since(*at) > EDITOR_REPORT_MAX_AGE => {
-            Err("ertelendi: düzenleyici durumu güncel değil; kaydedilmemiş metin olabilir".into())
-        }
-        Some((files, _)) if !files.is_empty() => Err(format!(
-            "ertelendi: kaydedilmemiş dosyalar var ({}). Kaydedin veya kapatın, sonra tekrar deneyin.",
-            files.join(", ")
-        )),
-        Some(_) => Ok(()),
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct EditorState {
-    dirty: Vec<String>,
-}
-
-async fn ui_editor_state(State(app): State<Arc<App>>, Json(state): Json<EditorState>) -> Response {
-    let mut dirty = state.dirty;
-    dirty.truncate(50);
-    if let Ok(mut slot) = app.editor_state.lock() {
-        *slot = Some((dirty, std::time::Instant::now()));
-    }
+/// Compatibility endpoint for older dashboard assets. Browser reports never
+/// authorize or veto native exit; the actual native webview is challenged at exit.
+async fn ui_editor_state() -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -1161,14 +1128,6 @@ fn request_apply(app: &App, request: &crate::update::ExpectedRelease) -> Result<
             "Uygulama içi güncelleme yalnız TED masaüstünde çalışır; CLI: ted update".into(),
         );
     }
-    // Manual and automatic installs alike: unsaved editor text is never closed over.
-    editor_block(
-        app.editor_state
-            .lock()
-            .map_err(|_| "ertelendi: durum okunamadı")?
-            .as_ref(),
-        std::time::Instant::now(),
-    )?;
     let mut busy: Vec<String> = app
         .output
         .active_actions()
@@ -1184,9 +1143,13 @@ fn request_apply(app: &App, request: &crate::update::ExpectedRelease) -> Result<
         );
     }
     let attempt = crate::update_apply::request(&app.state_dir, request, &busy)?;
-    let started =
-        crate::update_apply::spawn_helper(&app.state_dir, &app.config_path, &app.radar_cwd)
-            .and_then(|()| crate::update_apply::request_desktop_exit(&app.state_dir));
+    let started = crate::update_apply::spawn_helper(
+        &app.state_dir,
+        &app.config_path,
+        &app.radar_cwd,
+        &attempt,
+    )
+    .and_then(|()| crate::update_apply::request_desktop_exit_for(&app.state_dir, &attempt));
     if let Err(e) = started {
         // Withdraw only this attempt, and only while the record proves that
         // nothing happened; another attempt's request is never touched.
@@ -3841,30 +3804,7 @@ async fn jenkins_watcher(app: Arc<App>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{editor_block, running_version};
-
-    #[test]
-    fn an_update_never_closes_over_unsaved_or_unknown_editor_text() {
-        use std::time::{Duration, Instant};
-        let now = Instant::now();
-        let fresh =
-            |files: &[&str]| Some((files.iter().map(|f| f.to_string()).collect::<Vec<_>>(), now));
-        // Nothing reported yet (UI not loaded, or still starting): unknown = unsaved.
-        assert!(editor_block(None, now).unwrap_err().contains("bilinmiyor"));
-        // Unsaved files are named, for manual and automatic installs alike.
-        let err = editor_block(fresh(&["src/a.rs", "b.md"]).as_ref(), now).unwrap_err();
-        assert!(err.contains("src/a.rs") && err.contains("b.md"), "{err}");
-        // A report that went silent is unknown again.
-        let stale = now - Duration::from_secs(60);
-        let old = Some((Vec::new(), stale));
-        assert!(
-            editor_block(old.as_ref(), now)
-                .unwrap_err()
-                .contains("güncel değil")
-        );
-        // Only a fresh "nothing unsaved" report lets the update through.
-        assert!(editor_block(fresh(&[]).as_ref(), now).is_ok());
-    }
+    use super::running_version;
 
     #[tokio::test]
     async fn drain_lets_a_running_step_finish_and_stops_only_what_hangs() {

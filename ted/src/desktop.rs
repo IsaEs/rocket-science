@@ -430,6 +430,69 @@ pub fn run(
     Ok(())
 }
 
+struct UpdateEditorGuard {
+    state_dir: PathBuf,
+    quit: Arc<AtomicBool>,
+    challenge: Mutex<Option<(String, std::time::Instant)>>,
+}
+
+#[tauri::command]
+fn update_editor_exit_native(
+    window: tauri::Webview,
+    guard: tauri::State<'_, UpdateEditorGuard>,
+    terminals: tauri::State<'_, crate::desktop_terminal::TerminalHost>,
+    attempt: String,
+    clean: bool,
+) -> Result<bool, String> {
+    if window.label() != crate::desktop_terminal::MAIN
+        || !window
+            .url()
+            .is_ok_and(|url| crate::desktop_terminal::dashboard_url(&url))
+    {
+        return Err("Güncelleme yalnız yerel masaüstünden doğrulanabilir".into());
+    }
+    let mut challenge = guard
+        .challenge
+        .lock()
+        .map_err(|_| "Güncelleme durumu okunamadı")?;
+    if !challenge
+        .as_ref()
+        .is_some_and(|(id, at)| id == &attempt && at.elapsed() < Duration::from_secs(10))
+    {
+        return Ok(false);
+    }
+    challenge.take();
+    if !clean {
+        ted::update_apply::cancel_request(
+            &guard.state_dir,
+            &attempt,
+            "ertelendi: düzenleyicide açık veya kaydedilmemiş çalışma var",
+        );
+        return Ok(false);
+    }
+    // Commit the editor proof only once both the native terminal admission and
+    // the exact pending helper have been verified. Undo the terminal fence on refusal.
+    if let Err(live) = terminals.fence_for_exit() {
+        ted::update_apply::cancel_request(
+            &guard.state_dir,
+            &attempt,
+            &format!("ertelendi: {live} açık terminal var"),
+        );
+        return Ok(false);
+    }
+    if ted::update_apply::approve_editor_exit(&guard.state_dir, &attempt).is_err() {
+        terminals.release_exit_fence();
+        ted::update_apply::cancel_request(
+            &guard.state_dir,
+            &attempt,
+            "ertelendi: yerel düzenleyici doğrulaması kaydedilemedi",
+        );
+        return Ok(false);
+    }
+    guard.quit.store(true, Ordering::SeqCst);
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_gui(
     url: Url,
@@ -448,9 +511,13 @@ fn run_gui(
         config_path.to_path_buf(),
         Arc::clone(&hidden),
     );
-    let watch_terminals = terminal_host.clone();
     let app = tauri::Builder::default()
         .manage(terminal_host.clone())
+        .manage(UpdateEditorGuard {
+            state_dir: state_dir.to_path_buf(),
+            quit: Arc::clone(&explicit_quit),
+            challenge: Mutex::new(None),
+        })
         .manage(crate::desktop_voice::VoiceHost::new())
         .manage(crate::desktop_terminal::WorklogEvidenceContext {
             state_dir: state_dir.to_path_buf(),
@@ -458,6 +525,7 @@ fn run_gui(
             radar,
         })
         .invoke_handler(tauri::generate_handler![
+            update_editor_exit_native,
             crate::desktop_terminal::terminal_snapshot,
             crate::desktop_terminal::terminal_start,
             crate::desktop_terminal::terminal_read,
@@ -853,10 +921,31 @@ fn run_gui(
             }
             // An in-app update may only close this window when no terminal lives;
             // the same check closes admission of new ones (see fence_for_exit).
-            if ted::update_apply::take_exit_request(&watch_state) == Some(true) {
-                match watch_terminals.fence_for_exit() {
-                    Ok(()) => watch_quit.store(true, Ordering::SeqCst),
-                    Err(live) => ted::update_apply::veto_exit(&watch_state, live),
+            let guard = handle.state::<UpdateEditorGuard>();
+            if let Ok(mut slot) = guard.challenge.lock() {
+                if slot
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(10))
+                {
+                    if let Some((attempt, _)) = slot.take() {
+                        ted::update_apply::cancel_request(
+                            &watch_state,
+                            &attempt,
+                            "ertelendi: yerel düzenleyici doğrulaması zaman aşımına uğradı",
+                        );
+                    }
+                }
+            }
+            if let Some(Some(attempt)) = ted::update_apply::take_exit_attempt(&watch_state) {
+                if let Ok(mut slot) = guard.challenge.lock() {
+                    *slot = Some((attempt.clone(), std::time::Instant::now()));
+                    let app = handle.clone();
+                    let encoded = serde_json::to_string(&attempt).expect("serialize attempt");
+                    let _ = handle.run_on_main_thread(move || {
+                        if let Some(main) = app.get_webview(crate::desktop_terminal::MAIN) {
+                            let _ = main.eval(&format!("window.__tedGuardUpdateExit?.({encoded})"));
+                        }
+                    });
                 }
             }
             if fs::remove_file(&activate).is_ok() {

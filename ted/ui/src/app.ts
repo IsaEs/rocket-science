@@ -5366,13 +5366,22 @@ const navGroups: Record<string,[string,string][]> = {
 let activeScreen = "today";
 let projectIssueKey="";
 const projectExplorer=new ProjectExplorer(key=>{projectIssueKey=key;issueTabs.open(key);renderIssueTabs();});
-// The daemon only closes the desktop for an update after a fresh report that
-// nothing is unsaved here (an unknown state counts as unsaved).
-function reportEditorState(): Promise<unknown> {
-  return api("/ui/editor-state", { method: "POST", body: JSON.stringify({ dirty: projectExplorer.unsavedFiles() }) }).catch(() => undefined);
-}
-void reportEditorState();
-window.setInterval(() => { void reportEditorState(); }, 5000);
+// Only the actual native dashboard receives this exact-attempt challenge.
+(window as Window & {__tedGuardUpdateExit?:(attempt:string)=>Promise<void>}).__tedGuardUpdateExit=async(attempt)=>{
+  const invoke=(window as any).__TAURI__?.core?.invoke;
+  if(!invoke)return;
+  // Active editing surfaces are never auto-closed even if no dirty bit has fired.
+  const clean=!["project","issues"].includes(activeScreen) && !projectExplorer.unsavedFiles().length && !root.querySelector(".analysis-workspace[data-dirty=true]");
+  if(!clean){await invoke("update_editor_exit_native",{attempt,clean:false});return;}
+  const inert=document.body.inert;
+  document.body.inert=true;
+  let accepted=false;
+  const block=(event:Event)=>{event.preventDefault();event.stopImmediatePropagation();};
+  const events=["keydown","beforeinput","paste","pointerdown","click","drop"];
+  for(const type of events)window.addEventListener(type,block,true);
+  try{accepted=await invoke("update_editor_exit_native",{attempt,clean:true})===true;}
+  finally{if(!accepted){document.body.inert=inert;for(const type of events)window.removeEventListener(type,block,true);}}
+};
 const issueTabs = new IssueTabHistory();
 const issueTabsElement = document.getElementById("issue-tabs")!;
 function canLeaveIssue(): boolean {
@@ -6518,7 +6527,7 @@ function updatesPanel(): HTMLElement {
     };
     flags.replaceChildren(
       toggle("auto_prepare", "Yeni sürümü arka planda indir ve doğrula", status.auto_prepare),
-      toggle("auto_install", "Hazırlanan sürümü Hangar boştayken kur ve yeniden aç (açık terminal, çalışan işlem veya belirsiz durumda ertelenir)", status.auto_install),
+      toggle("auto_install", "Hazırlanan sürümü Hangar boştayken kur ve yeniden aç (açık terminal, düzenleyici, çalışan işlem veya belirsiz durumda ertelenir)", status.auto_install),
     );
     resolve.hidden = status.apply_stuck !== true;
     const applyText = status.apply_stuck ? "Önceki güncelleme yarım kalmış olabilir ve sonucu doğrulanamıyor; yeni güncelleme bekletiliyor, yedek korunuyor. Doğrulama yalnız diskteki dosyaları kayıtla karşılaştırır, dosya değiştirmez."
@@ -6634,7 +6643,7 @@ function updatesPanel(): HTMLElement {
       return;
     }
     body.replaceChildren(h("p", { class: "muted", textContent: "Güncelleme isteniyor; Hangar kapanıp yeniden açılacak…" }));
-    void reportEditorState().then(() => load("/update/apply", "POST", confirmed));
+    void load("/update/apply", "POST", confirmed);
   });
   resolve.addEventListener("click", () => { disarm(); void load("/update/resolve", "POST"); });
   folder.addEventListener("click", () => { void api("/update/open-folder", { method: "POST" }).catch((error) => showError(body, error)); });

@@ -359,9 +359,11 @@ enum Command {
         #[arg(long, conflicts_with_all = ["check", "force"])]
         status: bool,
         /// Internal: the in-app updater's hidden helper (runs from a temporary copy).
-        #[arg(long, hide = true, requires_all = ["target_exe", "cwd"],
+        #[arg(long, hide = true, requires_all = ["target_exe", "cwd", "apply_attempt"],
               conflicts_with_all = ["check", "prepare", "force", "status", "target_digest"])]
         apply_pending: bool,
+        #[arg(long, hide = true, requires = "apply_pending")]
+        apply_attempt: Option<String>,
         #[arg(long, hide = true)]
         target_exe: Option<PathBuf>,
         #[arg(long, hide = true)]
@@ -2339,6 +2341,7 @@ async fn run(command: Command) -> Result<()> {
             status,
             target_digest,
             apply_pending,
+            apply_attempt,
             target_exe,
             cwd,
         } => {
@@ -2355,11 +2358,17 @@ async fn run(command: Command) -> Result<()> {
                 // Proves this helper is alive to anything that finds its request.
                 let _owner = ted::file_lock::FileLock::try_acquire_update_helper(&state_dir)?
                     .ok_or_else(|| anyhow::anyhow!("Başka bir güncelleme yardımcısı çalışıyor"))?;
-                ted::update_apply::mark_helper_started(&state_dir)?;
+                let attempt = apply_attempt.expect("clap requires apply_attempt");
+                ted::update_apply::mark_helper_started_for(&state_dir, &attempt)?;
                 ted::update::set_ted_target(target.clone());
                 let (s, d) = (settings, state_dir.clone());
                 let outcome = tokio::task::spawn_blocking(move || {
-                    ted::update_apply::run_pending(&s, &d, std::time::Duration::from_secs(120))
+                    ted::update_apply::run_pending_for(
+                        &s,
+                        &d,
+                        std::time::Duration::from_secs(120),
+                        &attempt,
+                    )
                 })
                 .await?;
                 let (config_abs, cwd_abs) = (

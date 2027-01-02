@@ -403,6 +403,12 @@ impl TerminalHost {
         Ok(())
     }
 
+    pub fn release_exit_fence(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.closing = false;
+        }
+    }
+
     /// `TED_TERMINAL_HOST=0` keeps every terminal inside this app.
     fn host_enabled() -> bool {
         std::env::var("TED_TERMINAL_HOST").map_or(true, |v| v != "0")
@@ -2098,6 +2104,7 @@ fn native_approval_origin_is_exact_and_untrusted_routes_are_denied() {
 /// Permissions of the run-time `dashboard` capability: exact native operations.
 /// Add the command here and in `build.rs` (nothing else is copied per action).
 pub const DASHBOARD_PERMISSIONS: &[&str] = &[
+    "allow-update-editor-exit-native",
     "allow-analysis-approve-native",
     "allow-analysis-approve-content-native",
     "allow-prompt-review-native",

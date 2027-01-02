@@ -26,6 +26,7 @@ const BACKUP_DIR: &str = "update-rollback";
 const HELPER_STARTED: &str = "update-helper.started";
 const READY: &str = "desktop.ready";
 const UPDATE_QUIT: &str = "desktop.update-quit";
+const EDITOR_APPROVED: &str = "desktop.update-editor-approved";
 /// Set by the helper on the desktop it reopens, so that desktop can say "I am
 /// the one you started" in its ready record.
 pub const ATTEMPT_ENV: &str = "TED_UPDATE_ATTEMPT";
@@ -383,13 +384,14 @@ pub fn request(
         return Err("ertelendi: güncelleme durumu kaydedilemedi; hiçbir şey yapılmadı".into());
     }
     let _ = std::fs::remove_file(state_dir.join(UPDATE_QUIT));
+    let _ = std::fs::remove_file(state_dir.join(EDITOR_APPROVED));
     crate::work::write_atomic(&state_dir.join(PENDING), &bytes).map_err(|e| e.to_string())?;
     Ok(pending.requested_at)
 }
 
 /// Copies this executable into the state directory and starts it as the hidden
 /// helper. The copy lets the original `ted.exe` be replaced while it runs.
-pub fn spawn_helper(state_dir: &Path, config: &Path, cwd: &Path) -> Result<()> {
+pub fn spawn_helper(state_dir: &Path, config: &Path, cwd: &Path, attempt: &str) -> Result<()> {
     let exe = std::env::current_exe()?;
     let dir = state_dir.join("update-helper");
     std::fs::create_dir_all(&dir)?;
@@ -408,6 +410,8 @@ pub fn spawn_helper(state_dir: &Path, config: &Path, cwd: &Path) -> Result<()> {
     detached(&copy)
         .args(["update", "--apply-pending", "--config"])
         .arg(config)
+        .arg("--apply-attempt")
+        .arg(attempt)
         .arg("--cwd")
         .arg(cwd)
         .arg("--target-exe")
@@ -454,7 +458,11 @@ pub fn desktop_running(state_dir: &Path) -> bool {
 
 /// Asks the running desktop to exit for an update. The desktop vetoes it when
 /// any terminal lives (see `TerminalHost::fence_for_exit`).
-pub fn request_desktop_exit(state_dir: &Path) -> Result<()> {
+pub fn request_desktop_exit_for(state_dir: &Path, attempt: &str) -> Result<()> {
+    request_desktop_exit_within_for(state_dir, Duration::from_secs(10), attempt)
+}
+#[cfg(test)]
+fn request_desktop_exit(state_dir: &Path) -> Result<()> {
     request_desktop_exit_within(state_dir, Duration::from_secs(10))
 }
 
@@ -470,17 +478,20 @@ fn helper_active(state_dir: &Path) -> bool {
 /// Waits until the helper really runs (lease held and start marker written)
 /// before asking the desktop to close; a helper that never comes up leaves the
 /// desktop open and the caller cancels the request.
-pub fn request_desktop_exit_within(state_dir: &Path, wait: Duration) -> Result<()> {
+#[cfg(test)]
+fn request_desktop_exit_within(state_dir: &Path, wait: Duration) -> Result<()> {
+    let p = pending(state_dir).ok_or_else(|| anyhow!("Bekleyen güncelleme yok"))?;
+    request_desktop_exit_within_for(state_dir, wait, &p.requested_at)
+}
+fn request_desktop_exit_within_for(state_dir: &Path, wait: Duration, attempt: &str) -> Result<()> {
     let begun = Instant::now();
-    while !(helper_active(state_dir) && state_dir.join(HELPER_STARTED).exists()) {
+    while !(helper_active(state_dir) && helper_started_for(state_dir, attempt)) {
         if begun.elapsed() > wait {
             bail!("Güncelleme yardımcısı başlamadı; Hangar kapatılmadı");
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let attempt = pending(state_dir)
-        .map(|p| p.requested_at)
-        .ok_or_else(|| anyhow!("Bekleyen güncelleme yok"))?;
+    require_attempt(state_dir, attempt)?;
     crate::work::write_atomic(&state_dir.join(UPDATE_QUIT), attempt.as_bytes())?;
     Ok(())
 }
@@ -489,25 +500,48 @@ pub fn request_desktop_exit_within(state_dir: &Path, wait: Duration) -> Result<(
 /// is pending right now and whose helper is still waiting for the desktop; a
 /// marker left over from an earlier attempt is removed and ignored, so it can
 /// never close a later desktop.
-pub fn take_exit_request(state_dir: &Path) -> Option<bool> {
+#[cfg(test)]
+fn take_exit_request(state_dir: &Path) -> Option<bool> {
+    take_exit_attempt(state_dir).map(|attempt| attempt.is_some())
+}
+pub fn take_exit_attempt(state_dir: &Path) -> Option<Option<String>> {
     let path = state_dir.join(UPDATE_QUIT);
     let named = std::fs::read_to_string(&path).ok();
     std::fs::remove_file(&path).ok()?;
     let (Some(named), Some(p)) = (named, pending(state_dir)) else {
-        return Some(false);
+        return Some(None);
     };
     // An interrupted request (no helper alive) must never close a later desktop.
     if !helper_active(state_dir) {
-        return Some(false);
+        return Some(None);
     }
     let waiting = last_result(state_dir).is_some_and(|r| {
         r.state == "waiting"
             && r.attempt.as_deref() == Some(p.requested_at.as_str())
             && r.tag == p.release.tag
     });
-    Some(named == p.requested_at && waiting)
+    Some(
+        (named == p.requested_at && waiting && helper_started_for(state_dir, &named))
+            .then_some(named),
+    )
 }
 
+/// Native dashboard guard is valid only for the current waiting attempt.
+pub fn approve_editor_exit(state_dir: &Path, attempt: &str) -> Result<()> {
+    let _admission =
+        admission_wait(state_dir, Duration::from_secs(2)).map_err(|e| anyhow!("{e}"))?;
+    let p = require_attempt(state_dir, attempt)?;
+    if !helper_active(state_dir)
+        || !helper_started_for(state_dir, attempt)
+        || !last_result(state_dir).is_some_and(|r| {
+            r.state == "waiting" && r.attempt.as_deref() == Some(attempt) && r.tag == p.release.tag
+        })
+    {
+        bail!("Güncelleme artık beklemiyor");
+    }
+    crate::work::write_atomic(&state_dir.join(EDITOR_APPROVED), attempt.as_bytes())?;
+    Ok(())
+}
 /// The desktop found a live terminal after the request: cancel it. The helper
 /// sees its request disappear and installs nothing.
 pub fn veto_exit(state_dir: &Path, live: usize) {
@@ -653,6 +687,14 @@ fn run_attempt(config: &TedConfig, state_dir: &Path, wait: Duration, request: &P
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+    if pending(state_dir).as_ref() != Some(request) {
+        return Attempt::NoChange("Güncelleme iptal edildi; Hangar açık kaldı".into());
+    }
+    if !std::fs::read_to_string(state_dir.join(EDITOR_APPROVED))
+        .is_ok_and(|v| v == request.requested_at)
+    {
+        return Attempt::NoChange("Güncelleme ertelendi: masaüstünün düzenleyici onayı yok".into());
+    }
     // An unresolved bundle must be inspected by a person; its backup is not ours to replace.
     if update::status(state_dir).state == "partial" {
         return Attempt::Partial("bundle_partial: önceki paket kurtarma kaydı çözülmemiş".into());
@@ -714,8 +756,20 @@ fn run_attempt(config: &TedConfig, state_dir: &Path, wait: Duration, request: &P
 
 /// Helper body: wait for the desktop to exit, install the pending release,
 /// record the outcome. Never forces anything; a deferral is a reported result.
-pub fn run_pending(config: &TedConfig, state_dir: &Path, wait: Duration) -> Result<ApplyStatus> {
-    let request = pending(state_dir).ok_or_else(|| anyhow!("Bekleyen güncelleme yok"))?;
+#[cfg(test)]
+fn run_pending(config: &TedConfig, state_dir: &Path, wait: Duration) -> Result<ApplyStatus> {
+    let p = pending(state_dir).ok_or_else(|| anyhow!("Bekleyen güncelleme yok"))?;
+    // Other fixture tests exercise installation state after an approved desktop.
+    crate::work::write_atomic(&state_dir.join(EDITOR_APPROVED), p.requested_at.as_bytes())?;
+    run_pending_for(config, state_dir, wait, &p.requested_at)
+}
+pub fn run_pending_for(
+    config: &TedConfig,
+    state_dir: &Path,
+    wait: Duration,
+    attempt: &str,
+) -> Result<ApplyStatus> {
+    let request = require_attempt(state_dir, attempt)?;
     let outcome = run_attempt(config, state_dir, wait, &request);
     Ok(finish_attempt(state_dir, &request, outcome))
 }
@@ -804,12 +858,30 @@ pub fn helper_dir(state_dir: &Path) -> PathBuf {
 
 /// The helper calls this once it holds its lease: from now on a free lease
 /// means it is gone, whatever the age of the request.
-pub fn mark_helper_started(state_dir: &Path) -> Result<()> {
-    crate::work::write_atomic(
-        &state_dir.join(HELPER_STARTED),
-        std::process::id().to_string().as_bytes(),
-    )
-    .context("Yardımcı başlangıç işareti yazılamadı")?;
+fn require_attempt(state_dir: &Path, attempt: &str) -> Result<Pending> {
+    pending(state_dir)
+        .filter(|p| p.requested_at == attempt)
+        .ok_or_else(|| anyhow!("Güncelleme isteği bu yardımcıya ait değil"))
+}
+fn helper_started_for(state_dir: &Path, attempt: &str) -> bool {
+    std::fs::read_to_string(state_dir.join(HELPER_STARTED)).is_ok_and(|s| s == attempt)
+}
+pub fn mark_helper_started_for(state_dir: &Path, attempt: &str) -> Result<()> {
+    let _admission =
+        admission_wait(state_dir, Duration::from_secs(10)).map_err(|e| anyhow!("{e}"))?;
+    require_attempt(state_dir, attempt)?;
+    write_helper_marker(state_dir, attempt)
+}
+#[cfg(test)]
+fn mark_helper_started(state_dir: &Path) -> Result<()> {
+    let attempt = pending(state_dir)
+        .map(|p| p.requested_at)
+        .unwrap_or_default();
+    write_helper_marker(state_dir, &attempt)
+}
+fn write_helper_marker(state_dir: &Path, attempt: &str) -> Result<()> {
+    crate::work::write_atomic(&state_dir.join(HELPER_STARTED), attempt.as_bytes())
+        .context("Yardımcı başlangıç işareti yazılamadı")?;
     Ok(())
 }
 
@@ -1340,6 +1412,40 @@ mod tests {
             "a stale request must not linger"
         );
         assert_eq!(last_result(dir.path()).unwrap().state, "failed");
+    }
+
+    #[test]
+    fn delayed_helper_cannot_claim_replacement_request_or_write_marker() {
+        let dir = checked_state();
+        let config = crate::config::TedConfig::parse(include_str!("../ted.example.toml")).unwrap();
+        write_pending(dir.path(), "attempt-b");
+        write_result(dir.path(), "waiting", "v2", None);
+        let before = std::fs::read(dir.path().join(PENDING)).unwrap();
+        let result = std::fs::read(dir.path().join(RESULT)).unwrap();
+        assert!(mark_helper_started_for(dir.path(), "attempt-a").is_err());
+        assert!(run_pending_for(&config, dir.path(), Duration::ZERO, "attempt-a").is_err());
+        assert!(!dir.path().join(HELPER_STARTED).exists());
+        assert_eq!(std::fs::read(dir.path().join(PENDING)).unwrap(), before);
+        assert_eq!(std::fs::read(dir.path().join(RESULT)).unwrap(), result);
+        assert!(!dir.path().join(BACKUP_DIR).exists());
+    }
+
+    #[test]
+    fn native_editor_proof_is_required_and_must_match_attempt() {
+        for foreign in [None, Some("attempt-a")] {
+            let dir = checked_state();
+            let config =
+                crate::config::TedConfig::parse(include_str!("../ted.example.toml")).unwrap();
+            write_pending(dir.path(), "attempt-b");
+            write_result(dir.path(), "waiting", "v2", None);
+            if let Some(foreign) = foreign {
+                std::fs::write(dir.path().join(EDITOR_APPROVED), foreign).unwrap();
+            }
+            let result = run_pending_for(&config, dir.path(), Duration::ZERO, "attempt-b").unwrap();
+            assert_eq!(result.state, "failed");
+            assert!(result.detail.unwrap().contains("düzenleyici onayı yok"));
+            assert!(!dir.path().join(BACKUP_DIR).exists());
+        }
     }
 
     #[test]
