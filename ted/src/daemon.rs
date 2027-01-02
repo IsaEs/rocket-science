@@ -1453,6 +1453,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         "draft_ready": draft.is_some(),
         "draft_unsent": draft.as_ref().is_some_and(|d| d.entries.iter().any(|e| e.status != worklog::EntryStatus::Sent)),
         "scheduler_error": scheduler.last_error,
+        "update_attention": crate::update_apply::attention(&app.state_dir),
     }))
     .into_response()
 }

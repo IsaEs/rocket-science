@@ -9986,6 +9986,12 @@ async function refreshStatus() {
                 logo.setAttribute("title", `Hangar ${statusCache.version}`);
             document.title = `Hangar ${statusCache.version}`;
         }
+        // A half-finished update is never reopened or retried by itself, so say so here.
+        statusLine.title = statusCache.update_attention ?? "";
+        if (statusCache.update_attention) {
+            statusLine.textContent += " · Güncelleme tamamlanamadı: Ayarlar > Güncellemeler";
+            statusLine.className = "error";
+        }
     }
     catch (error) {
         statusLine.textContent =
@@ -10350,16 +10356,51 @@ for (const type of ["input", "change"])
 function configAllowsManualUpdate() {
     return activeScreen === "config" && configExitReady?.() === true;
 }
+// Text the person typed lives only in its field until it is sent or saved.
+// Every edit is remembered (programmatic events count too: failing closed is
+// the safe side); a field that was edited and still holds text is unsent work.
+// Choices (select, checkbox, radio) may be half of an unsent form, so any
+// such change keeps the screen "busy" until the person leaves it.
+const TEXT_FIELD_TYPES = new Set(["", "text", "search", "url", "email", "tel", "password", "number", "date", "time", "datetime-local", "month", "week"]);
+const editedFields = new WeakSet();
+let choiceEdited = false;
+for (const type of ["input", "change"])
+    document.addEventListener(type, event => {
+        const el = event.target;
+        if (el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && TEXT_FIELD_TYPES.has(el.type)))
+            editedFields.add(el);
+        else if (el instanceof HTMLSelectElement || el instanceof HTMLInputElement)
+            choiceEdited = true;
+    }, true);
+function unsentInput() {
+    if (choiceEdited)
+        return true;
+    for (const el of Array.from(document.querySelectorAll("textarea, input"))) {
+        // The terminal's hidden input forwards keys to its process and is fenced natively.
+        if (el.classList.contains("xterm-helper-textarea"))
+            continue;
+        if (editedFields.has(el) && el.value !== "")
+            return true;
+    }
+    return false;
+}
+// Screens whose state this check understands. A screen not listed here is
+// treated as unknown, and unknown never allows the app to close itself.
+const UPDATE_KNOWN_SCREENS = new Set(["today", "issues", "project", "prs", "worklog", "approvals", "confluence", "files", "deploy", "jenkins", "compare", "errors", "live", "agents", "performance", "prompt-review", "ai-ui-actions"]);
 function updateEditorClean() {
     if (projectExplorer.unsavedFiles().length || root.querySelector(".analysis-workspace[data-dirty=true]") || document.querySelector("dialog[open], [contenteditable=true]"))
         return false;
-    // Only the file viewer is unconditionally read-only. Other screens may
-    // contain unsaved input, even when they do not expose a dirty bit.
+    // The file viewer is read-only and always safe to close.
     if (activeScreen === "files")
         return !!view.querySelector(".filedesk");
-    // Settings exits require the explicit second click, same mounted view,
-    // and the still-current clean baseline. A background update cannot close it.
-    return configAllowsManualUpdate() && manualUpdateExit?.view === view && performance.now() < manualUpdateExit.until;
+    // Settings hold a draft that is not flagged anywhere else: closing needs the
+    // explicit second click, same mounted view, and the still-current clean
+    // baseline. A background update cannot close it.
+    if (activeScreen === "config")
+        return configAllowsManualUpdate() && manualUpdateExit?.view === view && performance.now() < manualUpdateExit.until;
+    // Every other known screen: closing is fine as long as nothing the person
+    // typed or chose is still waiting to be sent or saved.
+    return UPDATE_KNOWN_SCREENS.has(activeScreen) && view.isConnected && !unsentInput();
 }
 // Only the actual native dashboard receives this exact-attempt challenge.
 window.__tedGuardUpdateExit = async (attempt) => {
@@ -10449,6 +10490,7 @@ function show(name, leaveConfirmed = false, agentInitial) {
         cfTab = "tree";
     manualUpdateExit = undefined;
     configExitReady = undefined;
+    choiceEdited = false;
     activeScreen = name;
     if (name === "project" && projectIssueKey)
         issueTabs.open(projectIssueKey);
@@ -11558,17 +11600,21 @@ function updatesPanel() {
             });
             return h("label", { class: "row" }, box, h("span", { textContent: " " + text }));
         };
-        flags.replaceChildren(toggle("auto_prepare", "Yeni sürümü arka planda indir ve doğrula", status.auto_prepare), toggle("auto_install", "Hazırlanan sürümü Hangar boştayken kur ve yeniden aç (açık terminal, düzenleyici, çalışan işlem veya belirsiz durumda ertelenir)", status.auto_install));
+        flags.replaceChildren(toggle("auto_prepare", "Yeni sürümü arka planda indir ve doğrula", status.auto_prepare), toggle("auto_install", "Hazırlanan sürümü Hangar boştayken kur ve yeniden aç (açık terminal, kaydedilmemiş metin, açık pencere, çalışan işlem veya belirsiz durumda ertelenir)", status.auto_install));
         resolve.hidden = status.apply_stuck !== true;
-        const applyText = status.apply_stuck ? "Önceki güncelleme yarım kalmış olabilir ve sonucu doğrulanamıyor; yeni güncelleme bekletiliyor, yedek korunuyor. Doğrulama yalnız diskteki dosyaları kayıtla karşılaştırır, dosya değiştirmez."
+        // What the last attempt reported. A stuck record must not hide it: the
+        // reason (and where the backup is) differs between these states.
+        const lastAttempt = status.apply?.state === "rollback_failed" ? `Geri alma başarısız, Hangar yeniden açılmadı: ${status.apply.detail ?? ""}`
+            : status.apply?.state === "partial" ? `Paket kurulumu yarım kaldı; kurtarma kaydı korundu ve Hangar yeniden açılmadı. Kaydı inceleyin: ${status.apply.detail ?? ""}`
+                : status.apply?.state === "unverified" ? `Kurulum doğrulanamadı; yedek ve kayıt korundu, Hangar yeniden açılmadı. Kurulu sürümü doğrulayın: ${status.apply.detail ?? ""}`
+                    : null;
+        const applyText = status.apply_stuck ? "Önceki güncelleme yarım kalmış olabilir ve sonucu doğrulanamıyor; yeni güncelleme bekletiliyor, yedek korunuyor. Doğrulama yalnız diskteki dosyaları kayıtla karşılaştırır, dosya değiştirmez." + (lastAttempt ? " " + lastAttempt : "")
             : status.apply_pending ? "Güncelleme başlatıldı; Hangar kapanıp yeniden açılacak."
                 : status.apply?.state === "done" ? `Son güncelleme tamamlandı: ${status.apply.tag}.`
                     : status.apply?.state === "rolled_back" ? `Yeni sürüm çalışmadı, önceki sürüme geri dönüldü: ${status.apply.detail ?? ""}`
-                        : status.apply?.state === "rollback_failed" ? `Geri alma başarısız, Hangar yeniden açılmadı: ${status.apply.detail ?? ""}`
-                            : status.apply?.state === "partial" ? `Paket kurulumu yarım kaldı; kurtarma kaydı korundu ve Hangar yeniden açılmadı. Kaydı inceleyin: ${status.apply.detail ?? ""}`
-                                : status.apply?.state === "unverified" ? `Kurulum doğrulanamadı; yedek ve kayıt korundu, Hangar yeniden açılmadı. Kurulu sürümü doğrulayın: ${status.apply.detail ?? ""}`
-                                    : status.apply?.state === "failed" ? `Son güncelleme yapılmadı, mevcut sürüm korundu (geri alma uygulandı): ${status.apply.detail ?? "bilinmeyen neden"}`
-                                        : null;
+                        : lastAttempt ? lastAttempt
+                            : status.apply?.state === "failed" ? `Son güncelleme yapılmadı, mevcut sürüm korundu (geri alma uygulandı): ${status.apply.detail ?? "bilinmeyen neden"}`
+                                : null;
         if (status.prepared_cache)
             prepare.textContent = "İndirilen paketi doğrula";
         else

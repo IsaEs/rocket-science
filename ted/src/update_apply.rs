@@ -214,6 +214,25 @@ fn pending_blocks(state_dir: &Path) -> Option<String> {
     }
 }
 
+/// What a person must look at after an update that could not finish cleanly:
+/// the request and its backup are kept, Hangar was not reopened, and nothing
+/// else will ever tell them. `None` while nothing needs them (also while an
+/// update is merely running).
+pub fn attention(state_dir: &Path) -> Option<String> {
+    let request = pending(state_dir)?;
+    let result = last_result(state_dir)?;
+    let what = match result.state.as_str() {
+        "partial" => "paket kurulumu yarım kaldı",
+        "unverified" => "kurulum doğrulanamadı",
+        "rollback_failed" => "yeni sürüm çalışmadı ve geri alma başarısız oldu",
+        _ => return None,
+    };
+    Some(format!(
+        "Güncelleme ({}) tamamlanamadı: {what}; yedek korundu, Hangar yeniden açılmadı. Ayarlar > Güncellemeler bölümüne bakın.",
+        request.release.tag
+    ))
+}
+
 /// True when an earlier update may have been interrupted mid-way (owner gone, result unknown).
 pub fn stuck(state_dir: &Path) -> bool {
     observe(state_dir).0 == PendingState::Unknown
@@ -464,6 +483,29 @@ pub fn request_desktop_exit_for(state_dir: &Path, attempt: &str) -> Result<()> {
 #[cfg(test)]
 fn request_desktop_exit(state_dir: &Path) -> Result<()> {
     request_desktop_exit_within(state_dir, Duration::from_secs(10))
+}
+
+/// Takes the helper lease, trying again briefly. One failed try must not waste
+/// the attempt: the probe of a request that is being admitted, or a scanner that
+/// briefly holds the lock file, releases it within moments. A lease that stays
+/// taken (another helper) or cannot be probed still ends in an error, and the
+/// desktop then stays open because no start marker is ever written.
+pub fn acquire_helper_lease(
+    state_dir: &Path,
+    wait: Duration,
+) -> Result<crate::file_lock::FileLock> {
+    let begun = Instant::now();
+    loop {
+        let last = match crate::file_lock::FileLock::try_acquire_update_helper(state_dir) {
+            Ok(Some(lease)) => return Ok(lease),
+            Ok(None) => anyhow!("Başka bir güncelleme yardımcısı çalışıyor"),
+            Err(e) => e.context("Güncelleme yardımcısı kilidi alınamadı"),
+        };
+        if begun.elapsed() >= wait {
+            return Err(last);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// True while a helper holds its lease (so somebody is really waiting).
@@ -1042,6 +1084,16 @@ pub fn record_installed(
     Ok(())
 }
 
+/// `ted.exe` becomes `ted.exe.failed`: the suffix is appended to the whole file
+/// name, so `a.exe` and `a.dll` (or a name with no extension at all) never share
+/// one leftover name and nothing is replaced by a different tool's leftover.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".");
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
 /// Puts every backed-up file back. Each restore is verified by SHA-256; the
 /// failed build is kept next to the target as `*.failed`. It takes the same
 /// update lease as an install (desktop, terminal admission, open sessions), refuses
@@ -1088,11 +1140,11 @@ pub fn restore_backup(state_dir: &Path) -> std::result::Result<Vec<String>, Stri
                 bail!("diskteki dosya kurulan sürüm değil; dokunulmadı");
             }
             if e.path.exists() {
-                let failed = e.path.with_extension("failed");
+                let failed = sibling(&e.path, "failed");
                 let _ = std::fs::remove_file(&failed);
                 std::fs::rename(&e.path, &failed).context("başarısız sürüm kenara alınamadı")?;
             }
-            let staged = e.path.with_extension("restore");
+            let staged = sibling(&e.path, "restore");
             std::fs::copy(&source, &staged)?;
             std::fs::rename(&staged, &e.path)?;
             if sha_file(&e.path)? != e.sha256 {
@@ -1477,7 +1529,7 @@ mod tests {
         assert_eq!(std::fs::read(&tools[0].1).unwrap(), b"ted-v1");
         assert_eq!(std::fs::read(&tools[1].1).unwrap(), b"radar-v1");
         assert_eq!(
-            std::fs::read(bin.path().join("ted.failed")).unwrap(),
+            std::fs::read(bin.path().join("ted.exe.failed")).unwrap(),
             b"ted-v2-broken",
             "the failed build is kept for inspection"
         );
@@ -2626,5 +2678,66 @@ mod tests {
         let config = crate::config::TedConfig::parse(include_str!("../ted.example.toml")).unwrap();
         assert!(config.update.enabled);
         assert!(!config.update.auto_prepare && !config.update.auto_install);
+    }
+    #[test]
+    fn leftover_names_keep_the_whole_file_name() {
+        assert_eq!(
+            sibling(Path::new("/b/ted.exe"), "failed"),
+            PathBuf::from("/b/ted.exe.failed")
+        );
+        assert_eq!(
+            sibling(Path::new("/b/ted"), "restore"),
+            PathBuf::from("/b/ted.restore")
+        );
+        assert_ne!(
+            sibling(Path::new("/b/a.exe"), "failed"),
+            sibling(Path::new("/b/a.dll"), "failed"),
+            "two tools never share one leftover"
+        );
+    }
+
+    #[test]
+    fn the_helper_lease_is_retried_briefly_but_never_taken_from_a_live_helper() {
+        let state = tempfile::tempdir().unwrap();
+        let held = crate::file_lock::FileLock::try_acquire_update_helper(state.path())
+            .unwrap()
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let lease = acquire_helper_lease(state.path(), Duration::from_secs(10))
+            .expect("a lease that is freed within the wait is taken");
+        release.join().unwrap();
+        // A helper that really lives keeps it: the retry ends in an error.
+        let started = Instant::now();
+        let Err(err) = acquire_helper_lease(state.path(), Duration::from_millis(300)) else {
+            panic!("a live helper keeps its lease");
+        };
+        assert!(format!("{err:#}").contains("Başka bir güncelleme yardımcısı"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(lease);
+    }
+    #[test]
+    fn a_half_finished_update_asks_for_attention_until_it_is_closed() {
+        let dir = checked_state();
+        assert_eq!(attention(dir.path()), None, "nothing pending");
+        write_pending(dir.path(), LONG_AGO);
+        for quiet in ["waiting", "applying", "done"] {
+            write_result(dir.path(), quiet, "v2", None);
+            assert_eq!(attention(dir.path()), None, "{quiet} needs nobody");
+        }
+        for (state, words) in [
+            ("partial", "yarım kaldı"),
+            ("unverified", "doğrulanamadı"),
+            ("rollback_failed", "geri alma başarısız"),
+        ] {
+            write_result(dir.path(), state, "v2", None);
+            let text = attention(dir.path()).unwrap_or_else(|| panic!("{state}"));
+            assert!(text.contains(words) && text.contains("v2") && text.contains("Ayarlar"), "{text}");
+        }
+        // Closed (request removed): the warning goes away by itself.
+        std::fs::remove_file(dir.path().join(PENDING)).unwrap();
+        assert_eq!(attention(dir.path()), None);
     }
 }
