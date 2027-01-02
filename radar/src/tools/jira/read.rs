@@ -5,7 +5,7 @@
 //! mutation, and remains internal to the Jira module until ownership of a
 //! reusable configured context has been reviewed.
 use crate::client::RadarHttp;
-use crate::tools::path_segment;
+use crate::path_segment::path_segment;
 use anyhow::Result;
 use radar_core::jira::{
     IssueReadRequest, SearchPager, SearchReadFailure, SearchReadRequest, SearchResult,
@@ -65,14 +65,44 @@ impl<'a> JiraReadClient<'a> {
             .await
     }
 
-    /// Test-only integration of the current bounded transport seam and pure
-    /// cumulative driver. The production Jira client still uses search().
-    #[cfg(test)]
-    async fn search_bounded_fixture(
+    #[cfg(feature = "configured-read")]
+    #[allow(
+        dead_code,
+        reason = "configured library, not the feature-unified binary"
+    )]
+    pub(super) async fn issue_bounded(
+        &self,
+        issue: &IssueReadRequest<'_>,
+        budget: &mut radar_core::budget::ReadBudget,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value> {
+        let endpoint = format!("{}/issue/{}", self.api_base, path_segment(issue.key()));
+        let req = self
+            .http
+            .get(&endpoint)
+            .bearer_auth(self.token.as_str())
+            .query(&[("fields", issue.fields())]);
+        let (value, bytes) = self
+            .http
+            .send_bounded_fresh_json_until(req, "Jira", budget.next_input_limit()?, Some(deadline))
+            .await?;
+        budget.charge_input(bytes)?;
+        if value["key"].as_str() != Some(issue.key()) || !value["fields"].is_object() {
+            return Err(InvalidJiraReadResponse.into());
+        }
+        budget.check_pretty_output(&value)?;
+        Ok(value)
+    }
+
+    /// Bounded direct lane. Legacy JiraClient still uses search().
+    #[cfg(any(test, feature = "configured-read"))]
+    #[allow(dead_code, reason = "configured library and executable fixtures only")]
+    pub(super) async fn search_bounded(
         &self,
         search: &SearchReadRequest<'_>,
         pager: SearchPager,
         budget: &mut radar_core::budget::ReadBudget,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<SearchResult, radar_core::jira::BoundedSearchFailure<anyhow::Error>> {
         let endpoint = format!("{}/search", self.api_base);
         pager
@@ -84,13 +114,41 @@ impl<'a> JiraReadClient<'a> {
                         .get(&endpoint)
                         .bearer_auth(self.token.as_str())
                         .query(&search.query_for_page(page_request));
-                    self.http.send_bounded_fresh_json(req, "Jira", remaining)
+                    async move {
+                        let (value, bytes) = self
+                            .http
+                            .send_bounded_fresh_json_until(req, "Jira", remaining, deadline)
+                            .await?;
+                        // Strict direct lane follows TED's fixture validation;
+                        // malformed pages cannot be mistaken for complete empty lists.
+                        if !value["issues"].is_array()
+                            || !value["error"].is_null()
+                            || (!value["total"].is_null() && !value["total"].is_u64())
+                        {
+                            return Err(InvalidJiraReadResponse.into());
+                        }
+                        Ok((value, bytes))
+                    }
                 },
                 |error| format!("{error:#}"),
             )
             .await
     }
 }
+
+#[cfg(any(test, feature = "configured-read"))]
+#[derive(Debug)]
+pub(super) struct InvalidJiraReadResponse;
+
+#[cfg(any(test, feature = "configured-read"))]
+impl std::fmt::Display for InvalidJiraReadResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Invalid Jira read response")
+    }
+}
+
+#[cfg(any(test, feature = "configured-read"))]
+impl std::error::Error for InvalidJiraReadResponse {}
 
 #[cfg(test)]
 mod tests {
@@ -186,10 +244,11 @@ mod tests {
             let reader = JiraReadClient::new(&http, BASE, &token);
             let mut budget = ReadBudget::new(input, output).unwrap();
             let outcome = reader
-                .search_bounded_fixture(
+                .search_bounded(
                     &SearchReadRequest::new("project = DEMO", Some("summary")),
                     SearchPager::new(0, 3, false),
                     &mut budget,
+                    None,
                 )
                 .await;
             assert_eq!(seen.lock().unwrap().len(), expected_calls);

@@ -24,7 +24,7 @@ def remaining():
         raise TimeoutError('CI proof lookup budget exhausted')
     return left
 FULL_STEPS = {
-    'radar': {'Run cargo fmt -p radar -- --check', 'Run cargo clippy -p radar --all-targets --locked -- -D warnings', 'Run cargo test -p radar --locked', 'Radar core formatting', 'Radar core lint', 'Radar core tests', 'Release binary', 'Stage binary'},
+    'radar': {'Run cargo fmt -p radar -- --check', 'Run cargo clippy -p radar --all-targets --locked -- -D warnings', 'Run cargo test -p radar --locked', 'Radar configured read lint', 'Radar configured read library tests', 'Radar core formatting', 'Radar core lint', 'Radar core tests', 'Release binary', 'Stage binary'},
     'paired': {'Run cargo build -p radar --locked', 'Run cargo build -p ted --locked', 'TED tests against the real radar', 'Worklog smoke'},
     'ted': {'UI build is up to date', 'Workflow, responsive panes and timeline UI regressions', 'Release binary', 'Windows desktop lifecycle smoke (isolated profile)', 'Stage binary'},
     'pist': {'Run cargo fmt -p pist -- --check', 'Run cargo clippy -p pist --all-targets --locked -- -D warnings', 'Run cargo test -p pist --locked', 'Run npm test --prefix tests/ui', 'Release binary', 'Stage binary'},

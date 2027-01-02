@@ -268,25 +268,7 @@ impl ProfileConfig {
         .chain(self.graylog_environments.values_mut())
         .chain(self.openshift_clusters.values_mut())
         {
-            endpoint.allow_process_environment = Some(allow_process_environment);
-            if let Some(oauth) = endpoint.openshift_oauth.as_mut() {
-                if let Some(name) = oauth.password_ref.strip_prefix("ENV:") {
-                    oauth.resolved_password = env_overrides.get(name).cloned();
-                }
-            }
-            if let Some(name) = endpoint.token.strip_prefix("ENV:") {
-                let value = env_overrides
-                    .get(name)
-                    .map(|value| value.to_string())
-                    .or_else(|| {
-                        allow_process_environment
-                            .then(|| env::var(name).ok())
-                            .flatten()
-                    });
-                if let Some(value) = value {
-                    endpoint.token = Zeroizing::new(value);
-                }
-            }
+            endpoint.bind_request_environment(env_overrides, allow_process_environment);
         }
         for db in self.databases.values_mut() {
             db.allow_process_environment = Some(allow_process_environment);
@@ -371,6 +353,35 @@ fn select_endpoint<'a>(
 }
 
 impl ServiceEndpoint {
+    /// Shared request-scoped ENV binding. The configured Jira reader uses
+    /// this only for its selected endpoint; the legacy profile resolver
+    /// retains its existing loop across configured services.
+    pub(crate) fn bind_request_environment(
+        &mut self,
+        env_overrides: &HashMap<String, Zeroizing<String>>,
+        allow_process_environment: bool,
+    ) {
+        self.allow_process_environment = Some(allow_process_environment);
+        if let Some(oauth) = self.openshift_oauth.as_mut() {
+            if let Some(name) = oauth.password_ref.strip_prefix("ENV:") {
+                oauth.resolved_password = env_overrides.get(name).cloned();
+            }
+        }
+        if let Some(name) = self.token.strip_prefix("ENV:") {
+            let value = env_overrides
+                .get(name)
+                .map(|value| value.to_string())
+                .or_else(|| {
+                    allow_process_environment
+                        .then(|| env::var(name).ok())
+                        .flatten()
+                });
+            if let Some(value) = value {
+                self.token = Zeroizing::new(value);
+            }
+        }
+    }
+
     /// Returns the trimmed base URL from either `url` or `api_url`.
     pub fn base_url(&self, service_name: &str) -> Result<String> {
         let raw = self

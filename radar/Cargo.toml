@@ -3,6 +3,11 @@ name = "radar"
 version = "0.10.0"
 edition = "2021"
 description = "Unified Enterprise CLI & MCP Server for Data Center Environments"
+publish = false
+
+[lib]
+name = "radar_read"
+path = "src/lib.rs"
 
 [[bin]]
 name = "radar"
@@ -11,6 +16,8 @@ path = "src/main.rs"
 [features]
 default = ["mimalloc"]
 mimalloc = ["dep:mimalloc"]
+# Explicit library-only configured Jira read facade.
+configured-read = []
 
 [dependencies]
 radar-core = { path = "../radar-core" }
