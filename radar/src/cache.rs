@@ -112,6 +112,38 @@ impl CacheStore {
     }
 
     pub fn open(path: &Path, encrypt_at_rest: bool) -> Result<Self> {
+        Self::open_with_key(path, || {
+            if encrypt_at_rest {
+                Ok(Some(load_or_create_encryption_key(true)?))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    /// Direct read may use the existing encryption authority, never create
+    /// a missing key. Check that precondition before any cache file writes.
+    #[cfg(feature = "configured-read")]
+    #[allow(
+        dead_code,
+        reason = "configured library, not the feature-unified binary"
+    )]
+    pub(crate) fn open_default_existing_key(encrypt_at_rest: bool) -> Result<Self> {
+        let encryption_key = if encrypt_at_rest {
+            Some(load_or_create_encryption_key(false)?)
+        } else {
+            None
+        };
+        let path = default_cache_path()?;
+        prepare_parent(&path)?;
+        secure_parent_permissions(&path)?;
+        Self::open_with_key(&path, || Ok(encryption_key))
+    }
+
+    fn open_with_key(
+        path: &Path,
+        resolve_key: impl FnOnce() -> Result<Option<Vec<u8>>>,
+    ) -> Result<Self> {
         prepare_parent(path)?;
         {
             let (_file_lock, database) = open_locked_database(path)?;
@@ -128,11 +160,7 @@ impl CacheStore {
             write_txn.commit()?;
         }
         secure_file_permissions(path)?;
-        let encryption_key = if encrypt_at_rest {
-            Some(load_or_create_encryption_key()?)
-        } else {
-            None
-        };
+        let encryption_key = resolve_key()?;
         Ok(Self {
             path: path.to_path_buf(),
             encryption_key,
@@ -682,23 +710,41 @@ fn now_seconds() -> Result<u64> {
         .as_secs())
 }
 
-fn load_or_create_encryption_key() -> Result<Vec<u8>> {
+fn load_or_create_encryption_key(allow_create: bool) -> Result<Vec<u8>> {
     let entry = keyring::Entry::new("radar", "cache-encryption-key")
         .context("İşletim sistemi keyring girdisi açılamadı")?;
-    match entry.get_secret() {
+    existing_or_create_encryption_key(entry.get_secret(), allow_create, || {
+        let mut key = vec![0_u8; 32];
+        getrandom::fill(&mut key)
+            .map_err(|err| anyhow!("Cache şifreleme anahtarı üretilemedi: {err}"))?;
+        entry
+            .set_secret(&key)
+            .context("Cache anahtarı OS keyring'e yazılamadı")?;
+        Ok(key)
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct ExistingCacheKeyUnavailable;
+impl std::fmt::Display for ExistingCacheKeyUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Mevcut cache şifreleme anahtarı bulunamadı")
+    }
+}
+impl std::error::Error for ExistingCacheKeyUnavailable {}
+
+fn existing_or_create_encryption_key(
+    existing: std::result::Result<Vec<u8>, keyring::Error>,
+    allow_create: bool,
+    create: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    match existing {
         Ok(key) if key.len() == 32 => Ok(key),
         Ok(_) => Err(anyhow!(
             "OS keyring içindeki cache anahtarının uzunluğu geçersiz"
         )),
-        Err(keyring::Error::NoEntry) => {
-            let mut key = vec![0_u8; 32];
-            getrandom::fill(&mut key)
-                .map_err(|err| anyhow!("Cache şifreleme anahtarı üretilemedi: {err}"))?;
-            entry
-                .set_secret(&key)
-                .context("Cache anahtarı OS keyring'e yazılamadı")?;
-            Ok(key)
-        }
+        Err(keyring::Error::NoEntry) if allow_create => create(),
+        Err(keyring::Error::NoEntry) => Err(ExistingCacheKeyUnavailable.into()),
         Err(err) => Err(err).context("Cache anahtarı OS keyring'den okunamadı"),
     }
 }
@@ -706,6 +752,36 @@ fn load_or_create_encryption_key() -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_cache_key_mode_never_creates_missing_or_invalid_key() {
+        assert!(
+            existing_or_create_encryption_key(Err(keyring::Error::NoEntry), false, || panic!(
+                "direct read must not create a key"
+            ))
+            .is_err()
+        );
+        assert!(
+            existing_or_create_encryption_key(Ok(vec![0; 31]), false, || panic!(
+                "direct read must not replace a key"
+            ))
+            .is_err()
+        );
+        let existing = vec![7; 32];
+        assert_eq!(
+            existing_or_create_encryption_key(Ok(existing.clone()), false, || panic!("no new key"))
+                .unwrap(),
+            existing
+        );
+        assert_eq!(
+            existing_or_create_encryption_key(Err(keyring::Error::NoEntry), true, || Ok(vec![
+                9;
+                32
+            ]))
+            .unwrap(),
+            vec![9; 32]
+        );
+    }
 
     fn temporary_cache_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(

@@ -47,7 +47,11 @@ and assembly of Radar's existing JSON response.
   error remains an error; later errors
   accompany partial results. The core does not read environment variables,
   files, credentials, or the network.
-- This is not yet a direct TED client; no direct transport switch and no change
+- Radar now also has a private, non-default same-package configured Jira read
+  library facade (see `radar/docs/CONFIGURED-READ-PILOT.md`). It reuses the
+  existing resolver and transport, accepts a pinned config/active profile,
+  and bounds fresh typed reads with sanitized errors. TED does not link it
+  yet. This is not a direct TED client; no direct transport switch and no change
   to PR, deployment, worklog or other write operations. Future extraction must
   give each caller explicit transport/profile/cache context, preserve wire
   compatibility, and prove Windows parity before changing the default.

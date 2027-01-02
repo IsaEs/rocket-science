@@ -325,6 +325,21 @@ impl RadarHttp {
         }
     }
 
+    #[cfg(all(test, feature = "configured-read"))]
+    #[allow(
+        dead_code,
+        reason = "configured library fixture, not executable fixture"
+    )]
+    pub(crate) fn configured_read_mock(
+        handler: MockHandler,
+        cache: Option<Arc<CacheStore>>,
+    ) -> Self {
+        let mut client = Self::with_mock(handler).fresh_copy();
+        client.cache = cache;
+        client.profile = "fixture".into();
+        client
+    }
+
     /// Aynı bağlantı havuzunu kullanan, cache okumasını atlayan bir kopya döner.
     pub fn fresh_copy(&self) -> Self {
         let mut copy = self.clone();
@@ -405,11 +420,13 @@ impl RadarHttp {
 
     /// Executes a request and parses JSON, surfacing HTTP status and response body on failure.
     pub async fn send_json(&self, req: RequestBuilder, service: &str) -> Result<Value> {
-        let (text, stale) = self.send_text_with_cache_state(req, service, None).await?;
+        let (text, stale) = self
+            .send_text_with_cache_state(req, service, None, None)
+            .await?;
         parse_json_response(&text, stale, service)
     }
 
-    /// Fixture-only seam for a future typed direct read. A fresh configured
+    /// Bounded fresh JSON fixture convenience; direct facade sends an absolute deadline. A fresh configured
     /// GET retains the existing generation-guarded cache write, but rejects
     /// over-budget decoded bytes before JSON parsing. Returns decoded input
     /// length for a caller that must budget all search pages cumulatively.
@@ -422,8 +439,20 @@ impl RadarHttp {
         service: &str,
         max_bytes: usize,
     ) -> Result<(Value, usize)> {
+        self.send_bounded_fresh_json_until(req, service, max_bytes, None)
+            .await
+    }
+
+    #[cfg(any(test, feature = "configured-read"))]
+    pub(crate) async fn send_bounded_fresh_json_until(
+        &self,
+        req: RequestBuilder,
+        service: &str,
+        max_bytes: usize,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(Value, usize)> {
         let (text, stale) = self
-            .send_text_with_cache_state(req, service, Some(max_bytes))
+            .send_text_with_cache_state(req, service, Some(max_bytes), deadline)
             .await?;
         let bytes = text.len();
         Ok((parse_json_response(&text, stale, service)?, bytes))
@@ -431,7 +460,7 @@ impl RadarHttp {
 
     /// Executes a request and returns raw response text, surfacing HTTP status and body on failure.
     pub async fn send_text(&self, req: RequestBuilder, service: &str) -> Result<String> {
-        self.send_text_with_cache_state(req, service, None)
+        self.send_text_with_cache_state(req, service, None, None)
             .await
             .map(|(body, _)| body)
     }
@@ -451,7 +480,8 @@ impl RadarHttp {
             is_read(&request),
             "Sınırlı metin isteği yalnız okumayı destekler"
         );
-        self.send_upstream(request, service, Some(max_bytes)).await
+        self.send_upstream(request, service, Some(max_bytes), None)
+            .await
     }
 
     /// Worklog reconciliation's read-only POST search is a narrowly scoped
@@ -522,7 +552,9 @@ impl RadarHttp {
         req: RequestBuilder,
         service: &str,
         max_body_bytes: Option<usize>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<(String, bool)> {
+        check_read_deadline(deadline)?;
         let request = req
             .build()
             .with_context(|| format!("{service} isteği oluşturulamadı"))?;
@@ -579,7 +611,13 @@ impl RadarHttp {
             }
         }
 
-        let body = self.send_upstream(request, service, max_body_bytes).await?;
+        // Cache generation lookup is synchronous. Recheck before dispatch
+        // and before publishing a complete body to the cache.
+        check_read_deadline(deadline)?;
+        let body = self
+            .send_upstream(request, service, max_body_bytes, deadline)
+            .await?;
+        check_read_deadline(deadline)?;
         if let (Some(cache), Some(key), Some((tier, resource))) =
             (&self.cache, cache_key.as_deref(), policy)
         {
@@ -629,7 +667,7 @@ impl RadarHttp {
         })?;
         tokio::spawn(async move {
             let claim = claim;
-            match http.send_upstream(request, &service, None).await {
+            match http.send_upstream(request, &service, None, None).await {
                 Ok(body) => {
                     if let (Some(cache), Some((tier, resource))) = (&http.cache, policy) {
                         if let Err(err) = cache.put_at_generation(
@@ -735,6 +773,7 @@ impl RadarHttp {
         request: Request,
         service: &str,
         max_body_bytes: Option<usize>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<String> {
         let _permit = self
             .request_limit
@@ -746,6 +785,9 @@ impl RadarHttp {
         let retryable = matches!(request.method().as_str(), "GET" | "HEAD");
         let mut attempt = 0;
         loop {
+            // The configured lane may have waited on a permit or retry
+            // cooldown. Never initiate another HTTP read past its deadline.
+            check_read_deadline(deadline)?;
             let current = match request.try_clone() {
                 Some(copy) if retryable && attempt < MAX_RATE_LIMIT_RETRIES => copy,
                 // Writes and streamed bodies are sent once; passing the limit disables retry.
@@ -1090,6 +1132,14 @@ fn body_limit_error(service: &str, max_bytes: usize) -> BoundedBodyError {
     }
 }
 
+fn check_read_deadline(deadline: Option<tokio::time::Instant>) -> Result<()> {
+    anyhow::ensure!(
+        deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline),
+        "Configured Jira read timed out"
+    );
+    Ok(())
+}
+
 fn is_read(request: &Request) -> bool {
     matches!(request.method().as_str(), "GET" | "HEAD")
 }
@@ -1230,6 +1280,37 @@ pub fn normalize_api_base(base: &str, suffix: &str) -> String {
     } else {
         format!("{trimmed}{suffix}")
     }
+}
+
+/// Fresh-only configured read, using the same pool/cache policy but never
+/// minting an encryption key. No new cache authority is introduced.
+#[cfg(feature = "configured-read")]
+#[allow(
+    dead_code,
+    reason = "configured library, not the feature-unified binary"
+)]
+pub(crate) fn build_configured_read_http(
+    net: &NetworkConfig,
+    profile: &str,
+    cache_config: &CacheConfig,
+    diagnostics: Arc<dyn HttpDiagnosticSink>,
+) -> Result<RadarHttp> {
+    let cache = if cache_config.enabled {
+        Some(Arc::new(CacheStore::open_default_existing_key(
+            cache_config.encrypt_at_rest,
+        )?))
+    } else {
+        None
+    };
+    let pool = SHARED_HTTP_CLIENT_POOL.get_or_init(HttpClientPool::default);
+    RadarHttp::build_with_client(
+        pool.client(net)?,
+        net,
+        cache,
+        profile.to_string(),
+        true,
+        diagnostics,
+    )
 }
 
 #[cfg(test)]
@@ -1865,6 +1946,24 @@ mod tests {
             bypass_proxy: true,
         })
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn expired_bounded_fresh_transport_rejects_before_dispatch() {
+        let http = super::RadarHttp::with_mock(std::sync::Arc::new(|_| {
+            panic!("expired read must not dispatch")
+        }))
+        .fresh_copy();
+        let error = http
+            .send_bounded_fresh_json_until(
+                http.get("https://jira.invalid/rest/api/2/search"),
+                "Jira",
+                1024,
+                Some(tokio::time::Instant::now()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Configured Jira read timed out");
     }
 
     #[tokio::test]

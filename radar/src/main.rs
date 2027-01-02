@@ -20,6 +20,7 @@ mod mirror_md;
 mod mirror_sync_preview;
 mod mirror_wiki;
 mod output;
+mod path_segment;
 mod payload;
 mod payload_cmd;
 mod release_check;
