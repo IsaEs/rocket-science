@@ -2113,3 +2113,7 @@ mod error_tests {
         }
     }
 }
+
+// Fixture-only direct read evaluation. Production always uses RadarBridge.
+#[cfg(test)]
+mod fixture_pilot;

@@ -43,6 +43,8 @@ tree-sitter-typescript = "=0.23.2"
 tauri-build = { version = "2", features = [] }
 
 [dev-dependencies]
+# Fixture-only evaluation of the shared read contract; no production transport.
+radar-core = { path = "../radar-core" }
 tempfile = "3"
 
 # Direct use of an already-locked crate (tauri pulls windows-sys 0.61.x):

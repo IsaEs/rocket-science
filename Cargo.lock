@@ -5244,6 +5244,7 @@ dependencies = [
  "libc",
  "notify-rust",
  "portable-pty",
+ "radar-core",
  "regex",
  "saphyr",
  "serde",
