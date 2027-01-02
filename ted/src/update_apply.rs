@@ -237,9 +237,9 @@ pub fn result_of_pending(state_dir: &Path) -> Option<ApplyStatus> {
 }
 
 /// What a person must look at after an update that could not finish cleanly:
-/// the request and its backup are kept, Hangar was not reopened, and nothing
-/// else will ever tell them. `None` while nothing needs them (also while an
-/// update is merely running).
+/// the request and its backup are kept, and nothing else will ever tell them.
+/// Whether Hangar was reopened is not claimed here; the result's detail says.
+/// `None` while nothing needs them (also while an update is merely running).
 pub fn attention(state_dir: &Path) -> Option<String> {
     let request = pending(state_dir)?;
     // Only this request's own result counts (same attempt and release), like `observe`.
@@ -253,7 +253,7 @@ pub fn attention(state_dir: &Path) -> Option<String> {
         _ => return None,
     };
     Some(format!(
-        "Güncelleme ({}) tamamlanamadı: {what}; yedek korundu, Hangar yeniden açılmadı. Ayarlar > Güncellemeler bölümüne bakın.",
+        "Güncelleme ({}) tamamlanamadı: {what}; yedek ve istek korundu. Hangar'ın yeniden açılıp açılmadığı ve ayrıntı Ayarlar > Güncellemeler bölümünde yazar.",
         request.release.tag
     ))
 }
@@ -3103,6 +3103,10 @@ mod tests {
                 text.contains(words) && text.contains("v2") && text.contains("Ayarlar"),
                 "{text}"
             );
+            assert!(
+                !text.contains("Hangar yeniden açılmadı"),
+                "a healthy start followed by a warning must not read as not reopened: {text}"
+            );
         }
         // Another request's (or release's) result is never this request's problem.
         write_result_for(dir.path(), "unverified", "v2", None, Some("other".into()));
@@ -3329,8 +3333,8 @@ mod tests {
         let attempt = after_failure_under(state.path(), "x".into(), &request, Some(&held));
         assert!(matches!(attempt, Attempt::NoChange(_)), "{attempt:?}");
         // A lock set that is not the backup's set proves nothing either.
-        let partial = selfupdate::bundle::lock_for_restore(&paths[..1]).unwrap();
         drop(held);
+        let partial = selfupdate::bundle::lock_for_restore(&paths[..1]).unwrap();
         let attempt = after_failure_under(state.path(), "x".into(), &request, Some(&partial));
         assert!(matches!(attempt, Attempt::Unverified(_)), "{attempt:?}");
     }
