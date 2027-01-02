@@ -159,6 +159,10 @@ jobs:
         run: cargo test -p ted --locked --features direct-radar-read --lib radar_bridge::direct_read
       - name: Direct Radar CLI tests
         run: cargo test -p ted --locked --features direct-radar-read --test direct_radar_cli
+      - name: Persistent read fixture library tests
+        run: cargo test -p ted --locked --features direct-radar-read --lib persistent_read_fixture
+      - name: Persistent read fixture process tests
+        run: cargo test -p ted --locked --features direct-radar-read --test persistent_read_fixture
 
   voice-model:
     if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !(inputs.release_tag != '' && inputs.reuse_full_tests) }}

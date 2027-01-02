@@ -137,7 +137,16 @@ impl FixtureProcess {
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("Fixture nonce unavailable"))?;
         let nonce = format!("{:032x}", u128::from_le_bytes(random));
-        let mut child = crate::background_process::async_command(executable)
+        let mut command = crate::background_process::async_command(executable);
+        // Synthetic host needs no inherited application environment.
+        command.env_clear();
+        #[cfg(windows)]
+        for name in ["SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let mut child = command
             .arg("direct-read-fixture-host")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -150,19 +159,14 @@ impl FixtureProcess {
         let job = match WindowsJob::assign(&child) {
             Ok(job) => job,
             Err(error) => {
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(REAP_GRACE, child.wait()).await;
+                terminate_child(&mut child).await?;
                 return Err(error);
             }
         };
-        let input = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("Fixture stdin unavailable"))?;
-        let output = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("Fixture stdout unavailable"))?;
+        let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+            terminate_child(&mut child).await?;
+            bail!("Fixture pipes unavailable");
+        };
         let mut process = Self {
             child,
             input,
@@ -225,14 +229,41 @@ impl FixtureProcess {
 
     async fn kill_reap(&mut self) -> Result<()> {
         self.ready = false;
-        if self.child.try_wait()?.is_some() {
-            return Ok(());
-        }
-        self.child.start_kill()?;
-        tokio::time::timeout(REAP_GRACE, self.child.wait())
-            .await
-            .map_err(|_| anyhow::anyhow!("Fixture child reap unconfirmed"))??;
-        Ok(())
+        terminate_child(&mut self.child).await
+    }
+
+    /// Exact fixture child identity from its already-owned native handle,
+    /// not from process enumeration. Used only by the Windows test harness.
+    #[cfg(windows)]
+    pub fn native_identity(&self) -> Result<(u32, u64)> {
+        let pid = self
+            .child
+            .id()
+            .ok_or_else(|| anyhow::anyhow!("Fixture child exited"))?;
+        let handle = self
+            .child
+            .raw_handle()
+            .ok_or_else(|| anyhow::anyhow!("Fixture child handle unavailable"))?;
+        use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
+        // SAFETY: exact live Child handle; properly sized independent outputs.
+        let created = unsafe {
+            let mut created: FILETIME = std::mem::zeroed();
+            let mut exited: FILETIME = std::mem::zeroed();
+            let mut kernel: FILETIME = std::mem::zeroed();
+            let mut user: FILETIME = std::mem::zeroed();
+            ensure!(
+                GetProcessTimes(
+                    handle.cast(),
+                    &mut created,
+                    &mut exited,
+                    &mut kernel,
+                    &mut user
+                ) != 0,
+                "Fixture creation identity unavailable"
+            );
+            (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)
+        };
+        Ok((pid, created))
     }
 
     /// Required explicit normal owner close. Drop additionally requests kill;
@@ -240,6 +271,21 @@ impl FixtureProcess {
     pub async fn close(mut self) -> Result<()> {
         self.kill_reap().await
     }
+}
+
+async fn terminate_child(child: &mut Child) -> Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    // Exit can race with termination: require an observed exit instead
+    // of claiming a successful reap based on the kill request alone.
+    if child.start_kill().is_err() && child.try_wait()?.is_none() {
+        bail!("Fixture child termination unconfirmed");
+    }
+    tokio::time::timeout(REAP_GRACE, child.wait())
+        .await
+        .map_err(|_| anyhow::anyhow!("Fixture child reap unconfirmed"))??;
+    Ok(())
 }
 
 struct InFlight<'a> {

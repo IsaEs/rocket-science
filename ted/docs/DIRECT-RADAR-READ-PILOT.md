@@ -159,3 +159,23 @@ platforms have no claimed parent-death guarantee. Exact build identity
 beyond protocol/nonce and the real configured-read service are intentionally
 not implemented in this fixture. The feature remains off in release builds;
 no live routing or rollout follows from synthetic fixture success.
+
+
+The fixture launches with a cleared environment, retaining only
+SystemRoot/WINDIR on Windows for native startup. Normal TED/Radar
+environment inheritance remains unchanged. Errors and timeout poison the
+stream; failed job assignment and unavailable pipes request termination
+and require observed child exit. New fixture owner tests explicitly close
+and reap the previous child before replacement. Dropping during an async
+startup/read requests termination but cannot itself await reaping; this
+is a fixture-only boundary, not a production supervisor.
+
+The Windows-only parent-crash test uses a separate synthetic test-harness
+process, never a real TED/terminal/daemon. It obtains PID and creation
+time from that parent's exact child handle, verifies a retained native
+handle refers to that live child, terminates only the fixture parent it
+spawned, then observes the exact child handle signaled. The hosted
+Windows full CI requires named persistent fixture library and process
+steps; old or skipped evidence cannot authorize reuse. This authored test
+does not prove native VDI nested-job support or crash behavior until
+executed on the target environment. Unix parent-death is not claimed.
