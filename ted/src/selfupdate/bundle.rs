@@ -913,16 +913,35 @@ impl TargetLocks {
         Ok(())
     }
 
-    fn entry(&self, path: &Path) -> Result<&LockedTarget> {
+    fn index_of(&self, path: &Path) -> Result<usize> {
         let name = path.file_name().ok_or("Hedef adı eksik")?;
         let parent = fs::canonicalize(path.parent().ok_or("Hedef dizini eksik")?).map_err(err)?;
         let mut found = self
             .held
             .iter()
-            .filter(|t| t.canonical_parent == parent && t.name == name);
+            .enumerate()
+            .filter(|(_, t)| t.canonical_parent == parent && t.name == name);
         match (found.next(), found.next()) {
-            (Some(t), None) => Ok(t),
+            (Some((i, _)), None) => Ok(i),
             _ => Err("Hedef kilit kümesinde değil".into()),
+        }
+    }
+
+    fn entry(&self, path: &Path) -> Result<&LockedTarget> {
+        Ok(&self.held[self.index_of(path)?])
+    }
+
+    /// What the pinned leaf is right now, measured while the lock is held.
+    /// Only a proven NotFound is `Missing`; a directory, link, device or any
+    /// error is unknown and the caller must not mutate it.
+    pub(crate) fn leaf_state(&self, path: &Path) -> Result<Leaf> {
+        let t = self.entry(path)?;
+        let dir = t.open()?;
+        match dir.symlink_metadata(&t.name) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Leaf::Missing),
+            Err(e) => Err(err(e)),
+            Ok(meta) if regular(&meta) => Ok(Leaf::Regular(fact(&dir, &t.name)?.sha256)),
+            Ok(_) => Err("Hedef normal bir dosya değil; dokunulmadı".into()),
         }
     }
 
@@ -940,16 +959,26 @@ impl TargetLocks {
         if self.held.len() != paths.len() {
             return Err("Hedef kilit kümesi hedef listesiyle eşleşmiyor".into());
         }
+        // Every path resolves to one held lock by canonical identity, and no
+        // two paths (aliases) may resolve to the same one.
+        let mut used = BTreeSet::new();
         for path in paths {
-            self.entry(path)?;
+            if !used.insert(self.index_of(path)?) {
+                return Err("Hedef listesinde aynı kilide çözülen yinelenen yol var".into());
+            }
         }
-        // Length equality plus every path found exactly once rules out a repeated path.
-        let mut seen = BTreeSet::new();
-        if !paths.iter().all(|p| seen.insert(p.clone())) {
-            return Err("Hedef listesinde yinelenen yol var".into());
+        if used.len() != self.held.len() {
+            return Err("Hedef kilit kümesinde kullanılmayan kilit var".into());
         }
         Ok(())
     }
+}
+
+/// A pinned target leaf as it is on disk now.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Leaf {
+    Missing,
+    Regular(String),
 }
 
 /// What an update hands to the bundle: locks already held by the caller, and

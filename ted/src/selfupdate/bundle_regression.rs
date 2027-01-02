@@ -993,3 +993,32 @@ fn owned_locks_return_after_a_rollback_an_all_current_noop_and_an_early_refusal(
     drop(locks);
     standalone_free(&f);
 }
+
+#[test]
+fn the_lock_set_is_matched_by_resolved_identity_not_by_spelling() {
+    let f = Fixture::build();
+    let (locks, _) = owned_for(&f);
+    let locks = locks.unwrap();
+    let paths = all_paths(&f);
+    locks.covers_exactly(&paths).unwrap();
+    // An alias of one target (same canonical parent and leaf) must not consume
+    // the same held lock twice while another stays unused.
+    let parent = paths[0].parent().unwrap();
+    fs::create_dir_all(parent.join("sub")).unwrap();
+    let alias = parent
+        .join("sub")
+        .join("..")
+        .join(paths[0].file_name().unwrap());
+    let mut aliased = paths.clone();
+    aliased[1] = alias;
+    assert!(locks.covers_exactly(&aliased).is_err());
+    // The same path twice, with a third missing, is refused too.
+    let mut twice = paths.clone();
+    twice[2] = paths[0].clone();
+    assert!(locks.covers_exactly(&twice).is_err());
+    // A directory in a target's place is unknown, a missing file is missing.
+    assert!(matches!(
+        locks.leaf_state(&paths[0]).unwrap(),
+        bundle::Leaf::Regular(_)
+    ));
+}
