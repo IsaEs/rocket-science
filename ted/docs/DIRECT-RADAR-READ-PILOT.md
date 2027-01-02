@@ -1,14 +1,26 @@
-# Direct Radar read: lifecycle preparation (inactive)
+# Direct Radar read: one-shot experimental CLI pilot
 
 The non-default Cargo feature `direct-radar-read` privately links the
 same-workspace Radar configured read library, with Radar's default binary
 allocator feature disabled for a TED-only build. A multi-package
 build can unify Cargo features, but the Radar global allocator is
-declared only in Radar's binary main, not its library or TED. The existing TED `RadarBridge::read`,
-subprocess default, CLI, MCP, HTTP and every writing operation are unchanged.
-No TOML opt-in is consumed yet; enabling the compile feature alone does
-not start a worker or change dispatch. This avoids a misleading
-configuration switch before the embedding lifecycle is complete.
+declared only in Radar's binary main, not its library or TED. The existing
+TED `RadarBridge::read`,
+subprocess default, other CLI commands, MCP, HTTP, desktop/daemon and
+every writing operation are unchanged. No new TOML opt-in is consumed.
+Enabling the compile feature alone does not start a worker or change
+dispatch. One existing CLI command has explicit invocation-only flags
+in feature-enabled development builds:
+
+```
+ted radar --config <ted.toml> --cwd <absolute-cwd> jira-issue DEMO-1 --direct --direct-settings <absolute-settings.json> --direct-profile <active-profile> --direct-input-bytes 65536
+```
+
+This is an experimental **read-only** operation, not a new default or
+release-package feature. The existing TED config must have
+`[radar].no_daemon = true`. All direct flags are required together.
+There is no implicit fallback on failure. Default builds do not expose
+these flags; release binaries remain feature-off.
 
 ## Child parity and pinning
 
@@ -20,45 +32,58 @@ execution does not substitute for that authority. The typed worker
 mapping therefore requires `RadarConfig.no_daemon = true`, absolute
 cwd/settings path, explicit nonempty active profile, bounded input and
 existing valid timeout/output limits. Only existing validated typed
-JiraIssue, JiraIssueFields, JiraSearch may map; raw argv and other
-reads remain ineligible. The library rechecks exact settings path and
+JiraIssue, JiraIssueFields, JiraSearch may map internally; the CLI owner
+exposes only JiraIssue. Raw argv and other reads remain ineligible. The library rechecks exact settings path and
 active profile before credential lookup; it resolves the existing
-credential, TLS/proxy and cache policy, not another provider. There is
+credential, proxy and cache policy, not another provider.
+The owned session deliberately refuses `accept_invalid_certs = true`
+before credentials or cache handling. The standalone facade and
+legacy process retain their existing TLS policy. There is
 no synthetic/merged profile and no credential transfer. Missing encrypted
 cache key is an explicit error; no mint, disable-encryption or fallback.
 
-The eventual integration must verify actual effective certificate/proxy
-settings (accept_invalid_certs and bypass_proxy are inherited), the
-no-daemon child baseline, identity and environment semantics. It must
-map library sanitized status and errors to TED's existing Output and
-typed error contract, validate responses as before, and retain refusal
-evidence; no direct error may cause implicit subprocess retry.
+The actual CLI route uses the same typed Jira issue response validator
+and pretty JSON plus newline as the default child route. Direct errors
+are sanitized; trusted HTTP status remains distinct from a transport
+attempt. An observed preflight error does not mark an HTTP request sent.
+A communication-attempt marker is not proof a request reached the
+service. Do not infer live environment parity from synthetic fixtures;
+effective proxy/certificate/no-daemon baseline still needs VDI evidence.
 
 ## Single owned lifetime
 
 One explicit worker owns a persistent OS thread and single-thread Tokio
 runtime with Tokio time and I/O enabled. That thread creates its own
 opaque configured session and HTTP client pool, dropping the session
-before the runtime. Admission is fail-fast, one slot including preflight, execution,
-and a pending handoff; no request waits behind another job. It owns the
+before the runtime. Admission is fail-fast, one slot including preflight,
+execution and a pending handoff; no request waits behind another job. It owns the
 one-shot typed facade, rather than moving blocking local OS work onto UI
 or request workers. No fire-and-forget async or blocking task is used by
 the worker. One exact absolute admitted deadline and sticky cancellation
 fence are shared with the configured facade. Drop or timeout cancels the
 fence and closes the response channel; owner close cancels the same fence.
 The physical job retains admission until completion; a late result is
-discarded and cannot become a successful waiter response. Before and after synchronous preparation it checks
+discarded and cannot become a successful waiter response. Before and
+after synchronous preparation it checks
 cancellation, shutdown, and deadline, and while executing it selects
 cancellation/shutdown or the bounded facade result at async suspension
 points. Closing admission is separate from joining the worker. The owner
 must start and drain on an ownership thread (not UI or Tokio request
 threads); Drop also joins rather than silently detaching.
 
+The explicit CLI call starts and drains its worker on the CLI ownership
+thread outside Tokio/Tauri. It waits for physical drain before printing
+stdout or returning an error even if its waiting deadline expires.
+Configured cache lock contention polls with a 20 ms cancellation/deadline
+check instead of an indefinite blocking lock; legacy lock policy remains
+unchanged. Process termination by the OS can still terminate the entire
+one-shot CLI, including its worker.
+
 This is a real owned worker boundary but not a claimed kill watchdog.
 In-process OS config/keyring/cache setup, cache locks and writes, and
-parse/serialization cannot be preempted. A cancelled or timed-out caller
-can return earlier than physical completion, while admission remains
-held. Drain can wait for such work. The facade checks the same admitted
+parse/serialization cannot be preempted. A cancelled or timed-out internal
+waiter can finish earlier than physical completion, while admission
+remains held; the CLI owner waits for drain before returning. The facade checks the same admitted
 deadline/cancellation before and after local preflight, after cache lock
 acquisition, before HTTP dispatch/retry and before cache transaction
 commit, and after local work before reporting success. Checks are
@@ -71,17 +96,17 @@ still needs integrated verification.
 
 ## Remaining activation gates
 
-1. Integrate explicit worker ownership into CLI, desktop daemon, Tauri
-   and reload/shutdown paths. Close admission first, cancel, drain and
+1. The one-shot CLI owner is wired; integrate explicit worker ownership
+   into desktop daemon, Tauri and reload/shutdown paths only after acceptance. Close admission first, cancel, drain and
    join outside UI/request threads; never hang a UI or silently detach.
    Define truthful timeout/shutdown behavior for unavoidable OS stalls.
 2. Verify the exact admitted deadline/cancel fence and owned pool on
    actual owner reload/restart, with the new synthetic tests.
-3. Add explicit configuration pin/selection only after gates above; feature
-   off, default subprocess, raw and all writes remain unchanged. Preserve
-   TED typed response and Output/status classification; add feature-on
-   Windows tests and synthetic CLI/MCP/HTTP comparison, then measure
-   latency before any live opt-in. No real credentials or service calls
+3. Keep the current explicit CLI pilot separate from any future TOML,
+   daemon, Tauri or MCP route. Feature-off/default, raw and all writes
+   remain unchanged. Require the feature-on Windows lint, worker and
+   actual CLI fixture steps in reusable proof, then measure latency and
+   verify real VDI before broader opt-in. No real credentials or service calls
    are part of local source fixtures.
 
 Authored tests cover eligible mapping, pin/no-daemon rejection,
@@ -94,4 +119,8 @@ publication/retry, and rollback of a tentative cache transaction. Local
 fixture settings use an inline synthetic token, explicit temp settings
 path, disabled cache with encryption flag on, and proxy bypass. No
 environment secrets or real keyring are read by these fixtures. The
-consolidated test gate must execute them.
+consolidated test gate must execute them, plus the actual CLI fixture
+that compares process vs direct stdout, verifies absent fallback,
+trusted HTTP 403, and refused profile/no-daemon/TLS cases without a
+target connection. Radar source changes now invalidate TED full CI
+proof due to the optional dependency.

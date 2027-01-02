@@ -82,11 +82,12 @@ pub struct CacheStore {
 }
 
 fn open_locked_database(path: &Path) -> Result<(File, Database)> {
-    open_locked_database_checked(path, &|| Ok(()))
+    open_locked_database_checked(path, false, &|| Ok(()))
 }
 
 fn open_locked_database_checked(
     path: &Path,
+    cooperative_lock: bool,
     check: &impl Fn() -> Result<()>,
 ) -> Result<(File, Database)> {
     check()?;
@@ -105,8 +106,30 @@ fn open_locked_database_checked(
         .with_context(|| format!("Cache kilit dosyası açılamadı: {}", lock_path.display()))?;
     secure_file_permissions(&lock_path)?;
     check()?;
-    fs2::FileExt::lock_exclusive(&lock_file)
-        .with_context(|| format!("Cache kilidi alınamadı: {}", lock_path.display()))?;
+    if cooperative_lock {
+        // Only configured reads may substitute an interruptible wait for the
+        // existing blocking lock. This runs on their owned blocking thread.
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&lock_file) {
+                Ok(()) => break,
+                Err(error)
+                    if error.kind() == fs2::lock_contended_error().kind()
+                        && error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    check()?;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("Cache kilidi alınamadı: {}", lock_path.display())
+                    })
+                }
+            }
+        }
+    } else {
+        fs2::FileExt::lock_exclusive(&lock_file)
+            .with_context(|| format!("Cache kilidi alınamadı: {}", lock_path.display()))?;
+    }
     check()?;
     let database = Database::create(path)
         .with_context(|| format!("Cache veritabanı açılamadı: {}", path.display()))?;
@@ -156,25 +179,27 @@ impl CacheStore {
         check()?;
         secure_parent_permissions(&path)?;
         check()?;
-        Self::open_with_key_checked(&path, || Ok(encryption_key), check)
+        Self::open_with_key_checked(&path, || Ok(encryption_key), true, check)
     }
 
     fn open_with_key(
         path: &Path,
         resolve_key: impl FnOnce() -> Result<Option<Vec<u8>>>,
     ) -> Result<Self> {
-        Self::open_with_key_checked(path, resolve_key, &|| Ok(()))
+        Self::open_with_key_checked(path, resolve_key, false, &|| Ok(()))
     }
 
     fn open_with_key_checked(
         path: &Path,
         resolve_key: impl FnOnce() -> Result<Option<Vec<u8>>>,
+        cooperative_lock: bool,
         check: &impl Fn() -> Result<()>,
     ) -> Result<Self> {
         check()?;
         prepare_parent(path)?;
         {
-            let (_file_lock, database) = open_locked_database_checked(path, check)?;
+            let (_file_lock, database) =
+                open_locked_database_checked(path, cooperative_lock, check)?;
             let write_txn = database.begin_write()?;
             check()?;
             {
@@ -209,11 +234,16 @@ impl CacheStore {
     }
 
     pub fn generation(&self) -> Result<u64> {
-        self.generation_checked(&|| Ok(()))
+        self.generation_checked(false, &|| Ok(()))
     }
 
-    pub(crate) fn generation_checked(&self, check: &impl Fn() -> Result<()>) -> Result<u64> {
-        let (_file_lock, database) = open_locked_database_checked(&self.path, check)?;
+    pub(crate) fn generation_checked(
+        &self,
+        cooperative_lock: bool,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<u64> {
+        let (_file_lock, database) =
+            open_locked_database_checked(&self.path, cooperative_lock, check)?;
         let read_txn = database.begin_read()?;
         check()?;
         let table = read_txn.open_table(META_TABLE)?;
@@ -280,7 +310,7 @@ impl CacheStore {
         write: CacheWrite<'_>,
         expected_generation: Option<u64>,
     ) -> Result<bool> {
-        self.put_at_generation_checked(write, expected_generation, &|| Ok(()))
+        self.put_at_generation_checked(write, expected_generation, false, &|| Ok(()))
     }
 
     /// Cooperative read fence: recheck after synchronous encoding and lock
@@ -289,6 +319,7 @@ impl CacheStore {
         &self,
         write: CacheWrite<'_>,
         expected_generation: Option<u64>,
+        cooperative_lock: bool,
         check: &impl Fn() -> Result<()>,
     ) -> Result<bool> {
         check()?;
@@ -309,7 +340,8 @@ impl CacheStore {
         };
         let serialized = bincode::serialize(&entry)?;
         check()?;
-        let (_file_lock, mut database) = open_locked_database_checked(&self.path, check)?;
+        let (_file_lock, mut database) =
+            open_locked_database_checked(&self.path, cooperative_lock, check)?;
         let write_txn = database.begin_write()?;
         check()?;
         let generation = {
@@ -814,6 +846,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn configured_cache_lock_contention_checks_deadline_without_waiting_for_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.redb");
+        let cache = CacheStore::open(&path, false).unwrap();
+        let mut lock_name = path.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(PathBuf::from(lock_name))
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&held).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(60);
+        let result = cache.generation_checked(true, &|| {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "synthetic lock deadline"
+            );
+            Ok(())
+        });
+        fs2::FileExt::unlock(&held).unwrap();
+        assert_eq!(result.unwrap_err().to_string(), "synthetic lock deadline");
+        assert_eq!(cache.generation().unwrap(), 0);
+    }
+
+    #[test]
     fn cooperative_fence_before_commit_preserves_prior_cache_value() {
         let dir = tempfile::tempdir().unwrap();
         let cache = CacheStore::open(&dir.path().join("cache.redb"), false).unwrap();
@@ -844,6 +902,7 @@ mod tests {
                     payload: b"cancelled replacement",
                 },
                 Some(generation),
+                true,
                 &|| {
                     calls.set(calls.get() + 1);
                     anyhow::ensure!(calls.get() != 8, "synthetic cancelled before commit");

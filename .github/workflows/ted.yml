@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "ted/**"
+      - "radar/**"
       - "radar-core/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -21,6 +22,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
       - "ted/**"
+      - "radar/**"
       - "radar-core/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -97,6 +99,9 @@ jobs:
       - name: Draft Rust check
         if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
         run: cargo clippy -p ted --all-targets --locked -- -D warnings
+      - name: Draft direct Radar lint
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+        run: cargo clippy -p ted --all-targets --locked --features direct-radar-read -- -D warnings
       - name: Tagged updater tests (reused full-CI proof)
         if: ${{ inputs.release_tag != '' && inputs.reuse_full_tests }}
         run: |
@@ -148,6 +153,12 @@ jobs:
         run: cargo clippy -p ted --all-targets --locked -- -D warnings
       - name: Full Rust tests
         run: cargo test -p ted --locked
+      - name: Direct Radar feature lint
+        run: cargo clippy -p ted --all-targets --locked --features direct-radar-read -- -D warnings
+      - name: Direct Radar worker tests
+        run: cargo test -p ted --locked --features direct-radar-read --lib radar_bridge::direct_read
+      - name: Direct Radar CLI tests
+        run: cargo test -p ted --locked --features direct-radar-read --test direct_radar_cli
 
   voice-model:
     if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !(inputs.release_tag != '' && inputs.reuse_full_tests) }}

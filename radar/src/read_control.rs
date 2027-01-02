@@ -1,5 +1,11 @@
 //! Cooperative fence for the configured fresh-read lane only.
-use std::fmt;
+use std::{
+    fmt,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 use tokio::{sync::watch, time::Instant};
 
 /// Exact admitted deadline and sticky cancellation, shared with the owner.
@@ -8,6 +14,7 @@ use tokio::{sync::watch, time::Instant};
 pub struct ReadControl {
     deadline: Instant,
     cancelled: watch::Sender<bool>,
+    dispatch_started: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +41,7 @@ impl ReadControl {
         Self {
             deadline,
             cancelled,
+            dispatch_started: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -49,6 +57,16 @@ impl ReadControl {
 
     pub fn is_cancelled(&self) -> bool {
         *self.cancelled.borrow()
+    }
+
+    /// True only once a transport attempt was initiated, not proof that a
+    /// request reached the server. Trusted HTTP status is separate evidence.
+    pub fn dispatch_started(&self) -> bool {
+        self.dispatch_started.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_dispatch_started(&self) {
+        self.dispatch_started.store(true, Ordering::Release);
     }
 
     pub(crate) fn check(&self) -> Result<(), ReadControlError> {

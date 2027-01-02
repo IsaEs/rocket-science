@@ -585,7 +585,9 @@ impl RadarHttp {
         let generation = if cache_key.is_some() {
             self.cache
                 .as_ref()
-                .map(|cache| cache.generation_checked(&|| check_read_control(control)))
+                .map(|cache| {
+                    cache.generation_checked(control.is_some(), &|| check_read_control(control))
+                })
                 .transpose()?
         } else {
             None
@@ -634,6 +636,7 @@ impl RadarHttp {
                     payload: body.as_bytes(),
                 },
                 generation,
+                control.is_some(),
                 &|| check_read_control(control),
             )?;
         } else if let Some(cache) = &self.cache {
@@ -841,6 +844,9 @@ impl RadarHttp {
         check_read_control(control)?;
         #[cfg(test)]
         if let Some(handler) = &self.mock {
+            if let Some(control) = control {
+                control.mark_dispatch_started();
+            }
             let (status_code, body) = handler(&request);
             if status_code == 429 && attempt < MAX_RATE_LIMIT_RETRIES && is_read(&request) {
                 return Ok((String::new(), Some(backoff(attempt, None))));
@@ -865,6 +871,9 @@ impl RadarHttp {
 
         let reads = is_read(&request);
         check_read_control(control)?;
+        if let Some(control) = control {
+            control.mark_dispatch_started();
+        }
         let result = self.client.execute(request).await;
         check_read_control(control)?;
         let resp = if max_body_bytes.is_some() {

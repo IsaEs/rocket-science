@@ -1,11 +1,11 @@
-//! Private, opt-in Radar worker boundary. No bridge dispatch is connected yet.
+//! Private, opt-in Radar worker boundary. Only the one-shot CLI owner is wired.
 //! The owner, not the waiter, owns the worker and must join it on shutdown.
 
 use super::ReadRequest;
 use crate::config::RadarConfig;
 use radar_read::{
     ConfiguredReadError, ConfiguredReadSession, JiraReadOperation, MAX_READ_BYTES, ReadControl,
-    ReadLimits,
+    ReadFailure, ReadLimits,
 };
 use serde_json::Value;
 use std::{
@@ -47,6 +47,114 @@ impl fmt::Display for DirectReadError {
 }
 
 impl std::error::Error for DirectReadError {}
+
+/// Sanitized failure and whether a transport attempt actually began. Never
+/// fabricate a child exit code or treat an elapsed preflight as sent.
+#[derive(Debug)]
+pub(super) struct DirectCliFailure {
+    error: DirectReadError,
+    dispatched: bool,
+}
+
+impl fmt::Display for DirectCliFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for DirectCliFailure {}
+
+impl From<DirectReadError> for DirectCliFailure {
+    fn from(error: DirectReadError) -> Self {
+        Self {
+            error,
+            dispatched: false,
+        }
+    }
+}
+
+impl DirectCliFailure {
+    pub(super) fn classification(&self) -> anyhow::Error {
+        use crate::output::{Classified, ErrorClass as E, Stage};
+        let comm = if self.dispatched {
+            Stage::CommStarted
+        } else {
+            Stage::LocalPreflight
+        };
+        let (class, stage, http_status) = match &self.error {
+            DirectReadError::InvalidPin | DirectReadError::InvalidRequest => {
+                (E::InvalidConfig, Stage::LocalPreflight, None)
+            }
+            DirectReadError::Timeout => (E::Timeout, comm, None),
+            DirectReadError::Busy | DirectReadError::Closed | DirectReadError::Unavailable => {
+                (E::Transport, comm, None)
+            }
+            DirectReadError::Facade(ConfiguredReadError::InsecureTls) => {
+                (E::Tls, Stage::LocalPreflight, None)
+            }
+            DirectReadError::Facade(ConfiguredReadError::Timeout) => (E::Timeout, comm, None),
+            DirectReadError::Facade(ConfiguredReadError::Cancelled) => (E::Transport, comm, None),
+            DirectReadError::Facade(
+                ConfiguredReadError::Read(cause) | ConfiguredReadError::Partial { cause, .. },
+            ) => match cause {
+                ReadFailure::HttpStatus(code) => (
+                    E::from_http(*code).unwrap_or(E::HttpOther),
+                    Stage::HttpResult,
+                    Some(*code),
+                ),
+                ReadFailure::InputLimit | ReadFailure::OutputLimit => {
+                    (E::TooLarge, Stage::ResponseValidation, None)
+                }
+                ReadFailure::InvalidResponse => (E::Validation, Stage::ResponseValidation, None),
+                ReadFailure::Transport => (E::Transport, comm, None),
+            },
+            DirectReadError::Facade(_) => (E::InvalidConfig, Stage::LocalPreflight, None),
+        };
+        Classified {
+            class,
+            stage,
+            http_status,
+            message: String::new(),
+        }
+        .into()
+    }
+}
+
+/// Dedicated synchronous one-shot CLI owner. Refuse use inside an async
+/// runtime; no UI/daemon path can accidentally block on this drain.
+pub(super) fn execute_cli(
+    config: &RadarConfig,
+    cwd: &Path,
+    settings_path: &Path,
+    profile: &str,
+    input_bytes: usize,
+    request: &ReadRequest<'_>,
+) -> Result<Value, DirectCliFailure> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err(DirectReadError::InvalidPin.into());
+    }
+    let spec = ReadSpec::from_typed(config, cwd, settings_path, profile, input_bytes, request)?
+        .ok_or(DirectReadError::InvalidRequest)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| DirectReadError::Unavailable)?;
+    let worker = DirectReadWorker::start()?;
+    let pending = worker.submit(spec);
+    let (result, control) = match pending {
+        Ok(pending) => {
+            let control = pending.control.clone();
+            (runtime.block_on(pending.wait()), Some(control))
+        }
+        Err(error) => (Err(error), None),
+    };
+    // This is an explicit owner thread; always join physical work before
+    // returning a value/error. Nonpreemptible OS work may delay return.
+    let drained = worker.drain();
+    let dispatched = control.is_some_and(|control| control.dispatch_started());
+    let result = result.and_then(|value| drained.map(|_| value));
+    result.map_err(|error| DirectCliFailure { error, dispatched })
+}
 
 enum Operation {
     Issue {
@@ -422,6 +530,86 @@ mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[test]
+    fn direct_output_classifies_only_actual_http_status_and_attempts() {
+        use crate::output::{Classified, ErrorClass as E, Stage};
+        for (error, dispatched, class, stage, status) in [
+            (
+                DirectReadError::InvalidPin,
+                false,
+                E::InvalidConfig,
+                Stage::LocalPreflight,
+                None,
+            ),
+            (
+                DirectReadError::Timeout,
+                false,
+                E::Timeout,
+                Stage::LocalPreflight,
+                None,
+            ),
+            (
+                DirectReadError::Timeout,
+                true,
+                E::Timeout,
+                Stage::CommStarted,
+                None,
+            ),
+            (
+                DirectReadError::Facade(ConfiguredReadError::InsecureTls),
+                false,
+                E::Tls,
+                Stage::LocalPreflight,
+                None,
+            ),
+            (
+                DirectReadError::Facade(ConfiguredReadError::Read(ReadFailure::HttpStatus(403))),
+                true,
+                E::Http403,
+                Stage::HttpResult,
+                Some(403),
+            ),
+            (
+                DirectReadError::Facade(ConfiguredReadError::Read(ReadFailure::InvalidResponse)),
+                true,
+                E::Validation,
+                Stage::ResponseValidation,
+                None,
+            ),
+        ] {
+            let classified = DirectCliFailure { error, dispatched }.classification();
+            let classified = classified.downcast_ref::<Classified>().unwrap();
+            assert_eq!(
+                (classified.class, classified.stage, classified.http_status),
+                (class, stage, status)
+            );
+            assert!(classified.message.is_empty());
+        }
+    }
+
+    #[test]
+    fn observed_direct_cli_invalid_pin_never_marks_request_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = crate::output::OutputLog::default();
+        let config = config(false);
+        let bridge = super::super::RadarBridge::new(&config, dir.path()).observed(Some(&log));
+        let result = bridge.read_direct_cli_issue(
+            "DEMO-1",
+            &dir.path().join("settings.json"),
+            "fixture",
+            4096,
+        );
+        assert!(result.is_err());
+        let snapshot = serde_json::to_value(log.snapshot()).unwrap();
+        assert_eq!(snapshot["history"][0]["status"], "error");
+        assert_eq!(snapshot["history"][0]["net"]["sent"], false);
+        assert_eq!(snapshot["history"][0]["net"]["stage"], "local_preflight");
+        assert_eq!(
+            snapshot["history"][0]["net"]["http_status"],
+            serde_json::Value::Null
+        );
     }
 
     #[test]

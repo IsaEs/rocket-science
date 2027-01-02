@@ -79,6 +79,7 @@ pub enum ConfiguredReadError {
     SettingsUnavailable,
     ProfileMismatch,
     JiraUnavailable,
+    InsecureTls,
     CredentialUnavailable,
     TransportSetupUnavailable,
     CacheKeyUnavailable,
@@ -106,6 +107,9 @@ impl fmt::Display for ConfiguredReadError {
                 f.write_str("Configured Radar profile is not the exact active profile")
             }
             Self::JiraUnavailable => f.write_str("Configured Jira endpoint unavailable or invalid"),
+            Self::InsecureTls => {
+                f.write_str("Direct configured Jira read requires certificate verification")
+            }
             Self::CredentialUnavailable => f.write_str("Configured Jira credential unavailable"),
             Self::TransportSetupUnavailable => {
                 f.write_str("Configured Radar transport/cache unavailable")
@@ -327,6 +331,7 @@ impl ConfiguredReadSession {
     /// Use one exact deadline admitted by the owner, never reset at prepare.
     /// The prepared operation cannot outlive its session borrow. Execute
     /// within the same owner runtime with Tokio time and I/O enabled.
+    /// The owned lane intentionally refuses insecure certificate settings.
     pub fn prepare<'a>(
         &'a self,
         cwd: &Path,
@@ -378,6 +383,11 @@ fn prepare_owned<'a>(
     let settings = pinned_settings(cwd, settings_path, profile, &control);
     control.check()?;
     let settings = settings?;
+    // The active explicit owner pilot requires certificate verification;
+    // the previously available standalone facade retains existing policy.
+    if pool.is_some() && settings.network.accept_invalid_certs {
+        return Err(ConfiguredReadError::InsecureTls);
+    }
     let mut endpoint = settings
         .profile(Some(profile))
         .map_err(|_| ConfiguredReadError::ProfileMismatch)?
@@ -645,6 +655,37 @@ mod tests {
         assert_eq!(
             configured_api_base("https://jira.invalid/context", false).unwrap(),
             "https://jira.invalid/context/rest/api/2"
+        );
+    }
+
+    #[test]
+    fn owned_session_refuses_insecure_tls_before_credentials_without_changing_standalone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_settings(dir.path(), "https://jira.invalid", "fixture", "");
+        let mut fixture: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        fixture["network"]["accept_invalid_certs"] = json!(true);
+        std::fs::write(&path, fixture.to_string()).unwrap();
+        let session = ConfiguredReadSession::default();
+        let control = ReadControl::new(Instant::now() + Duration::from_secs(3));
+        assert_eq!(
+            session
+                .prepare(
+                    dir.path(),
+                    &path,
+                    "fixture",
+                    issue(),
+                    limits(),
+                    control.clone()
+                )
+                .err(),
+            Some(ConfiguredReadError::InsecureTls)
+        );
+        assert!(!control.dispatch_started());
+        assert_eq!(session.http_pool.len().unwrap(), 0);
+        // Standalone still reaches the existing missing-credential check.
+        assert_eq!(
+            prepare_jira_read(dir.path(), &path, "fixture", issue(), limits()).err(),
+            Some(ConfiguredReadError::CredentialUnavailable)
         );
     }
 
