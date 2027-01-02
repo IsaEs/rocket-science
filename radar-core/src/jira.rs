@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use std::{borrow::Cow, fmt};
+use std::{borrow::Cow, fmt, future::Future};
 
 /// Jira page size limit (servers commonly impose a maximum of 100).
 pub const SEARCH_PAGE_SIZE: u32 = 100;
@@ -116,6 +116,18 @@ pub struct SearchResult {
     pub error: Option<String>,
 }
 
+/// A failed read is distinct from a successful (possibly incomplete) search.
+#[derive(Debug)]
+pub enum SearchReadFailure<E> {
+    FirstPage(E),
+    /// The adapter decides how to surface errored partial results, but cannot
+    /// accidentally lose the transport error or accumulated page evidence.
+    Partial {
+        source: E,
+        result: SearchResult,
+    },
+}
+
 /// One search's local state. This deliberately preserves Radar's existing
 /// semantics, including partial results and unknown totals.
 pub struct SearchPager {
@@ -182,6 +194,51 @@ impl SearchPager {
         true
     }
 
+    /// Apply an adapter's result for the current page. Both synchronous
+    /// fixtures and asynchronous clients share the first/late error policy.
+    /// Only the caller chooses the printable error representation.
+    pub fn accept_reply<E>(
+        mut self,
+        reply: Result<Value, E>,
+        format_error: impl FnOnce(&E) -> String,
+    ) -> Result<Self, SearchReadFailure<E>> {
+        match reply {
+            Ok(page) => {
+                // Only accept a response when the pager requested a page;
+                // a completed pager remains unchanged.
+                self.accept_page(page);
+                Ok(self)
+            }
+            Err(source) if self.pages_read() == 0 => Err(SearchReadFailure::FirstPage(source)),
+            Err(source) => {
+                let message = format_error(&source);
+                Err(SearchReadFailure::Partial {
+                    source,
+                    result: self.finish(Some(message)),
+                })
+            }
+        }
+    }
+
+    /// Drive the exact existing pagination state machine using an injected
+    /// asynchronous page reader. No URL, authentication, timeout, cache,
+    /// retries or runtime are selected here. One page is awaited at a time.
+    /// The adapter owns the request descriptor and sends only the typed page.
+    pub async fn read_with<E, F, Fut>(
+        mut self,
+        mut fetch: F,
+        format_error: impl Fn(&E) -> String,
+    ) -> Result<SearchResult, SearchReadFailure<E>>
+    where
+        F: FnMut(SearchPageRequest) -> Fut,
+        Fut: Future<Output = Result<Value, E>>,
+    {
+        while let Some(page) = self.next_page() {
+            self = self.accept_reply(fetch(page).await, &format_error)?;
+        }
+        Ok(self.finish(None))
+    }
+
     /// Assemble the existing wire shape. A transport failure after a successful
     /// first page is represented by `error`; callers still return first-page
     /// errors as typed transport errors rather than constructing a result.
@@ -212,6 +269,80 @@ mod tests {
 
     fn page(total: Option<u64>, count: usize) -> Value {
         json!({"total": total, "issues": vec![json!({"key": "EXAMPLE-1"}); count]})
+    }
+
+    fn poll_ready<T>(future: impl Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => panic!("ready fixture unexpectedly pending"),
+        }
+    }
+
+    #[test]
+    fn injected_search_stops_after_failure_and_preserves_exact_partial_evidence() {
+        let mut calls = Vec::new();
+        let mut replies = [
+            Ok(page(Some(250), 100)),
+            Err(403_u16),
+            Ok(page(Some(250), 100)),
+        ]
+        .into_iter();
+        let error = poll_ready(SearchPager::new(0, 250, false).read_with(
+            |page| {
+                calls.push((page.start_at, page.max_results));
+                std::future::ready(replies.next().unwrap())
+            },
+            |status| format!("fixture status {status}"),
+        ))
+        .unwrap_err();
+        assert_eq!(calls, [(0, 100), (100, 100)]);
+        let SearchReadFailure::Partial { source, result } = error else {
+            panic!("expected partial evidence");
+        };
+        assert_eq!(source, 403);
+        assert_eq!(result.returned, 100);
+        assert_eq!(result.pages, 1);
+        assert_eq!(result.next_start, Some(100));
+        assert!(!result.complete);
+        assert_eq!(result.error.as_deref(), Some("fixture status 403"));
+
+        let error = poll_ready(SearchPager::new(0, 10, false).read_with(
+            |_| std::future::ready(Err::<Value, _>(401_u16)),
+            |_| panic!("first page error must not be flattened"),
+        ))
+        .unwrap_err();
+        assert!(matches!(error, SearchReadFailure::FirstPage(401)));
+    }
+
+    #[test]
+    fn injected_search_clamps_final_page_and_retains_legacy_malformed_response_policy() {
+        let mut calls = Vec::new();
+        let mut replies = [page(Some(105), 100), page(Some(105), 5)].into_iter();
+        let result = poll_ready(SearchPager::new(0, 105, false).read_with(
+            |page| {
+                calls.push((page.start_at, page.max_results));
+                std::future::ready(Ok::<_, &'static str>(replies.next().unwrap()))
+            },
+            |error| error.to_string(),
+        ))
+        .unwrap();
+        assert_eq!(calls, [(0, 100), (100, 5)]);
+        assert_eq!(result.returned, 105);
+        assert!(result.complete);
+
+        // Legacy Radar considers a missing issues array an empty page. The
+        // fixture transport may reject this sooner, without changing Radar.
+        let result = poll_ready(SearchPager::new(0, 10, false).read_with(
+            |_| std::future::ready(Ok::<_, &'static str>(json!({}))),
+            |error| error.to_string(),
+        ))
+        .unwrap();
+        assert_eq!(result.returned, 0);
+        assert_eq!(result.pages, 1);
+        assert!(!result.complete);
+        assert!(result.error.is_none());
     }
 
     #[test]

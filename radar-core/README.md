@@ -6,6 +6,11 @@ and assembly of Radar's existing JSON response.
 
 - `jira::SearchPager`: constructs page requests from explicit start, limit and
   `all`; consumes already fetched JSON pages and returns a typed `SearchResult`.
+  `read_with` drives the same state with an injected asynchronous typed-page
+  adapter; `accept_reply` also supports synchronous fixtures. The typed
+  `SearchReadFailure` distinguishes a first-page transport error from a late
+  error with retained partial evidence. Radar's existing client delegates
+  pagination to this API and preserves its existing wire projection.
 - `jira::IssueReadRequest` / `jira::SearchReadRequest`: preserve existing issue
   fields (including extra field-ID validation) and ordered search query values;
   keys remain opaque path-segment values and JQL remains server-validated.

@@ -25,7 +25,7 @@ pub struct CreateIssueRequest<'a> {
     pub dry_run: bool,
 }
 
-use radar_core::jira::{IssueReadRequest, SearchPager, SearchReadRequest};
+use radar_core::jira::{IssueReadRequest, SearchPager, SearchReadFailure, SearchReadRequest};
 
 /// Merges `extra` into `fields`; a field given twice is an error.
 pub fn merge_extra_fields(fields: &mut Value, extra: Option<&Map<String, Value>>) -> Result<()> {
@@ -109,25 +109,24 @@ impl<'a> JiraClient<'a> {
     ) -> Result<Value> {
         let search = SearchReadRequest::new(jql, fields);
         let endpoint = format!("{}/search", self.api_base);
-        let mut pager = SearchPager::new(start, limit, all);
-        let mut error = None;
-        while let Some(page_request) = pager.next_page() {
-            let req = self
-                .http
-                .get(&endpoint)
-                .bearer_auth(&*self.token)
-                .query(&search.query_for_page(page_request));
-            let page = match self.http.send_json(req, "Jira").await {
-                Ok(page) => page,
-                Err(e) if pager.pages_read() == 0 => return Err(e),
-                Err(e) => {
-                    error = Some(format!("{e:#}"));
-                    break;
-                }
-            };
-            pager.accept_page(page);
-        }
-        Ok(serde_json::to_value(pager.finish(error))?)
+        let outcome = SearchPager::new(start, limit, all)
+            .read_with(
+                |page_request| {
+                    let req = self
+                        .http
+                        .get(&endpoint)
+                        .bearer_auth(&*self.token)
+                        .query(&search.query_for_page(page_request));
+                    self.http.send_json(req, "Jira")
+                },
+                |error| format!("{error:#}"),
+            )
+            .await;
+        let result = match outcome {
+            Ok(result) | Err(SearchReadFailure::Partial { result, .. }) => result,
+            Err(SearchReadFailure::FirstPage(error)) => return Err(error),
+        };
+        Ok(serde_json::to_value(result)?)
     }
 
     /// Read-only evidence of field names and presence against one complete, fresh

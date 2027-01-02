@@ -5,7 +5,8 @@
 use super::{RadarBridge, ReadRequest};
 use crate::config::RadarConfig;
 use radar_core::jira::{
-    IssueReadRequest, SearchPageRequest, SearchPager, SearchReadRequest, SearchResult,
+    IssueReadRequest, SearchPageRequest, SearchPager, SearchReadFailure, SearchReadRequest,
+    SearchResult,
 };
 use serde_json::{Value, json};
 use std::{
@@ -97,20 +98,12 @@ fn read(
                     }
                     Ok(value)
                 });
-                match response {
-                    Ok(value) => {
-                        assert!(
-                            pager.accept_page(value),
-                            "fixture pager advanced unexpectedly"
-                        );
-                    }
-                    Err(error) if pager.pages_read() == 0 => {
-                        return Err(PilotError::FirstPage(error));
-                    }
-                    Err(error) => {
-                        return Err(PilotError::Partial(pager.finish(Some(error.into()))));
-                    }
-                }
+                pager = pager
+                    .accept_reply(response, |error| error.to_string())
+                    .map_err(|failure| match failure {
+                        SearchReadFailure::FirstPage(error) => PilotError::FirstPage(error),
+                        SearchReadFailure::Partial { result, .. } => PilotError::Partial(result),
+                    })?;
             }
             Ok(PilotResult::Search(pager.finish(None)))
         }

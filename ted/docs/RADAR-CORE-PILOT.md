@@ -12,7 +12,9 @@ private `radar-core` crate is a TED **dev-dependency only**.
 - Inject an explicit synthetic transport for only typed IssueReadRequest and
   SearchReadRequest/SearchPageRequest. No raw command, arbitrary URL, generic
   method, HTTP, credentials, profile lookup, cache, fallback or network.
-- Reuse SearchPager for bounded paging and the existing result shape. A capped
+- Reuse SearchPager for bounded paging, typed first/late error disposition
+  and the existing result shape; the production Radar client also uses the
+  injected async driver in radar-core with its existing authorized transport. A capped
   or unknown-total search remains a successful **incomplete** observation;
   never coerce it into a complete list. A late transport or malformed-page
   error returns an error carrying typed partial evidence, not an OK value.
