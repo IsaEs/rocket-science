@@ -1135,12 +1135,13 @@ fn request_apply(app: &App, request: &crate::update::ExpectedRelease) -> Result<
         .map(str::to_string)
         .collect();
     // Running agent runs (background or in a TED terminal) are not output actions.
-    if let Ok(runs) = app.launcher.list() {
-        busy.extend(
-            runs.iter()
-                .filter(|r| r.status == crate::agent_run::RunStatus::Running)
-                .map(|r| format!("agent: {}", r.name)),
-        );
+    // An unreadable or incomplete inventory is an unknown state, and unknown
+    // never allows a close. The exit check repeats this under the run fence.
+    if let Err(text) = app.launcher.ensure_idle() {
+        if text.starts_with("ertelendi:") {
+            return Err(text);
+        }
+        busy.push(text);
     }
     let attempt = crate::update_apply::request(&app.state_dir, request, &busy)?;
     let started = crate::update_apply::spawn_helper(
@@ -1453,6 +1454,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         "draft_ready": draft.is_some(),
         "draft_unsent": draft.as_ref().is_some_and(|d| d.entries.iter().any(|e| e.status != worklog::EntryStatus::Sent)),
         "scheduler_error": scheduler.last_error,
+        "update_attention": crate::update_apply::attention(&app.state_dir),
     }))
     .into_response()
 }

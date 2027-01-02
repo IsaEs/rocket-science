@@ -284,5 +284,8 @@ function createVoiceUiInput(mount:HTMLElement,onInvalidate:()=>void,onProposal:(
   const panel=h("section",{class:"card ai-ui-card"},h("h3",{textContent:"Sesli arayüz komutu"}),
     h("p",{class:"muted small",textContent:invoke?"Konuş düğmesi mikrofonu açar. Ses yerelde kalır. Yalnız düzenlenebilir metni onayla mevcut AI modeline gönder; sonuç önizleme olarak kalır.":"Ses ve model yorumu yalnız Hangar masaüstünde kullanılabilir."}),
     transcript,h("div",{class:"bar"},listen,stop,cancel,preview,interpret),status,details);
+  // Any phase of a voice command (permission, recording, transcribing, a reviewed
+  // target, sending, or text in the field) is work an automatic close would lose.
+  (panel as HTMLElement&{tedUpdateBusy?:()=>boolean}).tedUpdateBusy=()=>take!==null||pending||sending||target!==null||transcript.value!==""||reviewedText!=="";
   controls();return panel;
 }

@@ -2409,8 +2409,10 @@ async fn run(command: Command) -> Result<()> {
                     cwd.expect("clap requires cwd"),
                 );
                 // Proves this helper is alive to anything that finds its request.
-                let _owner = ted::file_lock::FileLock::try_acquire_update_helper(&state_dir)?
-                    .ok_or_else(|| anyhow::anyhow!("Başka bir güncelleme yardımcısı çalışıyor"))?;
+                let _owner = ted::update_apply::acquire_helper_lease(
+                    &state_dir,
+                    std::time::Duration::from_secs(3),
+                )?;
                 let attempt = apply_attempt.expect("clap requires apply_attempt");
                 ted::update_apply::mark_helper_started_for(&state_dir, &attempt)?;
                 ted::update::set_ted_target(target.clone());
