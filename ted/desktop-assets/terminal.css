@@ -72,5 +72,8 @@ nav button.shown:not([aria-selected=true]){border-color:var(--term-line)}
 #voice textarea[hidden]{display:none}
 .voice-actions{display:flex;gap:6px}.voice-actions button[hidden]{display:none}
 #voice-go{background:var(--term-primary);border-color:var(--term-primary-border);color:var(--term-primary-fg)}
-#voice-talk[hidden]{display:none}
-#voice-talk.recording{border-color:#cf222e;background:#cf222e;color:#fff}
+#voice-auto[hidden],#voice-talk[hidden],#voice-silence-label[hidden],#voice-original[hidden]{display:none}
+#voice-auto.recording,#voice-talk.recording{border-color:#cf222e;background:#cf222e;color:#fff}
+
+#voice-original pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:4px 0;max-height:80px;overflow:auto}
+#voice-silence-label{font-size:12px} #voice-silence{background:var(--term-bg);color:var(--term-fg);border:1px solid var(--term-border);border-radius:4px}

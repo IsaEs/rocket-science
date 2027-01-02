@@ -349,7 +349,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct TerminalHost {
     state_dir: PathBuf,
-    config_path: PathBuf,
+    pub(crate) config_path: PathBuf,
     desktop_hidden: Arc<AtomicBool>,
     inner: Arc<Mutex<Inner>>,
 }
@@ -2063,7 +2063,7 @@ pub fn set_dashboard_port(port: u16) {
     DASHBOARD_PORT.store(port, std::sync::atomic::Ordering::SeqCst);
 }
 
-fn dashboard_url(url: &Url) -> bool {
+pub(crate) fn dashboard_url(url: &Url) -> bool {
     let port = DASHBOARD_PORT.load(std::sync::atomic::Ordering::SeqCst);
     url.scheme() == "http"
         && url.host_str() == Some("127.0.0.1")
@@ -2102,6 +2102,13 @@ pub const DASHBOARD_PERMISSIONS: &[&str] = &[
     "allow-analysis-approve-content-native",
     "allow-prompt-review-native",
     "allow-prompt-improve-native",
+    "allow-voice-ui-target-native",
+    "allow-voice-ui-interpret-native",
+    "allow-voice-ui-status",
+    "allow-voice-ui-begin",
+    "allow-voice-ui-push",
+    "allow-voice-ui-stop",
+    "allow-voice-ui-cancel",
     "allow-worklog-record-evidence-native",
 ];
 
@@ -2198,9 +2205,9 @@ pub async fn prompt_review_native(
 // Independent per-process request slot. A duplicate click/other webview cannot
 // queue a request behind the dialog or send while an earlier call is in flight.
 static PROMPT_SEND_ACTIVE: AtomicBool = AtomicBool::new(false);
-struct PromptSendSlot;
+pub(crate) struct PromptSendSlot;
 impl PromptSendSlot {
-    fn acquire() -> Result<Self, String> {
+    pub(crate) fn acquire() -> Result<Self, String> {
         PROMPT_SEND_ACTIVE
             .compare_exchange(
                 false,
@@ -2331,6 +2338,170 @@ pub async fn prompt_improve_native(
         return Err("Prompt hedefi değişti; model isteği zaten ulaşmış olabilir.".into());
     }
     serde_json::to_value(reply).map_err(|_| "Prompt response could not be encoded".into())
+}
+
+/// Local-only preparation shared by the native terminal command and tests.
+fn prepare_voice_prompt(
+    config_path: &std::path::Path,
+    text: String,
+) -> Result<(ted::prompt_improvement::ImproveInput, String)> {
+    use ted::prompt_improvement as prompt;
+    let draft = prompt::DraftInput {
+        original: text,
+        protected: vec![],
+    };
+    let prepared = prompt::prepare(&draft)?;
+    let loaded = prompt::load_target(config_path)?;
+    let target = prompt::target_preview(&loaded, None, &draft)?;
+    let request = prompt::ImproveInput {
+        draft,
+        expected_revision: prepared.revision,
+        expected_outbound_sha256: prepared.outbound_sha256,
+        expected_target_sha256: target.target_sha256,
+    };
+    let summary = prompt::native_confirmation_summary(&loaded, None, &request)?;
+    Ok((request, summary))
+}
+
+#[cfg(test)]
+#[test]
+fn voice_prompt_native_preflight_preserves_transcript_and_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("ted.toml");
+    std::fs::write(
+        &config,
+        r#"version=1
+[radar]
+executable="radar"
+[workflows]
+directory="workflows"
+[agent.ai]
+text_chat_enabled=true
+base_url="https://fixture.invalid/v1"
+model="model-a"
+[[agent.ai.models]]
+name="model-a"
+token_env="TED_SYNTHETIC_TOKEN"
+"#,
+    )
+    .unwrap();
+    let raw = "DEMO-42 için metni yaz; branch değiştirme.";
+    let (request, summary) = prepare_voice_prompt(&config, raw.to_owned()).unwrap();
+    assert_eq!(request.draft.original, raw);
+    assert!(request.draft.protected.is_empty());
+    assert!(summary.contains(raw));
+    assert!(summary.contains("https://fixture.invalid/v1/chat/completions"));
+    assert!(summary.contains(&request.expected_outbound_sha256));
+    assert!(prepare_voice_prompt(&config, "token=fixture-secret".into()).is_err());
+    assert!(prepare_voice_prompt(&config, "a".repeat(769)).is_err());
+    assert!(prepare_voice_prompt(&temp.path().join("missing.toml"), raw.into()).is_err());
+}
+
+/// Terminal-only draft improvement: the model sees the exact locally recognised
+/// text, never terminal output or context. Same guard, target and native disclosure
+/// as the dashboard. A stale take is never eligible for a new send/result.
+pub(crate) async fn improve_voice_prompt(
+    window: &Webview,
+    host: &TerminalHost,
+    voice: &ted::voice::Voice,
+    epoch: u64,
+) -> Result<serde_json::Value, String> {
+    use ted::prompt_improvement as prompt;
+    ensure_window(window)?;
+    if !cfg!(windows) {
+        return Err("Sesli prompt iyileştirme yalnızca Windows TED'de kullanılabilir.".into());
+    }
+    let session = voice.session_of(epoch).map_err(|e| e.to_string())?;
+    let original = voice.ready_text(epoch).ok_or("Ses metni hazır değil.")?;
+    let still_ready = || {
+        ensure_window(window).is_ok()
+            && session_is_running(host, &session)
+            && voice.ready_text(epoch).as_deref() == Some(original.as_str())
+    };
+    if !still_ready() {
+        return Err("Ses kaydı veya terminal değişti.".into());
+    }
+    let _slot = PromptSendSlot::acquire()?;
+    let op = ted::output::OutputLog::shared()
+        .start(
+            ted::output::Channel::Ai,
+            "Model isteği · sesli prompt iyileştirme",
+            None,
+        )
+        .network("ai_gateway", "prompt_improve");
+    let config_path = host.config_path.clone();
+    let preview_path = config_path.clone();
+    let text = original.clone();
+    let prepared =
+        tauri::async_runtime::spawn_blocking(move || prepare_voice_prompt(&preview_path, text))
+            .await;
+    let (request, summary) = match prepared {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            let text = e.to_string();
+            op.finish_net::<()>(&Err(ted::internal_ai::classify_preflight(e)));
+            return Err(text);
+        }
+        Err(_) => {
+            op.finish_net::<()>(&Err(anyhow::anyhow!("join")));
+            return Err("Sesli prompt hazırlanamadı.".into());
+        }
+    };
+    if !still_ready() {
+        op.finish(
+            ted::output::Status::Cancelled,
+            Some("Ses kaydı değişti; gönderilmedi"),
+        );
+        return Err("Ses kaydı değişti.".into());
+    }
+    op.stage(ted::output::Stage::AwaitingPermission);
+    if let Err(e) =
+        confirm_terminal_dialog(window, "TED · Sesli prompt modeline gönderim", summary).await
+    {
+        op.finish(
+            ted::output::Status::Cancelled,
+            Some("Yerel onay verilmedi; hiçbir şey gönderilmedi"),
+        );
+        return Err(e);
+    }
+    let loaded =
+        match tauri::async_runtime::spawn_blocking(move || prompt::load_target(&config_path)).await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                let text = e.to_string();
+                op.finish_net::<()>(&Err(ted::internal_ai::classify_preflight(e)));
+                return Err(text);
+            }
+            Err(_) => {
+                op.finish_net::<()>(&Err(anyhow::anyhow!("join")));
+                return Err("Model hedefi yeniden okunamadı.".into());
+            }
+        };
+    if !still_ready() {
+        op.finish(
+            ted::output::Status::Cancelled,
+            Some("Ses kaydı değişti; gönderilmedi"),
+        );
+        return Err("Ses kaydı değişti.".into());
+    }
+    // Revalidates exact target and draft fingerprints before the sole POST.
+    let reply = prompt::improve_observed(&loaded, None, request, true, Some(&op)).await;
+    let reply = match reply {
+        Ok(v) => {
+            op.finish_net(&Ok::<_, anyhow::Error>(()));
+            v
+        }
+        Err(e) => {
+            let text = e.to_string();
+            op.finish_net::<()>(&Err(e));
+            return Err(text);
+        }
+    };
+    if !still_ready() {
+        return Err("Ses kaydı değişti; model isteği zaten ulaşmış olabilir.".into());
+    }
+    serde_json::to_value(reply).map_err(|_| "Model yanıtı hazırlanamadı.".into())
 }
 
 #[cfg(test)]
@@ -2469,13 +2640,37 @@ const DENIED_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A single shared native dialog channel. The caller builds the complete
 /// human-readable summary from independently validated state.
-async fn confirm_native_dialog(
+pub(crate) async fn confirm_native_dialog(
     window: &Webview,
     title: &str,
     summary: String,
 ) -> Result<(), String> {
+    confirm_dialog_for(window, title, summary, |window| {
+        window.label() == MAIN && window.url().is_ok_and(|url| dashboard_url(&url))
+    })
+    .await
+}
+
+/// Only the voice transcript command can use this terminal-specific trusted
+/// dialog path. Dashboard approval still requires the exact dashboard origin.
+async fn confirm_terminal_dialog(
+    window: &Webview,
+    title: &str,
+    summary: String,
+) -> Result<(), String> {
+    confirm_dialog_for(window, title, summary, |window| {
+        ensure_window(window).is_ok()
+    })
+    .await
+}
+async fn confirm_dialog_for(
+    window: &Webview,
+    title: &str,
+    summary: String,
+    allowed: impl Fn(&Webview) -> bool,
+) -> Result<(), String> {
     use std::sync::atomic::Ordering;
-    if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
+    if !allowed(window) {
         return Err("Onay yalnızca TED penceresinden verilebilir.".into());
     }
     if LAST_DENIED
@@ -2515,7 +2710,7 @@ async fn confirm_native_dialog(
         );
     }
     // The page can navigate or close while the OS dialog is blocking.
-    if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
+    if !allowed(window) {
         return Err("Onay hedefi değişti; yeniden onaylayın.".into());
     }
     Ok(())
