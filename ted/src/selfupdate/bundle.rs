@@ -18,7 +18,8 @@ use std::{
 
 mod prepared;
 pub(crate) use prepared::{
-    PreparedStatus, prepare as prepare_downloads, status as prepared_status,
+    PreparedStatus, StaleCache, leftover as prepared_leftover, prepare as prepare_downloads,
+    stale as prepared_stale, status as prepared_status,
 };
 
 type Id = (u64, u64);

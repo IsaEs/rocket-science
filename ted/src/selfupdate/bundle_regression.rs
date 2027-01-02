@@ -174,6 +174,7 @@ fn download_only_preparation_preserves_desktop_guard_and_later_guarded_install()
         &f.targets,
         &f.state,
         &|| Ok(()),
+        None,
     )
     .unwrap();
     assert_eq!(receipt.tools, TOOLS);

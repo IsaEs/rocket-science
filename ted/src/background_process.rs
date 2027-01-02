@@ -49,3 +49,34 @@ pub fn tool_command(program: impl AsRef<OsStr>) -> std::process::Command {
 pub fn async_tool_command(program: impl AsRef<OsStr>) -> tokio::process::Command {
     tokio::process::Command::from(tool_command(program))
 }
+
+/// Opens a folder in the system file manager without waiting for it.
+///
+/// Every standard handle is closed explicitly: a desktop started without a
+/// console (shortcut, autostart) has no valid handles to inherit, and Windows
+/// then refuses the spawn with "os error 50" (ERROR_NOT_SUPPORTED). On Windows
+/// the system Explorer is named by its full path so a `PATH` lookup cannot pick
+/// another program. Explorer reports exit code 1 even when it worked, so only a
+/// failure to start is an error.
+pub fn open_in_file_manager(folder: &std::path::Path) -> std::io::Result<()> {
+    use std::process::Stdio;
+    #[cfg(windows)]
+    let mut command = {
+        let system = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        command(system.join("explorer.exe"))
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = command("/usr/bin/open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = command("xdg-open");
+    command
+        .arg(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+}

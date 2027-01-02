@@ -11576,13 +11576,19 @@ function updatesPanel() {
     const check = h("button", { type: "button", textContent: "Güncellemeleri kontrol et" });
     const install = h("button", { type: "button", class: "primary", textContent: "İndir ve kur", hidden: true });
     const prepare = h("button", { type: "button", textContent: "Paketi önceden indir", hidden: true });
+    // Only offered when a well-formed older package sits in the download cache.
+    const reprepare = h("button", { type: "button", textContent: "Eski paketi doğrula, değiştir ve yeniden indir", hidden: true });
+    const staleNote = h("div", { class: "small", hidden: true });
     const apply = h("button", { type: "button", class: "primary", textContent: "Güvenli güncelle ve yeniden aç", hidden: true });
     const resolve = h("button", { type: "button", textContent: "Kurulu sürümü doğrula ve kaydı kapat", hidden: true });
     const folder = h("button", { type: "button", class: "ghost", textContent: "İndirme klasörünü aç" });
+    // The folder's path stays on screen, selectable, whether or not Explorer opened.
+    const folderNote = h("div", { class: "small", hidden: true });
     const flags = h("div", { class: "small" });
     let armed;
     // The release the person was shown; installing names exactly this tag.
     let shownRelease = null;
+    let shownStale = null;
     const disarm = () => {
         window.clearTimeout(armed);
         armed = undefined;
@@ -11619,6 +11625,18 @@ function updatesPanel() {
         // through the same reviewed-release and guard path, and reopens Hangar.
         apply.hidden = shownRelease === null || !isDesktop || status.apply_pending === true;
         prepare.hidden = shownRelease === null;
+        const stale = status.prepared_stale;
+        // The replacement names the exact cached file that is shown here.
+        shownStale = stale?.receipt ?? null;
+        reprepare.hidden = shownRelease === null || !stale;
+        const leftover = status.prepared_leftover;
+        staleNote.hidden = !stale && !leftover;
+        staleNote.textContent = [
+            stale ? (stale.same_tag
+                ? `Önbellekte ${stale.tag} için onaylanan sürümle eşleşmeyen bir paket var; üzerine yazılmadı. Normal kurulum paketi kendisi indirir. Düğme, eski paketi doğrular, kenara alır, yenisini indirir ve yalnız kimliği kanıtlanan eski dosyayı siler.`
+                : `Önbellekte başka bir sürümün (${stale.tag}) paketi var; üzerine yazılmadı. Normal kurulum paketi kendisi indirir. Düğme, eski paketi doğrular, kenara alır, yenisini indirir ve yalnız kimliği kanıtlanan eski dosyayı siler.`) : "",
+            leftover ? `Önceki paket dosyası silinmeden duruyor (silme bu platformda doğrulanmadı veya dosya doğrulanan haliyle eşleşmedi). Elle inceleyin: ${leftover}` : "",
+        ].filter(Boolean).join(" ");
         const toggle = (key, text, on) => {
             const box = h("input", { type: "checkbox", checked: on === true });
             box.addEventListener("change", async () => {
@@ -11683,6 +11701,7 @@ function updatesPanel() {
         check.disabled = true;
         install.disabled = true;
         prepare.disabled = true;
+        reprepare.disabled = true;
         apply.disabled = true;
         try {
             draw(await api(path, method === "POST"
@@ -11696,6 +11715,7 @@ function updatesPanel() {
             shownRelease = null;
             install.hidden = true;
             prepare.hidden = true;
+            reprepare.hidden = true;
             apply.hidden = true;
             showError(body, error);
         }
@@ -11703,6 +11723,7 @@ function updatesPanel() {
             check.disabled = false;
             install.disabled = false;
             prepare.disabled = false;
+            reprepare.disabled = false;
             apply.disabled = false;
         }
     };
@@ -11718,6 +11739,14 @@ function updatesPanel() {
         const selected = shownRelease;
         body.replaceChildren(h("p", { class: "muted", textContent: "Paket indiriliyor; kurulum yapılmıyor…" }));
         void load("/update/prepare", "POST", selected);
+    });
+    reprepare.addEventListener("click", () => {
+        disarm();
+        if (!shownRelease || !shownStale)
+            return;
+        const selected = { release: shownRelease, stale_receipt: shownStale };
+        body.replaceChildren(h("p", { class: "muted", textContent: "Eski paket doğrulanıyor, sonra yenisi indiriliyor; kurulum yapılmıyor…" }));
+        void load("/update/reprepare", "POST", selected);
     });
     // Installing replaces ted.exe: a second click within a few seconds confirms.
     install.addEventListener("click", () => {
@@ -11758,8 +11787,16 @@ function updatesPanel() {
         void load("/update/apply", "POST", confirmed);
     });
     resolve.addEventListener("click", () => { disarm(); void load("/update/resolve", "POST"); });
-    folder.addEventListener("click", () => { void api("/update/open-folder", { method: "POST" }).catch((error) => showError(body, error)); });
-    const section = h("section", { class: "card" }, h("h2", { textContent: "Güncellemeler" }), h("div", { class: "bar" }, check, prepare, install, apply, resolve, folder), body);
+    folder.addEventListener("click", () => {
+        void api("/update/open-folder", { method: "POST" })
+            .then((r) => { folderNote.hidden = false; folderNote.className = "small"; folderNote.textContent = `İndirme klasörü: ${r.path ?? ""}`; })
+            .catch((error) => {
+            folderNote.hidden = false;
+            folderNote.className = "small error";
+            folderNote.textContent = friendlyError(error instanceof Error ? error.message : String(error));
+        });
+    });
+    const section = h("section", { class: "card" }, h("h2", { textContent: "Güncellemeler" }), h("div", { class: "bar" }, check, prepare, reprepare, install, apply, resolve, folder), staleNote, folderNote, body);
     void load("/update", "GET");
     return section;
 }

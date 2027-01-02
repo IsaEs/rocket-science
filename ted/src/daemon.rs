@@ -726,6 +726,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/ui/editor-state", post(ui_editor_state))
         .route("/update/apply", post(update_apply))
         .route("/update/open-folder", post(update_open_folder))
+        .route("/update/reprepare", post(update_reprepare))
         .route("/update/resolve", post(update_resolve))
         .route("/doctor/connections", post(doctor_connections))
         .route("/doctor/jira", post(doctor_jira_connection))
@@ -1085,6 +1086,46 @@ async fn update_prepare(
     }
 }
 
+/// The review and the exact cached package the person was shown.
+#[derive(serde::Deserialize)]
+struct ReprepareRequest {
+    release: crate::update::ExpectedRelease,
+    stale_receipt: String,
+}
+
+/// Explicit person-triggered replacement of a well-formed older cached package.
+/// Same review checks as `update_prepare`; never reached by the automatic path.
+async fn update_reprepare(
+    State(app): State<Arc<App>>,
+    Json(body): Json<ReprepareRequest>,
+) -> Response {
+    let ReprepareRequest {
+        release: request,
+        stale_receipt,
+    } = body;
+    if !request.valid()
+        || crate::update::status(&app.state_dir)
+            .expected_release()
+            .as_ref()
+            != Some(&request)
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "Onaylanan paket son denetimle eşleşmiyor; önce güncellemeleri tekrar denetleyin",
+        );
+    }
+    let (config, state_dir) = (app.config.clone(), app.state_dir.clone());
+    match tokio::task::spawn_blocking(move || {
+        crate::update::reprepare(&config, &state_dir, &request, &stale_receipt)
+    })
+    .await
+    {
+        Ok(Ok(_)) => Json(update_view(&app)).into_response(),
+        Ok(Err(e)) => failure(e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 /// Installs only the exact source/tag/manifest/targets shown by the last successful
 /// check. No new independent approval mechanism; existing release gates remain.
 async fn update_install(
@@ -1173,7 +1214,9 @@ async fn update_resolve(State(app): State<Arc<App>>) -> Response {
 
 async fn update_open_folder(State(app): State<Arc<App>>) -> Response {
     match crate::update_apply::open_state_folder(&app.state_dir) {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Ok(()) => {
+            Json(json!({"ok":true,"path":app.state_dir.display().to_string()})).into_response()
+        }
         Err(e) => failure(e),
     }
 }

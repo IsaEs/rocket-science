@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -625,12 +628,18 @@ impl RadarConfig {
     /// (`radar.exe`, then the release asset name), so both tools can sit in one folder
     /// without PATH changes; otherwise the value is used as given (PATH lookup).
     pub fn resolved_executable(&self) -> PathBuf {
+        let dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(PathBuf::from));
+        self.resolved_executable_in(dir.as_deref())
+    }
+
+    /// `resolved_executable` for a TED executable that is not the running one
+    /// (the in-app update helper runs from a copy, yet names the real TED it
+    /// replaces): the bare name is looked up next to `dir`.
+    pub fn resolved_executable_in(&self, dir: Option<&Path>) -> PathBuf {
         let bare = self.executable.components().count() == 1 && !self.executable.is_absolute();
-        if bare
-            && let Some(dir) = std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(PathBuf::from))
-        {
+        if bare && let Some(dir) = dir {
             let name = self.executable.to_string_lossy();
             let stem = name.strip_suffix(".exe").unwrap_or(&name);
             for candidate in [
