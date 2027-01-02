@@ -877,25 +877,28 @@ fn an_owned_set_that_is_not_exactly_the_target_set_is_refused_and_stays_with_the
     let manifest = fetch_manifest(&f.source, N1).unwrap();
     let guard = crate::terminal_host::UpdateGuard::acquire(&f.state).unwrap();
     let mut noop = |_, _, _: &Path| Ok(());
-    let refused =
-        |locks: &mut Option<bundle::TargetLocks>,
-         originals: &[(String, String)],
-         noop: &mut dyn FnMut(bundle::Phase, &'static str, &Path) -> Result<()>| {
-            let err = owned_install(&f, &manifest, &|| guard.check(), locks, originals, noop)
-                .unwrap_err();
-            assert_eq!(err.kind, bundle::FailureKind::Refused, "{}", err.detail);
-            f.assert_prior();
-            f.assert_no_owned_staging();
-            assert!(
-                locks.is_some(),
-                "a refusal leaves the locks with the caller"
-            );
+    let refused = |locks: &mut Option<bundle::TargetLocks>,
+                   originals: &[(String, String)],
+                   noop: &mut dyn FnMut(bundle::Phase, &'static str, &Path) -> Result<()>,
+                   all_held: bool| {
+        let err =
+            owned_install(&f, &manifest, &|| guard.check(), locks, originals, noop).unwrap_err();
+        assert_eq!(err.kind, bundle::FailureKind::Refused, "{}", err.detail);
+        f.assert_prior();
+        f.assert_no_owned_staging();
+        assert!(
+            locks.is_some(),
+            "a refusal leaves the locks with the caller"
+        );
+        // A set that misses a target still holds what it holds, no more.
+        if all_held {
             standalone_refused(&f);
-        };
+        }
+    };
     // Missing one target.
     let (_, full) = owned_for(&f);
     let mut missing = Some(bundle::lock_for_restore(&all_paths(&f)[..2]).unwrap());
-    refused(&mut missing, &full, &mut noop);
+    refused(&mut missing, &full, &mut noop, false);
     drop(missing);
     standalone_free(&f);
     // One target too many.
@@ -904,19 +907,19 @@ fn an_owned_set_that_is_not_exactly_the_target_set_is_refused_and_stays_with_the
     let mut paths = all_paths(&f);
     paths.push(extra);
     let mut surplus = Some(bundle::lock_for_restore(&paths).unwrap());
-    refused(&mut surplus, &full, &mut noop);
+    refused(&mut surplus, &full, &mut noop, true);
     drop(surplus);
     standalone_free(&f);
     // Bytes that are not the bytes the caller backed up.
     let (mut locks, mut originals) = owned_for(&f);
     originals[1].1 = "0".repeat(64);
-    refused(&mut locks, &originals, &mut noop);
+    refused(&mut locks, &originals, &mut noop, true);
     // A tool listed twice (and one missing) is no one-to-one list either.
     originals = full.clone();
     originals[2].0 = "ted".into();
-    refused(&mut locks, &originals, &mut noop);
+    refused(&mut locks, &originals, &mut noop, true);
     // A list that is too short.
-    refused(&mut locks, &full[..2], &mut noop);
+    refused(&mut locks, &full[..2], &mut noop, true);
     drop(locks);
     standalone_free(&f);
 }
