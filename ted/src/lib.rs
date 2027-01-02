@@ -82,3 +82,7 @@ pub mod workspace;
 mod package_live_proof;
 pub mod project_memory;
 pub mod project_workspace;
+
+#[cfg(feature = "direct-radar-read")]
+#[doc(hidden)]
+pub mod persistent_read_fixture;

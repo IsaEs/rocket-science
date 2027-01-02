@@ -136,3 +136,26 @@ profile/no-daemon/TLS/non-loopback HTTP cases. The actual Radar adapter
 mock comparison and CLI exact-query fixture cover request shape
 separately from the stub's formatting parity. Radar source changes now invalidate TED full CI
 proof due to the optional dependency.
+
+## Persistent process fixture (no live route)
+
+The feature-enabled TED binary has an internal synthetic-only stdio host.
+It accepts a fixed bounded typed issue fixture, not real Jira data,
+configuration, credentials, arbitrary commands, TCP listeners or writes.
+No daemon/desktop/MCP/CLI issue-route selection has changed. The parent
+launches the explicitly supplied test binary, checks protocol and a fresh
+nonce, then checks every reply nonce, sequence and key. Four-byte length
+prefixes are bounded before allocation; malformed/oversized/wrong replies
+invalidate the stream. Stderr is discarded for the fixture, never buffered.
+
+One mutable owner admits a single request. A timeout or error poisons and
+kills/reaps the exact child with bounded reap observation, and a dropped
+waiter synchronously requests kill; the owner must explicitly close/reap.
+The Windows parent assigns a noninherited kill-on-close job to the exact
+child handle before the handshake, failing closed if assignment fails.
+Windows native nested-job behavior, parent crash cleanup and termination
+timing remain unverified until the consolidated Windows gate. Other
+platforms have no claimed parent-death guarantee. Exact build identity
+beyond protocol/nonce and the real configured-read service are intentionally
+not implemented in this fixture. The feature remains off in release builds;
+no live routing or rollout follows from synthetic fixture success.
