@@ -16,7 +16,7 @@ const path = require("node:path");
     page.on("pageerror", e => errors.push(e.message));
     const calls = [];
     const requests = [];
-    let mode = "normal", findGate = null;
+    let mode = "normal", findGate = null, excerptVersion = 3;
     const row = (id, title, anc, extra = {}) => ({ id, title, path: id, version: 3, dirty: false, space: "DOC", parent_id: anc.length ? anc[anc.length - 1].id : null, ancestors: anc, ...extra });
     const root = { id: "1", title: "Home" };
     const pages = [
@@ -64,7 +64,13 @@ const path = require("node:path");
         if (body.action === "wiki_lint") return route.fulfill({ json: { errors: 0, warnings: 0, stale: 2, issues:[{page_id:"3",note:"concepts/test.md",message:"Kaynak eski"},{page_id:"4",note:"unrelated.md",message:"Unrelated"}] } });
         if (body.action === "wiki_stale") return route.fulfill({ json: { errors: 1, warnings: 2, stale: 1, issues:[{page_id:"3",note:"concepts/test.md",message:"Kaynak eski",severity:"stale",note_version:2,mirror_version:3}] } });
         if (body.action === "diff") return route.fulfill({ json: { ...evidence, id: body.id, changed: true, added: 1, removed: 1, lines: [{ op: "=", text: "ctx" }, { op: "-", text: "old line" }, { op: "+", text: "new line" }] } });
-        if (body.action === "local_page") return route.fulfill({ json: { ...evidence, page_id: body.page_id, title: "Deep page", version: 3, dirty: true, content_sha256: "a".repeat(64), start_line: body.start_line, total_lines: 180, next_line: body.start_line + body.line_count <= 180 ? body.start_line + body.line_count : null, lines: [{ line: body.start_line, excerpt: "local bounded", excerpt_truncated: false }] } });
+        if (body.action === "local_page") {
+          const outputLimited = body.start_line === 120;
+          const length = Math.min(outputLimited ? 7 : body.line_count, 181 - body.start_line);
+          const lines = Array.from({length}, (_, i) => ({ line: body.start_line + i, excerpt: "local bounded", excerpt_truncated: false }));
+          const next = body.start_line + lines.length;
+          return route.fulfill({ json: { ...evidence, complete: !outputLimited, output_limited: outputLimited, excerpt_truncated: false, page_id: body.page_id, title: "Deep page", title_truncated: false, version: excerptVersion, dirty: true, content_sha256: (excerptVersion === 3 ? "a" : "b").repeat(64), start_line: body.start_line, total_lines: 180, next_line: next <= 180 ? next : null, lines } });
+        }
         if (body.action === "search") return route.fulfill({ json: { results: [{ id: "20", title: "Remote doc", space: { key: "DOC" }, version: { number: 5 } }] } });
         if (body.action === "read") return route.fulfill({ json: { id: body.id, title: "Remote doc", body_markdown: "remote body", body: { storage: { value: "<p>remote body</p>" } } } });
         return route.fulfill({ json: {}, status: 400 });
@@ -196,12 +202,27 @@ const path = require("node:path");
     await page.getByLabel("Sınırlı ajan alıntısı").waitFor();
     assert.deepEqual(requests.at(-1), { action: "local_page", page_id: "3", start_line: 120, line_count: 25 });
     assert.match(await page.getByLabel("Sınırlı ajan alıntısı").inputValue(), /120: local bounded/);
-    await page.getByRole("button", { name: "Önceki 25 satır", exact: true }).click();
+    await page.getByRole("button", { name: "Önceki aralık (yaklaşık)", exact: true }).click();
     await page.getByLabel("Sınırlı ajan alıntısı").waitFor();
     assert.equal(requests.at(-1).start_line, 95);
     await page.getByRole("button", { name: "Sonraki 25 satır", exact: true }).click();
     await page.getByLabel("Sınırlı ajan alıntısı").waitFor();
     assert.equal(requests.at(-1).start_line, 120);
+    // Partial output returns actual next line (7 rows, not 25). Previous
+    // returns the exactly visited 120, never 127 - 25.
+    await page.getByRole("button", { name: "Sonraki 25 satır", exact: true }).click();
+    await page.getByLabel("Sınırlı ajan alıntısı").waitFor();
+    assert.equal(requests.at(-1).start_line, 127);
+    await page.getByRole("button", { name: "Önceki okunan aralık", exact: true }).click();
+    await page.getByLabel("Sınırlı ajan alıntısı").waitFor();
+    assert.equal(requests.at(-1).start_line, 120);
+    // Source revision changed: display the fresh receipt, reset old history.
+    excerptVersion = 4;
+    await page.getByRole("button", { name: "Sonraki 25 satır", exact: true }).click();
+    await page.getByText(/önceki aralık geçmişi sıfırlandı/).waitFor();
+    assert.match(await page.getByLabel("Sınırlı ajan alıntısı").inputValue(), /v4 · SHA256 b{64}/);
+    assert.equal(await page.getByRole("button", { name: "Önceki okunan aralık", exact: true }).count(), 0);
+    await page.getByRole("button", { name: "Önceki aralık (yaklaşık)", exact: true }).waitFor();
     await page.getByLabel("Belge adı, ID veya içerik").fill("");
     await page.getByLabel("Yerel space").selectOption("DOC");
     mode = "ops-only";
