@@ -405,26 +405,33 @@ impl RadarHttp {
 
     /// Executes a request and parses JSON, surfacing HTTP status and response body on failure.
     pub async fn send_json(&self, req: RequestBuilder, service: &str) -> Result<Value> {
-        let (text, stale) = self.send_text_with_cache_state(req, service).await?;
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        let mut value = serde_json::from_str::<Value>(&text)
-            .with_context(|| format!("{service} API geçersiz JSON döndürdü"))?;
-        if stale {
-            if let Value::Object(object) = &mut value {
-                object.insert(
-                    "_radar_cache".to_string(),
-                    serde_json::json!({ "status": "stale" }),
-                );
-            }
-        }
-        Ok(value)
+        let (text, stale) = self.send_text_with_cache_state(req, service, None).await?;
+        parse_json_response(&text, stale, service)
+    }
+
+    /// Fixture-only seam for a future typed direct read. A fresh configured
+    /// GET retains the existing generation-guarded cache write, but rejects
+    /// over-budget decoded bytes before JSON parsing. Returns decoded input
+    /// length for a caller that must budget all search pages cumulatively.
+    /// Unlike legacy stdout limits, this may reject large raw/whitespace
+    /// input even when the eventual serialized JSON would be small.
+    #[cfg(test)]
+    async fn send_bounded_fresh_json(
+        &self,
+        req: RequestBuilder,
+        service: &str,
+        max_bytes: usize,
+    ) -> Result<(Value, usize)> {
+        let (text, stale) = self
+            .send_text_with_cache_state(req, service, Some(max_bytes))
+            .await?;
+        let bytes = text.len();
+        Ok((parse_json_response(&text, stale, service)?, bytes))
     }
 
     /// Executes a request and returns raw response text, surfacing HTTP status and body on failure.
     pub async fn send_text(&self, req: RequestBuilder, service: &str) -> Result<String> {
-        self.send_text_with_cache_state(req, service)
+        self.send_text_with_cache_state(req, service, None)
             .await
             .map(|(body, _)| body)
     }
@@ -514,10 +521,22 @@ impl RadarHttp {
         &self,
         req: RequestBuilder,
         service: &str,
+        max_body_bytes: Option<usize>,
     ) -> Result<(String, bool)> {
         let request = req
             .build()
             .with_context(|| format!("{service} isteği oluşturulamadı"))?;
+        if let Some(limit) = max_body_bytes {
+            // Before any cache operation, including generation lookup.
+            // No stale-cache read, refresh scheduling, or write method is
+            // eligible for the experimental bounded fresh GET lane.
+            anyhow::ensure!(self.fresh, "Sınırlı JSON isteği fresh istemci gerektirir");
+            anyhow::ensure!(
+                request.method() == reqwest::Method::GET,
+                "Sınırlı JSON isteği yalnız GET destekler"
+            );
+            anyhow::ensure!(limit > 0, body_limit_error(service, limit));
+        }
         let method = request.method().as_str().to_string();
         let path = request.url().path().to_string();
         let url = request.url().as_str().to_string();
@@ -560,7 +579,7 @@ impl RadarHttp {
             }
         }
 
-        let body = self.send_upstream(request, service, None).await?;
+        let body = self.send_upstream(request, service, max_body_bytes).await?;
         if let (Some(cache), Some(key), Some((tier, resource))) =
             (&self.cache, cache_key.as_deref(), policy)
         {
@@ -950,6 +969,23 @@ impl<'de> serde::Deserialize<'de> for UniqueJson {
     }
 }
 
+fn parse_json_response(text: &str, stale: bool, service: &str) -> Result<Value> {
+    if text.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut value = serde_json::from_str::<Value>(text)
+        .with_context(|| format!("{service} API geçersiz JSON döndürdü"))?;
+    if stale {
+        if let Value::Object(object) = &mut value {
+            object.insert(
+                "_radar_cache".to_string(),
+                serde_json::json!({ "status": "stale" }),
+            );
+        }
+    }
+    Ok(value)
+}
+
 /// Shared post-auth successful-body reader for static and OAuth logs. Reqwest
 /// decodes HTTP compression before yielding chunks; enforce the actual byte
 /// count, not just the optional advertised length. Radar disables reqwest's
@@ -988,15 +1024,47 @@ pub(crate) async fn read_bounded_text(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let text = match String::from_utf8(bytes) {
-        Ok(valid) => valid,
-        Err(invalid) => String::from_utf8_lossy(invalid.as_bytes()).into_owned(),
-    };
+    bounded_lossy_utf8(bytes, service, max_bytes)
+}
+
+/// Radar preserves reqwest's lossy UTF-8 semantics, but invalid input may
+/// expand to a longer replacement string. Measure that size *before* any
+/// second allocation, and reserve at most the allowed decoded byte count.
+fn bounded_lossy_utf8(bytes: Vec<u8>, service: &str, max_bytes: usize) -> Result<String> {
     anyhow::ensure!(
-        text.len() <= max_bytes,
+        bytes.len() <= max_bytes,
         body_limit_error(service, max_bytes)
     );
-    Ok(text)
+    match String::from_utf8(bytes) {
+        Ok(valid) => Ok(valid),
+        Err(invalid) => {
+            let bytes = invalid.as_bytes();
+            let mut decoded_len = 0;
+            for chunk in bytes.utf8_chunks() {
+                let replacement_len = if chunk.invalid().is_empty() {
+                    0
+                } else {
+                    '�'.len_utf8()
+                };
+                let chunk_len = chunk.valid().len() + replacement_len;
+                anyhow::ensure!(
+                    chunk_len <= max_bytes.saturating_sub(decoded_len),
+                    body_limit_error(service, max_bytes)
+                );
+                decoded_len += chunk_len;
+            }
+            let mut text = String::new();
+            text.try_reserve_exact(decoded_len)
+                .map_err(|_| anyhow!("{service} yanıtı bellek sınırı"))?;
+            for chunk in bytes.utf8_chunks() {
+                text.push_str(chunk.valid());
+                if !chunk.invalid().is_empty() {
+                    text.push('�');
+                }
+            }
+            Ok(text)
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1451,6 +1519,109 @@ mod cache_tests {
     }
 
     #[tokio::test]
+    async fn bounded_fresh_json_preserves_cache_generation_write_and_rejects_other_lanes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(CacheStore::open(&dir.path().join("fixture.redb"), false).unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let race_cache = cache.clone();
+        let mut http = RadarHttp::with_mock(Arc::new(move |_| {
+            match seen.fetch_add(1, Ordering::SeqCst) {
+                0 => (200, r#"{"value":"previous larger cache value"}"#.into()),
+                1 => (200, r#"{"value":2}"#.into()),
+                2 => (200, r#"{"value":"oversized fixture body"}"#.into()),
+                3 => (403, "private refusal fixture".into()),
+                4 => {
+                    // Deterministic invalidation between generation capture
+                    // and publication. A valid response must not revive cache.
+                    race_cache.clear().unwrap();
+                    (200, r#"{"value":3}"#.into())
+                }
+                _ => panic!("unexpected request"),
+            }
+        }));
+        http.cache = Some(cache.clone());
+        http.profile = "fixture".into();
+        let url = "https://jira.invalid/rest/api/2/search";
+        let key = cache_key("fixture", "jira", url);
+        let cap = r#"{"value":2}"#.len();
+        assert_eq!(
+            http.send_json(http.get(url), "Jira").await.unwrap()["value"],
+            "previous larger cache value"
+        );
+        assert!(
+            matches!(cache.get(&key, "fixture").unwrap(), CacheHit::Fresh(bytes) if bytes.len() > cap)
+        );
+
+        let error = http
+            .send_bounded_fresh_json(http.get(url), "Jira", cap)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("fresh"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let fresh = http.fresh_copy();
+        let error = fresh
+            .send_bounded_fresh_json(fresh.post(url), "Jira", cap)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("GET"));
+        assert!(fresh
+            .send_bounded_fresh_json(fresh.get(url), "Jira", 0)
+            .await
+            .unwrap_err()
+            .downcast_ref::<BoundedBodyError>()
+            .is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(cache.get(&key, "fixture").unwrap(), CacheHit::Fresh(bytes) if bytes.len() > cap)
+        );
+
+        // Fresh ignores the larger cached body and publishes the exact small
+        // decoded bytes using the existing cache generation/write policy.
+        let generation = cache.generation().unwrap();
+        let (value, bytes) = fresh
+            .send_bounded_fresh_json(fresh.get(url), "Jira", cap)
+            .await
+            .unwrap();
+        assert_eq!(value["value"], 2);
+        assert_eq!(bytes, cap);
+        assert_eq!(cache.generation().unwrap(), generation);
+        assert!(
+            matches!(cache.get(&key, "fixture").unwrap(), CacheHit::Fresh(bytes) if bytes == br#"{"value":2}"#)
+        );
+
+        let error = fresh
+            .send_bounded_fresh_json(fresh.get(url), "Jira", cap)
+            .await
+            .unwrap_err();
+        assert!(error.downcast_ref::<BoundedBodyError>().is_some());
+        let error = fresh
+            .send_bounded_fresh_json(fresh.get(url), "Jira", cap)
+            .await
+            .unwrap_err();
+        assert_eq!(error.downcast_ref::<HttpStatusError>().unwrap().status, 403);
+        assert!(!format!("{error:#}").contains("private refusal"));
+        assert!(
+            matches!(cache.get(&key, "fixture").unwrap(), CacheHit::Fresh(bytes) if bytes == br#"{"value":2}"#)
+        );
+
+        let (value, bytes) = fresh
+            .send_bounded_fresh_json(fresh.get(url), "Jira", cap)
+            .await
+            .unwrap();
+        assert_eq!(value["value"], 3);
+        assert_eq!(bytes, cap);
+        assert_ne!(cache.generation().unwrap(), generation);
+        assert!(matches!(
+            cache.get(&key, "fixture").unwrap(),
+            CacheHit::Miss
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert!(fresh.refresh.keys.lock().unwrap().is_empty());
+        assert_eq!(fresh.refresh.pending.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
     async fn stale_refresh_diagnostics_stay_with_the_injected_client_sink() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(CacheStore::open(&dir.path().join("fixture.redb"), false).unwrap());
@@ -1694,6 +1865,133 @@ mod tests {
             bypass_proxy: true,
         })
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn bounded_fresh_json_checks_decoded_bytes_for_fixed_chunked_and_compressed_bodies() {
+        use std::io::Write;
+        let http = local_http().fresh_copy();
+        let body = br#"{"value":"fixture"}"#;
+        for cap in [body.len() + 1, body.len(), body.len() - 1] {
+            let mut raw = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            raw.extend_from_slice(body);
+            let (url, server) = serve_response(raw).await;
+            let result = http
+                .send_bounded_fresh_json(http.get(&url), "Jira", cap)
+                .await;
+            if cap >= body.len() {
+                let (value, bytes) = result.unwrap();
+                assert_eq!(value["value"], "fixture");
+                assert_eq!(bytes, body.len());
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .downcast_ref::<super::BoundedBodyError>()
+                    .is_some());
+            }
+            server.await.unwrap();
+        }
+
+        let mut raw =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for chunk in [&body[..5], &body[5..]] {
+            raw.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            raw.extend_from_slice(chunk);
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        for cap in [body.len(), body.len() - 1] {
+            let (url, server) = serve_response(raw.clone()).await;
+            let result = http
+                .send_bounded_fresh_json(http.get(&url), "Jira", cap)
+                .await;
+            if cap == body.len() {
+                assert_eq!(result.unwrap().1, cap);
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .downcast_ref::<super::BoundedBodyError>()
+                    .is_some());
+            }
+            server.await.unwrap();
+        }
+
+        let large = format!(r#"{{"value":"{}"}}"#, "x".repeat(4096));
+        let mut compressed = Vec::new();
+        {
+            let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, 3, 20);
+            writer.write_all(large.as_bytes()).unwrap();
+        }
+        assert!(compressed.len() < large.len() - 1);
+        let mut raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            compressed.len()
+        ).into_bytes();
+        raw.extend_from_slice(&compressed);
+        for cap in [large.len(), large.len() - 1] {
+            let (url, server) = serve_response(raw.clone()).await;
+            let result = http
+                .send_bounded_fresh_json(http.get(&url), "Jira", cap)
+                .await;
+            if cap == large.len() {
+                assert_eq!(result.unwrap().1, cap);
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .downcast_ref::<super::BoundedBodyError>()
+                    .is_some());
+            }
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_fresh_json_preserves_status_without_reading_error_body() {
+        let http = local_http().fresh_copy();
+        for code in [401, 403, 429, 503] {
+            let raw = format!(
+                "HTTP/1.1 {code} Fixture\r\nRetry-After: 60\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\nprivate-fixture"
+            ).into_bytes();
+            let (url, server) = serve_response(raw).await;
+            let error = http
+                .send_bounded_fresh_json(http.get(&url), "Jira", 8)
+                .await
+                .unwrap_err();
+            let status = error.downcast_ref::<super::HttpStatusError>().unwrap();
+            assert_eq!(status.status, code);
+            assert_eq!(status.retry_after.as_deref(), Some("60"));
+            assert!(!format!("{error:#}").contains("private-fixture"));
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn bounded_lossy_utf8_preserves_legacy_replacement_and_rejects_expansion() {
+        // Every malformed sequence follows the same replacement rule as
+        // String::from_utf8_lossy while the final length is checked first.
+        for bytes in [
+            [34_u8, 0xff, 34].as_slice(),
+            b"\xef\xbb\xbf\xc3\xa7\xff\n".as_slice(),
+            b"a\xf0\x90\x80z\xe2\x82".as_slice(),
+            b"\xff\xff\xff".as_slice(),
+            b"valid".as_slice(),
+        ] {
+            let expected = String::from_utf8_lossy(bytes).into_owned();
+            assert_eq!(
+                super::bounded_lossy_utf8(bytes.to_vec(), "Jira", expected.len()).unwrap(),
+                expected
+            );
+            assert!(
+                super::bounded_lossy_utf8(bytes.to_vec(), "Jira", expected.len() - 1)
+                    .unwrap_err()
+                    .downcast_ref::<super::BoundedBodyError>()
+                    .is_some()
+            );
+        }
     }
 
     #[tokio::test]

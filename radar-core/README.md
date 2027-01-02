@@ -13,6 +13,11 @@ and assembly of Radar's existing JSON response.
   pagination to this API and preserves its existing wire projection. Its
   internal Jira read adapter borrows the already configured RadarHttp, base
   and resolved token; only typed issue and search reads are available there.
+  A fixture-only fresh GET JSON seam bounds decoded input before parsing and
+  retains the existing generation-guarded cache write on complete bodies.
+  Existing CLI/MCP JSON paths remain unchanged. The stricter raw input cap
+  can reject large whitespace/unknown fields even with a small final wire
+  result; cumulative page/output budgeting and direct activation are separate.
   Late transport errors retain both typed source and partial evidence until
   JiraClient applies the legacy wire projection. This adapter is not public
   and does not load settings or configure another transport.
