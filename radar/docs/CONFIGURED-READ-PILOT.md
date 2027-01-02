@@ -19,8 +19,9 @@ CLI/MCP/daemon entry points. TED is not yet linked to this facade.
 - Before any credential or cache-key lookup this opt-in facade requires an
   unambiguous HTTPS configured Jira base with an explicit authority and
   without userinfo, query or fragment. Cleartext HTTP is admitted only for
-  numeric loopback literals with configured proxy bypass (synthetic fixtures);
-  no DNS lookup is used to infer loopback. This is stricter than legacy
+  numeric loopback literals with configured proxy bypass. This policy applies
+  in all builds, not only to synthetic fixtures; no DNS lookup is used to
+  infer loopback. This is stricter than legacy
   executable endpoint validation. The opt-in typed lane also does not follow
   redirects; an HTTP 3xx is a sanitized status error, and its pooled clients
   cannot reuse a legacy redirect-enabled client. Legacy TLS, proxy and
@@ -28,7 +29,10 @@ CLI/MCP/daemon entry points. TED is not yet linked to this facade.
 - The facade reuses the physical Radar config, cache, HTTP and typed Jira
   adapter sources, not a copied resolver. It uses the same package version,
   TLS/proxy/timeout, HTTP pool (separate redirect-policy key) and
-  generation-guarded cache write rules.
+  generation-guarded cache write rules. In particular, the selected network
+  settings inherit `accept_invalid_certs` and `bypass_proxy` from Radar;
+  an HTTPS scheme by itself is not a guarantee of verified TLS. Real TED
+  activation must validate the exact effective certificate and proxy policy.
   A configured read is always fresh: it never reads stale cache or schedules
   background refresh. Cache-disabled configuration does not access a cache
   key. For encrypted cache, the pre-existing Radar key is required; the
@@ -66,8 +70,9 @@ The current TED child inherits its parent's environment, sets the explicit
 RadarRunner cwd, passes
 `--json --fresh` and optionally `--no-daemon`, and supplies the error nonce
 for its child protocol. Verify exact child-vs-direct cwd/settings path,
-inherited secret ENV semantics and daemon selection, active profile and explicit profile flags
-(if any), including daemon-side request environment restrictions, before
+inherited secret ENV semantics and daemon selection, active profile and
+explicit profile flags (if any), including daemon-side request environment
+restrictions, before
 selecting a direct route. Do not infer parity from just the active profile
 name; unsupported configurations must retain the legacy route by explicit
 policy or fail closed, never silently fall back after a direct failure.

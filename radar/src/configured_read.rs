@@ -240,7 +240,7 @@ fn configured_api_base(base: &str, bypass_proxy: bool) -> Result<String, Configu
         return Err(ConfiguredReadError::JiraUnavailable);
     }
     if url.scheme() == "http" {
-        // Only explicit numeric loopback fixtures with proxy bypass. Never
+        // Only explicit numeric loopback with proxy bypass. Never
         // resolve a hostname to infer that cleartext is locally confined.
         let loopback = url.host_str().is_some_and(|host| {
             host.trim_matches(['[', ']'])
@@ -542,6 +542,11 @@ mod tests {
             "https://jira.invalid\\ambiguous",
             "https://jira.invalid/path with space",
         ] {
+            assert_eq!(
+                configured_api_base(endpoint, true),
+                Err(ConfiguredReadError::JiraUnavailable),
+                "{endpoint}"
+            );
             // No credential supplied: an accepted endpoint would return
             // CredentialUnavailable rather than the URL validation failure.
             let config = write_settings(dir.path(), endpoint, "fixture", "");
