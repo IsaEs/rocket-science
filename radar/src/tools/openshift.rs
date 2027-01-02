@@ -359,6 +359,8 @@ impl OAuthLogin {
         // Do not inherit allow_invalid_certs, and never follow redirects, even same-origin.
         let mut builder = Client::builder()
             .https_only(true)
+            // Corporate proxies/WAFs often answer 403 to requests without a User-Agent.
+            .user_agent(concat!("radar-cli/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(network.timeout_seconds.clamp(1, 30)));
         if network.bypass_proxy {
@@ -402,8 +404,9 @@ impl OAuthLogin {
             .map_err(|_| anyhow!("OpenShift OAuth sunucusuna güvenli bağlantı kurulamadı"))?;
         if response.status() != StatusCode::FOUND {
             bail!(
-                "OpenShift OAuth giriş reddedildi (HTTP {}); etkileşimli SSO/MFA desteklenmez",
-                response.status()
+                "OpenShift OAuth giriş reddedildi (HTTP {}){}; etkileşimli SSO/MFA desteklenmez",
+                response.status(),
+                rejection_hint(response.headers())
             );
         }
         let location = response
@@ -509,6 +512,38 @@ where
     state.token = Some(token.clone());
     save_token_state(entry, &state)?;
     Ok(token)
+}
+
+/// Coarse, non-identifying hints to tell a proxy/WAF 403 from an IdP rejection.
+/// Only the auth scheme word and the server product token are shown; realms,
+/// hostnames, cookies, tokens and redirect targets are never echoed.
+fn rejection_hint(headers: &reqwest::header::HeaderMap) -> String {
+    let token = |name: &str, stop: &[char]| -> Option<String> {
+        let value = headers.get(name)?.to_str().ok()?;
+        let word: String = value
+            .trim()
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !stop.contains(c))
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .take(24)
+            .collect();
+        (!word.is_empty()).then_some(word)
+    };
+    let mut parts = Vec::new();
+    if let Some(v) = token("www-authenticate", &[',']) {
+        parts.push(format!("auth-scheme: {v}"));
+    }
+    if let Some(v) = token("server", &['/']) {
+        parts.push(format!("server: {v}"));
+    }
+    if headers.contains_key("via") {
+        parts.push("via: proxy".to_string());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", parts.join("; "))
+    }
 }
 
 fn check_response(response: Response) -> Result<Response> {
