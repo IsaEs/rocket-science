@@ -76,8 +76,22 @@ pub fn lines(runner: &Runner, after: u64) -> Vec<Line> {
 }
 
 pub fn start(runner: &Arc<Runner>, profile: String, service: String) -> Result<()> {
+    start_selected(runner, profile, service, None)
+}
+
+/// The classic desktop can pin a branch it has already verified and shown.
+/// A changed binding or source fails the existing runner preflight before
+/// activation, replacement of a running service, or scheduling a build.
+pub fn start_selected(
+    runner: &Arc<Runner>,
+    profile: String,
+    service: String,
+    expect: Option<String>,
+) -> Result<()> {
     let runner = runner.clone();
-    blocking(move || runner.start(Config::load()?, &State::load()?, &profile, &service))
+    blocking(move || {
+        runner.start_expect(Config::load()?, &State::load()?, &profile, &service, expect)
+    })
 }
 
 /// Servisin portunu tutan yabancı süreçleri kapatıp servisi yeniden başlatır.
