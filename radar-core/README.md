@@ -13,6 +13,17 @@ and assembly of Radar's existing JSON response.
   pagination to this API and preserves its existing wire projection. Its
   internal Jira read adapter borrows the already configured RadarHttp, base
   and resolved token; only typed issue and search reads are available there.
+  A fixture-only fresh GET JSON seam bounds decoded input before parsing and
+  retains the existing generation-guarded cache write on complete bodies.
+  Existing CLI/MCP JSON paths remain unchanged. The stricter raw input cap
+  can reject large whitespace/unknown fields even with a small final wire
+  result. The separate bounded search driver now charges the remaining
+  decoded-input budget across pages before admitting each page; a depleted
+  input budget prevents the next request. Successful results must also fit
+  the existing pretty-JSON + newline wire limit, measured by a counting
+  writer without a serialized output allocation. Typed partial failures
+  remain errors (internal evidence only); the bounded path is still fixture
+  only and direct activation remains separate.
   Late transport errors retain both typed source and partial evidence until
   JiraClient applies the legacy wire projection. This adapter is not public
   and does not load settings or configure another transport.
@@ -29,7 +40,9 @@ and assembly of Radar's existing JSON response.
   also share one private per-client owner; this is bookkeeping only, not task
   cancellation or a new refresh lifecycle. Dedup claims release on failed
   generation reads, normal task completion or task drop; this does not add a
-  cancellation route or join detached tasks. The core still has no output or I/O dependency. Existing
+  cancellation route or join detached tasks. Idle observation wakes all
+  registered waiters when the pending count reaches zero, without closing
+  admission to future refreshes. The core still has no output or I/O dependency. Existing
   formatted diagnostic details are not newly redacted. A first-page transport
   error remains an error; later errors
   accompany partial results. The core does not read environment variables,
