@@ -416,7 +416,7 @@ impl RadarHttp {
     /// Unlike legacy stdout limits, this may reject large raw/whitespace
     /// input even when the eventual serialized JSON would be small.
     #[cfg(test)]
-    async fn send_bounded_fresh_json(
+    pub(crate) async fn send_bounded_fresh_json(
         &self,
         req: RequestBuilder,
         service: &str,

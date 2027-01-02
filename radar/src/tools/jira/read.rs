@@ -64,6 +64,32 @@ impl<'a> JiraReadClient<'a> {
             )
             .await
     }
+
+    /// Test-only integration of the current bounded transport seam and pure
+    /// cumulative driver. The production Jira client still uses search().
+    #[cfg(test)]
+    async fn search_bounded_fixture(
+        &self,
+        search: &SearchReadRequest<'_>,
+        pager: SearchPager,
+        budget: &mut radar_core::budget::ReadBudget,
+    ) -> Result<SearchResult, radar_core::jira::BoundedSearchFailure<anyhow::Error>> {
+        let endpoint = format!("{}/search", self.api_base);
+        pager
+            .read_bounded_with(
+                budget,
+                |page_request, remaining| {
+                    let req = self
+                        .http
+                        .get(&endpoint)
+                        .bearer_auth(self.token.as_str())
+                        .query(&search.query_for_page(page_request));
+                    self.http.send_bounded_fresh_json(req, "Jira", remaining)
+                },
+                |error| format!("{error:#}"),
+            )
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -105,6 +131,88 @@ mod tests {
         let issue = IssueReadRequest::new("opaque/key", Some("customfield_10000")).unwrap();
         assert_eq!(reader.issue(&issue).await.unwrap()["key"], "opaque/key");
         assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn fixture_typed_search_uses_actual_decoded_page_bytes_and_wire_limit() {
+        use radar_core::{
+            budget::{ReadBudget, ReadBudgetError},
+            jira::BoundedSearchFailure,
+        };
+
+        let first = json!({"total":3,"issues":[{"key":"DEMO-1","fields":{"summary":"Türkçe"}}]});
+        let second = json!({"total":3,"issues":[{"key":"DEMO-2"},{"key":"DEMO-3"}]});
+        let first_body = first.to_string();
+        let second_body = serde_json::to_string_pretty(&second).unwrap(); // real whitespace must be charged
+        let first_bytes = first_body.len();
+        let second_bytes = second_body.len();
+        let mut expected = SearchPager::new(0, 3, false);
+        expected.accept_page(first);
+        expected.accept_page(second);
+        let expected = expected.finish(None);
+        let wire_limit = serde_json::to_string_pretty(&serde_json::to_value(&expected).unwrap())
+            .unwrap()
+            .len()
+            + 1;
+        for (input, output, expected_calls) in [
+            (first_bytes + second_bytes, wire_limit, 2),
+            (first_bytes, wire_limit, 1),
+            (first_bytes + second_bytes, wire_limit - 1, 2),
+        ] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let calls = seen.clone();
+            let first_body = first_body.clone();
+            let second_body = second_body.clone();
+            let http = RadarHttp::with_mock(Arc::new(move |request| {
+                assert_eq!(request.method(), reqwest::Method::GET);
+                assert_eq!(request.url().path(), "/rest/api/2/search");
+                let start = request
+                    .url()
+                    .query_pairs()
+                    .find(|(k, _)| k == "startAt")
+                    .unwrap()
+                    .1
+                    .parse::<u64>()
+                    .unwrap();
+                calls.lock().unwrap().push(start);
+                match start {
+                    0 => (200, first_body.clone()),
+                    1 => (200, second_body.clone()),
+                    _ => panic!("unexpected request"),
+                }
+            }))
+            .fresh_copy();
+            let token = Zeroizing::new(TOKEN.to_owned());
+            let reader = JiraReadClient::new(&http, BASE, &token);
+            let mut budget = ReadBudget::new(input, output).unwrap();
+            let outcome = reader
+                .search_bounded_fixture(
+                    &SearchReadRequest::new("project = DEMO", Some("summary")),
+                    SearchPager::new(0, 3, false),
+                    &mut budget,
+                )
+                .await;
+            assert_eq!(seen.lock().unwrap().len(), expected_calls);
+            if input == first_bytes {
+                let Err(BoundedSearchFailure::Read(SearchReadFailure::Partial { source, result })) =
+                    outcome
+                else {
+                    panic!("expected partial budget failure");
+                };
+                assert_eq!(
+                    source.downcast_ref::<ReadBudgetError>(),
+                    Some(&ReadBudgetError::InputExhausted)
+                );
+                assert_eq!(result.returned, 1);
+                assert!(!result.complete);
+            } else if output < wire_limit {
+                assert!(
+                    matches!(outcome, Err(BoundedSearchFailure::Output(ReadBudgetError::OutputExceeded { limit })) if limit == output)
+                );
+            } else {
+                assert_eq!(outcome.unwrap(), expected);
+            }
+        }
     }
 
     #[tokio::test]

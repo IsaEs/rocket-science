@@ -17,7 +17,13 @@ and assembly of Radar's existing JSON response.
   retains the existing generation-guarded cache write on complete bodies.
   Existing CLI/MCP JSON paths remain unchanged. The stricter raw input cap
   can reject large whitespace/unknown fields even with a small final wire
-  result; cumulative page/output budgeting and direct activation are separate.
+  result. The separate bounded search driver now charges the remaining
+  decoded-input budget across pages before admitting each page; a depleted
+  input budget prevents the next request. Successful results must also fit
+  the existing pretty-JSON + newline wire limit, measured by a counting
+  writer without a serialized output allocation. Typed partial failures
+  remain errors (internal evidence only); the bounded path is still fixture
+  only and direct activation remains separate.
   Late transport errors retain both typed source and partial evidence until
   JiraClient applies the legacy wire projection. This adapter is not public
   and does not load settings or configure another transport.

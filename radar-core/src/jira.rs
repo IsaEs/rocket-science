@@ -1,5 +1,6 @@
 //! Transport-independent Jira read descriptors, search pagination and result assembly.
 
+use crate::budget::{ReadBudget, ReadBudgetError};
 use serde::Serialize;
 use serde_json::Value;
 use std::{borrow::Cow, fmt, future::Future};
@@ -128,6 +129,15 @@ pub enum SearchReadFailure<E> {
     },
 }
 
+/// A bounded search never treats a transport/budget failure as success.
+/// Partial read evidence is internal and must not be serialized as a
+/// successful (or implicitly output-budget-checked) result.
+#[derive(Debug)]
+pub enum BoundedSearchFailure<E> {
+    Read(SearchReadFailure<E>),
+    Output(ReadBudgetError),
+}
+
 /// One search's local state. This deliberately preserves Radar's existing
 /// semantics, including partial results and unknown totals.
 pub struct SearchPager {
@@ -239,6 +249,41 @@ impl SearchPager {
         Ok(self.finish(None))
     }
 
+    /// Bounded direct-read driver, separate from the legacy path. Each
+    /// request gets only the remaining decoded-input cap. Charge the actual
+    /// consumed bytes before admitting its page; an exhausted budget fails
+    /// before another fetch. Enforce pretty+newline output size before a
+    /// successful result is returned.
+    pub async fn read_bounded_with<E, F, Fut>(
+        mut self,
+        budget: &mut ReadBudget,
+        mut fetch: F,
+        format_error: impl Fn(&E) -> String,
+    ) -> Result<SearchResult, BoundedSearchFailure<E>>
+    where
+        E: From<ReadBudgetError>,
+        F: FnMut(SearchPageRequest, usize) -> Fut,
+        Fut: Future<Output = Result<(Value, usize), E>>,
+    {
+        while let Some(page) = self.next_page() {
+            let reply = match budget.next_input_limit() {
+                Ok(cap) => fetch(page, cap).await.and_then(|(value, bytes)| {
+                    budget.charge_input(bytes).map_err(E::from)?;
+                    Ok(value)
+                }),
+                Err(error) => Err(E::from(error)),
+            };
+            self = self
+                .accept_reply(reply, &format_error)
+                .map_err(BoundedSearchFailure::Read)?;
+        }
+        let result = self.finish(None);
+        budget
+            .check_pretty_output(&result)
+            .map_err(BoundedSearchFailure::Output)?;
+        Ok(result)
+    }
+
     /// Assemble the existing wire shape. A transport failure after a successful
     /// first page is represented by `error`; callers still return first-page
     /// errors as typed transport errors rather than constructing a result.
@@ -278,6 +323,138 @@ mod tests {
             std::task::Poll::Ready(value) => value,
             std::task::Poll::Pending => panic!("ready fixture unexpectedly pending"),
         }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum BoundedFixtureError {
+        Budget(ReadBudgetError),
+        Transport(u16),
+    }
+
+    impl From<ReadBudgetError> for BoundedFixtureError {
+        fn from(error: ReadBudgetError) -> Self {
+            Self::Budget(error)
+        }
+    }
+
+    #[test]
+    fn bounded_search_charges_cumulative_input_and_exact_pretty_wire() {
+        let first = page(Some(3), 1);
+        let second = page(Some(3), 2);
+        let first_bytes = first.to_string().len();
+        let second_bytes = second.to_string().len();
+        let mut legacy = SearchPager::new(0, 3, false);
+        legacy.accept_page(first.clone());
+        legacy.accept_page(second.clone());
+        let expected = legacy.finish(None);
+        let wire = serde_json::to_value(&expected).unwrap();
+        let output_bytes = serde_json::to_string_pretty(&wire).unwrap().len() + 1;
+        for output_limit in [output_bytes, output_bytes - 1] {
+            let mut budget = ReadBudget::new(first_bytes + second_bytes, output_limit).unwrap();
+            let mut replies =
+                [(first.clone(), first_bytes), (second.clone(), second_bytes)].into_iter();
+            let mut calls = Vec::new();
+            let result = poll_ready(SearchPager::new(0, 3, false).read_bounded_with(
+                &mut budget,
+                |page, remaining| {
+                    calls.push((page.start_at, page.max_results, remaining));
+                    std::future::ready(Ok::<_, BoundedFixtureError>(replies.next().unwrap()))
+                },
+                |error| format!("{error:?}"),
+            ));
+            assert_eq!(
+                calls,
+                [(0, 3, first_bytes + second_bytes), (1, 2, second_bytes)]
+            );
+            assert_eq!(
+                budget.next_input_limit(),
+                Err(ReadBudgetError::InputExhausted)
+            );
+            if output_limit == output_bytes {
+                assert_eq!(result.unwrap(), expected);
+            } else {
+                assert!(
+                    matches!(result, Err(BoundedSearchFailure::Output(ReadBudgetError::OutputExceeded { limit })) if limit == output_limit)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_search_zero_remaining_stops_before_transport_and_retains_partial() {
+        let first = page(Some(3), 1);
+        let first_bytes = first.to_string().len();
+        let mut budget = ReadBudget::new(first_bytes, 1).unwrap();
+        let mut calls = 0;
+        let outcome = poll_ready(SearchPager::new(0, 3, false).read_bounded_with(
+            &mut budget,
+            |_, remaining| {
+                calls += 1;
+                assert_eq!(remaining, first_bytes);
+                std::future::ready(Ok::<_, BoundedFixtureError>((first.clone(), first_bytes)))
+            },
+            |error| format!("{error:?}"),
+        ));
+        assert_eq!(
+            calls, 1,
+            "zero remaining input must not make another request"
+        );
+        let Err(BoundedSearchFailure::Read(SearchReadFailure::Partial { source, result })) =
+            outcome
+        else {
+            panic!("expected errored partial, not success");
+        };
+        assert_eq!(
+            source,
+            BoundedFixtureError::Budget(ReadBudgetError::InputExhausted)
+        );
+        assert!(!result.complete);
+        assert_eq!(result.returned, 1);
+        assert_eq!(result.pages, 1);
+        assert_eq!(result.next_start, Some(1));
+        assert!(result.error.is_some());
+    }
+
+    #[test]
+    fn bounded_search_rejects_overreported_page_and_preserves_transport_failure_type() {
+        let mut budget = ReadBudget::new(5, 1000).unwrap();
+        let outcome = poll_ready(SearchPager::new(0, 3, false).read_bounded_with(
+            &mut budget,
+            |_, _| std::future::ready(Ok::<_, BoundedFixtureError>((page(Some(3), 3), 6))),
+            |error| format!("{error:?}"),
+        ));
+        assert!(matches!(
+            outcome,
+            Err(BoundedSearchFailure::Read(SearchReadFailure::FirstPage(
+                BoundedFixtureError::Budget(ReadBudgetError::InputExceeded {
+                    remaining: 5,
+                    decoded: 6
+                })
+            )))
+        ));
+        assert_eq!(budget.next_input_limit(), Ok(5));
+
+        let mut budget = ReadBudget::new(100, 1000).unwrap();
+        let mut replies = [
+            Ok((page(Some(3), 1), 10)),
+            Err(BoundedFixtureError::Transport(403)),
+        ]
+        .into_iter();
+        let outcome = poll_ready(SearchPager::new(0, 3, false).read_bounded_with(
+            &mut budget,
+            |_, _| std::future::ready(replies.next().unwrap()),
+            |error| format!("{error:?}"),
+        ));
+        let Err(BoundedSearchFailure::Read(SearchReadFailure::Partial { source, result })) =
+            outcome
+        else {
+            panic!("expected typed partial transport error");
+        };
+        assert_eq!(source, BoundedFixtureError::Transport(403));
+        assert!(!result.complete);
+        assert_eq!(result.returned, 1);
+        assert_eq!(result.pages, 1);
+        assert_eq!(budget.next_input_limit(), Ok(90));
     }
 
     #[test]
