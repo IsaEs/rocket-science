@@ -82,6 +82,14 @@ pub struct CacheStore {
 }
 
 fn open_locked_database(path: &Path) -> Result<(File, Database)> {
+    open_locked_database_checked(path, &|| Ok(()))
+}
+
+fn open_locked_database_checked(
+    path: &Path,
+    check: &impl Fn() -> Result<()>,
+) -> Result<(File, Database)> {
+    check()?;
     let mut lock_name = path.as_os_str().to_os_string();
     lock_name.push(".lock");
     let lock_path = PathBuf::from(lock_name);
@@ -96,10 +104,13 @@ fn open_locked_database(path: &Path) -> Result<(File, Database)> {
         .open(&lock_path)
         .with_context(|| format!("Cache kilit dosyası açılamadı: {}", lock_path.display()))?;
     secure_file_permissions(&lock_path)?;
+    check()?;
     fs2::FileExt::lock_exclusive(&lock_file)
         .with_context(|| format!("Cache kilidi alınamadı: {}", lock_path.display()))?;
+    check()?;
     let database = Database::create(path)
         .with_context(|| format!("Cache veritabanı açılamadı: {}", path.display()))?;
+    check()?;
     Ok((lock_file, database))
 }
 
@@ -128,26 +139,44 @@ impl CacheStore {
         dead_code,
         reason = "configured library, not the feature-unified binary"
     )]
-    pub(crate) fn open_default_existing_key(encrypt_at_rest: bool) -> Result<Self> {
+    pub(crate) fn open_default_existing_key(
+        encrypt_at_rest: bool,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<Self> {
+        check()?;
         let encryption_key = if encrypt_at_rest {
             Some(load_or_create_encryption_key(false)?)
         } else {
             None
         };
+        check()?;
         let path = default_cache_path()?;
+        check()?;
         prepare_parent(&path)?;
+        check()?;
         secure_parent_permissions(&path)?;
-        Self::open_with_key(&path, || Ok(encryption_key))
+        check()?;
+        Self::open_with_key_checked(&path, || Ok(encryption_key), check)
     }
 
     fn open_with_key(
         path: &Path,
         resolve_key: impl FnOnce() -> Result<Option<Vec<u8>>>,
     ) -> Result<Self> {
+        Self::open_with_key_checked(path, resolve_key, &|| Ok(()))
+    }
+
+    fn open_with_key_checked(
+        path: &Path,
+        resolve_key: impl FnOnce() -> Result<Option<Vec<u8>>>,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<Self> {
+        check()?;
         prepare_parent(path)?;
         {
-            let (_file_lock, database) = open_locked_database(path)?;
+            let (_file_lock, database) = open_locked_database_checked(path, check)?;
             let write_txn = database.begin_write()?;
+            check()?;
             {
                 let _table = write_txn.open_table(TABLE)?;
             }
@@ -157,10 +186,14 @@ impl CacheStore {
                     table.insert(GENERATION_KEY, 0)?;
                 }
             }
+            check()?;
             write_txn.commit()?;
         }
+        check()?;
         secure_file_permissions(path)?;
+        check()?;
         let encryption_key = resolve_key()?;
+        check()?;
         Ok(Self {
             path: path.to_path_buf(),
             encryption_key,
@@ -176,13 +209,20 @@ impl CacheStore {
     }
 
     pub fn generation(&self) -> Result<u64> {
-        let (_file_lock, database) = self.open_locked_database()?;
+        self.generation_checked(&|| Ok(()))
+    }
+
+    pub(crate) fn generation_checked(&self, check: &impl Fn() -> Result<()>) -> Result<u64> {
+        let (_file_lock, database) = open_locked_database_checked(&self.path, check)?;
         let read_txn = database.begin_read()?;
+        check()?;
         let table = read_txn.open_table(META_TABLE)?;
-        Ok(table
+        let generation = table
             .get(GENERATION_KEY)?
             .map(|value| value.value())
-            .unwrap_or(0))
+            .unwrap_or(0);
+        check()?;
+        Ok(generation)
     }
 
     pub fn get(&self, key: &str, profile: &str) -> Result<CacheHit> {
@@ -240,6 +280,18 @@ impl CacheStore {
         write: CacheWrite<'_>,
         expected_generation: Option<u64>,
     ) -> Result<bool> {
+        self.put_at_generation_checked(write, expected_generation, &|| Ok(()))
+    }
+
+    /// Cooperative read fence: recheck after synchronous encoding and lock
+    /// acquisition, and immediately before the transaction commit.
+    pub(crate) fn put_at_generation_checked(
+        &self,
+        write: CacheWrite<'_>,
+        expected_generation: Option<u64>,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<bool> {
+        check()?;
         let now = now_seconds()?;
         let (soft_ttl, hard_ttl) = write.tier.ttl_seconds();
         let entry = CacheEntry {
@@ -256,8 +308,10 @@ impl CacheStore {
             payload: self.encode_payload(write.payload)?,
         };
         let serialized = bincode::serialize(&entry)?;
-        let (_file_lock, mut database) = self.open_locked_database()?;
+        check()?;
+        let (_file_lock, mut database) = open_locked_database_checked(&self.path, check)?;
         let write_txn = database.begin_write()?;
+        check()?;
         let generation = {
             let table = write_txn.open_table(META_TABLE)?;
             let generation = table
@@ -267,7 +321,9 @@ impl CacheStore {
             generation
         };
         if expected_generation.is_some_and(|expected| expected != generation) {
+            check()?;
             write_txn.commit()?;
+            check()?;
             return Ok(false);
         }
         {
@@ -275,10 +331,14 @@ impl CacheStore {
             table.insert(write.key, serialized.as_slice())?;
             evict_if_needed(&mut table)?;
         }
+        check()?;
         write_txn.commit()?;
+        check()?;
         if std::fs::metadata(&self.path)?.len() > MAX_CACHE_BYTES {
+            check()?;
             database.compact()?;
         }
+        check()?;
         Ok(true)
     }
 
@@ -752,6 +812,52 @@ fn existing_or_create_encryption_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cooperative_fence_before_commit_preserves_prior_cache_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = CacheStore::open(&dir.path().join("cache.redb"), false).unwrap();
+        let key = cache_key("fixture", "jira", "DEMO-1");
+        cache
+            .put(
+                &key,
+                "fixture",
+                "jira",
+                "DEMO-1",
+                CacheTier::Content,
+                b"original",
+            )
+            .unwrap();
+        let generation = cache.generation().unwrap();
+        let calls = std::cell::Cell::new(0);
+        // Guard sequence: entry, encoded, lock entry, before lock, after lock,
+        // opened DB, begun transaction, before commit. Refuse only the last
+        // checkpoint after tentative writes; redb rolls back on transaction drop.
+        let error = cache
+            .put_at_generation_checked(
+                CacheWrite {
+                    key: &key,
+                    profile: "fixture",
+                    service: "jira",
+                    resource: "DEMO-1",
+                    tier: CacheTier::Content,
+                    payload: b"cancelled replacement",
+                },
+                Some(generation),
+                &|| {
+                    calls.set(calls.get() + 1);
+                    anyhow::ensure!(calls.get() != 8, "synthetic cancelled before commit");
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "synthetic cancelled before commit");
+        assert_eq!(calls.get(), 8);
+        assert_eq!(cache.generation().unwrap(), generation);
+        assert!(
+            matches!(cache.get(&key, "fixture").unwrap(), CacheHit::Fresh(bytes) if bytes == b"original")
+        );
+    }
 
     #[test]
     fn direct_cache_key_mode_never_creates_missing_or_invalid_key() {

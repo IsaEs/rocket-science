@@ -64,6 +64,25 @@ CLI/MCP/daemon entry points. TED is not yet linked to this facade.
   cache before Jira-specific identity/shape and output-budget validation;
   publication is not proof that the facade admitted the typed result.
 
+## Owned session and cooperative fence
+
+An embedding caller can own a `ConfiguredReadSession` for one runtime,
+with a separately owned HTTP pool, and pass a `ReadControl` containing
+the exact already-admitted Tokio monotonic deadline. The standalone
+prepare API and default executable are unchanged. The session operation
+borrows its owner; execute requires Tokio time and I/O on that owner's
+runtime. Dropping the session before the runtime avoids sharing its
+clients across runtime owners.
+
+The shared sticky cancellation fence is checked before/after synchronous
+config/secret/cache work, after cache file-lock acquisition, before
+dispatch/retry and transaction commit, after response parsing/output
+validation, and at the final result. Cancellation wakes the async execute
+future. This is cooperative, not atomic with a request send or DB commit;
+a request/commit already started cannot be undone, and blocking OS work
+can delay observation. The owner must retain and drain physical work even
+if its waiter has returned; late output cannot be reported as success.
+
 ## Before TED activation
 
 The current TED child inherits its parent's environment, sets the explicit

@@ -3,7 +3,10 @@
 
 use super::ReadRequest;
 use crate::config::RadarConfig;
-use radar_read::{ConfiguredReadError, JiraReadOperation, ReadLimits, prepare_jira_read};
+use radar_read::{
+    ConfiguredReadError, ConfiguredReadSession, JiraReadOperation, MAX_READ_BYTES, ReadControl,
+    ReadLimits,
+};
 use serde_json::Value;
 use std::{
     fmt,
@@ -109,7 +112,7 @@ impl ReadSpec {
             || !cwd.is_absolute()
             || !settings_path.is_absolute()
             || profile.trim().is_empty()
-            || !(1..=64 * 1024 * 1024).contains(&input_bytes)
+            || !(1..=MAX_READ_BYTES).contains(&input_bytes)
         {
             return Err(DirectReadError::InvalidPin);
         }
@@ -147,27 +150,50 @@ type ReadResult = Result<Value, DirectReadError>;
 
 struct Job {
     spec: ReadSpec,
-    admitted_deadline: Instant,
+    control: ReadControl,
     reply: oneshot::Sender<ReadResult>,
     // Keep the slot until *physical* completion even if the waiter disappears.
     _permit: OwnedSemaphorePermit,
 }
 
 pub(super) struct PendingRead {
-    deadline: Instant,
+    control: ReadControl,
     reply: oneshot::Receiver<ReadResult>,
 }
 
 impl PendingRead {
-    pub(super) async fn wait(self) -> ReadResult {
-        let result = timeout_at(self.deadline, self.reply).await;
-        if Instant::now() >= self.deadline {
+    pub(super) async fn wait(mut self) -> ReadResult {
+        let deadline = self.control.deadline();
+        if Instant::now() >= deadline {
             return Err(DirectReadError::Timeout);
+        }
+        let result = tokio::select! {
+            biased;
+            _ = self.control.cancelled() => return Err(DirectReadError::Closed),
+            result = timeout_at(deadline, &mut self.reply) => result,
+        };
+        if Instant::now() >= deadline {
+            return Err(DirectReadError::Timeout);
+        }
+        if self.control.is_cancelled() {
+            return Err(DirectReadError::Closed);
         }
         result
             .map_err(|_| DirectReadError::Timeout)?
             .map_err(|_| DirectReadError::Unavailable)?
     }
+}
+
+impl Drop for PendingRead {
+    fn drop(&mut self) {
+        // Signal the exact fence even while the worker is blocked in sync OS work.
+        self.control.cancel();
+    }
+}
+
+struct Admission {
+    sender: Option<mpsc::SyncSender<Job>>,
+    active: Option<ReadControl>,
 }
 
 /// One owned persistent worker/runtime; no unbounded queue or detached task.
@@ -176,7 +202,7 @@ impl PendingRead {
 /// Drain may block on OS work; it is not a subprocess-style kill watchdog.
 pub(super) struct DirectReadWorker {
     slots: Arc<Semaphore>,
-    sender: Mutex<Option<mpsc::SyncSender<Job>>>,
+    admission: Mutex<Admission>,
     stop: watch::Sender<bool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -188,7 +214,7 @@ impl DirectReadWorker {
     }
 
     fn start_with(
-        run: impl Fn(&Runtime, Job, &watch::Receiver<bool>) + Send + 'static,
+        run: impl Fn(&Runtime, &ConfiguredReadSession, Job, &watch::Receiver<bool>) + Send + 'static,
     ) -> Result<Self, DirectReadError> {
         // Single admission includes the channel slot; never queue behind a job.
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -209,8 +235,11 @@ impl DirectReadWorker {
                 if ready.send(true).is_err() {
                     return;
                 }
+                // Own clients for exactly this runtime's lifetime; drop pool
+                // before the runtime, including reload/restart.
+                let session = ConfiguredReadSession::default();
                 while let Ok(job) = receiver.recv() {
-                    run(&runtime, job, &closed);
+                    run(&runtime, &session, job, &closed);
                 }
             })
             .map_err(|_| DirectReadError::Unavailable)?;
@@ -220,7 +249,10 @@ impl DirectReadWorker {
         }
         Ok(Self {
             slots: Arc::new(Semaphore::new(1)),
-            sender: Mutex::new(Some(sender)),
+            admission: Mutex::new(Admission {
+                sender: Some(sender),
+                active: None,
+            }),
             stop,
             thread: Some(worker),
         })
@@ -228,11 +260,11 @@ impl DirectReadWorker {
 
     pub(super) fn submit(&self, spec: ReadSpec) -> Result<PendingRead, DirectReadError> {
         // Close and submit serialize under the same control lock.
-        let sender = self
-            .sender
+        let mut admission = self
+            .admission
             .lock()
             .map_err(|_| DirectReadError::Unavailable)?;
-        let sender = sender.as_ref().ok_or(DirectReadError::Closed)?;
+        let sender = admission.sender.as_ref().ok_or(DirectReadError::Closed)?;
         let permit = self
             .slots
             .clone()
@@ -242,11 +274,12 @@ impl DirectReadWorker {
                 tokio::sync::TryAcquireError::NoPermits => DirectReadError::Busy,
             })?;
         let deadline = Instant::now() + Duration::from_secs(spec.limits.timeout_seconds);
+        let control = ReadControl::new(deadline);
         let (reply, receiver) = oneshot::channel();
         sender
             .try_send(Job {
                 spec,
-                admitted_deadline: deadline,
+                control: control.clone(),
                 reply,
                 _permit: permit,
             })
@@ -254,8 +287,9 @@ impl DirectReadWorker {
                 mpsc::TrySendError::Full(_) => DirectReadError::Busy,
                 mpsc::TrySendError::Disconnected(_) => DirectReadError::Unavailable,
             })?;
+        admission.active = Some(control.clone());
         Ok(PendingRead {
-            deadline,
+            control,
             reply: receiver,
         })
     }
@@ -263,13 +297,16 @@ impl DirectReadWorker {
     /// Deny new admission and notify the in-flight read. Do not wait for worker.
     pub(super) fn close(&self) {
         // Poisoning cannot authorize any new submission.
-        let mut sender = self
-            .sender
+        let mut admission = self
+            .admission
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         self.slots.close();
+        if let Some(control) = admission.active.take() {
+            control.cancel();
+        }
         self.stop.send_replace(true);
-        sender.take();
+        admission.sender.take();
     }
 
     /// Join the physical worker, including interrupted waiters' OS work.
@@ -296,14 +333,20 @@ impl Drop for DirectReadWorker {
     }
 }
 
-fn run_job(runtime: &Runtime, job: Job, shutdown: &watch::Receiver<bool>) {
+fn run_job(
+    runtime: &Runtime,
+    session: &ConfiguredReadSession,
+    job: Job,
+    shutdown: &watch::Receiver<bool>,
+) {
     let Job {
         spec,
-        admitted_deadline,
+        control,
         mut reply,
         _permit,
     } = job;
     let mut shutdown = shutdown.clone();
+    let admitted_deadline = control.deadline();
     let result = runtime.block_on(async {
         if reply.is_closed() || *shutdown.borrow() {
             return Err(DirectReadError::Closed);
@@ -314,12 +357,13 @@ fn run_job(runtime: &Runtime, job: Job, shutdown: &watch::Receiver<bool>) {
 
         // Preflight OS reads/credential/cache work are synchronous, owned by
         // this thread. A cancelled waiter cannot detach or free the slot.
-        let prepared = prepare_jira_read(
+        let prepared = session.prepare(
             &spec.cwd,
             &spec.settings_path,
             &spec.profile,
             spec.operation.borrowed(),
             spec.limits,
+            control.clone(),
         );
         // Cancellation and deadline are checked again before accepting a
         // prepared credential snapshot or dispatching any network work.
@@ -329,21 +373,22 @@ fn run_job(runtime: &Runtime, job: Job, shutdown: &watch::Receiver<bool>) {
         if Instant::now() >= admitted_deadline {
             return Err(DirectReadError::Timeout);
         }
-        let prepared = prepared.map_err(DirectReadError::Facade)?;
-        // The worker can cancel at async suspension points. Nonpreemptible
-        // local sections can delay observation, and the facade still owns an
-        // internal deadline derived at prepare. Before activation, thread an
-        // exact shared deadline/cancel fence to facade transport dispatch.
+        let prepared = prepared.map_err(|error| match error {
+            ConfiguredReadError::Timeout => DirectReadError::Timeout,
+            ConfiguredReadError::Cancelled => DirectReadError::Closed,
+            other => DirectReadError::Facade(other),
+        })?;
+        // Same exact admitted deadline and cancellation fence are enforced
+        // inside the facade, including before dispatch after local work.
+        // In-flight operations still cannot be retroactively undone.
         tokio::select! {
             biased;
             _ = shutdown.changed() => Err(DirectReadError::Closed),
             _ = reply.closed() => Err(DirectReadError::Closed),
-            result = timeout_at(admitted_deadline, prepared.execute()) => {
-                if Instant::now() >= admitted_deadline {
-                    Err(DirectReadError::Timeout)
-                } else {
-                    result.map_err(|_| DirectReadError::Timeout)?.map_err(DirectReadError::Facade)
-                }
+            result = prepared.execute() => match result {
+                Err(ConfiguredReadError::Timeout) => Err(DirectReadError::Timeout),
+                Err(ConfiguredReadError::Cancelled) => Err(DirectReadError::Closed),
+                other => other.map_err(DirectReadError::Facade),
             }
         }
     });
@@ -409,6 +454,17 @@ mod tests {
             .unwrap()
             .is_none()
         );
+        for invalid in [Vec::new(), vec![String::new()], vec!["foo,bar".into()]] {
+            let request = ReadRequest::JiraIssueFields {
+                key: "DEMO-1",
+                extra_fields: &invalid,
+            };
+            assert!(request.args().is_err());
+            assert!(matches!(
+                ReadSpec::from_typed(&config(true), path, &pin, "fixture", 4096, &request),
+                Err(DirectReadError::InvalidRequest)
+            ));
+        }
         let fields = vec!["customfield_10000".into(), "customfield_10001".into()];
         let typed = ReadSpec::from_typed(
             &config(true),
@@ -460,12 +516,16 @@ mod tests {
         let (entered_tx, entered_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
         let (cancel_tx, cancel_rx) = mpsc::sync_channel(1);
-        let worker = DirectReadWorker::start_with(move |_, job, shutdown| {
+        let worker = DirectReadWorker::start_with(move |_, _, job, shutdown| {
             entered_tx.send(()).unwrap();
             // Model a synchronous nonpreemptible preflight without I/O.
             release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             cancel_tx
-                .send((job.reply.is_closed(), *shutdown.borrow()))
+                .send((
+                    job.reply.is_closed(),
+                    *shutdown.borrow(),
+                    job.control.is_cancelled(),
+                ))
                 .unwrap();
         })
         .unwrap();
@@ -485,19 +545,32 @@ mod tests {
         worker.drain().unwrap();
         assert_eq!(
             cancel_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            (true, true)
+            (true, true, true)
         );
     }
 
     #[tokio::test]
     async fn expired_waiter_closes_reply_without_claiming_success() {
         let (reply, receiver) = oneshot::channel();
+        let deadline = Instant::now();
         let pending = PendingRead {
-            deadline: Instant::now(),
+            control: ReadControl::new(deadline),
             reply: receiver,
         };
         assert_eq!(pending.wait().await.unwrap_err(), DirectReadError::Timeout);
         assert!(reply.is_closed());
+    }
+
+    fn write_fixture_settings(dir: &Path, url: &str) {
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::json!({
+                "active_profile": "fixture",
+                "network": {"accept_invalid_certs": false, "bypass_proxy": true, "timeout_seconds": 30},
+                "cache": {"enabled": false, "encrypt_at_rest": true},
+                "profiles": {"fixture": {"jira": {"url": url, "token": "synthetic-token"}}}
+            }).to_string(),
+        ).unwrap();
     }
 
     #[tokio::test]
@@ -506,15 +579,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        std::fs::write(
-            dir.path().join("settings.json"),
-            serde_json::json!({
-                "active_profile": "fixture",
-                "network": {"accept_invalid_certs": false, "bypass_proxy": true, "timeout_seconds": 30},
-                "cache": {"enabled": false, "encrypt_at_rest": true},
-                "profiles": {"fixture": {"jira": {"url": url, "token": "synthetic-token"}}}
-            }).to_string(),
-        ).unwrap();
+        write_fixture_settings(dir.path(), &url);
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let (reader, mut writer) = socket.into_split();
@@ -546,28 +611,96 @@ mod tests {
         // fails from the actual facade without contacting the fixture.
         let mut wrong_pin = spec(dir.path());
         wrong_pin.profile = "different".into();
-        let mismatch = worker.submit(wrong_pin).unwrap().wait().await;
+        let mismatch = if result.is_ok() {
+            Some(match worker.submit(wrong_pin) {
+                Ok(pending) => pending.wait().await,
+                Err(error) => Err(error),
+            })
+        } else {
+            None
+        };
         // The real embedding owner must join off runtime/UI threads.
         tokio::task::spawn_blocking(move || worker.drain())
             .await
             .unwrap()
             .unwrap();
         let mut server = server;
-        match tokio::time::timeout(Duration::from_secs(2), &mut server).await {
-            Ok(joined) => joined.unwrap(),
+        let joined = match tokio::time::timeout(Duration::from_secs(2), &mut server).await {
+            Ok(joined) => Some(joined),
             Err(_) => {
                 server.abort();
                 let _ = server.await;
-                panic!("fixture server did not finish");
+                None
             }
-        }
+        };
         assert_eq!(
-            result.unwrap(),
+            result.expect("first synthetic configured worker result failed"),
             serde_json::json!({"key":"DEMO-1","fields":{}})
         );
         assert_eq!(
-            mismatch.unwrap_err(),
+            mismatch.unwrap().unwrap_err(),
             DirectReadError::Facade(ConfiguredReadError::ProfileMismatch)
         );
+        joined.expect("fixture server did not finish").unwrap();
+    }
+
+    #[tokio::test]
+    async fn actual_stalled_worker_is_cancelled_or_times_out_and_drains() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        for cancel in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            write_fixture_settings(
+                dir.path(),
+                &format!("http://{}", listener.local_addr().unwrap()),
+            );
+            let (started, seen) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = socket.into_split();
+                let mut reader = BufReader::new(reader);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                writer
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{",
+                    )
+                    .await
+                    .unwrap();
+                let _ = started.send(());
+                std::future::pending::<()>().await;
+            });
+            let worker = DirectReadWorker::start().unwrap();
+            let mut job = spec(dir.path());
+            job.limits.timeout_seconds = if cancel { 10 } else { 3 };
+            let pending = worker.submit(job).unwrap();
+            let body_started = matches!(
+                tokio::time::timeout(Duration::from_secs(4), seen).await,
+                Ok(Ok(()))
+            );
+            if cancel {
+                worker.close();
+            }
+            let result = pending.wait().await;
+            let joined = tokio::task::spawn_blocking(move || worker.drain()).await;
+            server.abort();
+            let stopped = server.await;
+            joined.unwrap().unwrap();
+            assert!(body_started, "fixture never began its response: {result:?}");
+            assert!(stopped.unwrap_err().is_cancelled());
+            assert_eq!(
+                result.unwrap_err(),
+                if cancel {
+                    DirectReadError::Closed
+                } else {
+                    DirectReadError::Timeout
+                }
+            );
+        }
     }
 }

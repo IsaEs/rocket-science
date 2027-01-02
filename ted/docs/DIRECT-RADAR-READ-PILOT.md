@@ -2,7 +2,9 @@
 
 The non-default Cargo feature `direct-radar-read` privately links the
 same-workspace Radar configured read library, with Radar's default binary
-allocator feature disabled. The existing TED `RadarBridge::read`,
+allocator feature disabled for a TED-only build. A multi-package
+build can unify Cargo features, but the Radar global allocator is
+declared only in Radar's binary main, not its library or TED. The existing TED `RadarBridge::read`,
 subprocess default, CLI, MCP, HTTP and every writing operation are unchanged.
 No TOML opt-in is consumed yet; enabling the compile feature alone does
 not start a worker or change dispatch. This avoids a misleading
@@ -35,13 +37,17 @@ evidence; no direct error may cause implicit subprocess retry.
 ## Single owned lifetime
 
 One explicit worker owns a persistent OS thread and single-thread Tokio
-runtime. Admission is fail-fast, one slot including preflight, execution,
+runtime with Tokio time and I/O enabled. That thread creates its own
+opaque configured session and HTTP client pool, dropping the session
+before the runtime. Admission is fail-fast, one slot including preflight, execution,
 and a pending handoff; no request waits behind another job. It owns the
 one-shot typed facade, rather than moving blocking local OS work onto UI
 or request workers. No fire-and-forget async or blocking task is used by
-the worker. The waiting request uses an absolute admitted deadline. Drop
-or timeout closes its response channel; the physical job retains admission
-until completion. Before and after synchronous preparation it checks
+the worker. One exact absolute admitted deadline and sticky cancellation
+fence are shared with the configured facade. Drop or timeout cancels the
+fence and closes the response channel; owner close cancels the same fence.
+The physical job retains admission until completion; a late result is
+discarded and cannot become a successful waiter response. Before and after synchronous preparation it checks
 cancellation, shutdown, and deadline, and while executing it selects
 cancellation/shutdown or the bounded facade result at async suspension
 points. Closing admission is separate from joining the worker. The owner
@@ -52,13 +58,16 @@ This is a real owned worker boundary but not a claimed kill watchdog.
 In-process OS config/keyring/cache setup, cache locks and writes, and
 parse/serialization cannot be preempted. A cancelled or timed-out caller
 can return earlier than physical completion, while admission remains
-held. Drain can wait for such work. The facade's existing internal
-deadline starts at prepare, and the outer admitted deadline starts
-earlier. Before activation the same exact deadline and cancellation
-fence must be threaded into the facade before dispatch/retry after
-nonpreemptible local sections. Do not claim equivalence to terminating
-a child subprocess. Persistent pooled clients also need a verified
-runtime owner lifespan (no unsafe cross-runtime pool reuse on restart).
+held. Drain can wait for such work. The facade checks the same admitted
+deadline/cancellation before and after local preflight, after cache lock
+acquisition, before HTTP dispatch/retry and before cache transaction
+commit, and after local work before reporting success. Checks are
+cooperative, not atomic with the network send or transaction commit;
+a request/commit already started cannot be undone. No write to the
+institutional service is admitted. Do not claim equivalence to
+terminating a child subprocess. The worker-owned pool avoids sharing its
+clients across runtime owners; the actual process/reload lifecycle
+still needs integrated verification.
 
 ## Remaining activation gates
 
@@ -66,8 +75,8 @@ runtime owner lifespan (no unsafe cross-runtime pool reuse on restart).
    and reload/shutdown paths. Close admission first, cancel, drain and
    join outside UI/request threads; never hang a UI or silently detach.
    Define truthful timeout/shutdown behavior for unavoidable OS stalls.
-2. Thread exact admitted deadline/cancel fences into direct facade dispatch
-   and cache boundaries, verify runtime/pool identity on owner restart.
+2. Verify the exact admitted deadline/cancel fence and owned pool on
+   actual owner reload/restart, with the new synthetic tests.
 3. Add explicit configuration pin/selection only after gates above; feature
    off, default subprocess, raw and all writes remain unchanged. Preserve
    TED typed response and Output/status classification; add feature-on
@@ -77,5 +86,12 @@ runtime owner lifespan (no unsafe cross-runtime pool reuse on restart).
 
 Authored tests cover eligible mapping, pin/no-daemon rejection,
 admission retained after waiter abandonment, closed worker drain,
-expired waiter, and an actual pinned synthetic loopback read with explicit
-profile mismatch. These need the consolidated test gate.
+expired waiter, invalid/empty extra fields matching legacy validation,
+an actual pinned synthetic loopback read with explicit profile mismatch,
+and the actual worker cancelling/timing out a stalling loopback body.
+Radar fixtures cover exact deadline/pool separation, cancellation before
+publication/retry, and rollback of a tentative cache transaction. Local
+fixture settings use an inline synthetic token, explicit temp settings
+path, disabled cache with encryption flag on, and proxy bypass. No
+environment secrets or real keyring are read by these fixtures. The
+consolidated test gate must execute them.

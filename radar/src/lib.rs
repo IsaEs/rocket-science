@@ -16,8 +16,11 @@ mod configured_read;
 #[path = "tools/jira/read.rs"]
 mod jira_read;
 mod path_segment;
+mod read_control;
 
 pub use configured_read::{
-    prepare_jira_read, ConfiguredReadError, JiraReadOperation, PreparedJiraRead, ReadFailure,
-    ReadLimits,
+    prepare_jira_read, ConfiguredReadError, ConfiguredReadSession, JiraReadOperation,
+    PreparedJiraRead, ReadFailure, ReadLimits, MAX_READ_BYTES,
 };
+
+pub use read_control::ReadControl;

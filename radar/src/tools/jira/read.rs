@@ -6,6 +6,8 @@
 //! reusable configured context has been reviewed.
 use crate::client::RadarHttp;
 use crate::path_segment::path_segment;
+#[cfg(any(test, feature = "configured-read"))]
+use crate::read_control::ReadControl;
 use anyhow::Result;
 use radar_core::jira::{
     IssueReadRequest, SearchPager, SearchReadFailure, SearchReadRequest, SearchResult,
@@ -74,7 +76,7 @@ impl<'a> JiraReadClient<'a> {
         &self,
         issue: &IssueReadRequest<'_>,
         budget: &mut radar_core::budget::ReadBudget,
-        deadline: tokio::time::Instant,
+        control: &ReadControl,
     ) -> Result<Value> {
         let endpoint = format!("{}/issue/{}", self.api_base, path_segment(issue.key()));
         let req = self
@@ -84,7 +86,7 @@ impl<'a> JiraReadClient<'a> {
             .query(&[("fields", issue.fields())]);
         let (value, bytes) = self
             .http
-            .send_bounded_fresh_json_until(req, "Jira", budget.next_input_limit()?, Some(deadline))
+            .send_bounded_fresh_json_until(req, "Jira", budget.next_input_limit()?, Some(control))
             .await?;
         budget.charge_input(bytes)?;
         if value["key"].as_str() != Some(issue.key()) || !value["fields"].is_object() {
@@ -102,7 +104,7 @@ impl<'a> JiraReadClient<'a> {
         search: &SearchReadRequest<'_>,
         pager: SearchPager,
         budget: &mut radar_core::budget::ReadBudget,
-        deadline: Option<tokio::time::Instant>,
+        control: Option<&ReadControl>,
     ) -> Result<SearchResult, radar_core::jira::BoundedSearchFailure<anyhow::Error>> {
         let endpoint = format!("{}/search", self.api_base);
         pager
@@ -117,7 +119,7 @@ impl<'a> JiraReadClient<'a> {
                     async move {
                         let (value, bytes) = self
                             .http
-                            .send_bounded_fresh_json_until(req, "Jira", remaining, deadline)
+                            .send_bounded_fresh_json_until(req, "Jira", remaining, control)
                             .await?;
                         // Strict direct lane follows TED's fixture validation;
                         // malformed pages cannot be mistaken for complete empty lists.
