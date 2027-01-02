@@ -29,7 +29,9 @@ and assembly of Radar's existing JSON response.
   also share one private per-client owner; this is bookkeeping only, not task
   cancellation or a new refresh lifecycle. Dedup claims release on failed
   generation reads, normal task completion or task drop; this does not add a
-  cancellation route or join detached tasks. The core still has no output or I/O dependency. Existing
+  cancellation route or join detached tasks. Idle observation wakes all
+  registered waiters when the pending count reaches zero, without closing
+  admission to future refreshes. The core still has no output or I/O dependency. Existing
   formatted diagnostic details are not newly redacted. A first-page transport
   error remains an error; later errors
   accompany partial results. The core does not read environment variables,

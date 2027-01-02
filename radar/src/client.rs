@@ -167,6 +167,22 @@ impl RefreshState {
         self.pending.fetch_add(1, Ordering::AcqRel);
         guard
     }
+
+    /// Wait until the existing counted refreshes are idle. This is an
+    /// observation, not closure of admission: a new refresh may still begin.
+    /// Register before observing the count so the final notification cannot
+    /// be lost between checking and awaiting.
+    async fn wait_idle(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.pending.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 struct RefreshCounterGuard {
@@ -175,8 +191,11 @@ struct RefreshCounterGuard {
 
 impl Drop for RefreshCounterGuard {
     fn drop(&mut self) {
-        self.owner.pending.fetch_sub(1, Ordering::AcqRel);
-        self.owner.notify.notify_one();
+        // On the transition to idle, wake every registered observer.
+        // notify_one could leave another waiter asleep indefinitely.
+        if self.owner.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.owner.notify.notify_waiters();
+        }
     }
 }
 
@@ -623,13 +642,8 @@ impl RadarHttp {
     }
 
     pub async fn wait_for_cache_refreshes(&self) -> Result<()> {
-        loop {
-            let notified = self.refresh.notify.notified();
-            if self.refresh.pending.load(Ordering::Acquire) == 0 {
-                return Ok(());
-            }
-            notified.await;
-        }
+        self.refresh.wait_idle().await;
+        Ok(())
     }
 
     /// Dedicated Graylog provenance client. Ordinary Graylog and worklog
@@ -1211,6 +1225,69 @@ mod cache_tests {
         assert!(matches!(waiter.as_mut().poll(&mut cx), Poll::Pending));
         drop(guard);
         assert!(matches!(waiter.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    }
+
+    #[test]
+    fn final_refresh_wakes_all_waiters_and_they_recheck_new_work() {
+        use std::{
+            future::Future,
+            task::{Context, Poll, Wake, Waker},
+        };
+
+        #[derive(Default)]
+        struct WakeCount(AtomicUsize);
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let owner = Arc::new(RefreshState::default());
+        let one = owner.begin();
+        let two = owner.begin();
+        let first_count = Arc::new(WakeCount::default());
+        let second_count = Arc::new(WakeCount::default());
+        let first_waker = Waker::from(first_count.clone());
+        let second_waker = Waker::from(second_count.clone());
+        let mut first_cx = Context::from_waker(&first_waker);
+        let mut second_cx = Context::from_waker(&second_waker);
+        let mut first = std::pin::pin!(owner.wait_idle());
+        let mut second = std::pin::pin!(owner.wait_idle());
+
+        assert!(matches!(first.as_mut().poll(&mut first_cx), Poll::Pending));
+        assert!(matches!(
+            second.as_mut().poll(&mut second_cx),
+            Poll::Pending
+        ));
+        drop(one);
+        assert_eq!(first_count.0.load(Ordering::SeqCst), 0);
+        assert_eq!(second_count.0.load(Ordering::SeqCst), 0);
+        drop(two);
+        assert_eq!(first_count.0.load(Ordering::SeqCst), 1);
+        assert_eq!(second_count.0.load(Ordering::SeqCst), 1);
+
+        // A new refresh begins before the woken observers are polled. They
+        // must recheck the count, not treat an old wake as proof of idleness.
+        let newer = owner.begin();
+        assert!(matches!(first.as_mut().poll(&mut first_cx), Poll::Pending));
+        assert!(matches!(
+            second.as_mut().poll(&mut second_cx),
+            Poll::Pending
+        ));
+        drop(newer);
+        assert_eq!(first_count.0.load(Ordering::SeqCst), 2);
+        assert_eq!(second_count.0.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            first.as_mut().poll(&mut first_cx),
+            Poll::Ready(())
+        ));
+        assert!(matches!(
+            second.as_mut().poll(&mut second_cx),
+            Poll::Ready(())
+        ));
     }
 
     #[test]
