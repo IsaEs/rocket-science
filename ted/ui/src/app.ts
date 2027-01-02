@@ -119,6 +119,9 @@ function sessionToken(): string {
 }
 
 const token = sessionToken();
+// Writes on their way to the daemon (a draft save, an approval...) are unfinished
+// work and unknown busy state for the update exit check; the update request itself does not count.
+let writesInFlight = 0;
 
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
@@ -127,6 +130,8 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   // Background polling stays out of the progress line.
   const tracked = !/^\/(status|activity|performance\/sample)(\?|\/|$)/.test(path);
   if (tracked) shellBusy(1);
+  const write = (init.method ?? "GET").toUpperCase() !== "GET" && path !== "/update/apply";
+  if (write) writesInFlight++;
   try {
     // A busy approval queue or drafts lock answers 503 + Retry-After. Only read requests are
     // repeated automatically; a POST/PUT/DELETE is never resent (a repeated approval or send
@@ -143,6 +148,7 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
     return body as T;
   } finally {
+    if (write) writesInFlight--;
     if (tracked) shellBusy(-1);
   }
 }
@@ -5386,28 +5392,23 @@ for(const type of ["input","change"]) document.addEventListener(type,()=>{
 function configAllowsManualUpdate():boolean {
   return activeScreen==="config" && configExitReady?.()===true;
 }
-// Text the person typed lives only in its field until it is sent or saved.
-// Every edit is remembered (programmatic events count too: failing closed is
-// the safe side); a field that was edited and still holds text is unsent work.
-// Choices (select, checkbox, radio) may be half of an unsent form, so any
-// such change keeps the screen "busy" until the person leaves it.
+// Text the person typed lives only in its field until it is sent or saved, and
+// a field cannot tell us which save (if any) has happened. So every edit is
+// remembered (programmatic events count too: failing closed is the safe side)
+// and an edited field keeps the screen busy until it is mounted anew, even when
+// it is empty again: emptying a saved text is a change too. Choices (select,
+// checkbox, radio) may be half of an unsent form and count the same way.
 const TEXT_FIELD_TYPES=new Set(["","text","search","url","email","tel","password","number","date","time","datetime-local","month","week"]);
 const editedFields=new WeakSet<Element>();
-// What a field held before the person first touched it (the saved baseline).
-// Emptying a saved text is a change too, not "nothing typed".
-const fieldBaseline=new WeakMap<Element,string>();
 let choiceEdited=false;
 const textField=(el:EventTarget|null):el is HTMLInputElement|HTMLTextAreaElement=>el instanceof HTMLTextAreaElement||(el instanceof HTMLInputElement&&TEXT_FIELD_TYPES.has(el.type));
-for(const type of ["focusin","beforeinput"]) document.addEventListener(type,event=>{
-  if(textField(event.target)&&!fieldBaseline.has(event.target))fieldBaseline.set(event.target,event.target.value);
-},true);
 for(const type of ["input","change"]) document.addEventListener(type,event=>{
   const el=event.target;
-  if(textField(el)){if(!fieldBaseline.has(el))fieldBaseline.set(el,el.defaultValue);editedFields.add(el);}
+  if(textField(el))editedFields.add(el);
   else if(el instanceof HTMLSelectElement||el instanceof HTMLInputElement)choiceEdited=true;
 },true);
 function unsentInput():boolean {
-  if(choiceEdited)return true;
+  if(choiceEdited||writesInFlight>0)return true;
   // Voice input keeps its own phases (permission, recording, transcribing,
   // sending, ready draft), some of which leave the field empty or disabled.
   for(const card of Array.from(document.querySelectorAll<HTMLElement>(".ai-ui-card")))if((card as HTMLElement&{tedUpdateBusy?:()=>boolean}).tedUpdateBusy?.()===true)return true;
@@ -5415,20 +5416,17 @@ function unsentInput():boolean {
     // The terminal's hidden input forwards keys to its process and is fenced natively.
     if(el.classList.contains("xterm-helper-textarea"))continue;
     if(!textField(el))continue;
-    const edited=editedFields.has(el);
+    // A half-typed number reads as an empty value but is still typed text.
+    if(el.validity?.badInput||editedFields.has(el))return true;
     // Text written by code (a voice transcript, a generated draft) fires no
     // event, but it is not the markup's own value either: it counts too.
     // A disabled field still holds its text.
-    // A half-typed number reads as an empty value but is still typed text.
-    if(el.validity?.badInput)return true;
-    if(el.value!==""&&!el.readOnly&&(edited||el.value!==el.defaultValue))return true;
-    // Emptied or changed away from the saved text, but never saved.
-    if(edited&&el.value!==(fieldBaseline.get(el)??el.defaultValue))return true;
+    if(el.value!==""&&!el.readOnly&&el.value!==el.defaultValue)return true;
   }
   return false;
 }
 // One switch for the whole widening beyond the read-only Files screen.
-const UPDATE_WIDEN_BEYOND_FILES=true;
+const UPDATE_WIDEN_BEYOND_FILES=false;
 // Screens whose state this check understands. A screen not listed here is
 // treated as unknown, and unknown never allows the app to close itself.
 const UPDATE_KNOWN_SCREENS=new Set(["today","issues","project","prs","worklog","approvals","confluence","files","deploy","jenkins","compare","errors","live","agents","performance","prompt-review","ai-ui-actions"]);
@@ -6532,6 +6530,8 @@ type UpdateStatus = {
   prepared_cache?: {tag:string;tools:string[];bytes:number}|null;
   apply_pending?: boolean; apply_stuck?: boolean; auto_prepare?: boolean; auto_install?: boolean;
   apply?: {state:"waiting"|"applying"|"done"|"failed"|"rolled_back"|"rollback_failed"|"partial"|"unverified";tag:string;detail:string|null;updated_at:string}|null;
+  /** The result above belongs to the request that is pending now. */
+  apply_is_current?: boolean;
 };
 const UPDATE_STATE: Record<UpdateStatus["state"], [string, string]> = {
   unknown: ["Henüz kontrol edilmedi", ""],
@@ -6620,7 +6620,7 @@ function updatesPanel(): HTMLElement {
       : status.apply?.state === "partial" ? `Paket kurulumu yarım kaldı; kurtarma kaydı korundu ve Hangar yeniden açılmadı. Kaydı inceleyin: ${status.apply.detail ?? ""}`
       : status.apply?.state === "unverified" ? `Kurulum doğrulanamadı; yedek ve kayıt korundu, Hangar yeniden açılmadı. Kurulu sürümü doğrulayın: ${status.apply.detail ?? ""}`
       : null;
-    const applyText = status.apply_stuck ? "Önceki güncelleme yarım kalmış olabilir ve sonucu doğrulanamıyor; yeni güncelleme bekletiliyor, yedek korunuyor. Doğrulama yalnız diskteki dosyaları kayıtla karşılaştırır, dosya değiştirmez." + (lastAttempt ? " " + lastAttempt : "")
+    const applyText = status.apply_stuck ? "Önceki güncelleme yarım kalmış olabilir ve sonucu doğrulanamıyor; yeni güncelleme bekletiliyor, yedek korunuyor. Doğrulama yalnız diskteki dosyaları kayıtla karşılaştırır, dosya değiştirmez." + (lastAttempt ? " " + (status.apply_is_current === false ? "Önceki bir denemenin kaydı (bekleyen istekle eşleşmiyor): " : "") + lastAttempt : "")
       : status.apply_pending ? "Güncelleme başlatıldı; Hangar kapanıp yeniden açılacak."
       : status.apply?.state === "done" ? `Son güncelleme tamamlandı: ${status.apply.tag}.`
       : status.apply?.state === "rolled_back" ? `Yeni sürüm çalışmadı, önceki sürüme geri dönüldü: ${status.apply.detail ?? ""}`

@@ -474,6 +474,22 @@ fn update_editor_exit_native(
     // Voice takes and model requests live partly outside the page (native
     // recording, transcription, a model request waiting for permission), so the
     // page's own answer is not enough: any of them stops the close here.
+    // Agent runs: the same fence a run start takes, then a strict inventory, so a
+    // run that is being registered is either seen here or refused.
+    let runs_idle = ted::update_apply::run_fence(&guard.state_dir, false)
+        .and_then(|_fence| ted::agent_run::Launcher::new(&guard.state_dir).ensure_idle());
+    if let Err(text) = runs_idle {
+        ted::update_apply::cancel_request(
+            &guard.state_dir,
+            &attempt,
+            &if text.starts_with("ertelendi:") {
+                text
+            } else {
+                format!("ertelendi: {text} çalışıyor")
+            },
+        );
+        return Ok(false);
+    }
     if voice.voice.busy() || !ted::output::OutputLog::shared().active_actions().is_empty() {
         ted::update_apply::cancel_request(
             &guard.state_dir,

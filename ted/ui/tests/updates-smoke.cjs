@@ -8,12 +8,15 @@ const fs=require("node:fs"),path=require("node:path");
   const page=await browser.newPage({viewport:{width:1280,height:900}});
   const errors=[],calls=[];page.on("pageerror",e=>errors.push(e.message));
   const shell=path.join(__dirname,"..");
-  let installBody=null, prepareBody=null, applyBody=null, checkCount=0, attention=null;let status={installed_version:"0.9.0 (v2026.12.27)",installed_tag:"v2026.12.27",latest:null,state:"unknown",detail:null,notes_url:null,checked_at:null,tools:[],terminal_host:{state:"compatible",live_sessions:2,live_known:true,host_version:"0.9.0",host_protocol:1,survives_app_exit:false}};
+  let installBody=null, prepareBody=null, applyBody=null, checkCount=0, attention=null, releaseWrite=null;let status={installed_version:"0.9.0 (v2026.12.27)",installed_tag:"v2026.12.27",latest:null,state:"unknown",detail:null,notes_url:null,checked_at:null,tools:[],terminal_host:{state:"compatible",live_sessions:2,live_known:true,host_version:"0.9.0",host_protocol:1,survives_app_exit:false}};
   await page.route("**/*",async route=>{
    const url=new URL(route.request().url());if(url.hostname!=="ted.test")return route.abort();
     if(url.pathname==="/api/ui/editor-state")return route.fulfill({status:204});
    const assets={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
-   const asset=assets[url.pathname];if(asset)return route.fulfill({contentType:asset[1],body:fs.readFileSync(path.join(shell,asset[0]))});
+   const asset=assets[url.pathname];if(asset){let body=fs.readFileSync(path.join(shell,asset[0]));
+    // TED_WIDEN=1 runs the same checks with the widening switch on.
+    if(asset[0]==="dist/app.js"&&process.env.TED_WIDEN==="1"){const text=body.toString().replace("UPDATE_WIDEN_BEYOND_FILES = false","UPDATE_WIDEN_BEYOND_FILES = true").replace("UPDATE_WIDEN_BEYOND_FILES=false","UPDATE_WIDEN_BEYOND_FILES=true");assert.ok(text.includes("UPDATE_WIDEN_BEYOND_FILES = true")||text.includes("UPDATE_WIDEN_BEYOND_FILES=true"));body=Buffer.from(text);}
+    return route.fulfill({contentType:asset[1],body});}
    const send=(json,s=200)=>route.fulfill({json,status:s});
    switch(url.pathname){
     case "/api/status":return send({today:"2026-12-28",backend:"tempo",run_at:"16:50",auto_send:false,notify:false,update_attention:attention});
@@ -38,6 +41,7 @@ const fs=require("node:fs"),path=require("node:path");
     case "/api/update/resolve":
      calls.push("POST /update/resolve");status={...status,apply_stuck:false,apply_pending:false,apply:{state:"done",tag:"v2026.12.28",detail:"Elle doğrulandı",updated_at:"2027-01-01T00:00:00Z"}};return send(status);
     case "/api/update/open-folder":calls.push("POST /update/open-folder");return send({ok:true});
+    case "/api/held-write":await new Promise(r=>{releaseWrite=r;});return send({ok:true});
     default:return send({},404);
    }
   });
@@ -127,6 +131,13 @@ const fs=require("node:fs"),path=require("node:path");
   await nativeCard.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
   await nativeCard.getByText("sonucu doğrulanamıyor",{exact:false}).waitFor();
   await nativeCard.getByText("Kurulum doğrulanamadı; yedek ve kayıt korundu, Hangar yeniden açılmadı. Kurulu sürümü doğrulayın: kimlik kaydedilemedi",{exact:false}).waitFor();
+  // A result of an earlier attempt is labelled as past, not presented as this stuck request's reason.
+  status={...status,apply_is_current:false};
+  await nativeCard.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
+  await nativeCard.getByText("Önceki bir denemenin kaydı (bekleyen istekle eşleşmiyor)",{exact:false}).waitFor();
+  status={...status,apply_is_current:true};
+  await nativeCard.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
+  await nativeCard.getByText("Önceki bir denemenin kaydı",{exact:false}).waitFor({state:"detached"});
   // The same record says why it is stuck, and the status line says it is waiting for a person.
   status={...status,apply:{...status.apply,state:"rollback_failed",detail:"yedek bozuk"}};
   await nativeCard.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
@@ -158,23 +169,25 @@ const fs=require("node:fs"),path=require("node:path");
   await page.evaluate(()=>window.__tedGuardUpdateExit("dirty-settings"));
   assert.deepEqual(await page.evaluate(()=>window.__guardCalls.at(-1)),{attempt:"dirty-settings",clean:false});
   assert.equal(await page.evaluate(()=>document.querySelector("textarea").value),"version = 2","veto preserves unsaved settings");
+  const widen=await page.evaluate(()=>UPDATE_WIDEN_BEYOND_FILES);
   const guard=async attempt=>{await page.evaluate(a=>window.__tedGuardUpdateExit(a),attempt);return page.evaluate(()=>window.__guardCalls.at(-1));};
   // Leaving Settings throws the draft away with its view; what is on screen now is all that can be lost.
   await page.evaluate(()=>{show("prs");});
-  assert.deepEqual(await guard("review-screen"),{attempt:"review-screen",clean:true},"another screen with nothing typed may close");
+  assert.deepEqual(await guard("review-screen"),{attempt:"review-screen",clean:widen},"another screen with nothing typed may close");
   await page.evaluate(()=>{const t=document.createElement("textarea");t.id="typed";view.append(t);t.value="yarım yorum";t.dispatchEvent(new Event("input",{bubbles:true}));});
   assert.deepEqual(await guard("typed-text"),{attempt:"typed-text",clean:false},"typed text that is still in its field blocks the close");
   await page.evaluate(()=>{document.getElementById("typed").value="";});
-  assert.deepEqual(await guard("sent-text"),{attempt:"sent-text",clean:true},"a field that was emptied (sent) no longer blocks");
+  assert.deepEqual(await guard("sent-text"),{attempt:"sent-text",clean:false},"an edited field stays busy even when emptied again: which save happened is unknown");
+  await page.evaluate(()=>{document.getElementById("typed").remove();});
   await page.evaluate(()=>{const t=document.createElement("textarea");t.id="spoken";view.append(t);t.value="sesle yazılan istem";});
   assert.deepEqual(await guard("transcript"),{attempt:"transcript",clean:false},"text written by code (no input event) is unsent work too");
   await page.evaluate(()=>{document.getElementById("spoken").value="";});
-  assert.deepEqual(await guard("transcript-sent"),{attempt:"transcript-sent",clean:true});
+  assert.deepEqual(await guard("transcript-sent"),{attempt:"transcript-sent",clean:widen});
   // A voice command in any phase, even with an empty or disabled field, is unfinished work.
   await page.evaluate(()=>{const card=document.createElement("section");card.className="card ai-ui-card";card.id="voice";card.tedUpdateBusy=()=>true;view.append(card);});
   assert.deepEqual(await guard("voice-phase"),{attempt:"voice-phase",clean:false},"a running voice phase blocks the close");
   await page.evaluate(()=>{document.getElementById("voice").tedUpdateBusy=()=>false;});
-  assert.deepEqual(await guard("voice-idle"),{attempt:"voice-idle",clean:true},"an idle voice card and other cards do not");
+  assert.deepEqual(await guard("voice-idle"),{attempt:"voice-idle",clean:widen},"an idle voice card and other cards do not");
   await page.evaluate(()=>{document.getElementById("voice").remove();});
   await page.evaluate(()=>{const t=document.createElement("textarea");t.id="frozen";t.disabled=true;view.append(t);t.value="model yanıtı bekleniyor";});
   assert.deepEqual(await guard("disabled-transcript"),{attempt:"disabled-transcript",clean:false},"a disabled field still holds its text");
@@ -182,12 +195,20 @@ const fs=require("node:fs"),path=require("node:path");
   await page.evaluate(()=>{view.insertAdjacentHTML("beforeend","<textarea id=note>kayıtlı not</textarea>");const n=document.getElementById("note");n.focus();n.value="";n.dispatchEvent(new Event("input",{bubbles:true}));});
   assert.deepEqual(await guard("emptied-saved-note"),{attempt:"emptied-saved-note",clean:false},"emptying a saved text is an unsaved change");
   await page.evaluate(()=>{document.getElementById("note").remove();});
+  // A write on its way to the daemon is unfinished work; the update request itself is not.
+  await page.evaluate(()=>{show("prs");});
+  await page.evaluate(()=>{window.__write=api("/held-write",{method:"POST",body:"{}"}).catch(()=>{});});
+  await page.waitForTimeout(100);
+  assert.deepEqual(await guard("write-in-flight"),{attempt:"write-in-flight",clean:false},"a pending write blocks the close");
+  releaseWrite();
+  await page.evaluate(()=>window.__write);
+  assert.deepEqual(await guard("write-done"),{attempt:"write-done",clean:widen},"a finished write no longer does");
   await page.evaluate(()=>{const c=document.createElement("select");c.append(new Option("a"),new Option("b"));view.append(c);c.dispatchEvent(new Event("change",{bubbles:true}));});
   assert.deepEqual(await guard("chosen"),{attempt:"chosen",clean:false},"an edited choice may be half a form");
   await page.evaluate(()=>{show("prs");});
-  assert.deepEqual(await guard("fresh-screen"),{attempt:"fresh-screen",clean:true},"leaving the screen drops its choices");
+  assert.deepEqual(await guard("fresh-screen"),{attempt:"fresh-screen",clean:widen},"leaving the screen drops its choices");
   await page.evaluate(()=>{const t=document.createElement("textarea");t.className="xterm-helper-textarea";view.append(t);t.value="ls";t.dispatchEvent(new Event("input",{bubbles:true}));});
-  assert.deepEqual(await guard("terminal-input"),{attempt:"terminal-input",clean:true},"the terminal's own input is fenced natively, not here");
+  assert.deepEqual(await guard("terminal-input"),{attempt:"terminal-input",clean:widen},"the terminal's own input is fenced natively, not here");
   await page.evaluate(()=>{document.querySelector(".xterm-helper-textarea").remove();});
   // An unsaved line edit in a comparison survives leaving that screen, so it blocks everywhere.
   await page.evaluate(()=>{mergeDrafts.set("k",{left:[{t:"a",k:"a",src:null,secret:false}],right:[],base:{left:"[]",right:"[]"},hashes:{left:"",right:""},undo:[],redo:[],cur:-1,edit:false});});
@@ -196,7 +217,7 @@ const fs=require("node:fs"),path=require("node:path");
   await page.evaluate(()=>{const c=document.createElement("div");c.setAttribute("contenteditable","plaintext-only");c.id="cell";view.append(c);});
   assert.deepEqual(await guard("plaintext-cell"),{attempt:"plaintext-cell",clean:false},"plaintext-only cells count as editors");
   await page.evaluate(()=>{document.getElementById("cell").remove();});
-  assert.deepEqual(await guard("after-compare"),{attempt:"after-compare",clean:true});
+  assert.deepEqual(await guard("after-compare"),{attempt:"after-compare",clean:widen});
   await page.evaluate(()=>{activeScreen="mystery";});
   assert.deepEqual(await guard("unknown-screen"),{attempt:"unknown-screen",clean:false},"a screen the check does not know never closes itself");
   await page.evaluate(()=>{show("prs");});

@@ -214,6 +214,14 @@ fn pending_blocks(state_dir: &Path) -> Option<String> {
     }
 }
 
+/// The last result, only when it belongs to the request that is pending now.
+pub fn result_of_pending(state_dir: &Path) -> Option<ApplyStatus> {
+    let request = pending(state_dir)?;
+    last_result(state_dir).filter(|r| {
+        r.attempt.as_deref() == Some(request.requested_at.as_str()) && r.tag == request.release.tag
+    })
+}
+
 /// What a person must look at after an update that could not finish cleanly:
 /// the request and its backup are kept, Hangar was not reopened, and nothing
 /// else will ever tell them. `None` while nothing needs them (also while an
@@ -688,6 +696,37 @@ fn admission_wait(
             Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+}
+
+/// The one narrow fence shared by starting an agent run and the desktop's final
+/// exit check. It is the request-admission lock: a run is registered (its record
+/// saved) while the lock is held, and the exit check takes the same lock around
+/// its inventory, so a run either is in the inventory or was refused.
+///
+/// While an update is about to close the desktop (its request pending, its own
+/// `waiting`/`applying` result, its helper alive, or any of that unreadable)
+/// `starting_run` refuses; an old stuck record or a finished one never blocks runs.
+pub fn run_fence(
+    state_dir: &Path,
+    starting_run: bool,
+) -> std::result::Result<crate::file_lock::FileLock, String> {
+    let lock = admission_wait(state_dir, Duration::from_secs(5))?;
+    if starting_run {
+        if pending_unreadable(state_dir) {
+            return Err("ertelendi: güncelleme isteği okunamadı; yeni çalışma başlatılmadı".into());
+        }
+        if let Some(request) = pending(state_dir) {
+            let closing = last_result(state_dir).is_none_or(|r| {
+                r.attempt.as_deref() != Some(request.requested_at.as_str())
+                    || r.tag != request.release.tag
+                    || matches!(r.state.as_str(), "waiting" | "applying")
+            });
+            if closing && helper_active(state_dir) {
+                return Err("Güncelleme Hangar'ı kapatmak üzere; yeni çalışma başlatılmadı".into());
+            }
+        }
+    }
+    Ok(lock)
 }
 
 /// Under the admission lock: the request on disk is still exactly ours and its
@@ -2756,5 +2795,56 @@ mod tests {
         own("unverified");
         std::fs::remove_file(dir.path().join(PENDING)).unwrap();
         assert_eq!(attention(dir.path()), None);
+    }
+    #[test]
+    fn a_run_may_not_start_while_an_update_is_closing_the_desktop() {
+        let dir = checked_state();
+        let own = |state: &str| {
+            write_result_for(dir.path(), state, "v2", None, Some(LONG_AGO.into()));
+        };
+        assert!(run_fence(dir.path(), true).is_ok(), "no request");
+        write_pending(dir.path(), LONG_AGO);
+        own("waiting");
+        assert!(
+            run_fence(dir.path(), true).is_ok(),
+            "no helper alive: nobody is closing anything"
+        );
+        let lease = acquire_helper_lease(dir.path(), Duration::from_secs(1)).unwrap();
+        for state in ["waiting", "applying"] {
+            own(state);
+            let Err(text) = run_fence(dir.path(), true) else {
+                panic!("{state} with a live helper must refuse");
+            };
+            assert!(text.contains("kapatmak üzere"), "{text}");
+        }
+        // The exit check takes the fence without being refused, and only after any run being registered.
+        assert!(run_fence(dir.path(), false).is_ok());
+        // A result of some other request says nothing, so it is treated as closing (unknown).
+        write_result_for(dir.path(), "failed", "v2", None, Some("other".into()));
+        assert!(run_fence(dir.path(), true).is_err());
+        // An old finished or stuck record with a live helper is not "closing".
+        own("unverified");
+        assert!(run_fence(dir.path(), true).is_ok());
+        drop(lease);
+        // An unreadable request is unknown, never "no request".
+        std::fs::write(dir.path().join(PENDING), b"{broken").unwrap();
+        assert!(run_fence(dir.path(), true).is_err());
+    }
+
+    #[test]
+    fn the_stuck_reason_only_comes_from_the_pending_attempt() {
+        let dir = checked_state();
+        assert!(result_of_pending(dir.path()).is_none());
+        write_pending(dir.path(), LONG_AGO);
+        write_result_for(dir.path(), "unverified", "v2", None, Some("older".into()));
+        assert!(
+            result_of_pending(dir.path()).is_none(),
+            "an earlier attempt"
+        );
+        write_result_for(dir.path(), "unverified", "v2", None, Some(LONG_AGO.into()));
+        assert_eq!(result_of_pending(dir.path()).unwrap().state, "unverified");
+        assert!(update::status(dir.path()).apply_is_current);
+        write_result_for(dir.path(), "unverified", "v2", None, Some("older".into()));
+        assert!(!update::status(dir.path()).apply_is_current);
     }
 }

@@ -455,6 +455,10 @@ pub struct Status {
     /// Live: outcome of the last in-app update helper run.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub apply: Option<crate::update_apply::ApplyStatus>,
+    /// Whether `apply` belongs to the request that is pending now (otherwise it
+    /// is an earlier attempt's result).
+    #[serde(skip_deserializing)]
+    pub apply_is_current: bool,
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
@@ -614,6 +618,7 @@ pub fn record(config: &TedConfig, state_dir: &Path, report: &Report) -> Result<(
         auto_prepare: false,
         auto_install: false,
         apply: None,
+        apply_is_current: false,
     };
     std::fs::create_dir_all(state_dir)?;
     let path = state_dir.join(STATUS_FILE);
@@ -663,6 +668,7 @@ pub fn status(state_dir: &Path) -> Status {
     status.apply_pending = crate::update_apply::pending(state_dir).is_some();
     status.apply_stuck = crate::update_apply::stuck(state_dir);
     status.apply = crate::update_apply::last_result(state_dir);
+    status.apply_is_current = crate::update_apply::result_of_pending(state_dir).is_some();
     status
 }
 

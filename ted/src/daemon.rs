@@ -1135,18 +1135,13 @@ fn request_apply(app: &App, request: &crate::update::ExpectedRelease) -> Result<
         .map(str::to_string)
         .collect();
     // Running agent runs (background or in a TED terminal) are not output actions.
-    // An unreadable list is an unknown state, and unknown never allows a close.
-    match app.launcher.list() {
-        Ok(runs) => busy.extend(
-            runs.iter()
-                .filter(|r| r.status == crate::agent_run::RunStatus::Running)
-                .map(|r| format!("agent: {}", r.name)),
-        ),
-        Err(e) => {
-            return Err(format!(
-                "ertelendi: çalışan agent durumu okunamadı, güncelleme bekletildi ({e:#})"
-            ));
+    // An unreadable or incomplete inventory is an unknown state, and unknown
+    // never allows a close. The exit check repeats this under the run fence.
+    if let Err(text) = app.launcher.ensure_idle() {
+        if text.starts_with("ertelendi:") {
+            return Err(text);
         }
+        busy.push(text);
     }
     let attempt = crate::update_apply::request(&app.state_dir, request, &busy)?;
     let started = crate::update_apply::spawn_helper(
