@@ -5412,7 +5412,10 @@ function unsentInput():boolean {
 // treated as unknown, and unknown never allows the app to close itself.
 const UPDATE_KNOWN_SCREENS=new Set(["today","issues","project","prs","worklog","approvals","confluence","files","deploy","jenkins","compare","errors","live","agents","performance","prompt-review","ai-ui-actions"]);
 function updateEditorClean():boolean {
-  if(projectExplorer.unsavedFiles().length || root.querySelector(".analysis-workspace[data-dirty=true]") || document.querySelector("dialog[open], [contenteditable=true]"))return false;
+  // Compare drafts live in memory whichever screen is showing, and their cells
+  // are contenteditable="plaintext-only", so both are checked explicitly.
+  for(const draft of mergeDrafts.values())if(sideDirty(draft,"left")||sideDirty(draft,"right"))return false;
+  if(projectExplorer.unsavedFiles().length || root.querySelector(".analysis-workspace[data-dirty=true]") || document.querySelector('dialog[open], [contenteditable]:not([contenteditable="false"])'))return false;
   // The file viewer is read-only and always safe to close.
   if(activeScreen==="files")return !!view.querySelector(".filedesk");
   // Settings hold a draft that is not flagged anywhere else: closing needs the

@@ -173,6 +173,14 @@ const fs=require("node:fs"),path=require("node:path");
   await page.evaluate(()=>{const t=document.createElement("textarea");t.className="xterm-helper-textarea";view.append(t);t.value="ls";t.dispatchEvent(new Event("input",{bubbles:true}));});
   assert.deepEqual(await guard("terminal-input"),{attempt:"terminal-input",clean:true},"the terminal's own input is fenced natively, not here");
   await page.evaluate(()=>{document.querySelector(".xterm-helper-textarea").remove();});
+  // An unsaved line edit in a comparison survives leaving that screen, so it blocks everywhere.
+  await page.evaluate(()=>{mergeDrafts.set("k",{left:[{t:"a",k:"a",src:null,secret:false}],right:[],base:{left:"[]",right:"[]"},hashes:{left:"",right:""},undo:[],redo:[],cur:-1,edit:false});});
+  assert.deepEqual(await guard("compare-draft"),{attempt:"compare-draft",clean:false},"an unsaved comparison edit blocks the close");
+  await page.evaluate(()=>{mergeDrafts.clear();});
+  await page.evaluate(()=>{const c=document.createElement("div");c.setAttribute("contenteditable","plaintext-only");c.id="cell";view.append(c);});
+  assert.deepEqual(await guard("plaintext-cell"),{attempt:"plaintext-cell",clean:false},"plaintext-only cells count as editors");
+  await page.evaluate(()=>{document.getElementById("cell").remove();});
+  assert.deepEqual(await guard("after-compare"),{attempt:"after-compare",clean:true});
   await page.evaluate(()=>{activeScreen="mystery";});
   assert.deepEqual(await guard("unknown-screen"),{attempt:"unknown-screen",clean:false},"a screen the check does not know never closes itself");
   await page.evaluate(()=>{show("prs");});
