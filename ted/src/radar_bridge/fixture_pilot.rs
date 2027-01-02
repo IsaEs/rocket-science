@@ -5,7 +5,8 @@
 use super::{RadarBridge, ReadRequest};
 use crate::config::RadarConfig;
 use radar_core::jira::{
-    IssueReadRequest, SearchPageRequest, SearchPager, SearchReadRequest, SearchResult,
+    IssueReadRequest, SearchPageRequest, SearchPager, SearchReadFailure, SearchReadRequest,
+    SearchResult,
 };
 use serde_json::{Value, json};
 use std::{
@@ -49,6 +50,27 @@ trait FixtureTransport {
         request: &SearchReadRequest<'_>,
         page: SearchPageRequest,
     ) -> Result<Value, &'static str>;
+}
+
+fn accept_fixture_reply(
+    pager: SearchPager,
+    response: Result<Value, &'static str>,
+) -> Result<SearchPager, PilotError> {
+    let before = pager.pages_read();
+    let pager = pager
+        .accept_reply(response, |error| (*error).into())
+        .map_err(|failure| match failure {
+            SearchReadFailure::FirstPage(error) => PilotError::FirstPage(error),
+            SearchReadFailure::Partial { result, .. } => PilotError::Partial(result),
+        })?;
+    // Keep the fixture tripwire from its original direct accept_page call.
+    // Radar's production driver retains its legacy acceptance behavior.
+    assert_eq!(
+        pager.pages_read(),
+        before + 1,
+        "fixture pager advanced unexpectedly"
+    );
+    Ok(pager)
 }
 
 fn read(
@@ -97,20 +119,7 @@ fn read(
                     }
                     Ok(value)
                 });
-                match response {
-                    Ok(value) => {
-                        assert!(
-                            pager.accept_page(value),
-                            "fixture pager advanced unexpectedly"
-                        );
-                    }
-                    Err(error) if pager.pages_read() == 0 => {
-                        return Err(PilotError::FirstPage(error));
-                    }
-                    Err(error) => {
-                        return Err(PilotError::Partial(pager.finish(Some(error.into()))));
-                    }
-                }
+                pager = accept_fixture_reply(pager, response)?;
             }
             Ok(PilotResult::Search(pager.finish(None)))
         }
@@ -354,6 +363,15 @@ fn search_preserves_complete_capped_and_unknown_total_evidence() {
 }
 
 #[test]
+#[should_panic(expected = "fixture pager advanced unexpectedly")]
+fn fixture_reply_after_completed_pager_fails_the_advancement_tripwire() {
+    let mut pager = SearchPager::new(0, 1, false);
+    assert!(pager.accept_page(fixture_page(Some(1), 1, 1)));
+    assert!(pager.next_page().is_none());
+    let _ = accept_fixture_reply(pager, Ok(fixture_page(Some(1), 1, 1)));
+}
+
+#[test]
 fn malformed_or_failed_page_never_becomes_successful_empty_or_partial() {
     for first in [
         Err("fixture unavailable"),
@@ -361,6 +379,11 @@ fn malformed_or_failed_page_never_becomes_successful_empty_or_partial() {
         Ok(json!({"total":0,"issues":[],"error":"failed"})),
         Ok(json!({"total":"0","issues":[]})),
     ] {
+        let expected = first
+            .as_ref()
+            .err()
+            .copied()
+            .unwrap_or("invalid fixture page");
         let mut transport = ScriptedTransport::new([(
             Expected::Search {
                 start: "0",
@@ -369,7 +392,7 @@ fn malformed_or_failed_page_never_becomes_successful_empty_or_partial() {
             first,
         )]);
         assert!(
-            matches!(read(&mut transport,search_request(3)),Err(PilotError::FirstPage(message)) if !message.is_empty())
+            matches!(read(&mut transport,search_request(3)),Err(PilotError::FirstPage(message)) if message == expected)
         );
         transport.done();
     }
@@ -377,6 +400,11 @@ fn malformed_or_failed_page_never_becomes_successful_empty_or_partial() {
         Err("fixture unavailable"),
         Ok(json!({"total":0,"issues":null})),
     ] {
+        let expected = second
+            .as_ref()
+            .err()
+            .copied()
+            .unwrap_or("invalid fixture page");
         let mut transport = ScriptedTransport::new([
             (
                 Expected::Search {
@@ -399,7 +427,7 @@ fn malformed_or_failed_page_never_becomes_successful_empty_or_partial() {
         assert!(!result.complete);
         assert_eq!(result.returned, 1);
         assert_eq!(result.next_start, Some(1));
-        assert!(result.error.is_some());
+        assert_eq!(result.error.as_deref(), Some(expected));
         transport.done();
     }
 }
