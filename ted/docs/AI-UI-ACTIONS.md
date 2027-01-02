@@ -1,8 +1,6 @@
 # AI-assisted UI presentation: manual proposal, not an agent loop
 
-This first slice accepts **manually pasted** JSON from any source. It does not
-call a model (corporate or public), infer intent from text, read the current
-editor, or give instructions from model output any authority. It cannot run
+The local preview accepts **manually pasted** JSON from any source or a typed proposal returned by the separate, explicitly confirmed voice UI intent classifier. The preview itself never calls a model, infers intent from text, reads the current editor, or gives model output any authority. It cannot run
 tools, use shell/PTY, address arbitrary paths/URLs, manipulate approvals,
 deploy, start/stop agents, or mutate business state.
 
@@ -20,12 +18,24 @@ The only actions are:
   different active panel is refused.
 - `open_agent_manager`: navigate the existing bounded recorded-session and
   native process **read-only** inventory screen. No session/process operation.
+- `open_today`: navigate the local Today overview only; no review/build
+  refresh or deploy check.
+- `open_performance`: navigate the report/measurement screen without selecting
+  a file, starting a measurement or benchmark.
+- `open_live_agents`: navigate Agent Manager with its existing verified-live
+  inventory filter, querying local records/OS read evidence only.
+- `search_agent_issue`: navigate Agent Manager with its existing exact
+  Jira-key filter. Requires exactly one bounded uppercase Jira key,
+  e.g. `{"action":"search_agent_issue","issue":"DEMO-42"}`.
+  Only locally recorded Jira-linked sessions/runs are read, not Jira.
+- `open_output_errors`: open Output with its error result filter, preserving
+  the user's existing channel/periodic controls. It has the same dock refusal as
+  open_output; denied presentation cannot change a previous filter.
 
-No action accepts any parameter, target, selector, reason, confirmation or
-other field. Unknown/duplicate JSON fields, repeated actions, unknown versions,
+Only search_agent_issue requires the exact issue field (max 100 ASCII bytes); all other actions are parameter-free. No generic target, selector, reason, confirmation or other field is accepted. Unknown/duplicate JSON fields, repeated actions, unknown versions,
 invalid UTF-8, trailing documents, empty plans and oversize inputs fail closed.
 The raw proposal is at most 4096 UTF-8 bytes, with 1–3 distinct actions.
-No user/model strings are echoed in errors/step descriptions. SHA256 binds
+Only the validated exact issue key is reflected in its search preview; no user/model strings are echoed in errors or step descriptions. SHA256 binds
 the exact bytes; changing even whitespace makes the proposal revision different.
 
 The same Rust preview implementation is exposed at:
@@ -51,7 +61,4 @@ navigating away discards it. There is no "apply all", model-controlled
 confirmation, terminal action, background automation or remote request.
 Ordinary browser mode supports preview only.
 
-Future bounded model/tool routing (e.g., max two rounds/four calls) is separate
-roadmap work, not implemented or authorized here. A real corporate model
-connection and native disclosure are separate from this manually entered local
-preview. Test fixtures use synthetic JSON/state and no company endpoint.
+The separate voice intent classifier uses the existing configured internal model, and the local microphone/STT pipeline. Only an explicitly confirmed transcript plus fixed instructions is sent; search requires that one distinct whole exact issue key appears in the transcript and matches the proposal. No generic model/tool routing. Real Windows microphone and configured-model acceptance is separate. Test fixtures use synthetic JSON/state and no company endpoint.

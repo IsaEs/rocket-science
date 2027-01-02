@@ -10,7 +10,9 @@ type OutputNet = {
 };
 type OutputSnapshot = {active:OutputEntry[]; history:OutputEntry[]};
 
-function createOutputPanel(panel:HTMLElement,onClose:()=>void,onActivity:(active:string[])=>void=()=>{}):(open:boolean)=>void {
+function createOutputPanel(panel:HTMLElement,onClose:()=>void,onActivity:(active:string[])=>void=()=>{}):{
+  show:(open:boolean)=>void;showErrorsOnly:()=>void
+} {
   const channels = [["all","Tümü"],["deploy","Deploy"],["radar","Radar"],["jira","Jira"],
     ["jenkins","Jenkins"],["bitbucket","Bitbucket"],["workflow","Workflow"],["ai","AI"],["ted","Hangar"]];
   const picker = h("select",{ariaLabel:"Output kanalı"},...channels.map(([value,textContent])=>h("option",{value,textContent})));
@@ -164,11 +166,14 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void,onActivity:(active
   picker.addEventListener("change",draw);outcome.addEventListener("change",draw);periodicBox.addEventListener("change",draw);
   refresh.addEventListener("click",()=>void fetchOutput());
   close.addEventListener("click",onClose);
-  return open=>{
+  const show=(open:boolean)=>{
     generation++;
     if(timer!==undefined){clearInterval(timer);timer=undefined;}
     if(!open){pending?.abort();pending=undefined;return;}
     freshness="loading";
     draw();void fetchOutput();timer=window.setInterval(()=>void fetchOutput(),1000);
   };
+  // Only the fixed local result selector changes. Other user-selected filters
+  // and the normal dock guard remain untouched.
+  return {show,showErrorsOnly:()=>{outcome.value="error";draw();}};
 }

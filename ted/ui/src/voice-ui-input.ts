@@ -19,7 +19,9 @@ function voiceUiDetectorReady():Promise<void>{
 
 type VoiceUiInvoke=(command:string,args:Record<string,unknown>|Uint8Array,opts?:{headers:Record<string,string>})=>Promise<unknown>;
 type VoiceUiTarget={schema_version:1;requested_model:string;canonical_endpoint:string;target_sha256:string;outbound_text:string};
-type VoiceUiTake={id:number;epoch:number|null;stream:MediaStream|null;ctx:AudioContext|null;node:AudioWorkletNode|null;chain:Promise<void>;ending:boolean;timer:number|null;speech:boolean};
+type VoiceUiTake={id:number;epoch:number|null;stream:MediaStream|null;ctx:AudioContext|null;node:AudioWorkletNode|null;chain:Promise<void>;ending:boolean;timer:number|null;speech:boolean;
+  permissionPending:boolean;captureActive:boolean;captureStarted:number;nativeCancelled:boolean};
+const VOICE_UI_SETUP_MS=30000,VOICE_UI_NO_SPEECH_MS=10000,VOICE_UI_MAX_CAPTURE_MS=30000;
 function voiceUiInvoke():VoiceUiInvoke|undefined{
   return (window as Window & {__TAURI__?:{core?:{invoke?:VoiceUiInvoke}}}).__TAURI__?.core?.invoke;
 }
@@ -35,7 +37,7 @@ function voiceUiTarget(value:unknown):VoiceUiTarget {
      ||typeof value.outbound_text!=="string"||value.outbound_text.length>8192)throw new Error("Invalid voice UI target");
   return value as VoiceUiTarget;
 }
-function voiceUiProposal(value:unknown,target:VoiceUiTarget):string|null {
+function voiceUiProposal(value:unknown,target:VoiceUiTarget,transcript:string):string|null {
   if(!aiUiObject(value)||!aiUiKeys(value,["schema_version","requested_model","target_sha256","proposal"])
     ||value.schema_version!==1||value.requested_model!==target.requested_model||value.target_sha256!==target.target_sha256)
     throw new Error("Invalid voice UI interpretation");
@@ -45,8 +47,12 @@ function voiceUiProposal(value:unknown,target:VoiceUiTarget):string|null {
   // Rust validator before any individual reviewed local presentation.
   const p:unknown=JSON.parse(value.proposal);
   if(!aiUiObject(p)||!aiUiKeys(p,["schema_version","actions"])||p.schema_version!==1||!Array.isArray(p.actions)
-    ||p.actions.length!==1||!aiUiObject(p.actions[0])||!aiUiKeys(p.actions[0],["action"])||!aiUiIsAction(p.actions[0].action))
+    ||p.actions.length!==1||!aiUiObject(p.actions[0])||!aiUiStepKeys(p.actions[0],["action"])||!aiUiIsAction(p.actions[0].action))
     throw new Error("Invalid voice UI action");
+  if(p.actions[0].action==="search_agent_issue"){
+    const explicit=[...new Set(transcript.split(/[^\p{L}\p{N}_-]+/u).filter(aiUiValidIssue))];
+    if(explicit.length!==1||explicit[0]!==p.actions[0].issue)throw new Error("Invalid exact transcript key");
+  }
   return value.proposal;
 }
 
@@ -66,7 +72,7 @@ function createVoiceUiInput(mount:HTMLElement,onInvalidate:()=>void,onProposal:(
   const say=(m:string)=>{if(alive())status.textContent=m;};
   const controls=()=>{
     listen.disabled=!invoke||pending||take!==null;
-    stop.disabled=!take||take.ending||take.epoch===null;
+    stop.disabled=!take||take.ending||!take.captureActive;
     cancel.disabled=sending||(!take&&!pending&&!target&&!transcript.value);
     preview.disabled=!invoke||pending||take!==null||!voiceUiValid(transcript.value);
     interpret.disabled=!invoke||pending||take!==null||!target||transcript.value!==reviewedText;
@@ -75,17 +81,29 @@ function createVoiceUiInput(mount:HTMLElement,onInvalidate:()=>void,onProposal:(
   function invalidate():void{
     target=null;reviewedText="";details.replaceChildren();onInvalidate();
   }
-  async function release(cur:VoiceUiTake):Promise<void>{
-    cur.ending=true;
+  function clearTimer(cur:VoiceUiTake):void{
     if(cur.timer!==null)window.clearTimeout(cur.timer);
-    cur.node?.disconnect();
-    if(cur.node)cur.node.port.onmessage=null;
-    cur.stream?.getTracks().forEach(track=>track.stop());
+    cur.timer=null;
+  }
+  function focused():boolean{return document.visibilityState==="visible"&&document.hasFocus();}
+  async function release(cur:VoiceUiTake):Promise<void>{
+    cur.ending=true;cur.captureActive=false;
+    clearTimer(cur);
+    try{if(cur.node)cur.node.port.onmessage=null;}catch{/* closing */}
+    try{cur.node?.disconnect();}catch{/* closing */}
+    try{cur.stream?.getTracks().forEach(track=>track.stop());}catch{/* closing */}
     if(cur.ctx&&cur.ctx.state!=="closed")try{await cur.ctx.close();}catch{/* closing */}
   }
   async function cancelTake(cur:VoiceUiTake):Promise<void>{
-    await release(cur);
-    if(cur.epoch!==null)try{await invoke?.("voice_ui_cancel",{epoch:cur.epoch});}catch{/* stale/cancelled */}
+    // Stop accepting PCM immediately and cancel the exact native epoch even
+    // when the AudioContext close promise settles slowly. A late begin after
+    // cancellation may still return its epoch; then this runs once more.
+    const released=release(cur);
+    if(cur.epoch!==null&&!cur.nativeCancelled){
+      cur.nativeCancelled=true;
+      try{await invoke?.("voice_ui_cancel",{epoch:cur.epoch});}catch{/* stale/cancelled */}
+    }
+    await released;
   }
   function abort(message:string):void{
     ++generation;pending=false;
@@ -95,21 +113,38 @@ function createVoiceUiInput(mount:HTMLElement,onInvalidate:()=>void,onProposal:(
   const observer=new MutationObserver(()=>{
     if(!mount.isConnected||!mount.contains(status)){dispose();}
   });
+  function lostFocus():void{
+    if(take&&!take.permissionPending)abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");
+    // A first-use native permission dialog may temporarily blur the page.
+    // Nothing is captured until the promise settles and focus is checked again.
+  }
+  function hidden():void{
+    if(take&&document.visibilityState!=="visible")abort("Hangar penceresi gizlendi; ses kaydı iptal edildi.");
+  }
   function dispose():void{
     if(disposed)return;disposed=true;++generation;observer.disconnect();
     window.removeEventListener("pagehide",dispose);
+    window.removeEventListener("blur",lostFocus);
+    document.removeEventListener("visibilitychange",hidden);
     const cur=take;take=null;if(cur)void cancelTake(cur);
   }
   window.addEventListener("pagehide",dispose,{once:true});
+  window.addEventListener("blur",lostFocus);
+  document.addEventListener("visibilitychange",hidden);
   observer.observe(root,{childList:true,subtree:true});
   async function finish(cur:VoiceUiTake):Promise<void>{
-    if(take!==cur||cur.ending||cur.epoch===null||!invoke)return;
-    await release(cur);controls();say("Yerel ses modeli metni hazırlıyor…");
+    if(take!==cur||cur.ending||!cur.captureActive||cur.epoch===null||!invoke)return;
+    if(!focused()){abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");return;}
+    await release(cur);
+    if(!valid(cur.id)||take!==cur)return;
+    controls();say("Yerel ses modeli metni hazırlıyor…");
     try{
       await cur.chain;
       if(!valid(cur.id)||take!==cur)return;
+      if(!focused()){abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");return;}
       const result=await invoke("voice_ui_stop",{epoch:cur.epoch});
       if(!valid(cur.id)||take!==cur)return;
+      if(!focused()){abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");return;}
       if(typeof result!=="string"||result.length>8192)throw new Error("Invalid transcript");
       transcript.value=result;
       say(result.trim()?"Metin hazır. Düzenle, AI hedefini önizle ve modelden öneri iste.":"Konuşma tanınamadı; tekrar dene.");
@@ -122,15 +157,16 @@ function createVoiceUiInput(mount:HTMLElement,onInvalidate:()=>void,onProposal:(
   }
   async function start():Promise<void>{
     if(!invoke||take||pending||!alive())return;
+    if(!focused()){say("Hangar penceresini etkinleştirip yeniden dene.");return;}
     invalidate();
-    const cur:VoiceUiTake={id:++generation,epoch:null,stream:null,ctx:null,node:null,chain:Promise.resolve(),ending:false,timer:null,speech:false};
+    const cur:VoiceUiTake={id:++generation,epoch:null,stream:null,ctx:null,node:null,chain:Promise.resolve(),ending:false,timer:null,speech:false,
+      permissionPending:false,captureActive:false,captureStarted:0,nativeCancelled:false};
     take=cur;controls();say("Yerel ses modeli kontrol ediliyor…");
+    // Setup/permission has its own bounded deadline. No speech timeout is
+    // charged until the authorized, focused audio stream actually starts.
     cur.timer=window.setTimeout(()=>{
-      if(take===cur){
-        if(cur.speech&&cur.epoch!==null)void finish(cur);
-        else abort("Konuşma başlamadı veya mikrofon zaman aşımına uğradı.");
-      }
-    },30000);
+      if(take===cur&&!cur.captureActive)abort("Mikrofon kurulumu zamanında tamamlanmadı; yeniden dene.");
+    },VOICE_UI_SETUP_MS);
     try{
       const st=await invoke("voice_ui_status",{});
       if(!valid(cur.id)||take!==cur)return;
@@ -144,23 +180,39 @@ function createVoiceUiInput(mount:HTMLElement,onInvalidate:()=>void,onProposal:(
       cur.epoch=epoch;
       if(!valid(cur.id)||take!==cur){await cancelTake(cur);return;}
       if(!navigator.mediaDevices?.getUserMedia)throw new Error("Microphone unavailable");
+      if(!focused()){abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");return;}
       say("Mikrofon izni bekleniyor…");
-      const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:false,noiseSuppression:true,autoGainControl:true}});
+      cur.permissionPending=true;
+      let stream:MediaStream;
+      try{
+        stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:false,noiseSuppression:true,autoGainControl:true}});
+      }finally{cur.permissionPending=false;}
       cur.stream=stream;
       if(!valid(cur.id)||take!==cur){await cancelTake(cur);return;}
+      if(!focused()){abort("Mikrofon izni tamamlandı ancak Hangar penceresi aktif değil; yeniden dene.");return;}
       cur.ctx=new AudioContext({sampleRate:16000});
       if(cur.ctx.sampleRate!==16000)throw new Error("Unsupported sample rate");
       await cur.ctx.audioWorklet.addModule("/voice-worklet.js");
       if(!valid(cur.id)||take!==cur){await cancelTake(cur);return;}
       cur.node=new AudioWorkletNode(cur.ctx,"voice-capture");
       const detector=new VoiceSilenceDetector(2000);
-      cur.ctx.createMediaStreamSource(stream).connect(cur.node);
       let queued=0;
       cur.node.port.onmessage=event=>{
-        if(cur.ending||!valid(cur.id)||take!==cur)return;
+        if(cur.ending||!cur.captureActive||!valid(cur.id)||take!==cur)return;
+        if(!focused()){abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");return;}
+        const elapsed=performance.now()-cur.captureStarted;
+        if(elapsed>=VOICE_UI_MAX_CAPTURE_MS||(!cur.speech&&elapsed>=VOICE_UI_NO_SPEECH_MS)){
+          if(cur.speech)void finish(cur);else abort("Konuşma duyulmadı; yeniden dene.");
+          return;
+        }
         const f=event.data;
         if(!(f instanceof Float32Array)||f.length!==4000){abort("Ses verisi geçersiz.");return;}
-        const d=detector.push(f,16000);cur.speech=d.speech;
+        const d=detector.push(f,16000);
+        if(d.speech&&!cur.speech){
+          cur.speech=true;clearTimer(cur);
+          cur.timer=window.setTimeout(()=>{if(take===cur&&!cur.ending)void finish(cur);},
+            Math.max(0,VOICE_UI_MAX_CAPTURE_MS-(performance.now()-cur.captureStarted)));
+        }
         if(d.noSpeech){abort("Konuşma duyulmadı; yeniden dene.");return;}
         if(queued>=8){abort("Ses işleme yetişemedi; yeniden dene.");return;}
         const pcm=new Int16Array(f.length);
@@ -168,6 +220,7 @@ function createVoiceUiInput(mount:HTMLElement,onInvalidate:()=>void,onProposal:(
         ++queued;
         cur.chain=cur.chain.then(async()=>{
           if(!valid(cur.id)||take!==cur)return;
+          if(!focused()){abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");return;}
           const result=await invoke("voice_ui_push",new Uint8Array(pcm.buffer),{headers:{"x-voice-epoch":String(cur.epoch)}});
           if(!aiUiObject(result)||typeof result.full!=="boolean")throw new Error("Invalid voice level");
           if(result.full&&!cur.ending)void finish(cur);
@@ -177,6 +230,13 @@ function createVoiceUiInput(mount:HTMLElement,onInvalidate:()=>void,onProposal:(
       };
       await cur.ctx.resume();
       if(!valid(cur.id)||take!==cur){await cancelTake(cur);return;}
+      if(!focused()){abort("Hangar penceresi aktif değil; ses kaydı iptal edildi.");return;}
+      // The active capture starts here, not during the permission prompt.
+      clearTimer(cur);cur.captureStarted=performance.now();cur.captureActive=true;
+      cur.timer=window.setTimeout(()=>{
+        if(take===cur&&!cur.ending&&!cur.speech)abort("Konuşma duyulmadı; yeniden dene.");
+      },VOICE_UI_NO_SPEECH_MS);
+      cur.ctx.createMediaStreamSource(stream).connect(cur.node);
       say("Dinleniyor…");controls();
     }catch{
       if(valid(cur.id)&&take===cur)abort("Mikrofon veya yerel ses modeli açılamadı; metni elle de girebilirsin.");
@@ -211,7 +271,7 @@ function createVoiceUiInput(mount:HTMLElement,onInvalidate:()=>void,onProposal:(
       try{
         const result=await invoke("voice_ui_interpret_native",{transcript:text,model:null,expectedTarget:saved.target_sha256});
         if(!valid(id)||target!==saved||transcript.value!==text)return;
-        const proposal=voiceUiProposal(result,saved);
+        const proposal=voiceUiProposal(result,saved,text);
         target=null;reviewedText="";details.replaceChildren();
         if(proposal===null){say("Tek izinli eylem anlaşılamadı. Metni düzelt veya yeniden konuş.");return;}
         if(!onProposal(proposal)){say("Elle girilen önceki öneri korunuyor. Ses önerisi için önce JSON alanını temizle ve yeniden iste.");return;}

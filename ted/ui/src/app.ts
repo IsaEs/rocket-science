@@ -4598,12 +4598,15 @@ function inventoryCard(row:AgentInventoryRow):HTMLElement {
   field("Son kaydedilen olay",row.last_recorded_at?new Date(row.last_recorded_at).toLocaleString("tr-TR"):null);
   return h("details",{class:"session-card"},head,...items);
 }
-async function renderAgents():Promise<void>{
+type AgentInitialView={state:"live";issue?:never}|{issue:string;state?:never};
+async function renderAgents(initial?:AgentInitialView):Promise<void>{
   if(activeScreen!=="agents")return;
   const target=view;
   const body=h("div",{class:"agents"});
   const filter=h("input",{type:"search",placeholder:"Tam Jira anahtarı (örn. DEMO-1)",ariaLabel:"Jira iş filtresi"});
   const live=h("select",{ariaLabel:"Canlı durum"},h("option",{value:"",textContent:"Tüm durumlar"}),...Object.entries(liveStates).map(([value,textContent])=>h("option",{value,textContent})));
+  if(initial?.issue&&aiUiValidIssue(initial.issue))filter.value=initial.issue;
+  if(initial?.state==="live")live.value="live";
   const kind=h("select",{ariaLabel:"Kayıt kaynağı"},h("option",{value:"",textContent:"Tüm kayıt kaynakları"}),...Object.entries(inventoryKinds).map(([value,textContent])=>h("option",{value,textContent})));
   const refresh=h("button",{type:"button",textContent:"Yenile / filtrele"});
   const old=h("button",{type:"button",textContent:"Eski çalışma geçmişi"});
@@ -5388,7 +5391,7 @@ function renderIssueTabs(): void {
     return tabElement;
   }));
 }
-function show(name: string, leaveConfirmed = false): void {
+function show(name: string, leaveConfirmed = false, agentInitial?: AgentInitialView): void {
   if (name==="services") name="deploy";
   if (!leaveConfirmed && !canLeaveIssue()) { requestedIssue=""; return; }
   if(activeScreen==="project")projectExplorer.dispose();
@@ -5409,7 +5412,7 @@ function show(name: string, leaveConfirmed = false): void {
   secondary.hidden=navGroups[group].length===0;
   refreshWorkspaceNavigationLabel();
   renderIssueTabs();
-  const views: Record<string, () => Promise<void>> = { project:async()=>projectExplorer.mount(view,projectIssueKey||issueTabs.current()), today:renderDay,deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors:renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig, performance: renderPerformance, "prompt-review": renderPromptReview, "ai-ui-actions": renderAiUiActions };
+  const views: Record<string, () => Promise<void>> = { project:async()=>projectExplorer.mount(view,projectIssueKey||issueTabs.current()), today:renderDay,deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors:renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents:()=>renderAgents(agentInitial), config: renderConfig, performance: renderPerformance, "prompt-review": renderPromptReview, "ai-ui-actions": renderAiUiActions };
   view=h("div",{class:"screen-view"});
   root.replaceChildren(view);
   root.scrollTop=0;
@@ -5548,7 +5551,8 @@ function setupCommandPalette(): void {
     else if(mod&&e.shiftKey&&e.key.toLowerCase()==="p"){e.preventDefault();if(dialog.open){query.value=">";draw();}else open(">");}
   });
 }
-const showOutput=createOutputPanel(document.getElementById("output-panel")!,()=>utilityDock.select(null),paintOps);
+const outputPanel=createOutputPanel(document.getElementById("output-panel")!,()=>utilityDock.select(null),paintOps);
+const showOutput=outputPanel.show;
 const showPods=createPodsPanel(document.getElementById("pods-panel")!,()=>utilityDock.select(null));
 let traceMounted=false;
 const tracePanel=document.getElementById("trace-panel")!;
