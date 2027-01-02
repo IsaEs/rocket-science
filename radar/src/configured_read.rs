@@ -19,7 +19,7 @@ use radar_core::{
     },
 };
 use serde_json::Value;
-use std::{collections::HashMap, fmt, path::Path, sync::Arc, time::Duration};
+use std::{collections::HashMap, fmt, net::IpAddr, path::Path, sync::Arc, time::Duration};
 use tokio::time::{timeout_at, Instant};
 use zeroize::Zeroizing;
 
@@ -211,6 +211,49 @@ fn pinned_settings(
     Ok(settings)
 }
 
+fn configured_api_base(base: &str, bypass_proxy: bool) -> Result<String, ConfiguredReadError> {
+    // Reject ambiguous URL syntax before URL-library canonicalization. The
+    // selected service must have an explicit authority, not an opaque path.
+    let Some((_, authority_and_path)) = base.split_once("://") else {
+        return Err(ConfiguredReadError::JiraUnavailable);
+    };
+    if authority_and_path.is_empty()
+        || authority_and_path.starts_with('/')
+        || authority_and_path
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|authority| authority.contains('@'))
+        || base
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'\\')
+    {
+        return Err(ConfiguredReadError::JiraUnavailable);
+    }
+    let url = reqwest::Url::parse(base).map_err(|_| ConfiguredReadError::JiraUnavailable)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ConfiguredReadError::JiraUnavailable);
+    }
+    if url.scheme() == "http" {
+        // Only explicit numeric loopback fixtures with proxy bypass. Never
+        // resolve a hostname to infer that cleartext is locally confined.
+        let loopback = url.host_str().is_some_and(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+        });
+        if !loopback || !bypass_proxy {
+            return Err(ConfiguredReadError::JiraUnavailable);
+        }
+    }
+    Ok(normalize_api_base(base, "/rest/api/2"))
+}
+
 struct SanitizedDiagnostics;
 impl HttpDiagnosticSink for SanitizedDiagnostics {
     fn emit(&self, _: HttpDiagnostic<'_>) {
@@ -220,7 +263,8 @@ impl HttpDiagnosticSink for SanitizedDiagnostics {
 }
 
 /// Prepare a read using the executable's pinned config and active profile.
-/// Request, limit and pin mismatches precede credential/cache access.
+/// Request, limit, pin and configured-base URL mismatches precede
+/// credential/cache access. The typed lane never follows HTTP redirects.
 /// Synchronous OS config/keyring/cache setup cannot be interrupted safely;
 /// its elapsed time counts against the operation deadline, and a spent
 /// deadline refuses dispatch. No provider reads/network occur here except
@@ -257,17 +301,9 @@ pub fn prepare_jira_read<'a>(
     let base = endpoint
         .base_url("Jira")
         .map_err(|_| ConfiguredReadError::JiraUnavailable)?;
-    let base = normalize_api_base(&base, "/rest/api/2");
-    let url = reqwest::Url::parse(&base).map_err(|_| ConfiguredReadError::JiraUnavailable)?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.has_host()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ConfiguredReadError::JiraUnavailable);
-    }
+    // Check the configured URL before appending a path; a missing authority
+    // must not be accidentally repaired by API suffix normalization.
+    let base = configured_api_base(&base, settings.network.bypass_proxy)?;
     if Instant::now() >= deadline {
         return Err(ConfiguredReadError::Timeout);
     }
@@ -486,6 +522,48 @@ mod tests {
         assert!(!format!("{error:?} {error}").contains("synthetic-secret"));
     }
 
+    #[test]
+    fn configured_endpoint_rejects_ambiguous_or_non_loopback_cleartext_before_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        for endpoint in [
+            "http://jira.invalid",
+            "http://localhost",
+            "http://192.0.2.1",
+            "http://[2001:db8::1]",
+            "https://",
+            "https:///rest/api/2",
+            "https:jira.invalid",
+            "ftp://jira.invalid",
+            "https://jira.invalid/?private-fixture=secret",
+            "https://jira.invalid/#private-fixture",
+            "https://@jira.invalid",
+            "https://user@jira.invalid",
+            "https://user:private-fixture@jira.invalid",
+            "https://jira.invalid\\ambiguous",
+            "https://jira.invalid/path with space",
+        ] {
+            // No credential supplied: an accepted endpoint would return
+            // CredentialUnavailable rather than the URL validation failure.
+            let config = write_settings(dir.path(), endpoint, "fixture", "");
+            let error = prepare_jira_read(dir.path(), &config, "fixture", issue(), limits())
+                .err()
+                .unwrap();
+            assert_eq!(error, ConfiguredReadError::JiraUnavailable, "{endpoint}");
+            assert!(!format!("{error:?} {error}").contains("private-fixture"));
+        }
+        assert!(configured_api_base("http://127.0.0.1:1234", false).is_err());
+        for literal in ["http://127.0.0.1:1234", "http://[::1]:1234"] {
+            assert_eq!(
+                configured_api_base(literal, true).unwrap(),
+                format!("{literal}/rest/api/2")
+            );
+        }
+        assert_eq!(
+            configured_api_base("https://jira.invalid/context", false).unwrap(),
+            "https://jira.invalid/context/rest/api/2"
+        );
+    }
+
     fn mock_prepared(
         operation: JiraReadOperation<'static>,
         handler: crate::client::MockHandler,
@@ -550,6 +628,63 @@ mod tests {
             prepared.execute().await.unwrap_err(),
             ConfiguredReadError::Read(ReadFailure::InvalidResponse)
         );
+    }
+
+    #[tokio::test]
+    async fn configured_search_success_requires_exact_cumulative_input_and_output_budget() {
+        let first = json!({"total": 2, "issues": [{"key":"DEMO-1","fields":{"summary":"Türkçe"}}]});
+        let second =
+            json!({"total": 2, "issues": [{"key":"DEMO-2","fields":{"summary":"İkinci"}}]});
+        let expected = json!({
+            "startAt": 0, "maxResults": 3, "total": 2,
+            "issues": [first["issues"][0].clone(), second["issues"][0].clone()],
+            "returned": 2, "pages": 2, "complete": true, "next_start": null, "error": null
+        });
+        let first = first.to_string();
+        let second = second.to_string();
+        let input = first.len() + second.len();
+        let wire = serde_json::to_string_pretty(&expected).unwrap().len() + 1;
+        for (capacity, result) in [
+            (wire, Ok(expected.clone())),
+            (
+                wire - 1,
+                Err(ConfiguredReadError::Read(ReadFailure::OutputLimit)),
+            ),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let first = first.clone();
+            let second = second.clone();
+            let prepared = mock_prepared(
+                search(),
+                Arc::new(move |request| {
+                    let page = seen.fetch_add(1, Ordering::SeqCst);
+                    let query: HashMap<_, _> = request.url().query_pairs().collect();
+                    assert_eq!(request.method(), reqwest::Method::GET);
+                    assert_eq!(request.url().path(), "/rest/api/2/search");
+                    assert_eq!(query["jql"], "project = DEMO");
+                    assert_eq!(query["fields"], "summary,status");
+                    match page {
+                        0 => {
+                            assert_eq!(query["startAt"], "0");
+                            assert_eq!(query["maxResults"], "3");
+                            (200, first.clone())
+                        }
+                        1 => {
+                            assert_eq!(query["startAt"], "1");
+                            assert_eq!(query["maxResults"], "2");
+                            (200, second.clone())
+                        }
+                        _ => panic!("unexpected page"),
+                    }
+                }),
+                None,
+                input,
+                capacity,
+            );
+            assert_eq!(prepared.execute().await, result);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
     }
 
     #[tokio::test]
@@ -717,5 +852,103 @@ mod tests {
             json!({"key":"DEMO-1","fields":{}})
         );
         server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn actual_configured_redirect_is_a_sanitized_status_and_never_reaches_target() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!("http://{}/private-fixture", target.local_addr().unwrap());
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let config = write_settings(dir.path(), &url, "fixture", "synthetic-token");
+        let prepared =
+            prepare_jira_read(dir.path(), &config, "fixture", issue(), limits()).unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = socket.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            writer.write_all(
+                format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()
+            ).await.unwrap();
+        });
+        let result = tokio::time::timeout(Duration::from_secs(10), prepared.execute()).await;
+        // Join before asserting so a faulty client cannot leave a detached task.
+        let mut server = server;
+        match tokio::time::timeout(Duration::from_secs(2), &mut server).await {
+            Ok(joined) => joined.unwrap(),
+            Err(_) => {
+                server.abort();
+                let _ = server.await;
+                panic!("redirect fixture server did not finish");
+            }
+        }
+        let error = result.unwrap().unwrap_err();
+        assert_eq!(
+            error,
+            ConfiguredReadError::Read(ReadFailure::HttpStatus(302))
+        );
+        assert!(!format!("{error:?} {error}").contains("private-fixture"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), target.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn actual_configured_stalling_body_times_out_at_operation_deadline() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let config = write_settings(dir.path(), &url, "fixture", "synthetic-token");
+        let prepared = prepare_jira_read(
+            dir.path(),
+            &config,
+            "fixture",
+            issue(),
+            ReadLimits {
+                timeout_seconds: 3,
+                ..limits()
+            },
+        )
+        .unwrap();
+        let (body_started, body_seen) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = socket.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            // A valid response header followed by an intentionally incomplete
+            // body; the socket stays open until the test aborts and joins us.
+            writer
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{")
+                .await
+                .unwrap();
+            body_started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let result = tokio::time::timeout(Duration::from_secs(10), prepared.execute()).await;
+        // Always cancel and join the task before assertions, including outer
+        // watchdog failure. Never leave a listening/stalling fixture detached.
+        server.abort();
+        let stopped = server.await;
+        assert!(stopped.unwrap_err().is_cancelled());
+        assert!(body_seen.await.is_ok(), "fixture never began its response");
+        assert_eq!(result.unwrap().unwrap_err(), ConfiguredReadError::Timeout);
     }
 }

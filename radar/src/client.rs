@@ -1175,20 +1175,30 @@ fn short_error_body(body: &str) -> String {
 
 #[derive(Default)]
 pub struct HttpClientPool {
-    clients: Mutex<HashMap<NetworkConfig, Client>>,
+    clients: Mutex<HashMap<(NetworkConfig, bool), Client>>,
 }
 
 impl HttpClientPool {
     fn client(&self, network: &NetworkConfig) -> Result<Client> {
+        self.client_with_redirect_policy(network, true)
+    }
+
+    fn client_with_redirect_policy(
+        &self,
+        network: &NetworkConfig,
+        redirects: bool,
+    ) -> Result<Client> {
         let mut clients = self
             .clients
             .lock()
             .map_err(|_| anyhow!("HTTP client pool lock is poisoned"))?;
-        if let Some(client) = clients.get(network) {
+        // Never reuse a permissive legacy client for a restricted read.
+        let key = (network.clone(), redirects);
+        if let Some(client) = clients.get(&key) {
             return Ok(client.clone());
         }
-        let client = build_reqwest_client(network)?;
-        clients.insert(network.clone(), client.clone());
+        let client = build_reqwest_client_policy(network, redirects)?;
+        clients.insert(key, client.clone());
         Ok(client)
     }
 
@@ -1282,8 +1292,9 @@ pub fn normalize_api_base(base: &str, suffix: &str) -> String {
     }
 }
 
-/// Fresh-only configured read, using the same pool/cache policy but never
-/// minting an encryption key. No new cache authority is introduced.
+/// Fresh-only configured read using the same cache/pool, but distinct
+/// no-redirect clients and never minting an encryption key. No new cache
+/// authority is introduced.
 #[cfg(feature = "configured-read")]
 #[allow(
     dead_code,
@@ -1304,7 +1315,7 @@ pub(crate) fn build_configured_read_http(
     };
     let pool = SHARED_HTTP_CLIENT_POOL.get_or_init(HttpClientPool::default);
     RadarHttp::build_with_client(
-        pool.client(net)?,
+        pool.client_with_redirect_policy(net, false)?,
         net,
         cache,
         profile.to_string(),
@@ -1509,6 +1520,11 @@ mod cache_tests {
         let _first = pool.client(&network).unwrap();
         let _second = pool.client(&network).unwrap();
         assert_eq!(pool.len().unwrap(), 1);
+        let _restricted = pool.client_with_redirect_policy(&network, false).unwrap();
+        let _restricted_again = pool.client_with_redirect_policy(&network, false).unwrap();
+        assert_eq!(pool.len().unwrap(), 2);
+        let _legacy_again = pool.client(&network).unwrap();
+        assert_eq!(pool.len().unwrap(), 2);
     }
 
     fn temporary_cache_path(name: &str) -> PathBuf {
