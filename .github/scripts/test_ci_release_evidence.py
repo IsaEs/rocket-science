@@ -8,7 +8,7 @@ import json
 import io
 import zipfile
 import hashlib
-from ci_release_evidence import COMPONENTS, FULL_STEPS, same_inputs, select, full_job, select_pr, select_main, git_paths, proof_artifact
+from ci_release_evidence import COMPONENTS, FULL_STEPS, TED_RUST_STEPS, same_inputs, select, full_job, select_pr, select_main, git_paths, proof_artifact
 
 NOW=dt.datetime(2027,1,1,tzinfo=dt.timezone.utc)
 REPO='example/project'
@@ -21,7 +21,7 @@ def run(**changes):
 def jobs(component):
     j=[dict(name='radar + ted (windows-x86_64)' if component=='paired' else f'{component} (windows-x86_64)',status='completed',conclusion='success',steps=[dict(name=n,conclusion='success') for n in FULL_STEPS[component]])]
     if component=='ted':
-        j.append(dict(name='ted Rust full tests (windows-x86_64)',status='completed',conclusion='success',steps=[dict(name=n,conclusion='success') for n in ('Rust formatting','Rust lint','Full Rust tests')]))
+        j.append(dict(name='ted Rust full tests (windows-x86_64)',status='completed',conclusion='success',steps=[dict(name=n,conclusion='success') for n in TED_RUST_STEPS]))
         j.append(dict(name='ted voice model (windows-x86_64)',status='completed',conclusion='success',steps=[dict(name='Install the model, recognise synthetic Turkish speech, remove it',conclusion='success')]))
     return j
 
@@ -32,7 +32,35 @@ class Evidence(unittest.TestCase):
         for component in COMPONENTS:
             self.assertEqual(self.choose(component), '123')
             for other in COMPONENTS:
-                self.assertEqual(self.choose(component,paths=[other+'/src/main.rs']), None if component==other else '123')
+                self.assertEqual(self.choose(component,paths=[other+'/src/main.rs']), None if component==other or (component=='ted' and other=='radar') else '123')
+    def test_ted_feature_proof_requires_actual_new_checks(self):
+        for path in ('radar/src/configured_read.rs', 'radar/src/read_control.rs', 'radar/Cargo.toml',
+                     'ted/src/radar_bridge/direct_read.rs', '.github/workflows/ted.yml'):
+            self.assertFalse(same_inputs('ted',[path]))
+            self.assertIsNone(self.choose('ted',paths=[path]))
+        r = run(event='pull_request', head_branch='feature', run_attempt=1)
+        tree = 'c'*40
+        j = jobs('ted')
+        j.append(dict(name='Full PR source proof (ted)',status='completed',conclusion='success',
+                      steps=[dict(name='Record actual tested merge tree',conclusion='success')]))
+        proof = dict(version=1,component='ted',repository=REPO,head=OLD,checkout='d'*40,
+                     tree=tree,run=123,attempt=1)
+        def pick():
+            return select_pr('ted',REPO,NEW,tree,[r],lambda _: j,lambda *_: proof,lambda *_: [],NOW)
+        self.assertEqual(self.choose('ted',job_list=j),'123')
+        self.assertEqual(pick(),'123')
+        rust_job = next(job for job in j if job['name']=='ted Rust full tests (windows-x86_64)')
+        for name in ('Direct Radar feature lint', 'Direct Radar worker tests', 'Direct Radar CLI tests'):
+            step = next(step for step in rust_job['steps'] if step['name']==name)
+            step['conclusion']='skipped'
+            self.assertIsNone(self.choose('ted',job_list=j))
+            self.assertIsNone(pick())
+            rust_job['steps'].remove(step)
+            self.assertIsNone(self.choose('ted',job_list=j))
+            self.assertIsNone(pick())
+            step['conclusion']='success'
+            rust_job['steps'].append(step)
+
     def test_paired_dependencies(self):
         self.assertEqual(self.choose('paired',paths=['pist/src/main.rs']), '123')
         for path in ('radar/src/main.rs','ted/src/main.rs','Cargo.lock'):
@@ -186,6 +214,17 @@ class Evidence(unittest.TestCase):
         ted=(workflow/'ted.yml').read_text()
         self.assertIn('needs: [windows, rust-tests, voice-model]',ted)
         self.assertIn('name: ted Rust full tests (windows-x86_64)',ted)
+        self.assertEqual(ted.count('      - "radar/**"'),2)
+        for step, command in (
+            ('Direct Radar feature lint','cargo clippy -p ted --all-targets --locked --features direct-radar-read -- -D warnings'),
+            ('Direct Radar worker tests','cargo test -p ted --locked --features direct-radar-read --lib radar_bridge::direct_read'),
+            ('Direct Radar CLI tests','cargo test -p ted --locked --features direct-radar-read --test direct_radar_cli'),
+        ):
+            self.assertIn('name: '+step,ted)
+            self.assertIn('run: '+command,ted)
+            self.assertIn(step,TED_RUST_STEPS)
+        self.assertIn('run: cargo build -p ted --profile release --locked\n',ted)
+        self.assertIn('run: cargo test -p ted --locked\n',ted)
         release=(workflow/'release.yml').read_text()
         self.assertIn("needs: [validate, radar, ted, pist, paired]",release)
         self.assertIn("needs.paired.result == 'skipped' && needs.validate.outputs.reuse_paired == 'true'",release)

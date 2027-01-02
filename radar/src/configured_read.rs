@@ -6,11 +6,12 @@
 use crate::{
     cache::ExistingCacheKeyUnavailable,
     client::{
-        build_configured_read_http, normalize_api_base, BoundedBodyError, HttpDiagnostic,
-        HttpDiagnosticSink, HttpStatusError, RadarHttp,
+        build_configured_read_http, normalize_api_base, BoundedBodyError, HttpClientPool,
+        HttpDiagnostic, HttpDiagnosticSink, HttpStatusError, RadarHttp,
     },
     config::Settings,
     jira_read::{InvalidJiraReadResponse, JiraReadClient},
+    read_control::{ReadControl, ReadControlError},
 };
 use radar_core::{
     budget::{ReadBudget, ReadBudgetError},
@@ -36,6 +37,8 @@ pub enum JiraReadOperation<'a> {
         limit: u32,
     },
 }
+
+pub const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ReadLimits {
@@ -76,10 +79,12 @@ pub enum ConfiguredReadError {
     SettingsUnavailable,
     ProfileMismatch,
     JiraUnavailable,
+    InsecureTls,
     CredentialUnavailable,
     TransportSetupUnavailable,
     CacheKeyUnavailable,
     Timeout,
+    Cancelled,
     Read(ReadFailure),
     Partial {
         pages: u32,
@@ -102,6 +107,9 @@ impl fmt::Display for ConfiguredReadError {
                 f.write_str("Configured Radar profile is not the exact active profile")
             }
             Self::JiraUnavailable => f.write_str("Configured Jira endpoint unavailable or invalid"),
+            Self::InsecureTls => {
+                f.write_str("Direct configured Jira read requires certificate verification")
+            }
             Self::CredentialUnavailable => f.write_str("Configured Jira credential unavailable"),
             Self::TransportSetupUnavailable => {
                 f.write_str("Configured Radar transport/cache unavailable")
@@ -110,6 +118,7 @@ impl fmt::Display for ConfiguredReadError {
                 f.write_str("Existing Radar cache encryption key unavailable")
             }
             Self::Timeout => f.write_str("Configured Jira read timed out"),
+            Self::Cancelled => f.write_str("Configured Jira read cancelled"),
             Self::Read(cause) => fmt::Display::fmt(cause, f),
             Self::Partial {
                 pages,
@@ -125,6 +134,15 @@ impl fmt::Display for ConfiguredReadError {
 
 impl std::error::Error for ConfiguredReadError {}
 
+impl From<ReadControlError> for ConfiguredReadError {
+    fn from(error: ReadControlError) -> Self {
+        match error {
+            ReadControlError::Cancelled => Self::Cancelled,
+            ReadControlError::Timeout => Self::Timeout,
+        }
+    }
+}
+
 struct ReadContext {
     http: RadarHttp,
     base: String,
@@ -137,7 +155,7 @@ pub struct PreparedJiraRead<'a> {
     context: ReadContext,
     operation: JiraReadOperation<'a>,
     budget: ReadBudget,
-    deadline: Instant,
+    control: ReadControl,
 }
 
 fn valid_issue_key(key: &str) -> bool {
@@ -182,28 +200,35 @@ fn pinned_settings(
     cwd: &Path,
     settings_path: &Path,
     profile: &str,
+    control: &ReadControl,
 ) -> Result<Settings, ConfiguredReadError> {
     if !cwd.is_absolute() || !settings_path.is_absolute() || profile.trim().is_empty() {
         return Err(ConfiguredReadError::InvalidPin);
     }
     // The existing Radar path rule is authority, never a caller-selected
     // alternate settings file. Canonical comparison accounts for aliases.
+    control.check()?;
     let selected =
         Settings::resolve_path(cwd).map_err(|_| ConfiguredReadError::SettingsUnavailable)?;
+    control.check()?;
     let selected = selected
         .canonicalize()
         .map_err(|_| ConfiguredReadError::SettingsUnavailable)?;
+    control.check()?;
     let pinned = settings_path
         .canonicalize()
         .map_err(|_| ConfiguredReadError::SettingsUnavailable)?;
+    control.check()?;
     if selected != pinned {
         return Err(ConfiguredReadError::SettingsPathMismatch);
     }
     if !pinned.is_file() {
         return Err(ConfiguredReadError::InvalidPin);
     }
+    control.check()?;
     let settings =
         Settings::load_path(&pinned).map_err(|_| ConfiguredReadError::SettingsUnavailable)?;
+    control.check()?;
     // Existing TED requests do not pass --profile; no alternate authority.
     if settings.active_profile != profile || settings.profile(Some(profile)).is_err() {
         return Err(ConfiguredReadError::ProfileMismatch);
@@ -282,16 +307,103 @@ pub fn prepare_jira_read<'a>(
     limits: ReadLimits,
 ) -> Result<PreparedJiraRead<'a>, ConfiguredReadError> {
     validate_request(&operation)?;
-    if !(1..=64 * 1024 * 1024).contains(&limits.input_bytes)
-        || !(1..=64 * 1024 * 1024).contains(&limits.output_bytes)
+    validate_limits(limits)?;
+    let control = ReadControl::new(Instant::now() + Duration::from_secs(limits.timeout_seconds));
+    prepare_owned(
+        cwd,
+        settings_path,
+        profile,
+        operation,
+        limits,
+        control,
+        PrepareMode::StandaloneConfigured,
+    )
+}
+
+/// A caller-owned pool for the lifetime of one runtime/worker. No provider,
+/// generic HTTP/credential access or mutation capability is exposed.
+#[derive(Default)]
+pub struct ConfiguredReadSession {
+    http_pool: HttpClientPool,
+}
+
+impl ConfiguredReadSession {
+    /// Use one exact deadline admitted by the owner, never reset at prepare.
+    /// The prepared operation cannot outlive its session borrow. Execute
+    /// within the same owner runtime with Tokio time and I/O enabled.
+    /// The owned lane intentionally refuses insecure certificate settings.
+    pub fn prepare<'a>(
+        &'a self,
+        cwd: &Path,
+        settings_path: &Path,
+        profile: &str,
+        operation: JiraReadOperation<'a>,
+        limits: ReadLimits,
+        control: ReadControl,
+    ) -> Result<PreparedJiraRead<'a>, ConfiguredReadError> {
+        prepare_owned(
+            cwd,
+            settings_path,
+            profile,
+            operation,
+            limits,
+            control,
+            PrepareMode::OwnedVerified(&self.http_pool),
+        )
+    }
+}
+
+fn validate_limits(limits: ReadLimits) -> Result<(), ConfiguredReadError> {
+    if !(1..=MAX_READ_BYTES).contains(&limits.input_bytes)
+        || !(1..=MAX_READ_BYTES).contains(&limits.output_bytes)
         || !(1..=600).contains(&limits.timeout_seconds)
     {
         return Err(ConfiguredReadError::InvalidLimits);
     }
-    let deadline = Instant::now() + Duration::from_secs(limits.timeout_seconds);
+    Ok(())
+}
+
+/// Explicit endpoint policy, rather than inferring trust from the
+/// presence of an implementation detail such as a pooled client.
+enum PrepareMode<'a> {
+    StandaloneConfigured,
+    OwnedVerified(&'a HttpClientPool),
+}
+
+impl PrepareMode<'_> {
+    fn pool(&self) -> Option<&HttpClientPool> {
+        match self {
+            Self::StandaloneConfigured => None,
+            Self::OwnedVerified(pool) => Some(pool),
+        }
+    }
+}
+
+fn prepare_owned<'a>(
+    cwd: &Path,
+    settings_path: &Path,
+    profile: &str,
+    operation: JiraReadOperation<'a>,
+    limits: ReadLimits,
+    control: ReadControl,
+    mode: PrepareMode<'_>,
+) -> Result<PreparedJiraRead<'a>, ConfiguredReadError> {
+    validate_request(&operation)?;
+    validate_limits(limits)?;
+    control.check()?;
+    if control.deadline() > Instant::now() + Duration::from_secs(limits.timeout_seconds) {
+        return Err(ConfiguredReadError::InvalidLimits);
+    }
     let budget = ReadBudget::new(limits.input_bytes, limits.output_bytes)
         .map_err(|_| ConfiguredReadError::InvalidLimits)?;
-    let settings = pinned_settings(cwd, settings_path, profile)?;
+    let settings = pinned_settings(cwd, settings_path, profile, &control);
+    control.check()?;
+    let settings = settings?;
+    // The active explicit owner pilot requires certificate verification;
+    // the previously available standalone facade retains existing policy.
+    if matches!(mode, PrepareMode::OwnedVerified(_)) && settings.network.accept_invalid_certs {
+        return Err(ConfiguredReadError::InsecureTls);
+    }
     let mut endpoint = settings
         .profile(Some(profile))
         .map_err(|_| ConfiguredReadError::ProfileMismatch)?
@@ -301,45 +413,39 @@ pub fn prepare_jira_read<'a>(
     let base = endpoint
         .base_url("Jira")
         .map_err(|_| ConfiguredReadError::JiraUnavailable)?;
-    // Check the configured URL before appending a path; a missing authority
-    // must not be accidentally repaired by API suffix normalization.
     let base = configured_api_base(&base, settings.network.bypass_proxy)?;
-    if Instant::now() >= deadline {
-        return Err(ConfiguredReadError::Timeout);
-    }
-    // Exactly the existing endpoint resolver and inherited environment
-    // semantics of a direct CLI child. Do not resolve unrelated services.
+    control.check()?;
     endpoint.bind_request_environment(&HashMap::new(), true);
-    let token = endpoint
-        .resolved_token()
-        .map_err(|_| ConfiguredReadError::CredentialUnavailable)?;
-    if Instant::now() >= deadline {
-        return Err(ConfiguredReadError::Timeout);
-    }
+    control.check()?;
+    let token = endpoint.resolved_token();
+    control.check()?;
+    let token = token.map_err(|_| ConfiguredReadError::CredentialUnavailable)?;
     let http = build_configured_read_http(
         &settings.network,
         profile,
         &settings.cache,
         Arc::new(SanitizedDiagnostics),
-    )
-    .map_err(|error| {
+        mode.pool(),
+        &control,
+    );
+    control.check()?;
+    let http = http.map_err(|error| {
         if error
             .downcast_ref::<ExistingCacheKeyUnavailable>()
             .is_some()
         {
             ConfiguredReadError::CacheKeyUnavailable
+        } else if let Some(control) = error.downcast_ref::<ReadControlError>() {
+            (*control).into()
         } else {
             ConfiguredReadError::TransportSetupUnavailable
         }
     })?;
-    if Instant::now() >= deadline {
-        return Err(ConfiguredReadError::Timeout);
-    }
     Ok(PreparedJiraRead {
         context: ReadContext { http, base, token },
         operation,
         budget,
-        deadline,
+        control,
     })
 }
 
@@ -378,19 +484,20 @@ impl PreparedJiraRead<'_> {
             context,
             operation,
             mut budget,
-            deadline,
+            control,
         } = self;
-        if Instant::now() >= deadline {
-            return Err(ConfiguredReadError::Timeout);
-        }
+        control.check()?;
         let reader = JiraReadClient::new(&context.http, &context.base, &context.token);
-        let result = timeout_at(deadline, async {
+        let result = tokio::select! {
+            biased;
+            _ = control.cancelled() => return Err(ConfiguredReadError::Cancelled),
+            result = timeout_at(control.deadline(), async {
             match operation {
                 JiraReadOperation::Issue { key, extra_fields } => {
                     let descriptor = IssueReadRequest::new(key, extra_fields)
                         .map_err(|_| ConfiguredReadError::InvalidRequest)?;
                     reader
-                        .issue_bounded(&descriptor, &mut budget, deadline)
+                        .issue_bounded(&descriptor, &mut budget, &control)
                         .await
                         .map_err(|error| ConfiguredReadError::Read(classify(&error)))
                 }
@@ -401,7 +508,7 @@ impl PreparedJiraRead<'_> {
                             &descriptor,
                             SearchPager::new(0, limit, false),
                             &mut budget,
-                            Some(deadline),
+                            Some(&control),
                         )
                         .await
                     {
@@ -424,11 +531,9 @@ impl PreparedJiraRead<'_> {
                     }
                 }
             }
-        })
-        .await;
-        if Instant::now() >= deadline {
-            return Err(ConfiguredReadError::Timeout);
-        }
+            }) => result,
+        };
+        control.check()?;
         result.map_err(|_| ConfiguredReadError::Timeout)?
     }
 }
@@ -569,6 +674,94 @@ mod tests {
         );
     }
 
+    #[test]
+    fn owned_session_refuses_insecure_tls_before_credentials_without_changing_standalone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_settings(dir.path(), "https://jira.invalid", "fixture", "");
+        let mut fixture: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        fixture["network"]["accept_invalid_certs"] = json!(true);
+        std::fs::write(&path, fixture.to_string()).unwrap();
+        let session = ConfiguredReadSession::default();
+        let control = ReadControl::new(Instant::now() + Duration::from_secs(3));
+        assert_eq!(
+            session
+                .prepare(
+                    dir.path(),
+                    &path,
+                    "fixture",
+                    issue(),
+                    limits(),
+                    control.clone()
+                )
+                .err(),
+            Some(ConfiguredReadError::InsecureTls)
+        );
+        assert!(!control.dispatch_started());
+        assert_eq!(session.http_pool.len().unwrap(), 0);
+        // Standalone still reaches the existing missing-credential check.
+        assert_eq!(
+            prepare_jira_read(dir.path(), &path, "fixture", issue(), limits()).err(),
+            Some(ConfiguredReadError::CredentialUnavailable)
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_session_checks_exact_deadline_cancel_and_reuses_only_its_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_settings(
+            dir.path(),
+            "https://jira.invalid",
+            "fixture",
+            "synthetic-token",
+        );
+        let first = ConfiguredReadSession::default();
+        let second = ConfiguredReadSession::default();
+        let cancelled = ReadControl::new(Instant::now() + Duration::from_secs(3));
+        cancelled.cancel();
+        for (control, expected) in [
+            (cancelled, ConfiguredReadError::Cancelled),
+            (
+                ReadControl::new(Instant::now()),
+                ConfiguredReadError::Timeout,
+            ),
+            (
+                ReadControl::new(Instant::now() + Duration::from_secs(60)),
+                ConfiguredReadError::InvalidLimits,
+            ),
+        ] {
+            assert_eq!(
+                first
+                    .prepare(dir.path(), &path, "fixture", issue(), limits(), control)
+                    .err(),
+                Some(expected)
+            );
+        }
+        assert_eq!(first.http_pool.len().unwrap(), 0);
+        for _ in 0..2 {
+            let control = ReadControl::new(Instant::now() + Duration::from_secs(3));
+            let exact = control.deadline();
+            let prepared = first
+                .prepare(dir.path(), &path, "fixture", issue(), limits(), control)
+                .unwrap();
+            assert_eq!(prepared.control.deadline(), exact);
+            drop(prepared);
+        }
+        assert_eq!(first.http_pool.len().unwrap(), 1);
+        assert_eq!(second.http_pool.len().unwrap(), 0);
+        let prepared = second
+            .prepare(
+                dir.path(),
+                &path,
+                "fixture",
+                issue(),
+                limits(),
+                ReadControl::new(Instant::now() + Duration::from_secs(3)),
+            )
+            .unwrap();
+        drop(prepared);
+        assert_eq!(second.http_pool.len().unwrap(), 1);
+    }
+
     fn mock_prepared(
         operation: JiraReadOperation<'static>,
         handler: crate::client::MockHandler,
@@ -584,7 +777,7 @@ mod tests {
             },
             operation,
             budget: ReadBudget::new(input, output).unwrap(),
-            deadline: Instant::now() + Duration::from_secs(5),
+            control: ReadControl::new(Instant::now() + Duration::from_secs(5)),
         }
     }
 
@@ -749,6 +942,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_response_or_retry_never_publishes_or_dispatches_again() {
+        for status in [200, 429] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Arc::new(CacheStore::open(&dir.path().join("cache.redb"), false).unwrap());
+            let control = ReadControl::new(Instant::now() + Duration::from_secs(5));
+            let cancel = control.clone();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let mut prepared = mock_prepared(
+                issue(),
+                Arc::new(move |_| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    cancel.cancel();
+                    (status, r#"{"key":"DEMO-1","fields":{}}"#.into())
+                }),
+                Some(cache.clone()),
+                4096,
+                4096,
+            );
+            prepared.control = control;
+            assert_eq!(
+                prepared.execute().await.unwrap_err(),
+                ConfiguredReadError::Cancelled
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(cache.stats().unwrap().entries, 0);
+        }
+    }
+
+    #[tokio::test]
     async fn configured_fresh_read_replaces_old_fixture_cache_without_reading_it() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(CacheStore::open(&dir.path().join("cache.redb"), false).unwrap());
@@ -805,7 +1028,7 @@ mod tests {
             1024,
             1024,
         );
-        prepared.deadline = Instant::now();
+        prepared.control = ReadControl::new(Instant::now());
         assert_eq!(
             prepared.execute().await.unwrap_err(),
             ConfiguredReadError::Timeout

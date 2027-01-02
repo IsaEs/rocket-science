@@ -719,6 +719,53 @@ impl<'a> RadarBridge<'a> {
             .await
     }
 
+    /// Explicit one-shot CLI-only opt-in for the existing typed issue read.
+    /// Never replaces the default read path and never falls back on error.
+    #[cfg(feature = "direct-radar-read")]
+    pub fn read_direct_cli_issue(
+        &self,
+        key: &str,
+        settings_path: &Path,
+        profile: &str,
+        input_bytes: usize,
+    ) -> Result<Value> {
+        let request = ReadRequest::JiraIssue { key };
+        let args = request.args()?;
+        let (channel, action, build) = crate::output::radar_action(&args);
+        let observation = self.output.map(|log| {
+            log.start(channel, action, build)
+                .network("radar.jira", action)
+        });
+        let result = direct_read::execute_cli(
+            self.config,
+            self.cwd,
+            settings_path,
+            profile,
+            input_bytes,
+            &request,
+        );
+        let (result, classification) = match result {
+            Ok(data) => match request.validate_response(&data) {
+                Ok(()) => (Ok(data), None),
+                Err(error) => {
+                    let classified = classify_radar(&error, true);
+                    (Err(error), Some(classified))
+                }
+            },
+            Err(error) => {
+                let classified = error.classification();
+                (Err(error.into()), Some(classified))
+            }
+        };
+        if let Some(op) = observation {
+            match classification {
+                Some(classified) => op.finish_net::<()>(&Err(classified)),
+                None => op.finish_net(&Ok::<_, anyhow::Error>(())),
+            }
+        }
+        result
+    }
+
     /// Runs a radar command that changes an external system. Callers must obtain
     /// the user's approval before calling this.
     pub async fn write(&self, request: WriteRequest<'_>) -> Result<Value> {
@@ -2117,3 +2164,7 @@ mod error_tests {
 // Fixture-only direct read evaluation. Production always uses RadarBridge.
 #[cfg(test)]
 mod fixture_pilot;
+
+// Only the explicit one-shot CLI owner reaches this opt-in direct lane.
+#[cfg(feature = "direct-radar-read")]
+mod direct_read;

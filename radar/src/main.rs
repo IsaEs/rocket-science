@@ -23,6 +23,11 @@ mod output;
 mod path_segment;
 mod payload;
 mod payload_cmd;
+#[allow(
+    dead_code,
+    reason = "configured-read control constructors are for the library owner"
+)]
+mod read_control;
 mod release_check;
 mod selfupdate;
 mod setup;

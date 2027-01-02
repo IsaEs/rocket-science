@@ -1222,6 +1222,19 @@ enum DeploymentCommand {
 enum RadarCommand {
     JiraIssue {
         key: String,
+        /// Experimental one-shot direct read; requires no_daemon and exact pin.
+        #[cfg(feature = "direct-radar-read")]
+        #[arg(long, requires_all = ["direct_settings", "direct_profile", "direct_input_bytes"])]
+        direct: bool,
+        #[cfg(feature = "direct-radar-read")]
+        #[arg(long, requires = "direct", value_name = "ABSOLUTE_PATH")]
+        direct_settings: Option<PathBuf>,
+        #[cfg(feature = "direct-radar-read")]
+        #[arg(long, requires = "direct")]
+        direct_profile: Option<String>,
+        #[cfg(feature = "direct-radar-read")]
+        #[arg(long, requires = "direct")]
+        direct_input_bytes: Option<usize>,
     },
     ConfluencePage {
         id: String,
@@ -1643,6 +1656,32 @@ fn main() -> Result<()> {
         // parse and dispatch entirely on a larger worker stack.
         Some(_) => large_stack(|| {
             let command = Cli::parse().command.context("Missing CLI command")?;
+            // The one-shot direct read owns its worker and joins on this
+            // ordinary CLI thread, outside Tokio and Tauri.
+            #[cfg(feature = "direct-radar-read")]
+            if let Command::Radar {
+                config,
+                cwd,
+                command:
+                    RadarCommand::JiraIssue {
+                        key,
+                        direct: true,
+                        direct_settings: Some(settings_path),
+                        direct_profile: Some(profile),
+                        direct_input_bytes: Some(input_bytes),
+                    },
+            } = &command
+            {
+                let settings = TedConfig::parse(&read(config)?)?;
+                settings.validate()?;
+                let result = RadarBridge::new(&settings.radar, cwd).read_direct_cli_issue(
+                    key,
+                    settings_path,
+                    profile,
+                    *input_bytes,
+                )?;
+                return emit(&result);
+            }
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
@@ -3024,7 +3063,13 @@ async fn run(command: Command) -> Result<()> {
             let settings = TedConfig::parse(&read(&config)?)?;
             settings.validate()?;
             let request = match &command {
-                RadarCommand::JiraIssue { key } => ReadRequest::JiraIssue { key },
+                RadarCommand::JiraIssue { key, .. } => {
+                    #[cfg(feature = "direct-radar-read")]
+                    if matches!(&command, RadarCommand::JiraIssue { direct: true, .. }) {
+                        bail!("Direct Jira issue read requires the dedicated CLI owner");
+                    }
+                    ReadRequest::JiraIssue { key }
+                }
                 RadarCommand::ConfluencePage { id } => ReadRequest::ConfluencePage { id },
                 RadarCommand::BbDiff { project, repo, pr } => ReadRequest::BitbucketDiff {
                     project,

@@ -10,8 +10,11 @@ description = "Configurable CLI orchestrator for radar and coding agents"
 # --no-default-features to leave it out.
 default = ["voice"]
 voice = ["dep:cipetpet-native"]
+# Private, disabled-by-default direct read lifecycle preparation. No active route.
+direct-radar-read = ["dep:radar-read"]
 
 [dependencies]
+radar-read = { package = "radar", path = "../radar", default-features = false, features = ["configured-read"], optional = true }
 cipetpet-native = { version = "=0.1.0", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 anyhow = "1"

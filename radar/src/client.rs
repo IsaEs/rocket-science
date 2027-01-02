@@ -2,6 +2,7 @@ use crate::cache::{
     cache_key, cache_policy, invalidation_target, service_id, CacheHit, CacheStore, CacheWrite,
 };
 use crate::config::{CacheConfig, NetworkConfig};
+use crate::read_control::{check as check_read_control, ReadControl};
 use anyhow::{anyhow, Context, Result};
 use reqwest::{Client, Request, RequestBuilder, Response};
 use serde_json::Value;
@@ -449,13 +450,15 @@ impl RadarHttp {
         req: RequestBuilder,
         service: &str,
         max_bytes: usize,
-        deadline: Option<tokio::time::Instant>,
+        control: Option<&ReadControl>,
     ) -> Result<(Value, usize)> {
         let (text, stale) = self
-            .send_text_with_cache_state(req, service, Some(max_bytes), deadline)
+            .send_text_with_cache_state(req, service, Some(max_bytes), control)
             .await?;
         let bytes = text.len();
-        Ok((parse_json_response(&text, stale, service)?, bytes))
+        let result = parse_json_response(&text, stale, service);
+        check_read_control(control)?;
+        Ok((result?, bytes))
     }
 
     /// Executes a request and returns raw response text, surfacing HTTP status and body on failure.
@@ -552,9 +555,9 @@ impl RadarHttp {
         req: RequestBuilder,
         service: &str,
         max_body_bytes: Option<usize>,
-        deadline: Option<tokio::time::Instant>,
+        control: Option<&ReadControl>,
     ) -> Result<(String, bool)> {
-        check_read_deadline(deadline)?;
+        check_read_control(control)?;
         let request = req
             .build()
             .with_context(|| format!("{service} isteği oluşturulamadı"))?;
@@ -582,7 +585,9 @@ impl RadarHttp {
         let generation = if cache_key.is_some() {
             self.cache
                 .as_ref()
-                .map(|cache| cache.generation())
+                .map(|cache| {
+                    cache.generation_checked(control.is_some(), &|| check_read_control(control))
+                })
                 .transpose()?
         } else {
             None
@@ -613,15 +618,15 @@ impl RadarHttp {
 
         // Cache generation lookup is synchronous. Recheck before dispatch
         // and before publishing a complete body to the cache.
-        check_read_deadline(deadline)?;
+        check_read_control(control)?;
         let body = self
-            .send_upstream(request, service, max_body_bytes, deadline)
+            .send_upstream(request, service, max_body_bytes, control)
             .await?;
-        check_read_deadline(deadline)?;
+        check_read_control(control)?;
         if let (Some(cache), Some(key), Some((tier, resource))) =
             (&self.cache, cache_key.as_deref(), policy)
         {
-            cache.put_at_generation(
+            cache.put_at_generation_checked(
                 CacheWrite {
                     key,
                     profile: &self.profile,
@@ -631,6 +636,8 @@ impl RadarHttp {
                     payload: body.as_bytes(),
                 },
                 generation,
+                control.is_some(),
+                &|| check_read_control(control),
             )?;
         } else if let Some(cache) = &self.cache {
             if let Some((service, fragment)) = invalidation_target(&method, &path) {
@@ -641,6 +648,7 @@ impl RadarHttp {
                 }
             }
         }
+        check_read_control(control)?;
         Ok((body, false))
     }
 
@@ -773,7 +781,7 @@ impl RadarHttp {
         request: Request,
         service: &str,
         max_body_bytes: Option<usize>,
-        deadline: Option<tokio::time::Instant>,
+        control: Option<&ReadControl>,
     ) -> Result<String> {
         let _permit = self
             .request_limit
@@ -787,21 +795,28 @@ impl RadarHttp {
         loop {
             // The configured lane may have waited on a permit or retry
             // cooldown. Never initiate another HTTP read past its deadline.
-            check_read_deadline(deadline)?;
+            check_read_control(control)?;
             let current = match request.try_clone() {
                 Some(copy) if retryable && attempt < MAX_RATE_LIMIT_RETRIES => copy,
                 // Writes and streamed bodies are sent once; passing the limit disables retry.
                 _ => {
                     return self
-                        .execute_once(request, service, MAX_RATE_LIMIT_RETRIES, max_body_bytes)
+                        .execute_once(
+                            request,
+                            service,
+                            MAX_RATE_LIMIT_RETRIES,
+                            max_body_bytes,
+                            control,
+                        )
                         .await
                         .map(|(body, _)| body);
                 }
             };
-            match self
-                .execute_once(current, service, attempt, max_body_bytes)
-                .await?
-            {
+            let result = self
+                .execute_once(current, service, attempt, max_body_bytes, control)
+                .await?;
+            check_read_control(control)?;
+            match result {
                 (body, None) => return Ok(body),
                 (_, Some(wait)) => {
                     attempt += 1;
@@ -824,9 +839,14 @@ impl RadarHttp {
         service: &str,
         attempt: u32,
         max_body_bytes: Option<usize>,
+        control: Option<&ReadControl>,
     ) -> Result<(String, Option<Duration>)> {
+        check_read_control(control)?;
         #[cfg(test)]
         if let Some(handler) = &self.mock {
+            if let Some(control) = control {
+                control.mark_dispatch_started();
+            }
             let (status_code, body) = handler(&request);
             if status_code == 429 && attempt < MAX_RATE_LIMIT_RETRIES && is_read(&request) {
                 return Ok((String::new(), Some(backoff(attempt, None))));
@@ -850,7 +870,12 @@ impl RadarHttp {
         }
 
         let reads = is_read(&request);
+        check_read_control(control)?;
+        if let Some(control) = control {
+            control.mark_dispatch_started();
+        }
         let result = self.client.execute(request).await;
+        check_read_control(control)?;
         let resp = if max_body_bytes.is_some() {
             result.map_err(|_| anyhow!("{service} isteği gönderilemedi"))?
         } else {
@@ -1132,14 +1157,6 @@ fn body_limit_error(service: &str, max_bytes: usize) -> BoundedBodyError {
     }
 }
 
-fn check_read_deadline(deadline: Option<tokio::time::Instant>) -> Result<()> {
-    anyhow::ensure!(
-        deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline),
-        "Configured Jira read timed out"
-    );
-    Ok(())
-}
-
 fn is_read(request: &Request) -> bool {
     matches!(request.method().as_str(), "GET" | "HEAD")
 }
@@ -1188,16 +1205,28 @@ impl HttpClientPool {
         network: &NetworkConfig,
         redirects: bool,
     ) -> Result<Client> {
+        self.client_with_redirect_policy_checked(network, redirects, None)
+    }
+
+    fn client_with_redirect_policy_checked(
+        &self,
+        network: &NetworkConfig,
+        redirects: bool,
+        control: Option<&ReadControl>,
+    ) -> Result<Client> {
+        check_read_control(control)?;
         let mut clients = self
             .clients
             .lock()
             .map_err(|_| anyhow!("HTTP client pool lock is poisoned"))?;
+        check_read_control(control)?;
         // Never reuse a permissive legacy client for a restricted read.
         let key = (network.clone(), redirects);
         if let Some(client) = clients.get(&key) {
             return Ok(client.clone());
         }
         let client = build_reqwest_client_policy(network, redirects)?;
+        check_read_control(control)?;
         clients.insert(key, client.clone());
         Ok(client)
     }
@@ -1305,23 +1334,24 @@ pub(crate) fn build_configured_read_http(
     profile: &str,
     cache_config: &CacheConfig,
     diagnostics: Arc<dyn HttpDiagnosticSink>,
+    owner_pool: Option<&HttpClientPool>,
+    control: &ReadControl,
 ) -> Result<RadarHttp> {
+    check_read_control(Some(control))?;
     let cache = if cache_config.enabled {
         Some(Arc::new(CacheStore::open_default_existing_key(
             cache_config.encrypt_at_rest,
+            &|| check_read_control(Some(control)),
         )?))
     } else {
         None
     };
-    let pool = SHARED_HTTP_CLIENT_POOL.get_or_init(HttpClientPool::default);
-    RadarHttp::build_with_client(
-        pool.client_with_redirect_policy(net, false)?,
-        net,
-        cache,
-        profile.to_string(),
-        true,
-        diagnostics,
-    )
+    check_read_control(Some(control))?;
+    let pool =
+        owner_pool.unwrap_or_else(|| SHARED_HTTP_CLIENT_POOL.get_or_init(HttpClientPool::default));
+    let client = pool.client_with_redirect_policy_checked(net, false, Some(control))?;
+    check_read_control(Some(control))?;
+    RadarHttp::build_with_client(client, net, cache, profile.to_string(), true, diagnostics)
 }
 
 #[cfg(test)]
@@ -1975,7 +2005,9 @@ mod tests {
                 http.get("https://jira.invalid/rest/api/2/search"),
                 "Jira",
                 1024,
-                Some(tokio::time::Instant::now()),
+                Some(&crate::read_control::ReadControl::new(
+                    tokio::time::Instant::now(),
+                )),
             )
             .await
             .unwrap_err();

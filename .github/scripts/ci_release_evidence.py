@@ -23,6 +23,8 @@ def remaining():
     if left <= 0:
         raise TimeoutError('CI proof lookup budget exhausted')
     return left
+TED_RUST_STEPS = {'Rust formatting', 'Rust lint', 'Full Rust tests', 'Direct Radar feature lint', 'Direct Radar worker tests', 'Direct Radar CLI tests'}
+
 FULL_STEPS = {
     'radar': {'Run cargo fmt -p radar -- --check', 'Run cargo clippy -p radar --all-targets --locked -- -D warnings', 'Run cargo test -p radar --locked', 'Radar configured read lint', 'Radar configured read library tests', 'Radar core formatting', 'Radar core lint', 'Radar core tests', 'Release binary', 'Stage binary'},
     'paired': {'Run cargo build -p radar --locked', 'Run cargo build -p ted --locked', 'TED tests against the real radar', 'Worklog smoke'},
@@ -37,7 +39,8 @@ def same_inputs(component, paths):
     # radar-core/ is shared: do not assume any component (including Pist) is
     # unaffected by future additions to this crate. Git reports
     # deletes and both rename endpoints via --no-renames.
-    others = ('pist/',) if component == 'paired' else tuple(p + '/' for p in COMPONENTS if p != component)
+    # TED's feature-gated private Radar library is part of its full proof.
+    others = ('pist/',) if component in ('paired', 'ted') else tuple(p + '/' for p in COMPONENTS if p != component)
     return all(isinstance(p, str) and p.startswith(others) for p in paths)
 
 
@@ -59,7 +62,7 @@ def full_job(jobs, component):
     name = 'radar + ted (windows-x86_64)' if component == 'paired' else f'{component} (windows-x86_64)'
     if not passed(name, FULL_STEPS[component]):
         return False
-    return component != 'ted' or (passed('ted Rust full tests (windows-x86_64)', {'Rust formatting', 'Rust lint', 'Full Rust tests'}) and passed('ted voice model (windows-x86_64)', {'Install the model, recognise synthetic Turkish speech, remove it'}))
+    return component != 'ted' or (passed('ted Rust full tests (windows-x86_64)', TED_RUST_STEPS) and passed('ted voice model (windows-x86_64)', {'Install the model, recognise synthetic Turkish speech, remove it'}))
 
 
 def select_main(component, repo, current, runs, jobs_for, paths_for, now):
