@@ -10379,7 +10379,11 @@ function unsentInput() {
         // The terminal's hidden input forwards keys to its process and is fenced natively.
         if (el.classList.contains("xterm-helper-textarea"))
             continue;
-        if (editedFields.has(el) && el.value !== "")
+        if (el.readOnly || el.disabled || !(el instanceof HTMLTextAreaElement || TEXT_FIELD_TYPES.has(el.type)))
+            continue;
+        // Text written by code (a voice transcript, a generated draft) fires no
+        // event, but it is not the markup's own value either: it counts too.
+        if (el.value !== "" && (editedFields.has(el) || el.value !== el.defaultValue))
             return true;
     }
     return false;
