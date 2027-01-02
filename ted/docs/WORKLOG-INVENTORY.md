@@ -40,7 +40,13 @@ değiştirmez. Kaydedilmemiş düzenlemeleri kapsamaz.
 `summary` alanı beş yerel durumun satır sayısı ve engelli/belirsiz satırların
 ayrı Jira ID / Tempo marker incelemesi, kullanılabilir makbuz yok veya önceden
 kaydedilmiş yerel gözlem kategorilerindeki sayısını döndürür. Son dört sayının toplamı engelli + belirsiz
-sayısıdır. Yerel gözlem için `held_local_observation_review` ve satırdaki
+sayısıdır. Ayrı `saved_minutes` alanı aynı kaydedilmiş satırların toplam
+dakikasını, beş durumun dakika toplamlarını (`sent_recorded` yalnız yerel
+gönderildi kaydı) ve `held` = engelli + belirsiz dakika toplamını verir.
+Bunlar uzak Jira/Tempo toplamı veya dispatch izni değildir; sıfır dakika
+olan engelli/belirsiz satır dahi mevcut gün engelini korur. UI, süreleri
+doğrulanmış aynı satırlardan yeniden hesaplar ve toplamlar uyuşmazsa ya da
+eksikse envanteri göstermez. Yerel gözlem için `held_local_observation_review` ve satırdaki
 `local_observation_id` yalnız kaydedilmiş ID’yi gösterir; güncel uzak kanıt
 veya yeniden gönderme izni değildir. Bunlar mevcut kaydedilmiş kayıtların sınıflarıdır; sıfır engel bile
 uzak kayıt kanıtı ya da izin değildir. 32 KiB sınırını aşan kanıt payload'ı

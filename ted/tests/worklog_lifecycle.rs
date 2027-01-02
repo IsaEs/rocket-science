@@ -773,11 +773,11 @@ async fn local_inventory_actual_cli_mcp_http_redacts_and_never_dispatches() {
         inventory_entry("DEMO-3","jira","sent","confirmed",json!("42"),Value::Null),
         inventory_entry("DEMO-4","jira","failed","not_dispatched",Value::Null,Value::Null),
         inventory_entry("DEMO-5","SECRET_BACKEND","uncertain","confirmed",json!("00042"),Value::Null),
-        {"key":"DEMO-6","minutes":30,"status":"failed","error":"SECRET_LEGACY"},
-        {"key":"DEMO-7","minutes":30,"status":"sent","comment":"SECRET_LEGACY"},
+        {"key":"DEMO-6","minutes":45,"status":"failed","error":"SECRET_LEGACY"},
+        {"key":"DEMO-7","minutes":120,"status":"sent","comment":"SECRET_LEGACY"},
         oversized,
         inventory_entry("DEMO-9","jira","uncertain","attempted",json!("42"),Value::Null),
-        {"key":"DEMO-10","minutes":30,"status":"draft","comment":"SECRET_DRAFT"},
+        {"key":"DEMO-10","minutes":15,"status":"draft","comment":"SECRET_DRAFT"},
         annotated
     ]);
     let before = serde_json::to_vec_pretty(&raw).unwrap();
@@ -840,6 +840,13 @@ async fn local_inventory_actual_cli_mcp_http_redacts_and_never_dispatches() {
         json!({
             "draft":1,"sent":2,"failed":1,"blocked":1,"uncertain":6,
             "held_jira_id_review":1,"held_tempo_marker_review":1,"held_no_usable_receipt":4,"held_local_observation_review":1
+        })
+    );
+    assert_eq!(
+        http["saved_minutes"],
+        json!({
+            "total":420,"draft":15,"sent_recorded":150,"failed":30,"blocked":30,
+            "uncertain":195,"held":225
         })
     );
     assert_eq!(rows[0]["receipt_outcome"], "unknown_legacy");

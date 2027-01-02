@@ -3664,13 +3664,17 @@ function worklogInventoryPanel(draft) {
                 draft: 0, sent: 0, failed: 0, blocked: 0, uncertain: 0,
                 held_jira_id_review: 0, held_tempo_marker_review: 0, held_no_usable_receipt: 0, held_local_observation_review: 0,
             };
+            const minutes = {
+                total: 0, draft: 0, sent_recorded: 0, failed: 0, blocked: 0, uncertain: 0, held: 0,
+            };
             const expected = new Map(draft.entries.map(e => [e.key, e]));
             const seen = new Set();
             if (!view || view.date !== draft.date || view.revision !== draft.revision ||
                 view.evidence !== "saved_local_only_not_remote_proof_or_retry_permission" ||
                 typeof view.full_day_blocked !== "boolean" ||
                 !Array.isArray(view.entries) || view.entries.length !== expected.size || view.entries.length > 1000 ||
-                !view.summary || typeof view.summary !== "object")
+                !view.summary || typeof view.summary !== "object" ||
+                !view.saved_minutes || typeof view.saved_minutes !== "object" || Array.isArray(view.saved_minutes))
                 throw new Error("Inventory mismatch");
             const list = h("ul");
             for (const row of view.entries) {
@@ -3678,6 +3682,7 @@ function worklogInventoryPanel(draft) {
                 const action = Object.prototype.hasOwnProperty.call(worklogInventoryActions, row.next_action)
                     ? worklogInventoryActions[row.next_action] : undefined;
                 if (!entry || seen.has(row.issue) || row.minutes !== entry.minutes || row.status !== entry.status ||
+                    !Number.isInteger(row.minutes) || row.minutes < 0 || row.minutes > 0xffffffff ||
                     !action || !action.statuses.includes(row.status))
                     throw new Error("Inventory row mismatch");
                 const recorded = row.next_action === "recorded_local_observation_review_only";
@@ -3690,6 +3695,10 @@ function worklogInventoryPanel(draft) {
                     throw new Error("Inventory local observation mismatch");
                 seen.add(row.issue);
                 counts[row.status]++;
+                // At most 1000 u32 durations, hence every sum is a safe JS integer.
+                // Read-only totals are never used to decide the day fence.
+                minutes.total += row.minutes;
+                minutes[row.status === "sent" ? "sent_recorded" : row.status] += row.minutes;
                 if (row.next_action === "verify_exact_jira_id_separately")
                     counts.held_jira_id_review++;
                 if (row.next_action === "verify_exact_tempo_marker_separately")
@@ -3701,11 +3710,15 @@ function worklogInventoryPanel(draft) {
                 list.append(h("li", { textContent: `${entry.key} · ${entry.minutes} dk · ${action.label}${recorded ? ` (ID ${row.local_observation_id})` : ""}` }));
             }
             const held = counts.blocked + counts.uncertain;
+            minutes.held = minutes.blocked + minutes.uncertain;
+            if (Object.keys(view.saved_minutes).length !== Object.keys(minutes).length ||
+                Object.keys(minutes).some(key => !Number.isSafeInteger(view.saved_minutes[key]) || view.saved_minutes[key] !== minutes[key]))
+                throw new Error("Inventory saved minutes mismatch");
             if (view.full_day_blocked !== (held > 0) ||
                 Object.keys(counts).some(key => view.summary[key] !== counts[key]) ||
                 counts.held_jira_id_review + counts.held_tempo_marker_review + counts.held_no_usable_receipt + counts.held_local_observation_review !== held)
                 throw new Error("Inventory summary mismatch");
-            result.replaceChildren(h("p", { textContent: `Taslak: ${counts.draft} · Gönderildi kaydı: ${counts.sent} · Hata: ${counts.failed} · Ön kontrol engeli: ${counts.blocked} · Belirsiz: ${counts.uncertain}` }), h("p", { class: held ? "warn" : "muted", textContent: held ? `Günün kayıt engeli: ${held} satır. Jira ID incelemesi: ${counts.held_jira_id_review} · Tempo marker incelemesi: ${counts.held_tempo_marker_review} · Kullanılabilir makbuz yok: ${counts.held_no_usable_receipt} · Yerel kanıt kaydı: ${counts.held_local_observation_review}. Engel değişmedi.` : "Kaydedilmiş revizyonda engelli veya belirsiz satır yok; bu bir gönderim izni değildir." }), list);
+            result.replaceChildren(h("p", { textContent: `Taslak: ${counts.draft} · Gönderildi kaydı: ${counts.sent} · Hata: ${counts.failed} · Ön kontrol engeli: ${counts.blocked} · Belirsiz: ${counts.uncertain}` }), h("p", { class: "small", textContent: `Kaydedilmiş süre (uzak kayıt toplamı değil): ${minutes.total} dk · Taslak ${minutes.draft} dk · Gönderildi kaydı ${minutes.sent_recorded} dk · Hata ${minutes.failed} dk · Ön kontrol engeli ${minutes.blocked} dk · Belirsiz ${minutes.uncertain} dk · Engelli/belirsiz toplam ${minutes.held} dk.` }), h("p", { class: held ? "warn" : "muted", textContent: held ? `Günün kayıt engeli: ${held} satır. Jira ID incelemesi: ${counts.held_jira_id_review} · Tempo marker incelemesi: ${counts.held_tempo_marker_review} · Kullanılabilir makbuz yok: ${counts.held_no_usable_receipt} · Yerel kanıt kaydı: ${counts.held_local_observation_review}. Engel değişmedi.` : "Kaydedilmiş revizyonda engelli veya belirsiz satır yok; bu bir gönderim izni değildir." }), list);
         }
         catch {
             if (box.isConnected)

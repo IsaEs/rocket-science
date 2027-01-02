@@ -31,8 +31,12 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
       const summary={draft:held?0:1,sent:0,failed:0,blocked:e.status==="blocked"?1:0,uncertain:e.status==="uncertain"?1:0,
         held_jira_id_review:next_action==="verify_exact_jira_id_separately"?1:0,held_tempo_marker_review:next_action==="verify_exact_tempo_marker_separately"?1:0,held_no_usable_receipt:0,held_local_observation_review:localId?1:0};
       if(inventoryMode==="bad-summary")summary.uncertain+=1;
+      const saved_minutes={total:e.minutes,draft:0,sent_recorded:0,failed:0,blocked:0,uncertain:0,held:held?e.minutes:0};
+      saved_minutes[e.status==="sent"?"sent_recorded":e.status]=e.minutes;
+      if(inventoryMode==="bad-minutes")saved_minutes.held+=1;
       return json({date,revision:inventoryMode==="stale"?"stale":draft.revision,full_day_blocked:held,
         evidence:"saved_local_only_not_remote_proof_or_retry_permission",summary,
+        ...(inventoryMode==="missing-minutes"?{}:{saved_minutes}),
         entries:[{issue:e.key,minutes:e.minutes,status:e.status,next_action,
           ...(localId?{local_observation_id:inventoryMode==="wrong-local-id"?"43":inventoryMode==="malformed-local-id"?"0042":localId}:{}),
         }]});
@@ -79,6 +83,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   const inventoryButton=page.getByRole("button",{name:"Yerel makbuzları incele",exact:true});
   await inventoryButton.click();
   await page.getByText("Günün kayıt engeli: 1 satır. Jira ID incelemesi: 0 · Tempo marker incelemesi: 1 · Kullanılabilir makbuz yok: 0 · Yerel kanıt kaydı: 0. Engel değişmedi.",{exact:true}).waitFor();
+  await page.getByText("Kaydedilmiş süre (uzak kayıt toplamı değil): 60 dk · Taslak 0 dk · Gönderildi kaydı 0 dk · Hata 0 dk · Ön kontrol engeli 0 dk · Belirsiz 60 dk · Engelli/belirsiz toplam 60 dk.",{exact:true}).waitFor();
   assert.equal(inventories.length,1);assert.equal(proofs.length,0);assert.equal(sends.length,1);
   assert.ok(await open.isDisabled());
   inventoryMode="stale";await inventoryButton.click();
@@ -86,7 +91,13 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await page.getByText("Günün kayıt engeli:",{exact:false}).count(),0);
   inventoryMode="bad-summary";await inventoryButton.click();
   await page.getByText("Yerel envanter mevcut taslakla doğrulanamadı. Sayfayı yenileyin; hiçbir durum değişmedi.",{exact:true}).waitFor();
-  assert.equal(inventories.length,3);assert.equal(proofs.length,0);assert.equal(sends.length,1);
+  for(const invalidMinutes of ["bad-minutes","missing-minutes"]){
+    inventoryMode=invalidMinutes;await inventoryButton.click();
+    await page.getByText("Yerel envanter mevcut taslakla doğrulanamadı. Sayfayı yenileyin; hiçbir durum değişmedi.",{exact:true}).waitFor();
+    assert.equal(await page.getByText("Kaydedilmiş süre (uzak kayıt toplamı değil):",{exact:false}).count(),0);
+    assert.ok(await open.isDisabled());
+  }
+  assert.equal(inventories.length,5);assert.equal(proofs.length,0);assert.equal(sends.length,1);
   inventoryMode="valid";
   await page.getByRole("button",{name:"Kaydı doğrula (salt okuma)",exact:true}).click();
   await page.getByText("Uzak kayıt doğrulandı (ID 42). Yerel durum değişmedi; yeniden gönderme izni yok.",{exact:true}).waitFor();
