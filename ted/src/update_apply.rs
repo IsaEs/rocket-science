@@ -2734,7 +2734,10 @@ mod tests {
         ] {
             write_result(dir.path(), state, "v2", None);
             let text = attention(dir.path()).unwrap_or_else(|| panic!("{state}"));
-            assert!(text.contains(words) && text.contains("v2") && text.contains("Ayarlar"), "{text}");
+            assert!(
+                text.contains(words) && text.contains("v2") && text.contains("Ayarlar"),
+                "{text}"
+            );
         }
         // Closed (request removed): the warning goes away by itself.
         std::fs::remove_file(dir.path().join(PENDING)).unwrap();
