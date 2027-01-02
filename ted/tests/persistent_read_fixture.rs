@@ -72,12 +72,12 @@ async fn native_parent_crash_fixture_entry() {
     let mut host = FixtureProcess::start(Path::new(env!("CARGO_BIN_EXE_ted")), deadline())
         .await
         .unwrap();
-    assert_eq!(
-        host.issue("DEMO-1", deadline()).await.unwrap(),
-        "Synthetic DEMO-1"
-    );
-    let identity = host.native_identity().unwrap();
-    std::fs::write(path, serde_json::to_vec(&identity).unwrap()).unwrap();
+    let ack = host.issue("DEMO-6", deadline()).await.unwrap();
+    assert_eq!(ack, "Synthetic hold acknowledged");
+    // The host has acknowledged a state that does not read stdin, so
+    // parent pipe EOF cannot be the reason it subsequently exits.
+    let (pid, created) = host.native_identity().unwrap();
+    std::fs::write(path, serde_json::to_vec(&(pid, created, ack)).unwrap()).unwrap();
     // Keep exact owned child and job alive until the outer harness kills
     // this process. No manual exit/cleanup path masquerading as a crash.
     std::future::pending::<()>().await;
@@ -123,7 +123,7 @@ async fn native_job_closes_exact_child_after_parent_crash() {
     let observation = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Ok(data) = std::fs::read(&proof)
-                && let Ok(value) = serde_json::from_slice::<(u32, u64)>(&data)
+                && let Ok(value) = serde_json::from_slice::<(u32, u64, String)>(&data)
             {
                 break value;
             }
@@ -136,9 +136,11 @@ async fn native_job_closes_exact_child_after_parent_crash() {
     })
     .await
     .expect("fixture parent identity deadline");
-    let (pid, expected_created) = observation;
+    let (pid, expected_created, ack) = observation;
+    assert_eq!(ack, "Synthetic hold acknowledged");
     // SAFETY: open only the exact fixture-reported PID and verify creation
-    // token before doing anything; retained handle is merely observed.
+    // token before doing anything; the retained handle observes exit, and
+    // may clean up only this synthetic child if the proof itself fails.
     let child = unsafe {
         let raw = OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,

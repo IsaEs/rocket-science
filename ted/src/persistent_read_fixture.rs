@@ -70,7 +70,10 @@ fn valid_nonce(value: &str) -> bool {
 }
 
 fn synthetic_key(key: &str) -> bool {
-    matches!(key, "DEMO-1" | "DEMO-2" | "DEMO-7" | "DEMO-8" | "DEMO-9")
+    matches!(
+        key,
+        "DEMO-1" | "DEMO-2" | "DEMO-6" | "DEMO-7" | "DEMO-8" | "DEMO-9"
+    )
 }
 
 /// Hidden feature-only fixture entry. The sole supported values are synthetic;
@@ -100,13 +103,24 @@ pub async fn run_host() -> Result<()> {
             output.flush().await?;
             std::future::pending::<()>().await;
         }
+        let hold = req.key == "DEMO-6";
         let reply = Reply {
             nonce: hello.nonce.clone(),
             sequence: if req.key == "DEMO-8" { 0 } else { sequence },
-            summary: format!("Synthetic {}", req.key),
+            summary: if hold {
+                "Synthetic hold acknowledged".into()
+            } else {
+                format!("Synthetic {}", req.key)
+            },
             key: req.key,
         };
         write_frame(&mut output, &reply).await?;
+        if hold {
+            // Acknowledgement commits this synthetic child to an independent
+            // pending state: it will never read stdin again, even on pipe EOF.
+            // Thus parent-death proof cannot accidentally pass via idle EOF.
+            std::future::pending::<()>().await;
+        }
         sequence = sequence
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("Fixture sequence exhausted"))?;

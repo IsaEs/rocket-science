@@ -171,8 +171,9 @@ startup/read requests termination but cannot itself await reaping; this
 is a fixture-only boundary, not a production supervisor.
 
 The Windows-only parent-crash test uses a separate synthetic test-harness
-process, never a real TED/terminal/daemon. It obtains PID and creation
-time from that parent's exact child handle, verifies a retained native
+process, never a real TED/terminal/daemon. It requires an acknowledged synthetic hold state that never reads
+stdin again, avoiding a false pass when an idle child exits on pipe EOF.
+It obtains PID and creation time from that parent's exact child handle, verifies a retained native
 handle refers to that live child, terminates only the fixture parent it
 spawned, then observes the exact child handle signaled. The hosted
 Windows full CI requires named persistent fixture library and process
