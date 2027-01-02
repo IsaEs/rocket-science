@@ -64,19 +64,88 @@ fn receipt_of(header: &Header, meta: &Metadata) -> Result<String> {
     Ok(sha256_hex(&bytes))
 }
 
-/// SHA-256 of the whole file through an open handle.
-fn whole_sha(file: &mut cap_std::fs::File) -> Result<String> {
+/// SHA-256 of exactly `len` bytes from the start through an open handle; a
+/// shorter or longer file is an error (the read is bounded, never to EOF).
+fn whole_sha(file: &mut cap_std::fs::File, len: u64) -> Result<String> {
     file.seek(SeekFrom::Start(0)).map_err(err)?;
     let mut hash = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buffer).map_err(err)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
+    let n = std::io::copy(&mut (&mut *file).take(len), &mut hash).map_err(err)?;
+    let mut extra = [0u8; 1];
+    if n != len || file.read(&mut extra).map_err(err)? != 0 {
+        return Err("Paket dosyasının boyutu değişti".into());
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+/// One read of a whole cached package through a single handle that denies
+/// writers and deleters (Windows: read-only share) for as long as it is open:
+/// header, every asset digest and the whole-file digest come from the same
+/// bytes, with the exact length and the file's identity checked before and after.
+struct Stable {
+    meta: Metadata,
+    header: Header,
+    whole: String,
+}
+
+fn read_stable(root: &Root, name: &str) -> Result<Stable> {
+    let before = root.dir.symlink_metadata(name).map_err(err)?;
+    if !regular(&before) || !(HEADER_CAP..=MAX_CACHE).contains(&before.len()) {
+        return Err("Paket indirme önbelleği geçersiz".into());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).follow(FollowSymlinks::No);
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        opts.share_mode(FILE_SHARE_READ);
+    }
+    let mut file = root.dir.open_with(name, &opts).map_err(err)?;
+    let meta = file.metadata().map_err(err)?;
+    if !same(&before, &meta)? {
+        return Err("Paket indirme önbelleği değişti".into());
+    }
+    let mut whole = Sha256::new();
+    let mut head = vec![0u8; HEADER_CAP as usize];
+    file.read_exact(&mut head).map_err(err)?;
+    whole.update(&head);
+    let len = u32::from_le_bytes(head[8..12].try_into().map_err(err)?) as usize;
+    if &head[..8] != MAGIC || len == 0 || len > (HEADER_CAP as usize - 12) {
+        return Err("Paket indirme önbelleği başlığı geçersiz".into());
+    }
+    let header: Header = serde_json::from_slice(&head[12..12 + len]).map_err(err)?;
+    if !header.valid(meta.len()) {
+        return Err("Paket indirme önbelleği içeriği eksik".into());
+    }
+    for asset in &header.assets {
+        let mut digest = Sha256::new();
+        let mut left = asset.bytes;
+        let mut buffer = [0u8; 64 * 1024];
+        while left > 0 {
+            let want = buffer.len().min(left as usize);
+            file.read_exact(&mut buffer[..want]).map_err(err)?;
+            digest.update(&buffer[..want]);
+            whole.update(&buffer[..want]);
+            left -= want as u64;
+        }
+        if format!("{:x}", digest.finalize()) != asset.digest {
+            return Err("Paket indirme önbelleği özeti değişti".into());
+        }
+    }
+    let mut extra = [0u8; 1];
+    if file.read(&mut extra).map_err(err)? != 0 {
+        return Err("Paket indirme önbelleği beklenenden uzun".into());
+    }
+    let after = file.metadata().map_err(err)?;
+    let named = root.dir.symlink_metadata(name).map_err(err)?;
+    if !same(&meta, &after)? || !same(&meta, &named)? {
+        return Err("Paket indirme önbelleği okunurken değişti".into());
+    }
+    Ok(Stable {
+        meta,
+        header,
+        whole: format!("{:x}", whole.finalize()),
+    })
 }
 
 /// SHA-256 of the leaf `name` whose identity, size and time are still `expected`
@@ -89,7 +158,7 @@ fn sha_of_leaf(root: &Root, name: &str, expected: &Metadata) -> Result<String> {
     if !same(expected, &meta)? {
         return Err("Paket dosyasının kimliği değişti".into());
     }
-    let sha = whole_sha(&mut file)?;
+    let sha = whole_sha(&mut file, expected.len())?;
     let after = file.metadata().map_err(err)?;
     let named = root.dir.symlink_metadata(name).map_err(err)?;
     if !same(expected, &after)? || !same(expected, &named)? {
@@ -386,12 +455,16 @@ pub(crate) fn prepare(
             if !replace_supported() {
                 return Err("Eski paketin değiştirilmesi yalnız Windows'ta desteklenir (kaynağa kimlikle bağlı taşıma yok); üzerine yazılmadı".into());
             }
-            if receipt_of(&reader.header, &reader.meta)? != shown {
-                return Err("Önbellekteki paket gösterilenden farklı; dokunulmadı. Durumu yenileyip yeniden seçin".into());
-            }
-            reader.verify_all().map_err(|e| {
+            // One stable, write-denying read of the whole package: header,
+            // every asset and the whole-file digest from the same bytes.
+            drop(reader);
+            let stable = read_stable(&root, CACHE).map_err(|e| {
                 format!("Eski paket doğrulanamadığı için değiştirilmedi ve dokunulmadı: {e}")
             })?;
+            if stable.header.release != found || receipt_of(&stable.header, &stable.meta)? != shown
+            {
+                return Err("Önbellekteki paket gösterilenden farklı; dokunulmadı. Durumu yenileyip yeniden seçin".into());
+            }
             absent(&root.dir, OsStr::new(PENDING)).map_err(|e| {
                 format!("Yarım kalmış hazırlık dosyası var; eski pakete dokunulmadı ({e})")
             })?;
@@ -401,11 +474,9 @@ pub(crate) fn prepare(
                     root.canonical.join(SUPERSEDED).display()
                 )
             })?;
-            reader.verify()?;
-            let old_meta = reader.meta.clone();
+            let old_meta = stable.meta.clone();
             let old_id = id(&old_meta);
-            let old_whole = whole_sha(&mut reader.file)?;
-            drop(reader);
+            let old_whole = stable.whole.clone();
             root.verify()?;
             lock.verify(&root.dir)?;
             native_move_no_replace(
@@ -529,7 +600,8 @@ fn remove_superseded(root: &Root, lock: &HeldLock, expected: &Metadata, whole: &
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ, FileDispositionInfo, SYNCHRONIZE, SetFileInformationByHandle,
+        FILE_READ_DATA, FILE_SHARE_READ, FileDispositionInfo, SYNCHRONIZE,
+        SetFileInformationByHandle,
     };
     root.verify()?;
     lock.verify(&root.dir)?;
@@ -537,7 +609,7 @@ fn remove_superseded(root: &Root, lock: &HeldLock, expected: &Metadata, whole: &
     options
         .read(true)
         .follow(FollowSymlinks::No)
-        .access_mode(DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .access_mode(DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .share_mode(FILE_SHARE_READ);
     let mut file = root.dir.open_with(SUPERSEDED, &options).map_err(err)?;
@@ -547,7 +619,7 @@ fn remove_superseded(root: &Root, lock: &HeldLock, expected: &Metadata, whole: &
     }
     // Writers are denied while this handle is open, so these are the bytes
     // that are deleted.
-    if whole_sha(&mut file)? != whole {
+    if whole_sha(&mut file, expected.len())? != whole {
         return Err("Değiştirilen paket dosyasının içeriği değişti; silinmedi".into());
     }
     let after = file.metadata().map_err(err)?;
