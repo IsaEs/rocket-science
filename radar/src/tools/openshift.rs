@@ -514,16 +514,31 @@ where
     Ok(token)
 }
 
-/// Non-secret response headers that tell a proxy/WAF 403 from an IdP rejection.
+/// Coarse, non-identifying hints to tell a proxy/WAF 403 from an IdP rejection.
+/// Only the auth scheme word and the server product token are shown; realms,
+/// hostnames, cookies, tokens and redirect targets are never echoed.
 fn rejection_hint(headers: &reqwest::header::HeaderMap) -> String {
-    let parts: Vec<String> = ["www-authenticate", "server", "via"]
-        .iter()
-        .filter_map(|name| {
-            let value = headers.get(*name)?.to_str().ok()?;
-            let value: String = value.chars().filter(|c| !c.is_control()).take(80).collect();
-            Some(format!("{name}: {value}"))
-        })
-        .collect();
+    let token = |name: &str, stop: &[char]| -> Option<String> {
+        let value = headers.get(name)?.to_str().ok()?;
+        let word: String = value
+            .trim()
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !stop.contains(c))
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .take(24)
+            .collect();
+        (!word.is_empty()).then_some(word)
+    };
+    let mut parts = Vec::new();
+    if let Some(v) = token("www-authenticate", &[',']) {
+        parts.push(format!("auth-scheme: {v}"));
+    }
+    if let Some(v) = token("server", &['/']) {
+        parts.push(format!("server: {v}"));
+    }
+    if headers.contains_key("via") {
+        parts.push("via: proxy".to_string());
+    }
     if parts.is_empty() {
         String::new()
     } else {
